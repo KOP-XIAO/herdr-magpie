@@ -1,0 +1,61 @@
+name: Release Gate
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Gate mode"
+        type: choice
+        default: gate
+        options:
+          - gate
+          - published
+      version:
+        description: "Version for --published (e.g. 0.7.1; blank uses VERSION)"
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  release-gate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Run release-check (--out dist)
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.mode != 'published' }}
+        run: bash scripts/release-check.sh --out dist
+
+      - name: Upload release assets
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.mode != 'published' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-assets
+          path: dist/
+          if-no-files-found: ignore
+
+      - name: Run release-check (--published)
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.mode == 'published' }}
+        env:
+          ASKED_VERSION: ${{ inputs.version }}
+        run: |
+          if [ -n "$ASKED_VERSION" ]; then
+            bash scripts/release-check.sh --published "$ASKED_VERSION"
+          else
+            bash scripts/release-check.sh --published
+          fi
