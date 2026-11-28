@@ -53,7 +53,7 @@ function recorder(label, seed) {
       // their argument too: 0.55 is the popovers' disabled dim.
       return (...a) => {
         node.methods.add(String(k));
-        if (k === "opacity" || k === "cursor_pointer") node.args[String(k)] = a[0];
+        if (k === "opacity" || k === "cursor_pointer" || k === "text_color" || k === "bg") node.args[String(k)] = a[0];
         return p;
       };
     },
@@ -147,8 +147,11 @@ export function find(tree, id) {
 
 const palette = new Proxy({}, { get: (_t, k) => (typeof k === "symbol" ? undefined : "#808080") });
 
-function hostModules(env, paths, shared) {
+function hostModules(env, paths, shared, themeOverride) {
   class View {}
+  const activePalette = themeOverride
+    ? new Proxy(themeOverride, { get: (t, k) => (k in t ? t[k] : typeof k === "symbol" ? undefined : "#808080") })
+    : palette;
   const ui = (extra) => new Proxy(extra, {
     get: (t, k) => (k in t ? t[k] : typeof k === "symbol" ? undefined : recorder(String(k))),
   });
@@ -156,7 +159,7 @@ function hostModules(env, paths, shared) {
     "gpui-kit": ui({ View, PathBuilder: pathBuilderFactory(paths) }),
     "gpui-base": ui({}),
     herdr: {
-      theme: () => palette,
+      theme: () => activePalette,
       settings: {},
       exec: (...a) => env.exec(...a),
       appHome: () => env.appHome(),
@@ -190,7 +193,7 @@ export function realExec(cmd, args = [], opts = {}) {
 //   home    what appHome() answers: the folder holding mods/ and layouts/.
 //   window  what herdr's window() answers: a function returning the window's
 //           metadata, or null as it does during `herdr-app check`.
-export async function loadMod({ source, home, exec, store, window: windowFn } = {}) {
+export async function loadMod({ source, home, exec, store, window: windowFn, theme: themeOverride } = {}) {
   const src = source ?? fs.readFileSync(MAIN, "utf8");
   const notes = [];
   const env = {
@@ -228,7 +231,7 @@ export async function loadMod({ source, home, exec, store, window: windowFn } = 
     apply(_t, _this, args) { return fresh("window", args); },
     construct(_t, args) { return fresh("window", args); },
   });
-  (globalThis.__herdrMagpie ??= {})[id] = { mods: hostModules(env, pathBuilds, shared), localStorage: st, window: windowProxy };
+  (globalThis.__herdrMagpie ??= {})[id] = { mods: hostModules(env, pathBuilds, shared, themeOverride), localStorage: st, window: windowProxy };
 
   const swapped = [];
   let body = src.replace(IMPORT, (_all, names, from) => {

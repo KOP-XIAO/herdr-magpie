@@ -7,7 +7,7 @@
 
 import { View, div, svg, image, PathBuilder } from "gpui-kit";
 import { h_flex, v_flex, Scrollbar } from "gpui-base";
-import { theme, exec, settings, appHome, readTextFile, notify, setShared, window as herdrWindow } from "herdr";
+import { theme, exec, settings, appHome, readTextFile, notify, window as herdrWindow } from "herdr";
 // `window` here is gpui-shell's global window object (its paint_path is an
 // element constructor), not herdr's window() — a function that only reports
 // metadata. Importing the herdr one shadows the global and breaks render.
@@ -299,7 +299,7 @@ const parseProfiles = (stdout) => {
   return out;
 };
 
-const computeTimingPhases = (r) => {
+const computeTimingPhases = (r, isLight = false) => {
   if (!r?.done || !(r.ms > 0)) return [];
   const total = Math.round(r.ms);
   const tr = r.tries?.[r.tries.length - 1];
@@ -318,10 +318,10 @@ const computeTimingPhases = (r) => {
     stream = Math.max(0, Math.round(total - r.ttft - think));
   }
   const raw = [
-    mask >= 20 ? { label: "Mask", ms: mask, color: "#8b5cf6" } : null,
-    net >= 20 ? { label: "Net", ms: net, color: "#06b6d4" } : null,
-    think >= 20 ? { label: "Think", ms: think, color: "#f59e0b" } : null,
-    stream >= 20 ? { label: "Stream", ms: stream, color: "#10b981" } : null,
+    mask >= 20 ? { label: "Mask", ms: mask, color: isLight ? "#94a3b8" : "#475569" } : null,
+    net >= 20 ? { label: "Net", ms: net, color: "#64748b" } : null,
+    think >= 20 ? { label: "Think", ms: think, color: "#60a5fa" } : null,
+    stream >= 20 ? { label: "Stream", ms: stream, color: isLight ? "#2563eb" : "#3b82f6" } : null,
   ].filter(Boolean);
   if (!raw.length) return [];
   const sum = raw.reduce((s, p) => s + p.ms, 0);
@@ -342,6 +342,28 @@ const rgba = (hex, a) => {
   const clamped = Math.max(0, Math.min(1, Number.isFinite(a) ? a : 0));
   return `#${hex.slice(1)}${Math.round(clamped * 255).toString(16).padStart(2, "0")}`;
 };
+const parseLightHex = (hex) => {
+  const m = /^#([0-9a-f]{3}|[0-9a-f]{4}|[0-9a-f]{6}|[0-9a-f]{8})$/i.exec(String(hex || "").trim());
+  if (!m) return null;
+  let h = m[1];
+  if (h.length === 3 || h.length === 4) h = [...h].map((c) => c + c).join("");
+  if (h.length === 8) {
+    const a = parseInt(h.slice(6, 8), 16) / 255;
+    if (a < 0.5) return null;
+  }
+  const r = parseInt(h.slice(0, 2), 16), g = parseInt(h.slice(2, 4), 16), b = parseInt(h.slice(4, 6), 16);
+  return (0.299 * r + 0.587 * g + 0.114 * b) > 140;
+};
+const isLightTheme = (t, keys = ["surface", "canvas", "raised", "background"]) => {
+  for (const k of keys) {
+    const v = parseLightHex(t?.[k]);
+    if (v !== null) return v;
+  }
+  return false;
+};
+const statusPalette = (t) => (isLightTheme(t)
+  ? { ok: "#15803d", warn: "#b45309", pulse: "#d97706", err: "#dc2626", light: true }
+  : { ok: "#34d399", warn: "#d4b06a", pulse: "#facc15", err: "#e26a6a", light: false });
 
 export default class Routing extends View {
   init(_props, cx) {
@@ -409,15 +431,6 @@ export default class Routing extends View {
     this.agentWriteDoneSeq = new Map();
     this.traceGen = 0;
     this.traceInFlight = null;
-    // when the newest failed request of this generation finished, kept even
-    // after its route row falls off the 60-entry history — the red dot in
-    // the tab bar measures real time, not how many rows are still buffered
-    this.lastErrorDoneAt = 0;
-    // each failed route's completion time, capped at the moment it was first
-    // observed locally: the row scan and the eviction memory read this one
-    // value, so both expire at the same local instant under a fast remote
-    // clock, and repeat sightings never push it forward
-    this.routeDoneAt = new Map();
     this.quotaFetchSeq = 0;
     this.quotaInFlight = null;
     this.quotaHistory = new Map();
@@ -426,7 +439,6 @@ export default class Routing extends View {
     this.prevQuotaLeft = new Map();
     this.prevQuotaTier = new Map();
     this.notifiedErrors = new Set();
-    this._lastSharedSig = "";
     this.loadAlertPrefs();
     this.demo = false; // config.json's "demo": renders mods/routing/demo.json, asks no gateway
     this._estWCache = new Map();
@@ -444,7 +456,6 @@ export default class Routing extends View {
     // that slept through the night is overdue the moment it wakes
     cx.timer.every(60000, (cx) => {
       this.maybeCheckUpdate(cx, "routine");
-      if (this.syncSharedStatus()) cx.notify();
     });
     cx.timer.every(FRAME, (cx) => {
       if (this.demo) return;
@@ -705,8 +716,6 @@ export default class Routing extends View {
       this.routes.clear();
       this.flights.clear();
       this.notifiedErrors.clear();
-      this.lastErrorDoneAt = 0;
-      this.routeDoneAt.clear();
       this.traceGen += 1;
     }
     this.seq = d.seq;
@@ -728,22 +737,6 @@ export default class Routing extends View {
       this.routes.set(r.id, r);
       if (isNew && (!first || !r.done)) toStart.push(r);
       if (r.done && r.status >= 400) {
-        const startedAt = r.time ? Date.parse(r.time) : NaN;
-        const finishedAt = Number.isFinite(startedAt) ? startedAt + Math.max(0, Number(r.ms) || 0) : NaN;
-        // a remote gateway whose clock runs ahead would stretch the red
-        // dot's five minutes by however much it is fast — the failure's
-        // completion time never sits in the local future. The FIRST sighting
-        // of this failure fixes the capped time for good: re-sighting the
-        // same row in later snapshots must not push it forward and keep the
-        // dot alive forever, and the row scan in syncSharedStatus reads this
-        // very value, so a surviving row and an evicted one expire at the
-        // same local instant.
-        if (!this.routeDoneAt.has(r.id)) {
-          const capped = Number.isFinite(finishedAt) ? Math.min(finishedAt, Date.now()) : NaN;
-          if (Number.isFinite(capped)) this.routeDoneAt.set(r.id, capped);
-        }
-        const doneAt = this.routeDoneAt.get(r.id) ?? NaN;
-        if (Number.isFinite(doneAt) && doneAt > (this.lastErrorDoneAt || 0)) this.lastErrorDoneAt = doneAt;
         if (first) this.notifiedErrors.add(r.id);
         else if (!prev?.done) this.maybeAlertError(r);
       }
@@ -786,7 +779,6 @@ export default class Routing extends View {
           this.loaded = false;
           this.profilesLoaded = false;
           this.closeMenus(cx);
-          this.syncSharedStatus();
           cx.notify();
         }
         await cx.sleep(4000);
@@ -880,8 +872,9 @@ export default class Routing extends View {
   //  - nothing left to call (every allowance's long window is empty):
   //    "Exhausted", however full the short windows report
   // `compact` is the one-number form for the summary strip.
-  quotaRead(allows, compact = false) {
-    const RED = "#e26a6a", GOLD = "#d4b06a", GREEN = "#34d399";
+  quotaRead(allows, compact = false, t = null) {
+    const pal = statusPalette(t);
+    const RED = pal.err, GOLD = pal.warn, GREEN = pal.ok;
     const tone = (v) => (v < 10 ? RED : v < 30 ? GOLD : GREEN);
     const pct = (v) => Math.max(0, Math.round(v));
     if (!allows?.length) return null;
@@ -1269,7 +1262,6 @@ export default class Routing extends View {
         this.quotas = this.groupQuotaEntries(d.data, qNow);
         this.quotasAt = qNow;
         this.recordQuotaTelemetry(qNow);
-        this.syncSharedStatus(qNow);
         cx?.notify();
       } finally {
         const held = Date.now() - t0;
@@ -1354,10 +1346,6 @@ export default class Routing extends View {
     const keepDone = Math.max(0, 60 - (this.routes.size - removable.length));
     for (const id of removable.slice(0, Math.max(0, removable.length - keepDone))) {
       this.routes.delete(id);
-      this.routeDoneAt.delete(id);
-    }
-    for (const id of this.routeDoneAt.keys()) {
-      if (!this.routes.has(id)) this.routeDoneAt.delete(id);
     }
   }
 
@@ -1417,7 +1405,6 @@ export default class Routing extends View {
     // take free slots; nothing hops around and nothing flickers
     this.agents = this.stable(this.agents, agents, "id", MAX_AGENTS);
     this.accounts = this.stable(this.accounts, accounts, "key", MAX_ACCOUNTS);
-    this.syncSharedStatus();
   }
 
   stable(oldRows, freshRows, k, max) {
@@ -2336,48 +2323,6 @@ export default class Routing extends View {
     });
   }
 
-  syncSharedStatus(now = Date.now()) {
-    if (typeof setShared !== "function" || this.demo) return false;
-    if (this.offline) {
-      const sig = "offline";
-      if (sig === this._lastSharedSig) return false;
-      this._lastSharedSig = sig;
-      try { setShared("routing.status", { active: 0, recentErr: false, lowQuota: false, offline: true }); } catch (_) { /* ignore */ }
-      return true;
-    }
-    let active = 0;
-    let recentErr = false;
-    for (const r of this.routes.values()) {
-      if (!r.done) { active += 1; continue; }
-      // the row scan reads the same first-observation-capped completion time
-      // the eviction memory keeps, so a surviving row and an evicted one
-      // under a fast remote clock expire at the same local instant; rows
-      // that never passed through applyTraceSnapshot fall back to the raw
-      // computed time, which for them is all there is
-      const startedAt = r.time ? Date.parse(r.time) : NaN;
-      const rawFinishedAt = Number.isFinite(startedAt) ? startedAt + Math.max(0, Number(r.ms) || 0) : NaN;
-      const finishedAt = this.routeDoneAt.get(r.id) ?? rawFinishedAt;
-      if (r.status >= 400 && Number.isFinite(finishedAt) && (now - finishedAt) < 5 * 60 * 1000) {
-        recentErr = true;
-      }
-    }
-    // a failure whose row has already been evicted by 60 newer successes
-    // keeps its five minutes through the remembered completion time
-    if (!recentErr && this.lastErrorDoneAt && (now - this.lastErrorDoneAt) < 5 * 60 * 1000) {
-      recentErr = true;
-    }
-    let lowQuota = false;
-    for (const group of Object.values(this.quotas || {})) {
-      const left = this.tightestQuotaLeft(group);
-      if (left != null && left <= 15) { lowQuota = true; break; }
-    }
-    const sig = `${active}|${recentErr ? 1 : 0}|${lowQuota ? 1 : 0}`;
-    if (sig === this._lastSharedSig) return false;
-    this._lastSharedSig = sig;
-    try { setShared("routing.status", { active, recentErr, lowQuota }); } catch (_) { /* ignore */ }
-    return true;
-  }
-
   loadUpdateState() {
     try {
       const raw = typeof localStorage !== "undefined" ? localStorage.getItem("routing.update") : null;
@@ -2668,6 +2613,7 @@ export default class Routing extends View {
 
   quotaPanel(t) {
     const W = this.size.width || 336;
+    const pal = statusPalette(t);
     try {
       const providers = this.orderedProviders();
       const provIds = providers.map(([id]) => id);
@@ -2726,13 +2672,13 @@ export default class Routing extends View {
             .children(fams.map((f) => h_flex().items_center().flex_none().gap(3)
               .child(iconNamed(f.icon, size + 1.5, t.muted))
               .child(h_flex().items_center().flex_none().min_w(Math.round(size * (one ? 3 : 6)))
-                .child(readEl(this.quotaRead(f.allows, one), size)))));
+                .child(readEl(this.quotaRead(f.allows, one, t), size)))));
         }
-        const read = this.quotaRead(allow, compact);
+        const read = this.quotaRead(allow, compact, t);
         if (read) return readEl(read, size);
-        if (balance) return plainEl(String(balance), "#34d399", size);
-        if (error) return plainEl("Error", "#e26a6a", size);
-        return plainEl("Ready", "#34d399", size);
+        if (balance) return plainEl(String(balance), pal.ok, size);
+        if (error) return plainEl("Error", pal.err, size);
+        return plainEl("Ready", pal.ok, size);
       };
       const acctStatusBadge = (q) => statusEl(q.allow, q.balance, q.error, 8.5);
       const buildAccountBars = (q, wName) => {
@@ -2756,7 +2702,7 @@ export default class Routing extends View {
           const left = this.winLeft(w);
           const frac = w.unlimited ? 1 : Math.max(0, Math.min(1, left / 100));
           const exhausted = !w.unlimited && Math.round(left) <= 0;
-          const color = w.unlimited ? "#34d399" : left < 10 ? "#e26a6a" : left < 30 ? "#d4b06a" : "#34d399";
+          const color = w.unlimited ? pal.ok : left < 10 ? pal.err : left < 30 ? pal.warn : pal.ok;
           const valText = w.unlimited ? "Unlimited" : exhausted ? "Exhausted" : `${Math.round(left)}%`;
           return h_flex().items_center().gap(5)
             .child(div().w(wName).text_size(8.5).text_color(t.muted).flex_none().truncate().child(label))
@@ -2769,7 +2715,7 @@ export default class Routing extends View {
         } else if (wins.length && q.balanceError) {
           barRows.push(div().text_size(8.5).text_color(t.dim).child(`Balance: ${shortQuotaError(q.balanceError, this.masked)}`));
         } else if (!wins.length && q.balance) {
-          barRows.push(div().text_size(9.5).text_color("#34d399").child(`${q.balance} left`));
+          barRows.push(div().text_size(9.5).text_color(pal.ok).child(`${q.balance} left`));
         } else if (!wins.length && q.error) {
           barRows.push(div().text_size(8.5).text_color(t.dim).child(`Balance: ${shortQuotaError(q.error, this.masked)}`));
         } else if (!wins.length && typeof q.left === "number" && Number.isFinite(q.left) && Math.round(q.left) <= 0) {
@@ -2777,12 +2723,12 @@ export default class Routing extends View {
           // exhausted in the hover card; the expanded bars read the same,
           // never the green plenty-of-juice line of an untouched account
           barRows.push(h_flex().items_center().gap(6)
-            .child(div().size(5).rounded(2.5).bg("#e26a6a").flex_none())
-            .child(div().text_size(9).font_semibold().text_color("#e26a6a").child("Exhausted")));
+            .child(div().size(5).rounded(2.5).bg(pal.err).flex_none())
+            .child(div().text_size(9).font_semibold().text_color(pal.err).child("Exhausted")));
         } else if (!wins.length) {
           barRows.push(h_flex().items_center().gap(6)
-            .child(div().size(5).rounded(2.5).bg("#34d399").flex_none())
-            .child(div().text_size(9).text_color("#34d399").child("Plenty Of Juice — Build On.")));
+            .child(div().size(5).rounded(2.5).bg(pal.ok).flex_none())
+            .child(div().text_size(9).text_color(pal.ok).child("Plenty Of Juice — Build On.")));
         }
         return { barRows, nextReset };
       };
@@ -2843,7 +2789,7 @@ export default class Routing extends View {
               .when(Boolean(badge), (el) => el.child(div().text_size(8.5).text_color(t.dim).flex_none().child(`· ${badge}`)))
               .when(Boolean(who), (el) => el.child(div().text_size(8.5).text_color(t.muted).flex_none().max_w(90).truncate().child(`· ${who}`)))
               .when(Boolean(provRate), (el) => el.child(div().px(4).py(0.5).rounded(4).bg(t.surface).border(1).border_color(t.border)
-                .text_size(8).text_color(provRate.estHoursLeft < 4 ? "#d4b06a" : t.accent).flex_none().child(`~${provRate.pctPerHr}%/h`)))
+                .text_size(8).text_color(provRate.estHoursLeft < 4 ? pal.warn : t.accent).flex_none().child(`~${provRate.pctPerHr}%/h`)))
               .when(Boolean(foldedStatus), (el) => el.child(foldedStatus))
               .child(div().text_size(9).text_color(t.dim).flex_none()
                 .child(nextReset ? `Resets ${this.fmtUntil(nextReset)}` : "")))
@@ -2877,8 +2823,8 @@ export default class Routing extends View {
           const acctPlan = acctPlanRaw && acctPlanRaw !== sharedPlan && acctPlanRaw.toLowerCase() !== String(q.alias || "").toLowerCase()
             ? acctPlanRaw : "";
           const dotColor = q.left != null
-            ? (q.left < 10 ? "#e26a6a" : q.left < 30 ? "#d4b06a" : "#34d399")
-            : (q.error && !q.balance ? "#e26a6a" : "#34d399");
+            ? (q.left < 10 ? pal.err : q.left < 30 ? pal.warn : pal.ok)
+            : (q.error && !q.balance ? pal.err : pal.ok);
           const acctFolded = !this.expandedAccounts.has(`${id}::${q.key}`);
           const acctStatus = acctFolded ? acctStatusBadge(q) : null;
           const acctDragging = this.dragAcct?.prov === id && this.dragAcct.key === q.key && this.overAcct !== q.key;
@@ -2968,7 +2914,7 @@ export default class Routing extends View {
             .child(div().text_size(10.5).font_semibold().truncate().flex_1().min_w(0).child(provLabel(group.name || id)))
             .when(Boolean(sharedPlan), (el) => el.child(div().text_size(8.5).text_color(t.dim).flex_none().child(`· ${sharedPlan}`)))
             .when(Boolean(provRate), (el) => el.child(div().px(4).py(0.5).rounded(4).bg(t.surface).border(1).border_color(t.border)
-              .text_size(8).text_color(provRate.estHoursLeft < 4 ? "#d4b06a" : t.accent).flex_none().child(`~${provRate.pctPerHr}%/h`)))
+              .text_size(8).text_color(provRate.estHoursLeft < 4 ? pal.warn : t.accent).flex_none().child(`~${provRate.pctPerHr}%/h`)))
             .when(Boolean(grpEl), (el) => el.child(grpEl))
             .child(div().text_size(8.5).text_color(t.dim).flex_none().child(`${accounts.length} Accounts`)))
           .when(!provFolded, (el) => el.child(v_flex().pl(14).gap(5).children(subBlocks)))
@@ -3101,6 +3047,7 @@ export default class Routing extends View {
 
   render(cx) {
     const t = theme();
+    const pal = statusPalette(t);
     const now = Date.now();
     const g = this.geometry();
     const live = [...this.routes.values()].some(r => !r.done);
@@ -3220,7 +3167,7 @@ export default class Routing extends View {
       const c = this.curveBetween(this.agentIndex(w.agent), this.acctIndex(w.key), g);
       if (!c) continue;
       const shaking = this.shakes.has(w.key);
-      const color = shaking ? "#e26a6a" : hueOf(w.agent);
+      const color = shaking ? pal.err : hueOf(w.agent);
       const matched = (focusAgent && w.agent === focusAgent) ||
         (focusAcct && w.key === focusAcct);
       const dimFactor = hovering ? (matched ? 1 : 0.16) : (hasLive && !w.live && !shaking ? 0.35 : 1);
@@ -3299,7 +3246,7 @@ export default class Routing extends View {
               children.push(div().absolute().left(hp.x - 2.5).top(hp.y - 2.5).size(5).rounded(2.5)
                 .bg(rgba(color, 0.48 * op)));
               children.push(div().absolute().left(hp.x - 1.1).top(hp.y - 1.1).size(2.2).rounded(1.1)
-                .bg(rgba("#ffffff", 0.95 * op)));
+                .bg(rgba(pal.light ? color : "#ffffff", 0.95 * op)));
             }
 
             if (arrivalBloom > 0.02) {
@@ -3406,8 +3353,9 @@ export default class Routing extends View {
             .child(iconNamed(iconName, 13, a.color))
         : div().id(`agent-icon-${a.id}`).size(13).flex_none().flex().items_center().justify_center()
             .child(div().size(6).rounded(3).bg(a.color));
+      const showCliHint = hovered && canCli;
       children.push(h_flex().id(`agent-pill-${a.id}`).absolute().left(b.x1 + shake(a.id)).top(b.cy - 13).w(g.agentW).h(26)
-        .items_center().gap(4).px(5).rounded(7).cursor_pointer()
+        .items_center().gap(4).px(5).rounded(7).overflow_hidden().cursor_pointer()
         .bg(selected ? t.selected : on ? rgba(a.color, 0.08) : hovered ? t.raised : t.canvas)
         .border(1).border_color(selected ? t.accent : on ? rgba(a.color, 0.85) : hovered ? t.selected : t.border)
         .when(!on && hasLive && !hovered && !selected, el => el.opacity(0.48))
@@ -3429,7 +3377,9 @@ export default class Routing extends View {
         .child(leading)
         .child(div().text_size(11).font_semibold().min_w(0).overflow_hidden().whitespace_nowrap()
           .text_color(ticked ? t.accent : (on || hovered || selected) ? t.foreground : t.muted)
-          .child(this.fitText(agentLabel(a.id), 11, Math.max(12, g.agentW - 29), true))));
+          .child(this.fitText(agentLabel(a.id), 11, Math.max(12, g.agentW - 29), true)))
+        .when(showCliHint, el => el.child(div().absolute().right(3).top(4).bottom(4).px(3).rounded(4)
+          .bg((selected && t.selected) ? t.selected : t.raised).flex().items_center().text_size(10).text_color(t.muted).child("⋯"))));
     }
     // Account chips: compact layout with 1px hairline divider (`|`) and zero-overflow accounting.
     //   pillW = BORDER(2) + PAD_X*2(12) + DOT(6) + DOT_GAP(5) [+ DIVIDER_W(9)] + name + model
@@ -3484,13 +3434,13 @@ export default class Routing extends View {
       }
       const nameTxt = this.fitText(a.name, 11, rowNameMax, true);
       const modelTxt = aModel ? this.fitText(aModel, 9.5, rowModelMax, false) : "";
-      const hotColor = errShake ? "#e26a6a" : hot;
+      const hotColor = errShake ? pal.err : hot;
       children.push(h_flex().id(`acct-pill-${a.key}`).absolute().left(b.x1 + shake(a.key)).top(b.cy - 13)
         .w(pillW).h(26).overflow_hidden()
         .items_center().px(PAD_X).rounded(7).cursor_pointer()
         .bg(selected ? t.selected : hot ? rgba(hotColor, 0.07) : hovered ? t.raised : t.canvas)
         .border(1)
-        .border_color(errShake ? "#e26a6a" : selected ? t.accent : hot ? rgba(hot, 0.75) : hovered ? t.selected : t.border)
+        .border_color(errShake ? pal.err : selected ? t.accent : hot ? rgba(hot, 0.75) : hovered ? t.selected : t.border)
         .when(!hot && hasLive && !hovered && !selected, el => el.opacity(0.48))
         .on_hover((isOn, cx2) => {
           if (isOn) this.hoveredAcct = a.key;
@@ -3505,7 +3455,7 @@ export default class Routing extends View {
         .child(h_flex().items_center().gap(DOT_GAP).flex_none().min_w(0).overflow_hidden()
           .max_w(DOT + DOT_GAP + rowNameMax)
           .child(div().id(`acct-dot-${a.key}`).size(DOT).rounded(3)
-            .bg(errShake ? "#e26a6a" : hot ? hot : "#8a6d3f").flex_none()
+            .bg(errShake ? pal.err : hot ? hot : "#8a6d3f").flex_none()
             .when(hot, el => el.loop("opacity", { from: 1, to: .4, period: 1200 })))
           .child(div().text_size(11).font_semibold().min_w(0).max_w(rowNameMax)
             .overflow_hidden().whitespace_nowrap()
@@ -3573,8 +3523,8 @@ export default class Routing extends View {
           ? `${retry}${errLabel}${r.tokens ? ` · ${this.fmtTok(r.tokens)} tok` : ""} · ${this.fmtMs(r.ms)}`
           : `${retry}${this.fmtTok(r.tokens)} tok · ${this.fmtMs(r.ms)}${tps && tps !== "—" ? ` · ${tps}` : ""}${cache != null ? ` · ${cache}% cached` : ""}`)
         : `${retry}${this.fmtElapsed(now - new Date(r.time).getTime())}`;
-      const whoColor = !r.done ? "#d4b06a" : failed ? "#e26a6a" : "#34d399";
-      const dotColor = !r.done ? "#facc15" : failed ? "#e26a6a" : "#34d399";
+      const whoColor = !r.done ? pal.warn : failed ? pal.err : pal.ok;
+      const dotColor = !r.done ? pal.pulse : failed ? pal.err : pal.ok;
       const shown = !this.masked && acctRow?.who && acctRow.who !== acctRow.name
         ? acctRow.who : null;
       const expanded = this.expandedRouteId === r.id;
@@ -3616,12 +3566,13 @@ export default class Routing extends View {
       let ctxBlock = null;
       let timingBlock = null;
       let diagBadges = null;
+      let diagFooter = null;
       if (expanded) {
         if (r.prompt?.tokens > 0) {
           const pTok = r.prompt.tokens;
           const pWin = r.prompt.window || 0;
           const pPct = pWin > 0 ? Math.min(100, Math.round((pTok / pWin) * 100)) : null;
-          const pCol = pPct == null ? t.muted : pPct >= 85 ? "#e26a6a" : pPct >= 60 ? "#d4b06a" : "#34d399";
+          const pCol = pPct == null ? t.muted : pPct >= 85 ? pal.err : pPct >= 60 ? pal.warn : pal.ok;
           const parts = (r.prompt.parts || []).filter((p) => p?.tokens > 0);
           const partSum = parts.reduce((s, p) => s + p.tokens, 0);
           const ctxDenom = Math.max(pTok, partSum);
@@ -3633,27 +3584,34 @@ export default class Routing extends View {
           }));
           const topLegend = [...partSegs].sort((a, b) => b.val - a.val).slice(0, 3);
           const barEl = buildSegBar(partSegs, ctxDenom, 5);
-          ctxBlock = v_flex().gap(3).pt(1)
-            .child(h_flex().items_center().justify_between().text_size(9).min_w(0)
-              .child(div().text_color(t.muted).child(pWin > 0
-                ? `Context ${this.fmtTok(pTok)} / ${this.fmtTok(pWin)}`
-                : `Prompt ${this.fmtTok(pTok)}`))
-              .child(div().text_color(pCol).font_semibold().child([
-                pPct != null ? `${pPct}%` : null,
-                r.prompt.turns ? `${r.prompt.turns} turns` : null,
-              ].filter(Boolean).join(" · "))))
+          const showTurns = Boolean(r.prompt.turns) && detailBarW >= 150;
+          ctxBlock = v_flex().gap(4).mt(2).pt(5).border_t(1).border_color(t.border)
+            .child(h_flex().items_center().justify_between().text_size(9.5).min_w(0).gap(6)
+              .child(div().font_semibold().text_color(t.foreground).flex_none().child(pWin > 0 ? "Context" : "Prompt"))
+              .child(h_flex().items_center().justify_end().flex_1().min_w(0).overflow_hidden()
+                .child(div().text_color(t.dim).min_w(0).truncate().child(pWin > 0
+                  ? `${this.fmtTok(pTok)} / ${this.fmtTok(pWin)}`
+                  : this.fmtTok(pTok)))
+                .when(pPct != null, el => el
+                  .child(div().text_color(t.dim).flex_none().child(" · "))
+                  .child(div().text_color(pCol).font_semibold().flex_none().child(`${pPct}%`)))
+                .when(showTurns, el => el
+                  .child(div().text_color(t.dim).flex_none().child(` · ${r.prompt.turns}t`)))))
             .when(Boolean(barEl), (el) => el.child(barEl))
             .when(topLegend.length > 0, (el) => el.child(h_flex().gap(8).items_center().flex_wrap()
               .children(topLegend.map((lg) => h_flex().gap(3).items_center().text_size(8.5).text_color(t.dim)
                 .child(div().size(5).rounded(2.5).bg(lg.color).flex_none())
                 .child(`${lg.kind} ${lg.pct}%`)))));
         }
-        const phases = computeTimingPhases(r);
+        const phases = computeTimingPhases(r, pal.light);
         if (phases.length > 0) {
           const pSegs = phases.map((p) => ({ val: p.ms, color: p.color, label: p.label, ms: p.ms }));
           const tDenom = Math.max(Math.round(r.ms || 0), pSegs.reduce((s, x) => s + x.val, 0));
-          const tBar = buildSegBar(pSegs, tDenom, 4);
-          timingBlock = v_flex().gap(3).pt(1)
+          const tBar = buildSegBar(pSegs, tDenom, 5);
+          timingBlock = v_flex().gap(4).mt(2).pt(5).border_t(1).border_color(t.border)
+            .child(h_flex().items_center().justify_between().text_size(9.5).min_w(0).gap(6)
+              .child(div().font_semibold().text_color(t.foreground).flex_none().child("Timing"))
+              .child(div().text_color(t.dim).flex_none().child(`${this.fmtMs(Math.round(r.ms))} total`)))
             .when(Boolean(tBar), (el) => el.child(tBar))
             .child(h_flex().gap(8).items_center().flex_wrap()
               .children(phases.map((p) => h_flex().gap(3).items_center().text_size(8.5).text_color(t.dim)
@@ -3667,7 +3625,7 @@ export default class Routing extends View {
             : `Affinity: ${r.affinity.why || "rerouted"}`;
           bList.push(div().px(5).py(1).rounded(4).text_size(8.5)
             .bg(t.surface).border(1).border_color(t.border)
-            .text_color(r.affinity.kept ? "#34d399" : "#d4b06a")
+            .text_color(r.affinity.kept ? pal.ok : pal.warn)
             .child(affText));
         }
         if (r.masked?.n > 0) {
@@ -3686,6 +3644,24 @@ export default class Routing extends View {
             .child(`effort ${r.effort}`));
         }
         if (bList.length) diagBadges = h_flex().gap(4).items_center().flex_wrap().pt(1).children(bList);
+        const tryRows = (r.tries || []).map((tr, idx) => {
+          const tSeat = this.acctOf(tr.id);
+          const tName = tSeat?.name || provLabel(tr.name || tr.id || "?");
+          const tFail = tr.done && tr.status && tr.status >= 400;
+          const tCol = !tr.done ? pal.pulse : tFail ? pal.err : pal.ok;
+          const tStat = !tr.done ? "active" : `${tr.status || "ok"}${tr.ms ? ` · ${this.fmtMs(tr.ms)}` : ""}`;
+          return h_flex().gap(6).items_center().text_size(9.5).min_w(0)
+            .child(div().text_color(t.dim).flex_none().child(`#${idx + 1}`))
+            .child(div().size(4).rounded(2).bg(tCol).flex_none())
+            .child(div().text_color(t.foreground).truncate().flex_1().min_w(0).child(tName))
+            .child(div().text_color(tFail ? pal.err : t.dim).flex_none().child(tStat));
+        });
+        if (diagBadges || tryRows.length) {
+          diagFooter = v_flex().gap(3)
+            .when(Boolean(ctxBlock || timingBlock), el => el.mt(2).pt(5).border_t(1).border_color(t.border))
+            .when(Boolean(diagBadges), el => el.child(diagBadges))
+            .children(tryRows);
+        }
       }
 
       const detailBlock = expanded ? v_flex().mt(4).ml(20).px(8).py(6).gap(3).rounded(6).min_w(0).overflow_hidden()
@@ -3694,19 +3670,7 @@ export default class Routing extends View {
         .when(Boolean(metrics), el => el.child(div().text_size(9.5).text_color(t.dim).min_w(0).truncate().child(metrics)))
         .when(Boolean(ctxBlock), el => el.child(ctxBlock))
         .when(Boolean(timingBlock), el => el.child(timingBlock))
-        .when(Boolean(diagBadges), el => el.child(diagBadges))
-        .children((r.tries || []).map((tr, idx) => {
-          const tSeat = this.acctOf(tr.id);
-          const tName = tSeat?.name || provLabel(tr.name || tr.id || "?");
-          const tFail = tr.done && tr.status && tr.status >= 400;
-          const tCol = !tr.done ? "#facc15" : tFail ? "#e26a6a" : "#34d399";
-          const tStat = !tr.done ? "active" : `${tr.status || "ok"}${tr.ms ? ` · ${this.fmtMs(tr.ms)}` : ""}`;
-          return h_flex().gap(6).items_center().text_size(9.5).min_w(0)
-            .child(div().text_color(t.dim).flex_none().child(`#${idx + 1}`))
-            .child(div().size(4).rounded(2).bg(tCol).flex_none())
-            .child(div().text_color(t.foreground).truncate().flex_1().min_w(0).child(tName))
-            .child(div().text_color(tFail ? "#e26a6a" : t.dim).flex_none().child(tStat));
-        })) : null;
+        .when(Boolean(diagFooter), el => el.child(diagFooter)) : null;
       const timeW = this.estTextW(time, 10, false);
       const topAvail = Math.max(80, rowInnerW - 54 - timeW);
       const agentMax = Math.min(84, Math.max(32, Math.floor(topAvail * 0.34)));
@@ -3723,15 +3687,23 @@ export default class Routing extends View {
       // fixed chrome with a badge is 76px (icon 13 + 7 gaps 28 + arrow 12 +
       // shell 16 + spacer 2 + dot 5), so the text budget must shrink by 2.
       const badgeRem = afterAgent - this.estTextW(acctTxt, 11, true) - 22;
-      const badgeTxt = (badgeRaw && badgeRem >= 20) ? this.fitText(badgeRaw, 9.5, badgeRem, false) : "";
+      const groupPrefixW = (group && cleanModel && group !== cleanModel) ? this.estTextW(`${group} · `, 9.5, false) : 0;
+      const preferModelOnly = Boolean(group && cleanModel && group !== cleanModel
+        && badgeRem - groupPrefixW < Math.min(this.estTextW(cleanModel, 9.5, false), 26));
+      const badgeChosen = preferModelOnly ? cleanModel : badgeRaw;
+      const badgeTxt = (badgeChosen && badgeRem >= 20) ? this.fitText(badgeChosen, 9.5, badgeRem, false) : "";
 
       const plW = g.W < 270 ? 15 : 17;
       const line2W = Math.max(100, rowInnerW - plW);
       const statW = this.estTextW(stat, 10, false);
       const remShown = (r.done && !this.masked && shown) ? (line2W - statW - 8) : 0;
       const shownDoneTxt = remShown >= 28 ? this.fitText(shown, 10, Math.min(120, remShown), false) : "";
-      const fallbackBadge = (!r.done && !badgeTxt && badgeRaw && line2W - statW - 22 >= 20)
-        ? this.fitText(badgeRaw, 9.5, Math.max(20, line2W - statW - 22), false) : "";
+      const fbRem = line2W - statW - 22;
+      const fbPreferModelOnly = Boolean(group && cleanModel && group !== cleanModel
+        && fbRem - groupPrefixW < Math.min(this.estTextW(cleanModel, 9.5, false), 26));
+      const fbChosen = fbPreferModelOnly ? cleanModel : badgeRaw;
+      const fallbackBadge = (!r.done && !badgeTxt && fbChosen && fbRem >= 20)
+        ? this.fitText(fbChosen, 9.5, Math.max(20, fbRem), false) : "";
 
       const activePhase = !r.done
         ? ((r.firstReasoning && !r.firstText)
@@ -3777,7 +3749,7 @@ export default class Routing extends View {
             .when(!r.done, el => el.loop("opacity", { from: 1, to: .35, period: 1100 })))
           .child(div().text_size(10).text_color(t.dim).flex_none().whitespace_nowrap().child(time)))
         .when(r.done, el => el.child(h_flex().items_center().gap(6).pl(plW).min_w(0).overflow_hidden()
-          .child(div().text_size(10).text_color(failed ? "#e26a6a" : t.dim).min_w(0).overflow_hidden().whitespace_nowrap().child(stat))
+          .child(div().text_size(10).text_color(failed ? pal.err : t.dim).min_w(0).overflow_hidden().whitespace_nowrap().child(stat))
           .when(Boolean(shownDoneTxt), row => row
             .child(div().flex_1().min_w(4))
             .child(div().text_size(10).text_color(t.dim).flex_none().whitespace_nowrap().child(shownDoneTxt)))))
@@ -3789,7 +3761,7 @@ export default class Routing extends View {
               .overflow_hidden().whitespace_nowrap()
               .child(fallbackBadge)))
           .when(showPhase, row => row.child(h_flex().items_center().gap(4).min_w(0).overflow_hidden()
-            .child(div().text_size(10).font_medium().text_color("#d4b06a").flex_none().whitespace_nowrap().child(activePhase))
+            .child(div().text_size(10).font_medium().text_color(pal.warn).flex_none().whitespace_nowrap().child(activePhase))
             .when(Boolean(activeMetaTxt), meta => meta.child(
               div().text_size(10).text_color(t.dim).flex_none().whitespace_nowrap().child(activeMetaTxt)))))
           .child(div().flex_1().min_w(6))
@@ -3825,13 +3797,14 @@ export default class Routing extends View {
             .child(div().text_size(11).text_color(t.dim).flex_none().child("·"))
             .child(updatePill))
           .child(div().flex_1())
-          .child(div().id("open-magpie").text_size(9.5).text_color(t.dim).min_w(0).truncate()
+          .child(h_flex().id("open-magpie").gap(3).items_center().min_w(0).text_color(t.dim)
             .when(cliCtrl.targetOk, el => el.cursor_pointer()
               .hover(s => s.text_color(t.foreground))
               .tooltip(`${rawRemote} · Click to open Magpie panel`)
               .on_click((_, cx2) => { this.spawnAction(cx2, (cx3) => this.openMagpiePanel(cx3)); }))
             .when(!cliCtrl.targetOk && Boolean(cliCtrl.reason), el => el.tooltip(`${rawRemote} · ${cliCtrl.reason}`))
-            .child(headerHost))
+            .child(div().text_size(9.5).min_w(0).truncate().child(headerHost))
+            .when(cliCtrl.targetOk, el => el.child(div().text_size(9).text_color(t.accent).flex_none().child("↗"))))
           .when(hasProfiles, el => el
             .child(h_flex().id("profile-toggle").px(5).py(1).gap(3).rounded(4).items_center().flex_none()
               .cursor_pointer().bg(this.profileMenuOpen ? t.selected : t.canvas)
@@ -3875,30 +3848,30 @@ export default class Routing extends View {
                 .child(div().text_size(9).font_medium().text_color(t.muted)
                   .child(STAGE_STYLE_LABELS[this.stageStyle])))))
           .child(this.quotaPanel(t))
-          .child(h_flex().px(12).pt(2).pb(2).gap(6).items_center()
+          .child(h_flex().px(12).pt(2).pb(2).gap(5).items_center().min_w(0).overflow_hidden()
             .child(div().text_size(11).font_semibold().flex_none().child("Requests"))
-            .when(Boolean(filterLabel), el => el.child(h_flex().id("clear-filter").px(6).py(1).gap(4).rounded(4)
+            .when(Boolean(filterLabel), el => el.child(h_flex().id("clear-filter").px(5).py(1).gap(4).rounded(4).min_w(0)
               .bg(t.canvas).border(1).border_color(t.border).items_center().cursor_pointer()
               .hover(s => s.bg(t.hover))
               .on_click((_, cx2) => { this.selectedAgent = null; this.selectedAcct = null; this.statusFilter = null; cx2.notify(); })
-              .child(div().text_size(9.5).text_color(t.accent).max_w(100).truncate().child(filterLabel))
-              .child(div().text_size(9.5).text_color(t.dim).child("×"))))
+              .child(div().text_size(9.5).text_color(t.accent).max_w(g.W < 300 ? 64 : 88).min_w(0).truncate().child(filterLabel))
+              .child(div().text_size(9.5).text_color(t.dim).flex_none().child("×"))))
             .when(inFlightAll.length > 0, el => el
-              .child(div().id("filter-active").text_size(9.5).flex_none().cursor_pointer()
-                .when(activeFilter === "active", e2 => e2.px(5).py(1).rounded(4).bg(t.canvas).border(1).border_color("#d4b06a"))
-                .text_color("#d4b06a")
-                .hover(s => s.opacity(0.8))
+              .child(div().id("filter-active").px(4).py(0.5).rounded(4).text_size(9.5).flex_none().cursor_pointer()
+                .bg(rgba(pal.warn, activeFilter === "active" ? 0.14 : 0.08))
+                .border(1).border_color(activeFilter === "active" ? pal.warn : rgba(pal.warn, 0.28))
+                .text_color(pal.warn)
+                .hover(s => s.opacity(0.85))
                 .on_click((_, cx2) => { this.statusFilter = activeFilter === "active" ? null : "active"; cx2.notify(); })
-                .child(`${inFlightAll.length} active`))
-              .when(recentAll.length > 0 || errorRoutes.length > 0, el2 => el2.child(div().text_size(9.5).text_color(t.dim).flex_none().child("·"))))
-            .when(recentAll.length > 0, el => el
+                .child(`${inFlightAll.length} active`)))
+            .when(recentAll.length > 0 && ((g.W >= 300 && !(Boolean(filterLabel) && ((inFlightAll.length > 0 && errorRoutes.length > 0 && g.W < 360) || ((inFlightAll.length > 0 || errorRoutes.length > 0) && g.W < 325)))) || (inFlightAll.length === 0 && errorRoutes.length === 0)), el => el
               .child(div().text_size(9.5).text_color(t.dim).flex_none().child(`${recentAll.length} recent`)))
             .when(errorRoutes.length > 0, el => el
-              .when(recentAll.length > 0, e2 => e2.child(div().text_size(9.5).text_color(t.dim).flex_none().child("·")))
-              .child(div().id("filter-errors").text_size(9.5).flex_none().cursor_pointer()
-                .when(activeFilter === "error", e2 => e2.px(5).py(1).rounded(4).bg(t.canvas).border(1).border_color("#e26a6a"))
-                .text_color("#e26a6a")
-                .hover(s => s.opacity(0.8))
+              .child(div().id("filter-errors").px(4).py(0.5).rounded(4).text_size(9.5).flex_none().cursor_pointer()
+                .bg(rgba(pal.err, activeFilter === "error" ? 0.14 : 0.08))
+                .border(1).border_color(activeFilter === "error" ? pal.err : rgba(pal.err, 0.28))
+                .text_color(pal.err)
+                .hover(s => s.opacity(0.85))
                 .on_click((_, cx2) => { this.statusFilter = activeFilter === "error" ? null : "error"; cx2.notify(); })
                 .child(`${errorRoutes.length} err`)))
             .child(div().flex_1())
@@ -3933,6 +3906,7 @@ export default class Routing extends View {
 
   renderPopovers(t, g) {
     const out = [];
+    const pal = statusPalette(t);
     const cliCtrl = this.cliControlState();
     const showAgentMenu = Boolean(this.agentMenu && cliCtrl.writable);
     const showProfileMenu = Boolean(this.profileMenuOpen && cliCtrl.writable);
@@ -3963,7 +3937,7 @@ export default class Routing extends View {
             .on_click((_, cx2) => { cx2.stop_propagation(); this.closeMenus(cx2); })
             .child("×")))
         .when(m.loading, el => el.child(div().text_size(9.5).text_color(t.dim).py(4).child("Loading agent config…")))
-        .when(Boolean(m.error), el => el.child(div().text_size(9.5).text_color("#e26a6a").child(m.error)))
+        .when(Boolean(m.error), el => el.child(div().text_size(9.5).text_color(pal.err).child(m.error)))
         .when(!m.loading && efforts.length > 0, el => el
           .child(v_flex().gap(3)
             .child(div().text_size(9).text_color(t.dim).child("Effort"))
@@ -4034,14 +4008,14 @@ export default class Routing extends View {
         const planTxt = q.plan ? String(q.plan).replace(/\b([a-z])([a-z]*)\b/g, (_, a, b) => a.toUpperCase() + b) : "";
         const showPlan = planTxt && planTxt.toLowerCase() !== lbl.toLowerCase();
         const dotCol = q.left != null
-          ? (q.left < 10 ? "#e26a6a" : q.left < 30 ? "#d4b06a" : "#34d399")
-          : (q.error && !q.balance ? "#e26a6a" : "#34d399");
+          ? (q.left < 10 ? pal.err : q.left < 30 ? pal.warn : pal.ok)
+          : (q.error && !q.balance ? pal.err : pal.ok);
         const wins = (q.windows || []).filter((w) => !w.text).slice(0, 4);
         const winRows = wins.map((w) => {
           const left = this.winLeft(w);
           const frac = w.unlimited ? 1 : Math.max(0, Math.min(1, left / 100));
           const exhausted = !w.unlimited && Math.round(left) <= 0;
-          const col = w.unlimited ? "#34d399" : left < 10 ? "#e26a6a" : left < 30 ? "#d4b06a" : "#34d399";
+          const col = w.unlimited ? pal.ok : left < 10 ? pal.err : left < 30 ? pal.warn : pal.ok;
           const valTxt = w.unlimited ? "Unlimited" : exhausted ? "Exhausted" : `${Math.round(left)}%`;
           const resetTxt = w.resetsAt ? this.fmtUntil(w.resetsAt) : "";
           return h_flex().items_center().gap(5)
@@ -4058,16 +4032,16 @@ export default class Routing extends View {
             .child(div().text_size(9.5).font_semibold().text_color(t.foreground).truncate().child(lbl))
             .when(Boolean(showPlan), (el) => el.child(div().text_size(8.5).text_color(t.dim).flex_none().child(`· ${planTxt}`)))
             .child(div().flex_1().min_w(4))
-            .when(Boolean(q.balance), (el) => el.child(div().text_size(8.5).text_color("#34d399").flex_none().child(String(q.balance)))))
+            .when(Boolean(q.balance), (el) => el.child(div().text_size(8.5).text_color(pal.ok).flex_none().child(String(q.balance)))))
           .children(winRows)
-          .when(!wins.length && Boolean(q.error) && !q.balance, (el) => el.child(div().text_size(8.5).text_color("#e26a6a").truncate().child(shortQuotaError(q.error, this.masked))))
+          .when(!wins.length && Boolean(q.error) && !q.balance, (el) => el.child(div().text_size(8.5).text_color(pal.err).truncate().child(shortQuotaError(q.error, this.masked))))
           .when(!wins.length && !q.error && !q.balance && typeof q.left === "number" && Number.isFinite(q.left), (el) => {
             const pct = Math.round(q.left);
             const exhausted = pct <= 0;
-            const col = exhausted ? "#e26a6a" : q.left < 10 ? "#e26a6a" : q.left < 30 ? "#d4b06a" : "#34d399";
+            const col = exhausted ? pal.err : q.left < 10 ? pal.err : q.left < 30 ? pal.warn : pal.ok;
             return el.child(div().text_size(8.5).font_semibold().text_color(col).child(exhausted ? "Exhausted" : `${pct}% left`));
           })
-          .when(!wins.length && !q.error && !q.balance && !(typeof q.left === "number" && Number.isFinite(q.left)), (el) => el.child(div().text_size(8.5).text_color("#34d399").child("Ready")));
+          .when(!wins.length && !q.error && !q.balance && !(typeof q.left === "number" && Number.isFinite(q.left)), (el) => el.child(div().text_size(8.5).text_color(pal.ok).child("Ready")));
       });
       out.push(v_flex().id("quota-hover-card").absolute().left(10).right(10).max_w(312).top(g.H + 106).overflow_hidden()
         .p(8).gap(6).rounded(8).bg(t.surface).border(1).border_color(t.border)
@@ -4076,7 +4050,7 @@ export default class Routing extends View {
           .child(div().text_size(11).font_semibold().truncate().flex_1().min_w(0).child(provLabel(group.name || provId)))
           .when(accts.length > 1, (el) => el.child(div().text_size(8.5).text_color(t.dim).flex_none().child(`×${accts.length}`)))
           .when(Boolean(rate), (el) => el.child(div().px(5).py(1).rounded(4).bg(t.canvas).border(1).border_color(t.border)
-            .text_size(8.5).text_color(rate.estHoursLeft < 4 ? "#d4b06a" : t.accent).flex_none()
+            .text_size(8.5).text_color(rate.estHoursLeft < 4 ? pal.warn : t.accent).flex_none()
             .child(`~${rate.pctPerHr}%/h · ~${rate.estHoursLeft}h`))))
         .children(acctCards));
     }

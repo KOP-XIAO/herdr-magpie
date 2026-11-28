@@ -980,8 +980,12 @@ test("expanded diagnostic card shows prompt composition, timing waterfall, affin
   o.expandedRouteId = 10;
 
   const row = texts(find(o.render(m.cx), "req-row-10"));
-  assert.ok(row.includes("Context 146k / 500k"), row.join(" | "));
-  assert.ok(row.includes("29% · 66 turns"), row.join(" | "));
+  assert.ok(row.includes("Context"), row.join(" | "));
+  assert.ok(row.includes("146k / 500k"), row.join(" | "));
+  assert.ok(row.includes("29%"), row.join(" | "));
+  assert.ok(row.some((s) => s.includes("66t")), row.join(" | "));
+  assert.ok(row.includes("Timing"), row.join(" | "));
+  assert.ok(row.includes("14.3s total"), row.join(" | "));
   assert.ok(row.some((s) => s.includes("results 51%")), row.join(" | "));
   assert.ok(row.some((s) => s.includes("Mask 380ms")), row.join(" | "));
   assert.ok(row.some((s) => s.includes("Think 10.5s")), row.join(" | "));
@@ -1279,8 +1283,6 @@ test("masked privacy redacts quota errors and error notifications, and fetchQuot
     });
     const o = m.make({ loaded: true, offline: "", seq: 10, pid: 101 });
     o.quotas = { codex: { name: "Codex", accounts: [{ left: 0, allow: [{ label: "5h", left: 0 }] }] } };
-    o.syncSharedStatus(now);
-    assert.equal(m.shared.get("routing.status").lowQuota, true);
 
     // Concurrent fetchQuotas calls coalesce single-flight; { error } payload preserves existing quotas
     const q1 = o.fetchQuotas(m.cx);
@@ -1291,7 +1293,6 @@ test("masked privacy redacts quota errors and error notifications, and fetchQuot
     await assert.rejects(q2, /gateway temporarily down/);
     assert.equal(quotaCalls, 1);
     assert.ok(o.quotas.codex, "a failed quota request never discards the last readings");
-    assert.equal(m.shared.get("routing.status").lowQuota, true, "the shared low-quota flag survives a failed refresh too");
 
     // refreshAll with seq rollback (5 < 10) clears stale routes & notifiedErrors and notifies once with masked target
     o.routes.set(1, { id: 1, done: true, status: 200 });
@@ -1362,7 +1363,7 @@ test("masked privacy redacts quota errors and error notifications, and fetchQuot
   }
 });
 
-test("tightestQuotaLeft handles multi-pool accounts, {left:0} hover card, stale burn-rate pruning, and shared status completion expiry", async () => {
+test("tightestQuotaLeft handles multi-pool accounts, {left:0} hover card, stale burn-rate pruning, statusFilter auto-reset, and removed routing-tab-dot", async () => {
   const realNow = Date.now;
   let now = Date.parse("2026-11-28T08:00:00Z");
   Date.now = () => now;
@@ -1432,38 +1433,15 @@ test("tightestQuotaLeft handles multi-pool accounts, {left:0} hover card, stale 
     assert.match(rowTxt, /Think 500ms/);
     assert.match(rowTxt, /Stream 600ms/);
 
-    // recentErr uses completion time (start + ms) and expires cleanly after 5m; statusFilter auto-resets when bucket empties
-    o.routes.clear();
-    o.routes.set(2, {
-      id: 2,
-      agent: "codex",
-      done: true,
-      status: 500,
-      time: new Date(now - 6 * 60 * 1000).toISOString(),
-      ms: 2 * 60 * 1000, // finished 4m ago
-    });
-    o.quotas = {};
-    o.syncSharedStatus(now);
-    assert.deepEqual(m.shared.get("routing.status"), { active: 0, recentErr: true, lowQuota: false });
-
-    // 2m later -> finished 6m ago -> recentErr clears even though route #2 is still latestDone
-    now += 2 * 60 * 1000;
-    o.syncSharedStatus(now);
-    assert.deepEqual(m.shared.get("routing.status"), { active: 0, recentErr: false, lowQuota: false });
-
-    // Offline publishes offline:true to tabs-routing and suppresses tab indicator dots
-    o.offline = "Remote trace error";
-    o.syncSharedStatus(now);
-    assert.deepEqual(m.shared.get("routing.status"), { active: 0, recentErr: false, lowQuota: false, offline: true });
-
-    // statusFilter auto-resets to null when 0 matching errors remain
+    // statusFilter auto-resets to null when 0 matching errors remain, and routing.status is never published
     o.offline = "";
     o.statusFilter = "error";
     o.routes.clear();
     o.render(m.cx);
     assert.equal(o.statusFilter, null);
+    assert.equal(m.shared.has("routing.status"), false);
 
-    // Verify mods/tabs-routing hides routing-tab-dot when routing.status has offline:true
+    // Verify mods/tabs-routing never renders routing-tab-dot regardless of routing.status
     const tabsSrc = fs.readFileSync(path.join(ROOT, "mods/tabs-routing/main.js"), "utf8");
     let sharedStatus = { active: 2, recentErr: true, lowQuota: true, offline: true };
     const mk = (lbl) => {
@@ -1518,8 +1496,8 @@ test("tightestQuotaLeft handles multi-pool accounts, {left:0} hover card, stale 
       const tv = new TabsView();
       tv.init({}, m.cx);
       assert.equal(find(tv.render(), "routing-tab-dot"), null);
-      sharedStatus = { active: 1, recentErr: false, lowQuota: false };
-      assert.notEqual(find(tv.render(), "routing-tab-dot"), null);
+      sharedStatus = { active: 1, recentErr: true, lowQuota: true };
+      assert.equal(find(tv.render(), "routing-tab-dot"), null);
     } finally {
       delete globalThis.__tabsRoutingTestMods;
       delete globalThis.__tabsRoutingTestStore;
@@ -1610,15 +1588,6 @@ test("quota burn-rate calculation and proactive error/quota alert cooldowns beha
       tries: [{ id: "codex-a", provider: "codex", done: true, status: 502 }],
     }, now + 60 * 1000);
     assert.equal(m.notes.length, 3);
-
-    // Shared top-bar status reflects lowQuota, active, and recentErr cleanly
-    o.syncSharedStatus(now);
-    assert.deepEqual(m.shared.get("routing.status"), { active: 0, recentErr: false, lowQuota: true });
-    o.routes.set(1, { id: 1, done: false });
-    o.routes.set(2, { id: 2, done: true, status: 429, time: new Date(now).toISOString() });
-    o.quotas = { codex: { name: "Codex", accounts: [{ allow: [{ label: "5h", left: 90 }] }] } };
-    o.syncSharedStatus(now);
-    assert.deepEqual(m.shared.get("routing.status"), { active: 1, recentErr: true, lowQuota: false });
 
     // Muting persists and suppresses notifications
     o.toggleAlerts(m.cx);
@@ -2259,14 +2228,12 @@ test("cross-restart trace replies through the real refresh path: adoption resets
   assert.equal(op.offline, "");
 
   // the stale poll answers with a non-trace error body: dropped outright —
-  // the live gateway is not written offline, its rows are not cleared, no
-  // offline flag reaches the shared status
+  // the live gateway is not written offline and its rows are not cleared
   pending.splice(0).forEach((res) => res());
   await new Promise((r) => setTimeout(r, 20));
   assert.equal(op.offline, "", "a stale-generation non-trace reply never takes the new gateway offline");
   assert.equal(op.loaded, true, "the live stage stays loaded");
   assert.ok(op.routes.has(90), "the live routes survive the stale reply");
-  assert.notEqual(m2.shared.get("routing.status")?.offline, true, "no offline flag is published for a dead generation's failure");
 
   // a stale REFUSAL (the dead process is unreachable) is dropped the same way
   pollError = "old gateway unreachable";
@@ -2278,128 +2245,6 @@ test("cross-restart trace replies through the real refresh path: adoption resets
   assert.equal(op.loaded, true);
   assert.ok(op.routes.has(90));
   pollError = null;
-});
-
-test("recentErr survives history eviction via the remembered completion time and resets on generation change", async () => {
-  const realNow = Date.now;
-  let now = Date.parse("2026-11-28T08:00:00Z");
-  Date.now = () => now;
-  try {
-    const m = await loadMod({ home: ROOT });
-    const o = m.make({ loaded: true, offline: "", seq: 0, pid: 100 });
-    o.quotas = {};
-    // a failed request finished one minute ago, fed through the snapshot path
-    o.applyTraceSnapshot({
-      object: "trace", pid: 100, seq: 5, ids: [1],
-      routes: [{
-        id: 1, agent: "codex", done: true, status: 500,
-        time: new Date(now - 90 * 1000).toISOString(), ms: 30 * 1000, // finished 60s ago
-        tries: [{ id: "s1", done: true, status: 500 }],
-      }],
-    }, m.cx, { sentAfter: 0, sentGen: 0 });
-    assert.ok(o.lastErrorDoneAt > 0, "the failure's completion time is remembered");
-
-    // 62 newer successful requests fill the history past its cap. The rows
-    // only become evictable once their flights have landed — the cap keeps
-    // flying rows whatever the count — so the flights are run out the way
-    // the frame timer runs them, and the eviction then happens inside the
-    // snapshots' own trimRoutes pass: no manual delete, no bare clear.
-    const landAndTrim = (inst) => {
-      for (const [fid, f] of inst.flights) {
-        for (let k = 0; k < 20 && f.state !== "gone"; k++) inst.advance(f, now + 999999 + k * 1000);
-        if (f.state === "gone") inst.flights.delete(fid);
-      }
-      inst.trimRoutes();
-    };
-    for (let i = 2; i <= 63; i++) {
-      landAndTrim(o);
-      o.applyTraceSnapshot({
-        object: "trace", pid: 100, seq: 5 + i, ids: [i],
-        routes: [{ id: i, agent: "codex", done: true, status: 200, time: new Date(now).toISOString(), ms: 100, tries: [{ id: `s${i}`, done: true, status: 200 }] }],
-      }, m.cx, { sentAfter: 4 + i, sentGen: 0 });
-    }
-    assert.equal(o.routes.has(1), false, "the failed row is no longer in the history buffer");
-    assert.equal(o.routes.size, 60, "the history stays capped at 60 rows");
-    o.syncSharedStatus(now);
-    assert.deepEqual(m.shared.get("routing.status"), { active: 0, recentErr: true, lowQuota: false },
-      "the red dot lives on the remembered completion time, not on the row's presence");
-
-    // past the five minutes it expires even though nothing else changed
-    now += 5 * 60 * 1000;
-    o.syncSharedStatus(now);
-    assert.equal(m.shared.get("routing.status").recentErr, false);
-
-    // a generation change (gateway restart) forgets the old failure
-    now = Date.parse("2026-11-28T08:00:00Z") + 60 * 1000;
-    const o2 = m.make({ loaded: true, offline: "", seq: 0, pid: 100 });
-    o2.applyTraceSnapshot({
-      object: "trace", pid: 100, seq: 5, ids: [1],
-      routes: [{ id: 1, agent: "codex", done: true, status: 500, time: new Date(now - 90 * 1000).toISOString(), ms: 30 * 1000, tries: [{ id: "s1", done: true, status: 500 }] }],
-    }, m.cx, { sentAfter: 0, sentGen: 0 });
-    assert.ok(o2.lastErrorDoneAt > 0);
-    o2.applyTraceSnapshot({ object: "trace", pid: 200, seq: 1, routes: [], ids: [] }, m.cx, { sentAfter: 5, sentGen: 0 });
-    assert.equal(o2.lastErrorDoneAt, 0, "a new generation starts without the old failure's memory");
-    o2.routes.clear();
-    o2.syncSharedStatus(now);
-    assert.equal(m.shared.get("routing.status").recentErr, false);
-
-    // a gateway clock running ahead of the panel never stretches the red
-    // dot's five minutes: the remembered completion time is clamped to now.
-    // The failure's row is evicted first, so only the remembered time —
-    // never the row scan — can account for what the dot shows.
-    now = Date.parse("2026-11-28T08:00:00Z") + 60 * 1000;
-    const o3 = m.make({ loaded: true, offline: "", seq: 0, pid: 100 });
-    const futureDone = now + 7 * 60 * 1000; // finish lands 7m in the local future
-    const o3Now = now;
-    o3.applyTraceSnapshot({
-      object: "trace", pid: 100, seq: 1, ids: [1],
-      routes: [{
-        id: 1, agent: "codex", done: true, status: 500,
-        time: new Date(futureDone - 1000).toISOString(), ms: 1000,
-        tries: [{ id: "s1", done: true, status: 500 }],
-      }],
-    }, m.cx, { sentAfter: 0, sentGen: 0 });
-    assert.equal(o3.lastErrorDoneAt, o3Now, "a future completion time is clamped to the panel's own clock");
-
-    // the SAME failure seen again later must not push the remembered time
-    // forward: repeat sightings never re-clamp, or the red dot would live forever
-    now += 2 * 60 * 1000;
-    o3.applyTraceSnapshot({
-      object: "trace", pid: 100, seq: 2, ids: [1],
-      routes: [{
-        id: 1, agent: "codex", done: true, status: 500,
-        time: new Date(futureDone - 1000).toISOString(), ms: 1000,
-        tries: [{ id: "s1", done: true, status: 500 }],
-      }],
-    }, m.cx, { sentAfter: 1, sentGen: 0 });
-    assert.equal(o3.lastErrorDoneAt, o3Now, "a repeat sighting never renews the failure's completion time");
-    now = o3Now;
-
-    // before any eviction: the row is still in the history, yet its scan
-    // reads the same first-observation-capped time the memory keeps, so it
-    // too expires five minutes after the LOCAL completion — never after the
-    // remote clock's
-    o3.quotas = {};
-    o3.syncSharedStatus(o3Now + 5 * 60 * 1000 + 1);
-    assert.equal(m.shared.get("routing.status").recentErr, false,
-      "even while the failed row survives, the dot expires at the clamped local five minutes");
-
-    // now fill the history past its cap so the failure's row is evicted
-    for (let i = 2; i <= 62; i++) {
-      landAndTrim(o3);
-      o3.applyTraceSnapshot({
-        object: "trace", pid: 100, seq: 1 + i, ids: [i],
-        routes: [{ id: i, agent: "codex", done: true, status: 200, time: new Date(now).toISOString(), ms: 100, tries: [{ id: `s${i}`, done: true, status: 200 }] }],
-      }, m.cx, { sentAfter: i, sentGen: 0 });
-    }
-    assert.equal(o3.routes.has(1), false, "the failed row is evicted by the real cap path here too");
-    now += 5 * 60 * 1000 + 1; // just past the clamped five minutes
-    o3.syncSharedStatus(now);
-    assert.equal(m.shared.get("routing.status").recentErr, false,
-      "the dot expires five minutes after the LOCAL completion, not after the remote clock's");
-  } finally {
-    Date.now = realNow;
-  }
 });
 
 test("providers gone from a valid quota snapshot lose their burn-rate history and alert tier; invalid payloads keep everything", async () => {
@@ -2499,4 +2344,163 @@ test("expanded account bars read a reported {left: 0, windows: []} as Exhausted,
   o.quotas = mkQuotas(3);
   const someTxt = texts(o.render(m.cx)).join(" ");
   assert.equal(someTxt.includes("Exhausted"), false, "a remaining share is not exhausted");
+});
+
+test("adaptive light-theme status palette, narrow model-only badge fallback, and P2 interaction hints", async () => {
+  const m = await loadMod({ home: ROOT });
+  const o = m.make({ loaded: true, offline: "", configReady: true, size: { width: 340, height: 600 } });
+
+  // 1. P0: quotaRead switches to AA high-contrast colors on light theme while preserving dark defaults
+  const lightRead = o.quotaRead([{ left: 80 }, { left: 20 }, { left: 5 }], false, { surface: "#ffffff" });
+  const darkRead = o.quotaRead([{ left: 80 }, { left: 20 }, { left: 5 }], false, { surface: "#1c1d21" });
+  assert.equal(lightRead.segs[0].color, "#dc2626");
+  assert.equal(darkRead.segs[0].color, "#e26a6a");
+  const lightOk = o.quotaRead([{ left: 80 }], false, { surface: "#ffffff" });
+  assert.equal(lightOk.segs[0].color, "#15803d");
+
+  // 2. P1: when group + model would starve the model name below 26px, show clean model name alone
+  o.agents = [{ id: "claude", color: "#d97757" }, { id: "pi", color: "#5aa66c" }];
+  o.accounts = [{ key: "ai-studio", name: "Google AI Studio", model: "gemini-2.5-pro" }];
+  o.size = { width: 290, height: 600 };
+  o.routes.set(1, {
+    id: 1,
+    agent: "pi",
+    group: { ref: "group/very-long-coding-pool" },
+    model: "group/very-long-coding-pool",
+    served: "gemini-2.5-pro",
+    provider: "Google AI Studio",
+    time: new Date().toISOString(),
+    done: true,
+    status: 200,
+    tokens: 1200,
+    ms: 900,
+    tries: [{ id: "ai-studio", name: "Google AI Studio", status: 200, ms: 900, done: true }],
+  });
+
+  // 3. P2: hovered CLI-capable agent shows `⋯`, clickable local gateway shows `↗`
+  o.hoveredAgent = "claude";
+  const tree = o.render(m.cx);
+  assert.ok(texts(find(tree, "req-row-1")).includes("gemini-2.5-pro"), "clean model name survives without group truncation");
+  assert.ok(texts(find(tree, "agent-pill-claude")).includes("⋯"), "hovered CLI agent pill shows ⋯ hint");
+  assert.ok(texts(find(tree, "open-magpie")).includes("↗"), "clickable local gateway shows ↗ hint");
+  const openMagpieNode = find(tree, "open-magpie").__node;
+  assert.equal(openMagpieNode.args.text_color, "#808080", "parent #open-magpie owns base text_color so hover can override");
+  assert.equal(openMagpieNode.kids[0].__node.methods.has("text_color"), false, "host label child inherits hover text_color");
+
+  // 4. P2 anti-cases: non-CLI agent or remote (non-writable) mode suppresses `⋯`
+  o.agents = [{ id: "unknown-bot", color: "#5aa66c" }];
+  o.hoveredAgent = "unknown-bot";
+  const nonCliTree = o.render(m.cx);
+  assert.equal(texts(find(nonCliTree, "agent-pill-unknown-bot")).includes("⋯"), false, "non-CLI agent never shows ⋯");
+
+  o.agents = [{ id: "claude", color: "#d97757" }];
+  o.hoveredAgent = "claude";
+  o.remote = "http://remote:3425";
+  const remoteTree = o.render(m.cx);
+  assert.equal(texts(find(remoteTree, "agent-pill-claude")).includes("⋯"), false, "non-writable remote mode suppresses ⋯");
+  assert.equal(texts(find(remoteTree, "open-magpie")).includes("↗"), false, "non-clickable remote gateway omits ↗");
+});
+
+test("full light-theme render() handles short/alpha/invalid hexes, narrow fallbackBadge, Timing contrast, and diagnostic edge cases", async () => {
+  // surface="#ffffff14" (low alpha <0.5 -> skipped) + background="#fff" (3-digit light hex -> light theme!)
+  const m = await loadMod({
+    home: ROOT,
+    theme: { surface: "#ffffff14", background: "#fff", border: "#e0e2e8", foreground: "#18181b", muted: "#52525b", dim: "#71717a", accent: "#2563eb", raised: "#f1f2f5", canvas: "#f6f7f9", selected: "#dbeafe" },
+  });
+  const o = m.make({ loaded: true, offline: "", configReady: true, size: { width: 246, height: 600 } });
+
+  // Invalid/transparent hex edge cases and `canvas` / `raised` fallback in quotaRead
+  assert.equal(o.quotaRead([{ left: 80 }], false, { surface: "transparent", background: "#fff" }).segs[0].color, "#15803d");
+  assert.equal(o.quotaRead([{ left: 80 }], false, { surface: "#ffffff14", canvas: "#f6f7f9" }).segs[0].color, "#15803d");
+  assert.equal(o.quotaRead([{ left: 80 }], false, { surface: "transparent", canvas: "#ffffff14", raised: "#f1f2f5", background: "#111" }).segs[0].color, "#15803d");
+  assert.equal(o.quotaRead([{ left: 80 }], false, { surface: "#f_", background: "#111" }).segs[0].color, "#34d399");
+
+  o.agents = [{ id: "antigravity", color: "#5aa66c" }, { id: "codex", color: "#858ad7" }];
+  o.accounts = [{ key: "ai-studio", name: "Google AI Studio", model: "gemini-2.5-pro" }];
+
+  // Route 1: active at narrow width (long agent+provider drops badge off line 1 -> fallbackBadge on line 2 uses preferModelOnly)
+  o.routes.set(1, {
+    id: 1,
+    agent: "antigravity",
+    group: { ref: "group/very-long-routing-pool" },
+    model: "group/very-long-routing-pool",
+    served: "gemini-2.5-pro",
+    provider: "Google AI Studio",
+    time: new Date().toISOString(),
+    done: false,
+    tries: [{ id: "ai-studio", name: "Google AI Studio", done: false }],
+  });
+  // Route 2: done + expanded with pWin=0 (Prompt), decimal ms (fmtMs rounds), light-theme Timing colors
+  o.routes.set(2, {
+    id: 2,
+    agent: "codex",
+    model: "gpt-5.4",
+    served: "gpt-5.4",
+    time: new Date(Date.now() - 5000).toISOString(),
+    done: true,
+    status: 200,
+    tokens: 5000,
+    in: 4000,
+    out: 1000,
+    ms: 423.7,
+    masking: 40,
+    ttft: 140,
+    prompt: { tokens: 4000, window: 0, turns: 5, parts: [{ kind: "chat", tokens: 4000 }] },
+    tries: [{ id: "ai-studio", name: "Google AI Studio", status: 200, ms: 423.7, done: true }],
+  });
+  // Route 3: done + failed so filter-active + filter-errors both render at W=246 without recent clutter
+  o.routes.set(3, {
+    id: 3,
+    agent: "codex",
+    model: "gpt-5.4",
+    served: "gpt-5.4",
+    time: new Date(Date.now() - 10000).toISOString(),
+    done: true,
+    status: 429,
+    tokens: 0,
+    ms: 500,
+    tries: [{ id: "ai-studio", name: "Google AI Studio", status: 429, ms: 500, done: true }],
+  });
+  o.expandedRouteId = 2;
+
+  const tree = o.render(m.cx);
+  const r1Line2 = texts(find(tree, "req-row-1").__node.kids[1]);
+  assert.ok(r1Line2.includes("Waiting"), "W=246 active row shows phase on line 2");
+  // Now force line-1 badge overflow (W=165, long provider) to test line-2 fallbackBadge preferModelOnly
+  o.size = { width: 165, height: 600 };
+  o.accounts = [{ key: "ai-studio", name: "Enterprise AI Gateway", model: "gemini-2.5-pro" }];
+  o.routes.get(1).provider = "Enterprise AI Gateway";
+  o.routes.get(1).tries[0].name = "Enterprise AI Gateway";
+  const narrowTree = o.render(m.cx);
+  const narrowL2 = texts(find(narrowTree, "req-row-1").__node.kids[1]);
+  assert.ok(narrowL2.includes("gemini-2.5-pro"), `line 2 fallbackBadge preserves clean model at W=165: ${narrowL2.join(" | ")}`);
+  o.size = { width: 246, height: 600 };
+  const r2Row = find(tree, "req-row-2");
+  const r2Text = texts(r2Row);
+  const collectBgs = (n, out = []) => {
+    const nd = n?.__node;
+    if (!nd) return out;
+    if (nd.args?.bg !== undefined) out.push(nd.args.bg);
+    for (const k of nd.kids || []) collectBgs(k, out);
+    return out;
+  };
+  const r2Bgs = collectBgs(r2Row);
+  assert.ok(r2Text.includes("Prompt"), "pWin=0 switches title from Context to Prompt");
+  assert.ok(r2Text.includes("424ms total"), `Timing header rounds decimal ms: ${r2Text.join(" | ")}`);
+  assert.ok(r2Bgs.includes("#94a3b8"), "light theme Timing Mask bar uses #94a3b8");
+  assert.ok(r2Bgs.includes("#64748b"), "light theme Timing Net bar uses #64748b");
+  assert.ok(r2Bgs.includes("#2563eb"), "light theme Timing Stream bar uses #2563eb");
+  assert.equal(find(tree, "filter-active").__node.args.text_color, "#b45309", "light theme active filter uses #b45309");
+  assert.equal(find(tree, "filter-errors").__node.args.text_color, "#dc2626", "light theme error filter uses #dc2626");
+  assert.equal(texts(tree).includes("2 recent"), false, "narrow W=246 hides `recent` text when active/err capsules are shown");
+  assert.notEqual(find(tree, "toggle-masked"), null, "Masked toggle remains rendered at W=246");
+
+  // Selected + hovered CLI agent pill matches selected background (`t.selected`) on its `⋯` badge
+  o.selectedAgent = "codex";
+  o.hoveredAgent = "codex";
+  const selTree = o.render(m.cx);
+  const codexPill = find(selTree, "agent-pill-codex").__node;
+  const hintKid = codexPill.kids.find((k) => texts(k).includes("⋯"));
+  assert.ok(hintKid, "selected + hovered CLI agent pill renders ⋯ hint");
+  assert.equal(hintKid.__node.args.bg, "#dbeafe", "⋯ badge background matches t.selected when pill is selected");
 });

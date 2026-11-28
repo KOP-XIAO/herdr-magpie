@@ -9,6 +9,17 @@ together at one version.
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-11-28
+
+### Changed
+
+- Refined the expanded request diagnostic card in `mods/routing/main.js` with a symmetric two-section layout (`Context`/`Prompt` + `Timing`), a cool slate-blue Timing palette, and rounded millisecond headers.
+- Added light-theme adaptive status colors (`isLightTheme` with `surface` / `canvas` / `raised` / `background` fallback) across quota readings, stage pulses, and request status pills, plus a narrow-panel model-only route badge fallback and lightweight hover/click hints (`⋯`, `↗`).
+
+### Removed
+
+- Removed the top-bar `#routing-tab-dot` status indicator from `mods/tabs-routing/main.js` so `Routing` matches `Files` and `Changes`, and removed the unused `routing.status` shared-state publisher (`syncSharedStatus`, `routeDoneAt`, `lastErrorDoneAt`) from `mods/routing/main.js`.
+
 ## [0.7.0] - 2026-11-28
 
 ### Added
