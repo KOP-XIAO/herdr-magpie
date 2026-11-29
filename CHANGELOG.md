@@ -9,6 +9,14 @@ together at one version.
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-11-29
+
+### Added
+
+- Subtle header version badge `#mod-version` (`vX.Y.Z`) next to `Magpie` in `mods/routing/main.js` (PR #4, by @KOP-XIAO): yields automatically to the `Update X.Y.Z` pill or narrow panels (`< 310px` with `Profile`), stays non-interactive until `configReady`, and compacts the host label at `310–339px`.
+- Lazy on-demand GitHub release notes on hover (`#mod-version` and `#mod-update`) with 6-hour `localStorage` caching (`routing.releases`), markdown/emoji-safe sanitization, prerelease/draft filtering (`per_page=10`), and silent backoff (`5m → 15m → 60m`) including per-version miss capping.
+- Click-to-check updates on `#mod-version` (`manualCheckUpdate`), informative tooltips on `#toggle-masked` and footer `#refresh-all`, and update checks wired into footer `⟳` clicks with guaranteed repaint on completion.
+
 ## [0.7.1] - 2026-11-28
 
 ### Changed
