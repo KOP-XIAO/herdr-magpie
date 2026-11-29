@@ -2504,3 +2504,255 @@ test("full light-theme render() handles short/alpha/invalid hexes, narrow fallba
   assert.ok(hintKid, "selected + hovered CLI agent pill renders ⋯ hint");
   assert.equal(hintKid.__node.args.bg, "#dbeafe", "⋯ badge background matches t.selected when pill is selected");
 });
+
+test("checking() guard suppresses spawns, timers, and exec calls during herdr-app check", async () => {
+  let execCount = 0;
+  const m = await loadMod({
+    home: ROOT,
+    checking: () => true,
+    exec: async () => { execCount += 1; return { code: 0, stdout: "" }; },
+  });
+  const o = m.make();
+  assert.equal(m.cx.spawns.length, 0, "checking() registers no background spawns");
+  assert.equal(m.cx.timers.length, 0, "checking() registers no background timers");
+  assert.equal(execCount, 0, "checking() runs zero exec calls");
+  assert.doesNotThrow(() => o.render(m.cx));
+});
+
+test("visibility-aware frame timer and polling pause when hidden and resume immediately on reveal", async () => {
+  let winVisible = false;
+  let layoutDoc = { id: "root", children: [{ id: "panel", hidden: false, children: [{ id: "panel-body", type: "stack", active: "routing", children: [{ id: "routing", content: { mod: "routing" } }] }] }] };
+  const execCalls = [];
+  const quotaSleeps = [];
+  let traceWaitResolve = null;
+  let quotaCount = 0;
+
+  const m = await loadMod({
+    home: ROOT,
+    window: () => ({ platform: "linux", visible: winVisible }),
+    layout: () => layoutDoc,
+    exec: async (_cmd, args = []) => {
+      const joined = args.join(" ");
+      execCalls.push(joined);
+      if (joined.includes("/v1/magpie/quotas")) {
+        quotaCount += 1;
+        return { code: 0, stdout: JSON.stringify({ data: [] }) };
+      }
+      if (joined.includes("/v1/magpie/trace")) {
+        return new Promise((res) => { traceWaitResolve = () => res({ code: 0, stdout: JSON.stringify({ object: "trace", seq: 1, totals: { requests: 0, rerouted: 0, errors: 0 }, routes: [] }) }); });
+      }
+      return { code: 0, stdout: "" };
+    },
+  });
+  m.cx.sleep = (ms) => {
+    if (ms >= 60000) return new Promise((res) => quotaSleeps.push({ ms, res }));
+    return Promise.resolve();
+  };
+
+  const o = m.make({ configReady: true, offline: "" });
+  const frameTimer = m.cx.timers.find((t) => t.ms === 33);
+  assert.ok(frameTimer, "33ms frame timer registered");
+
+  // Give an active route so frame timer would normally tick once a second
+  o.routes.set(1, { id: 1, agent: "claude", time: new Date(Date.now() - 2000).toISOString(), done: false, tries: [] });
+  o.lastSecTick = 0;
+  const beforeDraw = m.cx.redraws;
+  frameTimer.fn(m.cx);
+  assert.equal(m.cx.redraws, beforeDraw, "skips frame redraw while window.visible === false");
+
+  // Window visible, but panel hidden -> still skips
+  winVisible = true;
+  layoutDoc = { id: "root", children: [{ id: "panel", hidden: true, children: [{ id: "routing", content: { mod: "routing" } }] }] };
+  frameTimer.fn(m.cx);
+  assert.equal(m.cx.redraws, beforeDraw, "skips frame redraw while panel is hidden");
+
+  // Panel shown, but stack active is "files" -> skips
+  layoutDoc = { id: "root", children: [{ id: "panel", hidden: false, children: [{ id: "panel-body", type: "stack", active: "files", children: [{ id: "files", content: { mod: "files" } }, { id: "routing", content: { mod: "routing" } }] }] }] };
+  frameTimer.fn(m.cx);
+  assert.equal(m.cx.redraws, beforeDraw, "skips frame redraw while another tab in panel-body is active");
+
+  // Layout has no routing entry (standalone/bridge/minimal layout) -> allowed
+  layoutDoc = { id: "root", children: [] };
+  frameTimer.fn(m.cx);
+  assert.equal(m.cx.redraws, beforeDraw + 1, "runs frame redraw when routing is visible or absent from layout");
+
+  // poll() & pollQuota() park cleanly while hidden with !alertsEnabled, then resume on toggleAlerts / render
+  layoutDoc = { id: "root", children: [{ id: "panel", hidden: true, children: [{ id: "routing", content: { mod: "routing" } }] }] };
+  o.alertsEnabled = false;
+  void o.poll(m.cx);
+  void o.pollQuota(m.cx);
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(o.pollPaused, true, "poll parks while panel is hidden with alerts off");
+  assert.equal(o.quotaPaused, true, "pollQuota parks while panel is hidden with alerts off");
+  assert.equal(execCalls.length, 0, "zero exec calls while paused");
+
+  // Toggling alerts on while window is visible wakes paused loops immediately (with 5m background quota interval)
+  o.toggleAlerts(m.cx);
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(quotaCount, 1, "pollQuota woke on alertsEnabled toggle");
+  assert.equal(quotaSleeps.at(-1)?.ms, 300000, "uses slowed 5m quota interval while panel is hidden with alerts ON");
+  assert.equal(typeof traceWaitResolve, "function", "poll woke and sent trace request");
+  assert.equal(o.pollPaused, false);
+
+  // Now hide window entirely and resolve pending trace & quota sleeps -> both loops park cleanly
+  winVisible = false;
+  traceWaitResolve();
+  traceWaitResolve = null;
+  quotaSleeps.splice(0).forEach((s) => s.res());
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(o.pollPaused, true, "poll parks again when window becomes invisible");
+  assert.equal(o.quotaPaused, true, "pollQuota parks again when window becomes invisible");
+
+  // Revealing panel in render() wakes both loops immediately (and uses normal 60s quota interval)
+  winVisible = true;
+  layoutDoc = { id: "root", children: [{ id: "panel", hidden: false, children: [{ id: "panel-body", type: "stack", active: "routing", children: [{ id: "routing", content: { mod: "routing" } }] }] }] };
+  o.render(m.cx);
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(o.pollPaused, false, "render() wakes paused poll when panel becomes visible");
+  assert.equal(quotaCount, 2, "render() wakes paused pollQuota too");
+  assert.equal(quotaSleeps.at(-1)?.ms, 60000, "restores 60s quota interval while panel is visible");
+  assert.equal(typeof traceWaitResolve, "function", "resumed trace polling after render");
+
+  // Park both background loops before exiting test cleanly
+  winVisible = false;
+  traceWaitResolve();
+  quotaSleeps.splice(0).forEach((s) => s.res());
+  await new Promise((r) => setTimeout(r, 10));
+});
+
+test("gateway.json auto-discovery adopts dynamic loopback ports while preserving explicit config and non-loopback rejection", async () => {
+  const noCfgHome = tmpdir("gwdisc");
+  const m = await loadMod({
+    home: noCfgHome,
+    exec: async (_cmd, args = []) => {
+      const joined = args.join(" ");
+      if (joined.includes("gateway.json")) {
+        return { code: 0, stdout: JSON.stringify({ addr: "0.0.0.0:4425", pid: 991, serves: "app", version: "0.1.5000" }), stderr: "" };
+      }
+      if (joined.includes("providers.json")) return { code: 0, stdout: "{}" };
+      if (joined.includes("'profiles'")) return { code: 0, stdout: "  Work  active\n" };
+      return { code: 0, stdout: "" };
+    },
+  });
+  const o = m.make({ offline: "" });
+  await o.initTarget(m.cx);
+  await o.profilesInFlight;
+  assert.equal(o.baseUrl, "http://127.0.0.1:4425", "normalizes 0.0.0.0:4425 from gateway.json to 127.0.0.1:4425");
+  assert.equal(o.remoteLabel, "localhost · 127.0.0.1:4425");
+  assert.equal(o.cliControlState().targetOk, true, "discovered port allows CLI controls");
+  assert.equal(o.cliControlState().writable, true);
+  assert.equal(o.profiles.length, 1, "profiles loaded via discovered port");
+
+  // localhost alias for discovered port also passes; unconfirmed arbitrary port still rejected
+  o.baseUrl = "http://localhost:4425/";
+  assert.equal(o.cliControlState().writable, true);
+  o.baseUrl = "http://127.0.0.1:5555";
+  assert.equal(o.cliControlState().writable, false);
+
+  // Explicit baseUrl in config.json wins over gateway.json
+  const expHome = tmpdir("gwexp");
+  fs.mkdirSync(path.join(expHome, "mods/routing"), { recursive: true });
+  fs.writeFileSync(path.join(expHome, "mods/routing/config.json"), JSON.stringify({ baseUrl: "http://127.0.0.1:3999" }));
+  let probedGw = false;
+  const mExp = await loadMod({
+    home: expHome,
+    exec: async (_cmd, args = []) => {
+      if (args.join(" ").includes("gateway.json")) probedGw = true;
+      return { code: 0, stdout: JSON.stringify({ addr: "127.0.0.1:4425" }) };
+    },
+  });
+  const oExp = mExp.make({ offline: "" });
+  await oExp.initTarget(mExp.cx);
+  assert.equal(oExp.baseUrl, "http://127.0.0.1:3999");
+  assert.equal(probedGw, false, "explicit baseUrl skips gateway.json probe");
+
+  // Rejects non-loopback gateway.json addresses, accepts [::]:4525 & :4525
+  for (const [payload, expected] of [
+    ['{"addr":"10.0.0.9:3425"}', "http://127.0.0.1:3425"],
+    ['{"url":"https://evil.test:3425"}', "http://127.0.0.1:3425"],
+    ['{"addr":"[::]:4525"}', "http://127.0.0.1:4525"],
+    ['{"addr":"[::1]:4625"}', "http://[::1]:4625"],
+    ['{"addr":":4725"}', "http://127.0.0.1:4725"],
+  ]) {
+    const mCase = await loadMod({
+      home: tmpdir("gwcase"),
+      exec: async () => ({ code: 0, stdout: payload }),
+    });
+    const oCase = mCase.make({ configReady: true });
+    await oCase.discoverGateway();
+    assert.equal(oCase.baseUrl, expected, payload);
+  }
+
+  // allowReset falls back to DEFAULT_BASE_URL if gateway.json vanishes
+  o.baseUrl = "http://127.0.0.1:4425";
+  o.discoveredBaseUrl = "http://127.0.0.1:4425";
+  const mGone = await loadMod({ exec: async () => ({ code: 0, stdout: "" }) });
+  const oGone = mGone.make({ configReady: true, baseUrl: "http://127.0.0.1:4425", discoveredBaseUrl: "http://127.0.0.1:4425" });
+  assert.equal(await oGone.discoverGateway({ allowReset: true }), true);
+  assert.equal(oGone.baseUrl, "http://127.0.0.1:3425");
+});
+
+test("retryGateway and startMagpie handle Unix daemon fallback, Windows Start-Process, masked errors, and trace recovery", async () => {
+  // Unix: daemon start non-zero falls back to nohup magpie tray -> discovers port -> trace succeeds
+  const unixCalls = [];
+  let gatewayStarted = false;
+  const mUnix = await loadMod({
+    home: ROOT,
+    exec: async (cmd, args = []) => {
+      const joined = args.join(" ");
+      unixCalls.push([cmd, joined]);
+      if (joined.includes("'daemon' 'start'")) return { code: 1, stdout: "", stderr: "service not installed" };
+      if (joined.includes("nohup magpie tray")) { gatewayStarted = true; return { code: 0, stdout: "", stderr: "" }; }
+      if (joined.includes("gateway.json")) {
+        return { code: 0, stdout: gatewayStarted ? JSON.stringify({ addr: "127.0.0.1:4425" }) : "" };
+      }
+      if (joined.includes("/v1/magpie/trace")) {
+        return { code: 0, stdout: JSON.stringify({ object: "trace", seq: 1, totals: { requests: 1, rerouted: 0, errors: 0 }, routes: [] }) };
+      }
+      if (joined.includes("/v1/magpie/quotas")) return { code: 0, stdout: JSON.stringify({ data: [] }) };
+      return { code: 0, stdout: "" };
+    },
+  });
+  const oUnix = mUnix.make({ configReady: true, offline: "Remote trace error: refused", failCount: 3 });
+  assert.equal(await oUnix.startMagpie(mUnix.cx), true);
+  assert.ok(unixCalls.some(([, j]) => j.includes("'daemon' 'start'")), "tries daemon start first");
+  assert.ok(unixCalls.some(([, j]) => j.includes("command -v magpie") && j.includes("nohup magpie tray")), "falls back to detached tray");
+  assert.equal(oUnix.baseUrl, "http://127.0.0.1:4425", "discovers new port after launch");
+  assert.equal(oUnix.offline, "", "trace recovery clears offline state");
+
+  // Masked vs unmasked error surface when CLI missing or fails
+  const mMiss = await loadMod({ exec: async () => ({ code: 127, stdout: "", stderr: "/Users/me/.secret/bin: not found" }) });
+  const oMiss = mMiss.make({ configReady: true, offline: "err", failCount: 3, masked: true });
+  assert.equal(await oMiss.startMagpie(mMiss.cx), false);
+  assert.equal(oMiss.startGatewayError, "magpie CLI not found on PATH");
+
+  const mFail = await loadMod({ exec: async () => ({ code: 2, stdout: "", stderr: "/Users/alice/secret/path boom" }) });
+  const oFail = mFail.make({ configReady: true, offline: "err", failCount: 3, masked: true });
+  assert.equal(await oFail.startMagpie(mFail.cx), false);
+  assert.equal(oFail.startGatewayError, "Failed to start Magpie (exit 2)");
+
+  // retryGateway stays in recovery state when gateway still unreachable
+  const oRetry = mFail.make({ configReady: true, offline: "Connection refused", failCount: 3 });
+  assert.equal(await oRetry.retryGateway(mFail.cx), false);
+  assert.ok(oRetry.failCount >= 1);
+  assert.equal(oRetry.offline, "Connection refused");
+
+  // Windows Start-Process launch
+  const winCalls = [];
+  const mWin = await loadMod({
+    window: () => ({ platform: "windows", visible: true }),
+    exec: async (cmd, args = []) => {
+      winCalls.push([cmd, ...args]);
+      if (cmd === "powershell.exe" && args.join(" ").includes("Get-Command magpie")) return { code: 0, stdout: "", stderr: "" };
+      if (cmd === "curl" && args.join(" ").includes("/v1/magpie/trace")) {
+        return { code: 0, stdout: JSON.stringify({ object: "trace", seq: 1, totals: { requests: 0, rerouted: 0, errors: 0 }, routes: [] }) };
+      }
+      if (cmd === "curl" && args.join(" ").includes("/v1/magpie/quotas")) return { code: 0, stdout: JSON.stringify({ data: [] }) };
+      return { code: 0, stdout: "" };
+    },
+  });
+  const oWin = mWin.make({ configReady: true, offline: "err", failCount: 3 });
+  assert.equal(await oWin.startMagpie(mWin.cx), true);
+  assert.ok(winCalls.some((c) => c[0] === "powershell.exe" && c.join(" ").includes("Start-Process")), "Windows launches via PowerShell Start-Process");
+  assert.ok(!winCalls.some((c) => c[0] === "sh"), "never invokes sh on Windows");
+});

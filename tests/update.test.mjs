@@ -614,6 +614,21 @@ test("on Windows provider discovery is phrased for PowerShell, follows magpie's 
   assert.equal(calls[0][0], "sh", "a remote host is probed over sh even from a Windows panel");
   assert.ok(!calls.some((c) => c[0] === "powershell.exe"), "never PowerShell for a remote host");
   assert.equal(opts[0]?.on, o3.remote, "the probe is exec'd on the remote host, not the panel's");
+
+  // discoverGateway reuses the same PowerShell/XDG rules on Windows
+  const gwCalls = [];
+  const m4 = await loadMod({
+    window: () => ({ platform: "windows" }),
+    exec: async (cmd, args = []) => {
+      gwCalls.push([cmd, ...(args || [])]);
+      return { code: 0, stdout: JSON.stringify({ addr: "127.0.0.1:4123" }), stderr: "" };
+    },
+  });
+  const o4 = m4.make({ configReady: true });
+  await o4.discoverGateway();
+  assert.equal(gwCalls[0][0], "powershell.exe");
+  assert.ok(gwCalls[0][4].includes("XDG_CONFIG_HOME") && gwCalls[0][4].includes("gateway.json"));
+  assert.equal(o4.baseUrl, "http://127.0.0.1:4123");
 });
 
 test("install.ps1, the Windows installer, never poisons a successful install's exit code", () => {

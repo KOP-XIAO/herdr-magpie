@@ -7,7 +7,7 @@
 
 import { View, div, svg, image, PathBuilder } from "gpui-kit";
 import { h_flex, v_flex, Scrollbar } from "gpui-base";
-import { theme, exec, settings, appHome, readTextFile, notify, window as herdrWindow } from "herdr";
+import { theme, exec, settings, appHome, readTextFile, notify, window as herdrWindow, checking, layout } from "herdr";
 // `window` here is gpui-shell's global window object (its paint_path is an
 // element constructor), not herdr's window() — a function that only reports
 // metadata. Importing the herdr one shadows the global and breaks render.
@@ -30,6 +30,8 @@ const RELEASE_NOTES_BULLETS = 3;
 const RELEASE_NOTES_LINE_MAX = 96;
 const SEMVER = /^\d+\.\d+\.\d+$/;
 const FRAME = 33;          // ms between animation frames (~30 FPS) when animating
+const QUOTA_POLL_MS = 60000;
+const QUOTA_POLL_BG_MS = 300000;
 const MAX_AGENTS = 4;      // the stage's four, as in magpie
 const MAX_ACCOUNTS = 6;
 const STAGE_STYLES = ["minimal", "stream", "magpie"];
@@ -181,6 +183,68 @@ function fmtCheckAgo(ms) {
   if (ms < 3600000) return `${Math.floor(ms / 60000)}m ago`;
   if (ms < 86400000) return `${Math.floor(ms / 3600000)}h ago`;
   return `${Math.floor(ms / 86400000)}d ago`;
+}
+
+function isModVisibleInLayout(root, modName) {
+  if (!root || typeof root !== "object") return true;
+  let foundAny = false;
+  let foundVisible = false;
+  const walk = (node, visible) => {
+    if (!node || typeof node !== "object") return;
+    const nodeVisible = visible && node.hidden !== true;
+    if (node.content?.mod === modName) {
+      foundAny = true;
+      if (nodeVisible) foundVisible = true;
+    }
+    if (Array.isArray(node.children)) {
+      const activeId = node.type === "stack" && typeof node.active === "string" ? node.active : "";
+      for (const child of node.children) {
+        walk(child, activeId ? (nodeVisible && child?.id === activeId) : nodeVisible);
+      }
+    }
+  };
+  walk(root, true);
+  return foundAny ? foundVisible : true;
+}
+
+function parseGatewayInfo(raw) {
+  let d = raw;
+  if (typeof raw === "string") {
+    const trimmed = raw.replace(/^\uFEFF/, "").trim();
+    if (!trimmed) return null;
+    try { d = JSON.parse(trimmed); } catch (_) { return null; }
+  }
+  if (!d || typeof d !== "object" || Array.isArray(d)) return null;
+  const cand = (typeof d.url === "string" && d.url.trim())
+    ? d.url.trim()
+    : (typeof d.addr === "string" ? d.addr.trim() : "");
+  if (!cand) return null;
+  const m = /^(?:(https?):\/\/)?(\[[0-9a-fA-F:]+\]|[^/:?#]*):(\d+)\/?$/i.exec(cand);
+  if (!m) return null;
+  const scheme = (m[1] || "http").toLowerCase();
+  const port = Number(m[3]);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
+  let host = (m[2] || "").toLowerCase();
+  if (host === "" || host === "0.0.0.0" || host === "[::]") host = "127.0.0.1";
+  else if (host !== "127.0.0.1" && host !== "localhost" && host !== "[::1]") return null;
+  const hostPort = `${host}:${port}`;
+  return {
+    baseUrl: `${scheme}://${hostPort}`,
+    hostPort,
+    pid: Number.isFinite(d.pid) ? d.pid : null,
+    serves: typeof d.serves === "string" ? d.serves : "",
+    version: typeof d.version === "string" ? d.version : "",
+  };
+}
+
+function loopbackBaseAliases(url) {
+  const out = new Set();
+  const m = /^(https?:\/\/)(\[[0-9a-fA-F:]+\]|[^/:?#]+)(:\d+)\/?$/i.exec(String(url || "").trim());
+  if (!m) return out;
+  const prefix = m[1].toLowerCase();
+  const suffix = m[3];
+  for (const h of ["127.0.0.1", "localhost", "[::1]"]) out.add(`${prefix}${h}${suffix}`);
+  return out;
 }
 
 const ICON_PATTERNS = [
@@ -459,6 +523,15 @@ export default class Routing extends View {
     this.remote = null;
     this.remoteLabel = "localhost · 127.0.0.1:3425";
     this.baseUrl = DEFAULT_BASE_URL;
+    this.explicitBaseUrl = false;
+    this.explicitLabel = false;
+    this.discoveredBaseUrl = "";
+    this.gatewayMeta = null;
+    this.startingGateway = false;
+    this.startGatewayError = "";
+    this._wakeWaiters = new Set();
+    this.pollPaused = false;
+    this.quotaPaused = false;
     this.configReady = false;
     this.configError = false; // config.json exists but does not parse: never fall back to default-local CLI control
     this.providerIcons = new Map();
@@ -534,6 +607,8 @@ export default class Routing extends View {
     this._flatCache = new Map();
     this._curveCache = new Map();
 
+    if (checking?.()) return; // herdr-app check: construct & render without spawning processes or timers
+
     cx.spawn(async (cx) => {
       await this.initTarget(cx);
       if (this.demo) return; // a demo stage is still: no polling, no frame timer
@@ -546,7 +621,7 @@ export default class Routing extends View {
       this.maybeCheckUpdate(cx, "routine");
     });
     cx.timer.every(FRAME, (cx) => {
-      if (this.demo) return;
+      if (this.demo || !this.isPanelVisible()) return;
       const now = Date.now();
       let changed = false;
       let goneAny = false;
@@ -573,6 +648,38 @@ export default class Routing extends View {
     });
   }
 
+  isWindowVisible() {
+    try { return herdrWindow?.()?.visible !== false; } catch (_) { return true; }
+  }
+
+  isPanelVisible() {
+    if (!this.isWindowVisible()) return false;
+    try { return isModVisibleInLayout(layout?.(), "routing"); } catch (_) { return true; }
+  }
+
+  waitForWake() {
+    return new Promise((resolve) => { this._wakeWaiters.add(resolve); });
+  }
+
+  sleepOrWake(cx, ms) {
+    let resolveWake;
+    const wakeP = new Promise((r) => {
+      resolveWake = r;
+      this._wakeWaiters.add(r);
+    });
+    const sleepP = cx?.sleep ? cx.sleep(ms) : Promise.resolve();
+    return Promise.race([sleepP, wakeP]).finally(() => {
+      this._wakeWaiters.delete(resolveWake);
+    });
+  }
+
+  wakePausedLoops() {
+    if (!this._wakeWaiters.size) return;
+    const waiters = [...this._wakeWaiters];
+    this._wakeWaiters.clear();
+    for (const resolve of waiters) resolve();
+  }
+
   execOpts(timeout = 30000) {
     return this.remote ? { on: this.remote, timeout } : { timeout };
   }
@@ -583,11 +690,12 @@ export default class Routing extends View {
     if (this.configError) return { targetOk: false, writable: false, reason: "config.json is invalid — CLI controls disabled" };
     if (this.remote) return { targetOk: false, writable: false, reason: "CLI controls unavailable for remote gateway" };
     const norm = String(this.baseUrl || DEFAULT_BASE_URL).replace(/\/$/, "").toLowerCase();
-    const def = DEFAULT_BASE_URL.replace(/\/$/, "").toLowerCase();
-    const localhostAlias = def.replace("127.0.0.1", "localhost");
-    const ipv6Alias = def.replace("127.0.0.1", "[::1]");
-    if (norm !== def && norm !== localhostAlias && norm !== ipv6Alias) {
-      return { targetOk: false, writable: false, reason: `CLI controls target local ${DEFAULT_BASE_URL} only` };
+    const allowed = loopbackBaseAliases(DEFAULT_BASE_URL);
+    if (this.discoveredBaseUrl) {
+      for (const a of loopbackBaseAliases(this.discoveredBaseUrl)) allowed.add(a);
+    }
+    if (!allowed.has(norm)) {
+      return { targetOk: false, writable: false, reason: `CLI controls target local ${this.discoveredBaseUrl || DEFAULT_BASE_URL} only` };
     }
     if (this.offline) return { targetOk: true, writable: false, reason: "Gateway offline — CLI controls disabled" };
     return { targetOk: true, writable: true, reason: "" };
@@ -637,9 +745,16 @@ export default class Routing extends View {
           } else {
             cfg = parsed;
             if (cfg.remote !== undefined) this.remote = cfg.remote || null;
-            if (cfg.baseUrl) this.baseUrl = String(cfg.baseUrl).replace(/\/$/, "");
-            if (cfg.label) this.remoteLabel = String(cfg.label);
-            else if (this.remote) this.remoteLabel = `${this.remote} · ${this.baseUrl.replace(/^https?:\/\//, "")}`;
+            if (cfg.baseUrl) {
+              this.baseUrl = String(cfg.baseUrl).replace(/\/$/, "");
+              this.explicitBaseUrl = true;
+            }
+            if (cfg.label) {
+              this.remoteLabel = String(cfg.label);
+              this.explicitLabel = true;
+            } else if (this.remote) {
+              this.remoteLabel = `${this.remote} · ${this.baseUrl.replace(/^https?:\/\//, "")}`;
+            }
             if (cfg.stageStyle && STAGE_STYLES.includes(cfg.stageStyle)) this.stageStyle = cfg.stageStyle;
           }
         } catch (_) {
@@ -659,6 +774,9 @@ export default class Routing extends View {
       return;
     }
     this.configReady = true;
+    if (!this.configError && !this.explicitBaseUrl) {
+      await this.discoverGateway().catch(() => {});
+    }
     this.discoverProviders().then(() => cx.notify()).catch(() => {});
     if (!this.configError) this.loadProfiles(cx).catch(() => {});
     this.readModVersion().then(() => {
@@ -744,38 +862,78 @@ export default class Routing extends View {
     try { return herdrWindow?.()?.platform === "windows"; } catch (_) { return false; }
   }
 
+  async readMagpieConfigFile(filename) {
+    if (!/^[a-z0-9._-]+$/i.test(filename)) return "";
+    // magpie's config files sit next to each other: under XDG_CONFIG_HOME
+    // when that is set (absolute paths only), else in the profile's .config.
+    // On Windows neither /bin/sh nor ~/ exists, so the same probe is phrased
+    // for PowerShell; a remote host always gets the shell form.
+    let r;
+    if (!this.remote && this.isWindows()) {
+      // magpie's appdir rules, phrased for PowerShell: an XDG_CONFIG_HOME
+      // that is a full path (a drive one, or a UNC share spelled either
+      // way -- \\\\server\\share and //server/share both count, a lone
+      // leading \\foo or /foo does not -- and a drive-relative C:x does
+      // not count either, IsPathRooted mistakes it for absolute) is the
+      // ONLY config root then; when the file is not there there is no
+      // falling back to the profile's copy. Only an unset or non-absolute
+      // XDG_CONFIG_HOME reads the profile one.
+      const ps = "[Console]::OutputEncoding=[Text.Encoding]::UTF8;"
+        + "$xdg = [string]$env:XDG_CONFIG_HOME;"
+        + "$p = $null;"
+        + `if ($xdg -match '^[A-Za-z]:[\\\\/]|^[\\\\/]{2}') { $p = Join-Path (Join-Path $xdg 'magpie') '${filename}' }`
+        + `elseif (-not [string]::IsNullOrEmpty($env:USERPROFILE)) { $p = Join-Path (Join-Path (Join-Path $env:USERPROFILE '.config') 'magpie') '${filename}' };`
+        + "if ($p -and (Test-Path -LiteralPath $p)) { Get-Content -Raw -Encoding UTF8 -LiteralPath $p }";
+      r = await exec("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", ps], this.execOpts(10000));
+    } else {
+      const sh = 'if [ -n "$XDG_CONFIG_HOME" ] && [ "${XDG_CONFIG_HOME#/}" != "$XDG_CONFIG_HOME" ]; then'
+        + ` cat "$XDG_CONFIG_HOME/magpie/${filename}" 2>/dev/null;`
+        + ` else cat ~/.config/magpie/${filename} 2>/dev/null; fi || true`;
+      r = await exec("sh", ["-c", sh], this.execOpts(10000));
+    }
+    return r?.stdout || "";
+  }
+
+  async discoverGateway({ allowReset = false } = {}) {
+    if (this.demo || this.configError || this.explicitBaseUrl) return false;
+    try {
+      const raw = await this.readMagpieConfigFile("gateway.json");
+      const info = parseGatewayInfo(raw);
+      if (info) {
+        const changed = info.baseUrl !== this.baseUrl;
+        this.discoveredBaseUrl = info.baseUrl;
+        this.gatewayMeta = info;
+        if (changed) {
+          this.baseUrl = info.baseUrl;
+          this.traceGen += 1;
+          this.seq = 0;
+        }
+        if (!this.explicitLabel) {
+          this.remoteLabel = this.remote ? `${this.remote} · ${info.hostPort}` : `localhost · ${info.hostPort}`;
+        }
+        return changed;
+      }
+      if (allowReset && this.discoveredBaseUrl && this.baseUrl !== DEFAULT_BASE_URL) {
+        this.discoveredBaseUrl = "";
+        this.gatewayMeta = null;
+        this.baseUrl = DEFAULT_BASE_URL;
+        this.traceGen += 1;
+        this.seq = 0;
+        if (!this.explicitLabel) {
+          const defHost = DEFAULT_BASE_URL.replace(/^https?:\/\//, "");
+          this.remoteLabel = this.remote ? `${this.remote} · ${defHost}` : `localhost · ${defHost}`;
+        }
+        return true;
+      }
+    } catch (_) { /* optional discovery */ }
+    return false;
+  }
+
   async discoverProviders() {
     try {
-      // magpie's providers.json sits next to the rest of its config: under
-      // XDG_CONFIG_HOME when that is set (absolute paths only), else in the
-      // profile's .config. On Windows neither /bin/sh nor ~/ exists, so the
-      // same probe is phrased for PowerShell; a remote host always gets the
-      // shell form, whatever the panel's own platform is.
-      let r;
-      if (!this.remote && this.isWindows()) {
-        // magpie's appdir rules, phrased for PowerShell: an XDG_CONFIG_HOME
-        // that is a full path (a drive one, or a UNC share spelled either
-        // way -- \\\\server\\share and //server/share both count, a lone
-        // leading \\foo or /foo does not -- and a drive-relative C:x does
-        // not count either, IsPathRooted mistakes it for absolute) is the
-        // ONLY config root then; when the file is not there there is no
-        // falling back to the profile's copy. Only an unset or non-absolute
-        // XDG_CONFIG_HOME reads the profile one.
-        const ps = "[Console]::OutputEncoding=[Text.Encoding]::UTF8;"
-          + "$xdg = [string]$env:XDG_CONFIG_HOME;"
-          + "$p = $null;"
-          + "if ($xdg -match '^[A-Za-z]:[\\\\/]|^[\\\\/]{2}') { $p = Join-Path (Join-Path $xdg 'magpie') 'providers.json' }"
-          + "elseif (-not [string]::IsNullOrEmpty($env:USERPROFILE)) { $p = Join-Path (Join-Path (Join-Path $env:USERPROFILE '.config') 'magpie') 'providers.json' };"
-          + "if ($p -and (Test-Path -LiteralPath $p)) { Get-Content -Raw -Encoding UTF8 -LiteralPath $p }";
-        r = await exec("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", ps], this.execOpts(10000));
-      } else {
-        const sh = 'if [ -n "$XDG_CONFIG_HOME" ] && [ "${XDG_CONFIG_HOME#/}" != "$XDG_CONFIG_HOME" ]; then'
-          + ' cat "$XDG_CONFIG_HOME/magpie/providers.json" 2>/dev/null;'
-          + ' else cat ~/.config/magpie/providers.json 2>/dev/null; fi || true';
-        r = await exec("sh", ["-c", sh], this.execOpts(10000));
-      }
-      if (!r.stdout) return;
-      const d = JSON.parse(r.stdout);
+      const raw = await this.readMagpieConfigFile("providers.json");
+      if (!raw) return;
+      const d = JSON.parse(raw);
       for (const p of d.providers || []) {
         if (p.id && p.icon && !String(p.icon).startsWith("file:")) {
           this.providerIcons.set(String(p.id).toLowerCase(), String(p.icon));
@@ -846,6 +1004,12 @@ export default class Routing extends View {
 
   async poll(cx) {
     for (;;) {
+      if (!this.isWindowVisible() || (!this.isPanelVisible() && !this.alertsEnabled)) {
+        this.pollPaused = true;
+        await this.waitForWake();
+        this.pollPaused = false;
+        continue;
+      }
       let sentGen = this.traceGen;
       try {
         const sentAfter = this.seq;
@@ -862,6 +1026,13 @@ export default class Routing extends View {
         // always did.
         if (sentGen !== this.traceGen) continue;
         this.failCount = (this.failCount || 0) + 1;
+        if (this.failCount >= 3 && this.failCount % 3 === 0 && !this.explicitBaseUrl && !this.configError) {
+          const moved = await this.discoverGateway({ allowReset: true }).catch(() => false);
+          if (moved) {
+            cx.notify();
+            continue;
+          }
+        }
         if (!this.routes.size || this.failCount >= 3) {
           this.offline = `Remote trace error: ${String(e).slice(0, 240)}`;
           this.loaded = false;
@@ -869,7 +1040,7 @@ export default class Routing extends View {
           this.closeMenus(cx);
           cx.notify();
         }
-        await cx.sleep(4000);
+        await this.sleepOrWake(cx, 4000);
       }
     }
   }
@@ -1393,16 +1564,19 @@ export default class Routing extends View {
   // provider quotas, refreshed on its own slower beat
   async pollQuota(cx) {
     for (;;) {
+      if (!this.isWindowVisible() || (!this.isPanelVisible() && !this.alertsEnabled)) {
+        this.quotaPaused = true;
+        await this.waitForWake();
+        this.quotaPaused = false;
+        continue;
+      }
       try { await this.fetchQuotas(cx); } catch (e) { /* keep the last numbers */ }
-      await cx.sleep(60000);
+      const waitMs = this.isPanelVisible() ? QUOTA_POLL_MS : QUOTA_POLL_BG_MS;
+      await this.sleepOrWake(cx, waitMs);
     }
   }
 
-  fmtAgo(ms) {
-    if (ms < 0) ms = 0;
-    if (ms < 90000) return `${Math.max(1, Math.round(ms / 60000))}m ago`;
-    return `${(ms / 3600000).toFixed(1)}h ago`;
-  }
+  fmtAgo(ms) { return fmtCheckAgo(ms); }
   fmtUntil(iso) {
     if (!iso) return "";
     const ms = Date.parse(iso) - Date.now();
@@ -2007,6 +2181,9 @@ export default class Routing extends View {
   toggleAlerts(cx) {
     this.alertsEnabled = !this.alertsEnabled;
     this.saveAlertPrefs();
+    if (this.alertsEnabled && this.isWindowVisible()) {
+      this.wakePausedLoops();
+    }
     cx.notify();
   }
 
@@ -2100,6 +2277,76 @@ export default class Routing extends View {
       await this.runMagpieCli(["panel"], 8000);
     } catch (_) { /* ignore */ }
     cx?.notify();
+  }
+
+  async retryGateway(cx) {
+    if (this.demo) return false;
+    const prevOffline = this.offline;
+    const prevFails = this.failCount || 0;
+    this.startGatewayError = "";
+    this.failCount = 0;
+    this.offline = "Connecting to Magpie…";
+    cx?.notify();
+    if (!this.configError && !this.explicitBaseUrl) {
+      await this.discoverGateway({ allowReset: true }).catch(() => {});
+    }
+    this.wakePausedLoops();
+    await this.refreshAll(cx);
+    if (!this.loaded && this.offline === "Connecting to Magpie…") {
+      this.failCount = Math.max(prevFails, 1);
+      this.offline = (prevOffline && prevOffline !== "Connecting to Magpie…")
+        ? prevOffline
+        : `Magpie gateway unreachable (${this.baseUrl})`;
+      cx?.notify();
+    }
+    return Boolean(this.loaded && !this.offline);
+  }
+
+  async startMagpie(cx) {
+    if (this.demo || this.startingGateway || !this.configReady || this.configError || this.remote) return false;
+    this.startingGateway = true;
+    this.startGatewayError = "";
+    cx?.notify();
+    try {
+      let r;
+      if (this.isWindows()) {
+        const ps = "$cmd = Get-Command magpie -ErrorAction SilentlyContinue;"
+          + " if (-not $cmd) { [Console]::Error.WriteLine('magpie not found on PATH'); exit 127 };"
+          + " Start-Process -FilePath $cmd.Source -ArgumentList 'tray' -WindowStyle Hidden";
+        r = await exec("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", ps], this.execOpts(10000));
+      } else {
+        r = await this.runMagpieCli(["daemon", "start"], 8000);
+        if (r?.code !== 0) {
+          const sh = 'PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH";'
+            + ' command -v magpie >/dev/null 2>&1 || { echo "magpie not found on PATH" >&2; exit 127; };'
+            + ' nohup magpie tray </dev/null >/dev/null 2>&1 &';
+          r = await exec("sh", ["-c", sh], this.execOpts(8000));
+        }
+      }
+      if (r?.code !== 0) {
+        if (r?.code === 127) {
+          this.startGatewayError = "magpie CLI not found on PATH";
+        } else {
+          this.startGatewayError = this.masked
+            ? `Failed to start Magpie${r?.code != null ? ` (exit ${r.code})` : ""}`
+            : stripAnsi(r?.stderr || r?.stdout || "Failed to start Magpie").trim().split(/\r?\n/).pop() || "Failed to start Magpie";
+        }
+        return false;
+      }
+      if (cx?.sleep) await cx.sleep(1200);
+      await this.discoverGateway({ allowReset: true }).catch(() => {});
+      this.wakePausedLoops();
+      await this.refreshAll(cx);
+      return true;
+    } catch (e) {
+      this.startGatewayError = this.masked
+        ? "Failed to start Magpie"
+        : String(e?.message || e).slice(0, 140);
+      return false;
+    } finally {
+      this.startingGateway = false;
+      cx?.notify();
+    }
   }
 
   async openAgentMenu(agentId, rowIndex, cx) {
@@ -3314,6 +3561,9 @@ export default class Routing extends View {
   }
 
   render(cx) {
+    if (this._wakeWaiters.size && this.isPanelVisible()) {
+      this.wakePausedLoops();
+    }
     const t = theme();
     const pal = statusPalette(t);
     const now = Date.now();
@@ -4090,7 +4340,29 @@ export default class Routing extends View {
               })
               .child(div().text_size(9).font_medium().text_color(t.muted).child(this.activeProfile || "Profile"))
               .child(div().text_size(8.5).text_color(t.dim).child("▾")))))
-        .when(this.offline, el => el.child(div().px(12).py(16).text_size(11.5).text_color(t.muted).child(this.offline)))
+        .when(this.offline, el => {
+          const showRecovery = this.failCount > 0 || (this.offline && this.offline !== "Connecting to Magpie…");
+          const canStartLocal = !this.demo && this.configReady && !this.configError && !this.remote;
+          return el.child(v_flex().px(12).py(16).gap(10)
+            .child(div().text_size(11.5).text_color(t.muted).child(this.offline))
+            .when(showRecovery, box => box.child(h_flex().gap(6).items_center().flex_wrap()
+              .child(div().id("offline-retry").px(8).py(3).rounded(5).text_size(10.5).font_medium()
+                .bg(t.canvas).border(1).border_color(t.border).text_color(t.foreground)
+                .cursor_pointer().hover(s => s.bg(t.hover).border_color(t.selected))
+                .tooltip("Re-discover gateway.json & retry trace connection")
+                .on_click((_, cx2) => { cx2.stop_propagation(); this.spawnAction(cx2, (cx3) => this.retryGateway(cx3)); })
+                .child("Retry"))
+              .when(canStartLocal, row => row
+                .child(div().id("start-magpie").px(8).py(3).rounded(5).text_size(10.5).font_medium()
+                  .bg(t.accent).text_color(t.canvas)
+                  .when(this.startingGateway, btn => btn.opacity(0.55))
+                  .when(!this.startingGateway, btn => btn.cursor_pointer().hover(s => s.opacity(0.85)))
+                  .tooltip("Start local Magpie gateway (daemon / tray)")
+                  .on_click((_, cx2) => { cx2.stop_propagation(); this.spawnAction(cx2, (cx3) => this.startMagpie(cx3)); })
+                  .child(this.startingGateway ? "Starting…" : "Start Magpie")))))
+            .when(Boolean(this.startGatewayError), box => box.child(
+              div().id("start-magpie-error").text_size(10).text_color(pal.err).child(this.startGatewayError))));
+        })
         .when(!this.offline, el => el
           .child(div().id("stage-card").relative().mx(10).mb(8).p(6).rounded(10).bg(t.canvas).border(1).border_color(t.border)
             .on_hover((isOn, cx2) => { if (this.stageHovered !== isOn) { this.stageHovered = isOn; cx2.notify(); } })
