@@ -13,7 +13,7 @@ import { spawnSync } from "node:child_process";
 import { pathToFileURL } from "node:url";
 import {
   loadMod, storage, offlineExec, fakeRelease, packTree, treeVersion, oldInstall,
-  releasedMods, stubHerdrApp, sha256, tmpdir, MAIN, REPO, ROOT,
+  releasedMods, stubHerdrApp, sha256, tmpdir, find, MAIN, REPO, ROOT,
 } from "./harness.mjs";
 
 const V = treeVersion();
@@ -697,4 +697,195 @@ test("during herdr-app check window() is null: the mod constructs and is not Win
   assert.doesNotThrow(() => { o = m.make({ configReady: true }); }, "construction never touches a null window()");
   assert.equal(o.isWindows(), false, "no window: the Unix answers");
   assert.doesNotThrow(() => o.updateScript("9.9.9"), "the Unix updater is generated");
+});
+
+// --- release notes hover, caching & manual update check -----------------------
+
+const sampleReleases = [
+  { tag_name: "v0.9.0-rc.1", prerelease: true, draft: false, published_at: "2026-11-30T10:00:00Z", body: "- Prerelease line" },
+  { tag_name: "v0.8.9", prerelease: false, draft: true, published_at: "2026-11-29T10:00:00Z", body: "- Draft line" },
+  {
+    tag_name: "v0.7.2",
+    prerelease: false,
+    draft: false,
+    published_at: "2026-11-29T08:00:00Z",
+    body: [
+      "## What's Changed",
+      "```sh",
+      "curl -fsSL https://dorokuma.github.io/hm | bash",
+      "```",
+      "- **Version badge**: show `vX.Y.Z` cleanly beside [Magpie](https://example.com) with hover release notes",
+      "  - nested detail skipped in favor of top-level bullets",
+      "- Second bullet with `inline code` formatting",
+      "- Third bullet that is intentionally quite long so we verify clean ellipsis truncation at the configured maximum line width",
+      "- Fourth bullet capped out",
+      "### Install & Upgrade",
+      "- Ignored installer instruction",
+      "### Verification",
+      "- Ignored test summary",
+    ].join("\n"),
+  },
+  {
+    tag_name: "v0.7.1",
+    prerelease: false,
+    draft: false,
+    published_at: "2026-11-28T23:40:36Z",
+    body: "Summary paragraph fallback without bullets.\nSecond line of summary.",
+  },
+  {
+    tag_name: "v0.7.0",
+    prerelease: false,
+    draft: false,
+    published_at: "2026-11-28T08:41:36Z",
+    body: "- Should be excluded by max count of 2",
+  },
+];
+
+test("release notes fetch cleans markdown, skips drafts/prereleases, keeps 2 versions and persists in localStorage", async () => {
+  const exec = offlineExec({ latest: "0.7.2", releases: sampleReleases });
+  const store = storage();
+  const m = await loadMod({ exec, store });
+  const o = m.make({ configReady: true, modVersion: "0.7.2" });
+
+  // Render alone never hits the releases API
+  const badge = find(o.render(m.cx), "mod-version");
+  assert.ok(badge, "version badge rendered");
+  assert.equal(exec.calls.length, 0, "no network call until hovered");
+
+  // Hovering triggers lazy fetch
+  badge.__node.args.on_hover(false, m.cx);
+  assert.equal(exec.calls.length, 0, "mouse-leave triggers nothing");
+  badge.__node.args.on_hover(true, m.cx);
+  await new Promise((r) => setTimeout(r, 10));
+
+  assert.equal(exec.calls.length, 1, "one releases API fetch on hover");
+  assert.deepEqual(exec.calls[0], [
+    "curl", "-fsSL", "--max-time", "10", `https://api.github.com/repos/${REPO}/releases?per_page=4`,
+  ], "uses minimal curl flags without -H headers");
+  assert.ok(!exec.calls[0].includes("-H") && !exec.calls[0].includes("--header"), "never passes custom headers");
+
+  assert.equal(o.relNotes.items.length, 2, "keeps newest 2 published releases");
+  assert.equal(o.relNotes.items[0].version, "0.7.2");
+  assert.equal(o.relNotes.items[0].date, "2026-11-29");
+  assert.equal(o.relNotes.items[0].notes.length, 3, "caps bullets at 3 and ignores Install/Verification sections");
+  assert.equal(o.relNotes.items[0].notes[0], "Version badge: show vX.Y.Z cleanly beside Magpie with hover release notes");
+  assert.equal(o.relNotes.items[0].notes[1], "Second bullet with inline code formatting");
+  assert.ok(o.relNotes.items[0].notes[2].endsWith("…") && o.relNotes.items[0].notes[2].length <= 96, "truncates long lines cleanly");
+
+  assert.equal(o.relNotes.items[1].version, "0.7.1");
+  assert.equal(o.relNotes.items[1].date, "2026-11-28");
+  assert.deepEqual(o.relNotes.items[1].notes, ["Summary paragraph fallback without bullets.", "Second line of summary."]);
+
+  const saved = JSON.parse(store.data.get("routing.releases"));
+  assert.equal(saved.items.length, 2);
+
+  // Reloaded mod restores cache and skips re-fetch within TTL
+  const reloaded = m.make({ configReady: true, modVersion: "0.7.2" });
+  assert.equal(reloaded.relNotes.items.length, 2);
+  find(reloaded.render(m.cx), "mod-version").__node.args.on_hover(true, m.cx);
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(exec.calls.length, 1, "served from cache within 6h TTL");
+});
+
+test("release notes handle malformed payloads, silent error backoff, empty repos, and newer-version refresh", async () => {
+  // Malformed JSON or non-array payloads fail gracefully, preserve cache, and back off
+  const badJsonExec = offlineExec({ latest: "0.7.1", releases: "{not-json" });
+  const mBad = await loadMod({ exec: badJsonExec });
+  const oBad = mBad.make({ configReady: true, modVersion: "0.7.1" });
+  const seeded = [{ version: "0.7.1", date: "2026-11-28", notes: ["Kept note"] }];
+  oBad.relNotes.items = seeded;
+  assert.equal(await oBad.fetchReleaseNotes(mBad.cx), false);
+  assert.equal(oBad.relNotes.fails, 1);
+  assert.deepEqual(oBad.relNotes.items, seeded, "malformed payload preserves cached notes");
+  assert.equal(mBad.notes.length, 0);
+
+  const nonArrayExec = offlineExec({ latest: "0.7.1", releases: JSON.stringify({ message: "rate limited" }) });
+  const mObj = await loadMod({ exec: nonArrayExec });
+  const oObj = mObj.make({ configReady: true, modVersion: "0.7.1" });
+  oObj.relNotes.items = seeded;
+  assert.equal(await oObj.fetchReleaseNotes(mObj.cx), false);
+  assert.equal(oObj.relNotes.fails, 1);
+  assert.deepEqual(oObj.relNotes.items, seeded, "non-array object payload preserves cached notes");
+
+  // An empty release list waits for TTL instead of hammering on every hover
+  const emptyExec = offlineExec({ latest: "", releases: [] });
+  const mEmpty = await loadMod({ exec: emptyExec });
+  const oEmpty = mEmpty.make({ configReady: true, modVersion: "0.1.0" });
+  await oEmpty.fetchReleaseNotes(mEmpty.cx);
+  assert.ok(!oEmpty.releaseNotesDue(Date.now()), "empty release list respects 6h TTL");
+
+  // Network failure preserves cached items, emits no toast, and backs off
+  const store = storage();
+  const good = await loadMod({ exec: offlineExec({ latest: "0.7.1", releases: [sampleReleases[3]] }), store });
+  await good.make({ configReady: true, modVersion: "0.7.1" }).fetchReleaseNotes(good.cx);
+
+  const mFail = await loadMod({ exec: offlineExec({ latest: "0.7.1", releasesFail: true }), store });
+  const oFail = mFail.make({ configReady: true, modVersion: "0.7.1" });
+  assert.equal(await oFail.fetchReleaseNotes(mFail.cx), false);
+  assert.equal(oFail.relNotes.items.length, 1, "previously cached release notes survive failure");
+  assert.equal(oFail.relNotes.fails, 1);
+  assert.equal(mFail.notes.length, 0, "failed release-notes fetch is silent");
+  assert.ok(!oFail.releaseNotesDue(Date.now()), "backs off 5m after first failure");
+  assert.ok(oFail.releaseNotesDue(Date.now() + 5 * M), "retries after 5m");
+
+  // Hovering the update pill refreshes notes if upd.latest is newer than cached items
+  let serveLatest = [sampleReleases[3]]; // only 0.7.1 initially
+  const seqExec = offlineExec({ latest: "0.7.2", releases: () => serveLatest });
+  const mUpd = await loadMod({ exec: seqExec });
+  const oUpd = mUpd.make({ configReady: true, modVersion: "0.7.1" });
+  await oUpd.fetchReleaseNotes(mUpd.cx);
+  assert.equal(oUpd.relNotes.items[0].version, "0.7.1");
+  oUpd.relNotes.fetchedAt = Date.now() - 2 * M;
+  oUpd.relNotes.triedAt = Date.now() - 2 * M;
+  oUpd.upd.latest = "0.7.2";
+  serveLatest = sampleReleases; // 0.7.2 now published
+  find(oUpd.render(mUpd.cx), "mod-update").__node.args.on_hover(true, mUpd.cx);
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(oUpd.relNotes.items[0].version, "0.7.2", "update pill hover picks up newer release notes");
+});
+
+test("clicking the version badge checks for updates and refreshes release notes", async () => {
+  let latestVer = "0.7.1";
+  let shouldFail = false;
+  const exec = offlineExec({ latest: () => latestVer, fail: false, releases: sampleReleases });
+  const flakyExec = async (cmd, args = [], opts = {}) => {
+    if (shouldFail) return { code: 6, stdout: "", stderr: "curl: (6) offline" };
+    return exec(cmd, args, opts);
+  };
+  flakyExec.calls = exec.calls;
+
+  const m = await loadMod({ exec: flakyExec });
+  const o = m.make({ configReady: true, modVersion: "0.7.1" });
+
+  // Click when already on latest
+  await find(o.render(m.cx), "mod-version").__node.args.on_click({}, m.cx);
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(o.upd.latest, "0.7.1");
+  assert.equal(o.manualCheckState, "up-to-date");
+  assert.equal(find(o.render(m.cx), "mod-update"), null);
+  assert.match(find(o.render(m.cx), "mod-version").__node.args.tooltip, /Up to date · checked just now/);
+
+  // Simulate failure on click
+  shouldFail = true;
+  await o.manualCheckUpdate(m.cx);
+  assert.equal(o.manualCheckState, "error");
+  assert.equal(m.notes.length, 0, "manual check failure stays quiet without toast");
+  assert.match(find(o.render(m.cx), "mod-version").__node.args.tooltip, /Last update check failed/);
+
+  // Click discovers newer release -> swaps to Update pill and fetches matching notes
+  shouldFail = false;
+  latestVer = "0.7.2";
+  assert.equal(await o.manualCheckUpdate(m.cx), true);
+  assert.ok(o.updateReady());
+  assert.equal(find(o.render(m.cx), "mod-version"), null, "version badge swaps out for Update pill");
+  await new Promise((r) => setTimeout(r, 10));
+  const pillTip = find(o.render(m.cx), "mod-update").__node.args.tooltip;
+  assert.match(pillTip, /herdr-magpie 0\.7\.1 → 0\.7\.2/);
+  assert.match(pillTip, /v0\.7\.2 \(2026-11-29\)/);
+
+  // Never runs in demo mode
+  const mDemo = await loadMod();
+  const oDemo = mDemo.make({ demo: true, configReady: true, modVersion: "0.7.1" });
+  assert.equal(await oDemo.manualCheckUpdate(mDemo.cx), false);
+  assert.equal(await oDemo.fetchReleaseNotes(mDemo.cx), false);
 });

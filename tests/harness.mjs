@@ -53,7 +53,9 @@ function recorder(label, seed) {
       // their argument too: 0.55 is the popovers' disabled dim.
       return (...a) => {
         node.methods.add(String(k));
-        if (k === "opacity" || k === "cursor_pointer" || k === "text_color" || k === "bg") node.args[String(k)] = a[0];
+        if (["opacity", "cursor_pointer", "text_color", "bg", "tooltip", "on_hover", "on_click"].includes(k)) {
+          node.args[String(k)] = a[0];
+        }
         return p;
       };
     },
@@ -291,7 +293,7 @@ export function offline(script, dir) {
 // exec() for a mod whose "GitHub" is a folder: the look for the latest release
 // answers `latest`, and the install script downloads from `dir`. Anything else
 // the mod might run is refused, so a test cannot reach the network by accident.
-export function offlineExec({ dir, latest, fail = false }) {
+export function offlineExec({ dir, latest, fail = false, releases, releasesFail = false } = {}) {
   const calls = [];
   const exec = async (cmd, args = [], opts = {}) => {
     calls.push([cmd, ...args]);
@@ -299,6 +301,13 @@ export function offlineExec({ dir, latest, fail = false }) {
       if (fail) return { code: 6, stdout: "", stderr: "curl: (6) Could not resolve host: github.com" };
       const v = typeof latest === "function" ? latest() : latest;
       return { code: 0, stdout: v ? `https://github.com/${REPO}/releases/tag/v${v}` : `https://github.com/${REPO}/releases`, stderr: "" };
+    }
+    if (cmd === "curl" && args.some((a) => String(a).includes(`api.github.com/repos/${REPO}/releases`))) {
+      if (releasesFail || fail) {
+        return { code: 22, stdout: "", stderr: "curl: (22) The requested URL returned error: 403" };
+      }
+      const body = typeof releases === "function" ? releases() : (releases ?? []);
+      return { code: 0, stdout: typeof body === "string" ? body : JSON.stringify(body), stderr: "" };
     }
     if (cmd === "sh" && args[0] === "-c") return realExec("sh", ["-c", offline(args[1], dir)], opts);
     throw new Error(`offlineExec: unexpected command ${cmd} ${args.join(" ")}`);

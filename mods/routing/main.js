@@ -22,6 +22,12 @@ const UPDATE_REPO = "dorokuma/herdr-magpie";
 const UPDATE_EVERY = 6 * 60 * 60 * 1000;   // the routine look, by the wall clock
 const UPDATE_ASKED = 10 * 60 * 1000;       // the floor between looks a person causes
 const UPDATE_RETRY = [2, 10, 30, 60].map((m) => m * 60 * 1000); // after a failed look
+const RELEASE_NOTES_STORAGE = "routing.releases";
+const RELEASE_NOTES_TTL = 6 * 60 * 60 * 1000;
+const RELEASE_NOTES_RETRY = [5, 15, 60].map((m) => m * 60 * 1000);
+const RELEASE_NOTES_MAX = 2;
+const RELEASE_NOTES_BULLETS = 3;
+const RELEASE_NOTES_LINE_MAX = 96;
 const SEMVER = /^\d+\.\d+\.\d+$/;
 const FRAME = 33;          // ms between animation frames (~30 FPS) when animating
 const MAX_AGENTS = 4;      // the stage's four, as in magpie
@@ -96,6 +102,78 @@ function utf8ToBase64(str) {
       + (d === undefined ? "=" : alphabet[n & 63]);
   }
   return out;
+}
+
+function cleanReleaseLine(s) {
+  let line = String(s || "")
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
+    .replace(/(\*\*|__|`)/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!line) return "";
+  if (line.length > RELEASE_NOTES_LINE_MAX) {
+    const cut = line.slice(0, RELEASE_NOTES_LINE_MAX - 1);
+    const sp = cut.lastIndexOf(" ");
+    line = `${(sp > RELEASE_NOTES_LINE_MAX * 0.6 ? cut.slice(0, sp) : cut).trimEnd()}…`;
+  }
+  return line;
+}
+
+function parseReleaseNotes(raw, maxCount = RELEASE_NOTES_MAX) {
+  let list = raw;
+  if (typeof raw === "string") {
+    try { list = JSON.parse(raw); } catch (_) { return []; }
+  }
+  if (!Array.isArray(list)) return [];
+  const out = [];
+  for (const entry of list) {
+    if (!entry || entry.draft || entry.prerelease) continue;
+    const version = String(entry.tag_name || "").trim().replace(/^v/, "");
+    if (!SEMVER.test(version)) continue;
+    const date = /^(\d{4}-\d{2}-\d{2})/.exec(String(entry.published_at || entry.created_at || ""))?.[1] || "";
+    const lines = String(entry.body || "").replace(/\r\n?/g, "\n").split("\n");
+    const notes = [];
+    const fallbackNotes = [];
+    let inFence = false;
+    let skipSection = false;
+    for (const rawLine of lines) {
+      if (/^\s*```/.test(rawLine)) {
+        inFence = !inFence;
+        continue;
+      }
+      if (inFence) continue;
+      const hm = /^#{1,4}\s+(.+)$/.exec(rawLine);
+      if (hm) {
+        skipSection = /^(install|upgrade|verification|checksums?|assets?|downloads?|full changelog)\b/i.test(hm[1].trim());
+        continue;
+      }
+      if (skipSection) continue;
+      const bm = /^[-*]\s+(.+)$/.exec(rawLine);
+      if (bm) {
+        if (notes.length < RELEASE_NOTES_BULLETS) {
+          const cleaned = cleanReleaseLine(bm[1]);
+          if (cleaned) notes.push(cleaned);
+        }
+        continue;
+      }
+      if (fallbackNotes.length < 2 && !/^\s*[-*#>]/.test(rawLine)) {
+        const cleaned = cleanReleaseLine(rawLine);
+        if (cleaned) fallbackNotes.push(cleaned);
+      }
+    }
+    const finalNotes = notes.length > 0 ? notes : fallbackNotes.slice(0, RELEASE_NOTES_BULLETS);
+    out.push({ version, date, notes: finalNotes });
+    if (out.length >= maxCount) break;
+  }
+  return out;
+}
+
+function fmtCheckAgo(ms) {
+  if (ms < 0) ms = 0;
+  if (ms < 60000) return "just now";
+  if (ms < 3600000) return `${Math.round(ms / 60000)}m ago`;
+  if (ms < 86400000) return `${Math.round(ms / 3600000)}h ago`;
+  return `${Math.round(ms / 86400000)}d ago`;
 }
 
 const ICON_PATTERNS = [
@@ -413,6 +491,10 @@ export default class Routing extends View {
     this.updateBusy = false;
     this.updateError = "";
     this.loadUpdateState();
+    this.relNotes = { items: [], fetchedAt: 0, triedAt: 0, fails: 0 };
+    this.releaseNotesLoading = false;
+    this.manualCheckState = ""; // "" | "checking" | "up-to-date" | "error"
+    this.loadReleaseNotes();
     this.stageStyle = "minimal";
     this.stageHovered = false;
     this.loadStagePrefs();
@@ -2417,6 +2499,7 @@ export default class Routing extends View {
       const v = await this.latestRelease();
       this.upd.checkedAt = Date.now();
       this.upd.fails = 0;
+      if (this.manualCheckState === "error") this.manualCheckState = "";
       if (v) this.upd.latest = v;
       if (v && v !== before) this.updateError = "";
     } catch (_) {
@@ -2426,6 +2509,168 @@ export default class Routing extends View {
       this.saveUpdateState();
     }
     return this.upd.latest !== before;
+  }
+
+  loadReleaseNotes() {
+    try {
+      const raw = typeof localStorage !== "undefined" ? localStorage.getItem(RELEASE_NOTES_STORAGE) : null;
+      if (!raw) return;
+      const d = JSON.parse(raw);
+      if (Array.isArray(d?.items)) {
+        const items = [];
+        for (const it of d.items) {
+          const version = String(it?.version || "").trim().replace(/^v/, "");
+          if (!SEMVER.test(version)) continue;
+          const date = /^\d{4}-\d{2}-\d{2}$/.test(String(it?.date || "")) ? String(it.date) : "";
+          const notes = Array.isArray(it?.notes)
+            ? it.notes.map(cleanReleaseLine).filter(Boolean).slice(0, RELEASE_NOTES_BULLETS)
+            : [];
+          items.push({ version, date, notes });
+          if (items.length >= RELEASE_NOTES_MAX) break;
+        }
+        this.relNotes.items = items;
+      }
+      if (Number.isFinite(d?.fetchedAt)) this.relNotes.fetchedAt = d.fetchedAt;
+      if (Number.isFinite(d?.triedAt)) this.relNotes.triedAt = d.triedAt;
+      if (Number.isFinite(d?.fails)) this.relNotes.fails = d.fails;
+    } catch (_) { /* ignore storage errors */ }
+  }
+
+  saveReleaseNotes() {
+    try {
+      if (this.demo || typeof localStorage === "undefined") return;
+      localStorage.setItem(RELEASE_NOTES_STORAGE, JSON.stringify(this.relNotes));
+    } catch (_) { /* ignore storage errors */ }
+  }
+
+  releaseNotesDue(now = Date.now(), { force = false } = {}) {
+    if (this.demo || !this.configReady || this.releaseNotesLoading) return false;
+    const r = this.relNotes;
+    const last = Math.max(r.fetchedAt, r.triedAt);
+    if (last > now) return true; // the clock was set back: the kept times mean nothing
+    if (r.fails > 0) {
+      const wait = force
+        ? 60000
+        : RELEASE_NOTES_RETRY[Math.min(r.fails, RELEASE_NOTES_RETRY.length) - 1];
+      return now - r.triedAt >= wait;
+    }
+    if (r.fetchedAt === 0 || force) return true;
+    const top = r.items[0]?.version || "";
+    const missingNewer = Boolean(this.upd.latest) && (!top || this.newerThan(this.upd.latest, top));
+    if (missingNewer && now - r.triedAt >= 60000) return true;
+    return now - r.fetchedAt >= RELEASE_NOTES_TTL;
+  }
+
+  async fetchReleaseNotes(cx) {
+    if (this.demo || !this.configReady || this.releaseNotesLoading) return false;
+    this.releaseNotesLoading = true;
+    this.relNotes.triedAt = Date.now();
+    cx?.notify();
+    let ok = false;
+    try {
+      // Keep curl flags strictly within minimal allowlists (no custom headers):
+      // GitHub REST API accepts curl's default User-Agent cleanly.
+      const r = await exec("curl", ["-fsSL", "--max-time", "10",
+        `https://api.github.com/repos/${UPDATE_REPO}/releases?per_page=4`], { timeout: 15000 });
+      if (r.code !== 0) throw new Error((r.stderr || "").trim() || `curl exited ${r.code}`);
+      const parsed = JSON.parse(r.stdout || "");
+      if (!Array.isArray(parsed)) throw new Error("invalid releases payload");
+      this.relNotes.items = parseReleaseNotes(parsed, RELEASE_NOTES_MAX);
+      this.relNotes.fetchedAt = Date.now();
+      this.relNotes.fails = 0;
+      ok = true;
+    } catch (_) {
+      this.relNotes.fails += 1; // keep any previously cached notes silently
+    } finally {
+      this.releaseNotesLoading = false;
+      this.saveReleaseNotes();
+      cx?.notify();
+    }
+    return ok;
+  }
+
+  maybeFetchReleaseNotes(cx, opts) {
+    if (!this.releaseNotesDue(Date.now(), opts)) return;
+    this.fetchReleaseNotes(cx).catch(() => {});
+  }
+
+  async manualCheckUpdate(cx) {
+    if (this.demo || !this.configReady || this.updateBusy || this.updateChecking) return false;
+    this.manualCheckState = "checking";
+    cx?.notify();
+    let moved = false;
+    try {
+      moved = await this.checkLatest();
+      if (this.upd.fails > 0) {
+        this.manualCheckState = "error";
+      } else if (this.updateReady()) {
+        this.manualCheckState = "";
+        this.maybeFetchReleaseNotes(cx, { force: true });
+      } else {
+        this.manualCheckState = "up-to-date";
+        this.maybeFetchReleaseNotes(cx);
+      }
+    } finally {
+      if (this.manualCheckState === "checking") {
+        this.manualCheckState = this.upd.fails > 0 ? "error" : "";
+      }
+      cx?.notify();
+    }
+    return moved;
+  }
+
+  formatReleaseBlock(items) {
+    return items.map(({ version, date, notes }) => {
+      const hdr = `v${version}${date ? ` (${date})` : ""}`;
+      if (!notes || notes.length === 0) return hdr;
+      return `${hdr}\n${notes.map((line) => `• ${line}`).join("\n")}`;
+    }).join("\n\n");
+  }
+
+  versionTooltip() {
+    const title = `herdr-magpie v${this.modVersion}`;
+    if (this.demo) return `${title}\nDemo mode`;
+    let status;
+    if (this.updateChecking || this.manualCheckState === "checking") {
+      status = "Checking for updates…";
+    } else if (this.manualCheckState === "error" || this.upd.fails > 0) {
+      const lastOk = this.upd.checkedAt > 0 ? ` (last ok ${fmtCheckAgo(Date.now() - this.upd.checkedAt)})` : "";
+      status = `Last update check failed${lastOk} · Click to retry`;
+    } else if (this.upd.checkedAt > 0) {
+      const ago = fmtCheckAgo(Date.now() - this.upd.checkedAt);
+      if (this.upd.latest && this.newerThan(this.modVersion, this.upd.latest)) {
+        status = `Ahead of latest release v${this.upd.latest} · Click to check`;
+      } else {
+        status = `Up to date · checked ${ago} · Click to check for updates`;
+      }
+    } else {
+      status = "Click to check for updates";
+    }
+    let notesPart = "";
+    if (this.relNotes.items.length > 0) {
+      notesPart = `\n\nRecent releases:\n${this.formatReleaseBlock(this.relNotes.items)}`;
+    } else if (this.releaseNotesLoading) {
+      notesPart = "\n\nLoading release notes…";
+    } else if (this.relNotes.fails > 0) {
+      notesPart = `\n\nRelease notes unavailable (github.com/${UPDATE_REPO}/releases)`;
+    }
+    return `${title}\n${status}${notesPart}`;
+  }
+
+  versionBadge(t, g, updatePill, hasProfiles) {
+    if (!this.modVersion || updatePill || (hasProfiles && g.W < 310)) return null;
+    const checking = !this.demo && (this.updateChecking || this.manualCheckState === "checking");
+    return div().id("mod-version").flex_none().px(3).py(0.5).rounded(4)
+      .text_size(9.5)
+      .text_color(checking ? t.accent : t.dim)
+      .when(!this.demo && !checking && !this.updateBusy, (el) => el
+        .cursor_pointer()
+        .hover((s) => s.text_color(t.foreground).bg(t.hover)))
+      .when(!this.demo, (el) => el
+        .on_hover((isOn, cx2) => { if (isOn) this.maybeFetchReleaseNotes(cx2); })
+        .on_click((_, cx2) => { cx2.stop_propagation(); this.manualCheckUpdate(cx2); }))
+      .tooltip(this.versionTooltip())
+      .child(checking ? `v${this.modVersion}…` : `v${this.modVersion}`);
   }
 
   // One shell run that leaves the last good install standing unless every step
@@ -2597,14 +2842,20 @@ export default class Routing extends View {
   updatePill(t) {
     if (this.demo || !this.updateReady()) return null;
     const v = this.upd.latest;
+    const matched = this.relNotes.items.find((it) => it.version === v);
+    const notesPart = matched
+      ? `\n\n${this.formatReleaseBlock([matched])}`
+      : (this.releaseNotesLoading ? "\n\nLoading release notes…" : "");
     const tip = `herdr-magpie ${this.modVersion} → ${v}\n`
       + "Downloads the release from GitHub, checks its sha256 and installs it. "
       + "The panel reloads by itself; your gateway settings are kept."
+      + notesPart
       + (this.updateError ? `\n\nLast try failed: ${this.updateError}` : "");
     return h_flex().id("mod-update").h(17).pl(6).pr(8).gap(3).rounded_full().items_center().flex_none()
       .bg(t.accent).text_color(t.canvas)
       .when(this.updateBusy, (el) => el.opacity(0.55))
       .when(!this.updateBusy, (el) => el.cursor_pointer().hover((s) => s.opacity(0.85)))
+      .on_hover((isOn, cx2) => { if (isOn) this.maybeFetchReleaseNotes(cx2); })
       .on_click((_, cx2) => { cx2.stop_propagation(); this.updateMod(cx2); })
       .tooltip(tip)
       .child(svg("mods/routing/icons/update.svg").size(10).flex_none().text_color(t.canvas))
@@ -3783,6 +4034,7 @@ export default class Routing extends View {
     const updatePill = this.updatePill(t);
     const cliCtrl = this.cliControlState();
     const hasProfiles = cliCtrl.writable && this.profiles.length > 0;
+    const versionBadge = this.versionBadge(t, g, updatePill, hasProfiles);
     const rawRemote = String(this.remoteLabel || "");
     const headerHost = (hasProfiles && Boolean(updatePill) && g.W < 340)
       ? ((/:\d+$/.exec(rawRemote)?.[0]) || rawRemote.replace(/^localhost\s*·\s*/i, ""))
@@ -3796,6 +4048,7 @@ export default class Routing extends View {
           .when(Boolean(updatePill), el => el
             .child(div().text_size(11).text_color(t.dim).flex_none().child("·"))
             .child(updatePill))
+          .when(Boolean(versionBadge), el => el.child(versionBadge))
           .child(div().flex_1())
           .child(h_flex().id("open-magpie").gap(3).items_center().min_w(0).text_color(t.dim)
             .when(cliCtrl.targetOk, el => el.cursor_pointer()
@@ -3877,6 +4130,7 @@ export default class Routing extends View {
             .child(div().flex_1())
             .child(h_flex().id("toggle-masked").gap(4).items_center().flex_none()
               .cursor_pointer()
+              .tooltip(this.masked ? "Privacy masking ON — click to reveal account names" : "Privacy masking OFF — click to mask account names")
               .on_click((_, cx2) => { this.masked = !this.masked; cx2.notify(); })
               .child(svg(`mods/routing/icons/${this.masked ? "eye-off" : "eye"}.svg`).size(11)
                 .text_color(this.masked ? t.muted : t.accent))
@@ -3899,7 +4153,8 @@ export default class Routing extends View {
             .child(div().id("refresh-all").px(4).py(1).rounded(4).text_size(11).flex_none()
               .text_color(this.traceBusy || this.quotaBusy ? t.accent : t.dim)
               .cursor_pointer().hover(s => s.bg(t.hover).text_color(t.foreground))
-              .on_click((_, cx2) => { this.refreshAll(cx2); })
+              .tooltip("Refresh trace, quotas & check updates")
+              .on_click((_, cx2) => { this.refreshAll(cx2); this.maybeCheckUpdate(cx2, "asked"); })
               .child("⟳")))))
       .children(popoverChildren);
   }

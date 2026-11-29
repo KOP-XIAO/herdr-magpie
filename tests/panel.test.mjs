@@ -75,9 +75,11 @@ test("the update pill: only when a newer release exists, right after the title",
 
   o.upd.latest = "1.2.3";
   assert.equal(find(o.render(cx), "mod-update"), null, "on the latest release: no pill");
-  assert.deepEqual(draw().slice(0, 2), ["Magpie", o.remoteLabel], "the gateway label follows the title directly, no separator dot");
+  assert.deepEqual(texts(find(o.render(cx), "mod-version")), ["v1.2.3"], "subtle version badge sits next to the title");
+  assert.deepEqual(draw().slice(0, 3), ["Magpie", "v1.2.3", o.remoteLabel], "version badge follows title directly with no separator dot");
 
   o.upd.latest = "1.3.0";
+  assert.equal(find(o.render(cx), "mod-version"), null, "version badge yields to update pill");
   assert.deepEqual(draw().slice(0, 4), ["Magpie", "·", "mods/routing/icons/update.svg", "Update 1.3.0"]);
 
   o.updateBusy = true;
@@ -86,11 +88,77 @@ test("the update pill: only when a newer release exists, right after the title",
 
   o.modVersion = "";
   assert.equal(find(o.render(cx), "mod-update"), null, "version unknown: never guesses");
+  assert.equal(find(o.render(cx), "mod-version"), null, "version unknown: no version badge");
+  assert.deepEqual(draw().slice(0, 2), ["Magpie", o.remoteLabel]);
   o.modVersion = "2.0.0";
   assert.equal(find(o.render(cx), "mod-update"), null, "a build ahead of the latest release: no pill");
+  assert.deepEqual(texts(find(o.render(cx), "mod-version")), ["v2.0.0"]);
 
   o.modVersion = "1.2.3"; o.demo = true;
   assert.equal(find(o.render(cx), "mod-update"), null, "demo mode: no pill");
+  const demoBadge = find(o.render(cx), "mod-version");
+  assert.deepEqual(texts(demoBadge), ["v1.2.3"]);
+  assert.match(demoBadge.__node.args.tooltip, /Demo mode/);
+});
+
+test("version badge visibility across offline, narrow-profile, and checking states", async () => {
+  const { o, cx } = await demo();
+  o.demo = false;
+  o.configReady = true;
+  o.modVersion = "0.7.1";
+  o.offline = "Gateway unreachable";
+  assert.deepEqual(texts(find(o.render(cx), "mod-version")), ["v0.7.1"], "visible even while gateway is offline");
+  o.offline = "";
+
+  o.profiles = [{ name: "default" }];
+  o.size = { width: 295, height: 200 };
+  assert.equal(find(o.render(cx), "mod-version"), null, "yields on narrow panels when profiles control is shown");
+
+  o.size = { width: 340, height: 200 };
+  o.manualCheckState = "checking";
+  const checkingBadge = find(o.render(cx), "mod-version");
+  assert.deepEqual(texts(checkingBadge), ["v0.7.1…"]);
+  assert.match(checkingBadge.__node.args.tooltip, /Checking for updates…/);
+});
+
+test("version badge, update pill, masked toggle, and footer refresh carry informative tooltips", async () => {
+  const { o, cx } = await demo();
+  o.demo = false;
+  o.configReady = true;
+  o.modVersion = "0.7.1";
+  o.upd.latest = "0.7.1";
+  o.upd.checkedAt = Date.now() - 5 * 60 * 1000;
+  o.relNotes = {
+    items: [
+      { version: "0.7.2", date: "2026-11-30", notes: ["Add header version badge", "Lazy GitHub release notes hover"] },
+      { version: "0.7.1", date: "2026-11-28", notes: ["Refined request diagnostic card"] },
+    ],
+    fetchedAt: Date.now(),
+    triedAt: Date.now(),
+    fails: 0,
+  };
+
+  const vTip = find(o.render(cx), "mod-version").__node.args.tooltip;
+  assert.match(vTip, /herdr-magpie v0\.7\.1/);
+  assert.match(vTip, /Up to date · checked 5m ago/);
+  assert.match(vTip, /v0\.7\.1 \(2026-11-28\)/);
+  assert.match(vTip, /• Refined request diagnostic card/);
+
+  o.upd.latest = "0.7.2";
+  const uTip = find(o.render(cx), "mod-update").__node.args.tooltip;
+  assert.match(uTip, /herdr-magpie 0\.7\.1 → 0\.7\.2/);
+  assert.match(uTip, /v0\.7\.2 \(2026-11-30\)/);
+  assert.match(uTip, /• Add header version badge/);
+
+  o.upd.latest = "0.7.1";
+  o.upd.fails = 2;
+  const errTip = find(o.render(cx), "mod-version").__node.args.tooltip;
+  assert.match(errTip, /Last update check failed \(last ok 5m ago\) · Click to retry/);
+
+  assert.match(find(o.render(cx), "toggle-masked").__node.args.tooltip, /Privacy masking ON/);
+  o.masked = false;
+  assert.match(find(o.render(cx), "toggle-masked").__node.args.tooltip, /Privacy masking OFF/);
+  assert.equal(find(o.render(cx), "refresh-all").__node.args.tooltip, "Refresh trace, quotas & check updates");
 });
 
 test("the demo still shows cache hits, tok/s and a multi-account two-window quota", async () => {
