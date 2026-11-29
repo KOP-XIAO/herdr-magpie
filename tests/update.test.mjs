@@ -615,7 +615,7 @@ test("on Windows provider discovery is phrased for PowerShell, follows magpie's 
   assert.ok(!calls.some((c) => c[0] === "powershell.exe"), "never PowerShell for a remote host");
   assert.equal(opts[0]?.on, o3.remote, "the probe is exec'd on the remote host, not the panel's");
 
-  // discoverGateway reuses the same PowerShell/XDG rules on Windows
+  // discoverGateway reuses the same PowerShell/XDG rules on Windows and distinguishes missing (exit 3) from errors
   const gwCalls = [];
   const m4 = await loadMod({
     window: () => ({ platform: "windows" }),
@@ -628,7 +628,20 @@ test("on Windows provider discovery is phrased for PowerShell, follows magpie's 
   await o4.discoverGateway();
   assert.equal(gwCalls[0][0], "powershell.exe");
   assert.ok(gwCalls[0][4].includes("XDG_CONFIG_HOME") && gwCalls[0][4].includes("gateway.json"));
+  assert.ok(gwCalls[0][4].includes("exit 3"), "PowerShell probe uses exit 3 for missing files");
   assert.equal(o4.baseUrl, "http://127.0.0.1:4123");
+
+  const shCalls = [];
+  const m5 = await loadMod({
+    exec: async (cmd, args = []) => {
+      shCalls.push([cmd, ...(args || [])]);
+      return { code: 3, stdout: "", stderr: "" };
+    },
+  });
+  const o5 = m5.make({ configReady: true });
+  const shRes = await o5.readMagpieConfigFile("gateway.json");
+  assert.equal(shRes.status, "missing");
+  assert.ok(shCalls[0][2].includes("exit 3"), "Unix probe uses exit 3 for missing files");
 });
 
 test("install.ps1, the Windows installer, never poisons a successful install's exit code", () => {

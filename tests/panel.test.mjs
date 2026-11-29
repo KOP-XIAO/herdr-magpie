@@ -288,18 +288,51 @@ test("offline error state renders Retry and local-only Start Magpie controls", a
   assert.deepEqual(texts(find(o.render(m.cx), "start-magpie")), ["Starting…"]);
   o.startingGateway = false;
 
-  o.startGatewayError = "magpie CLI not found on PATH";
+  o.startGatewayError = { kind: "not_found" };
   assert.deepEqual(texts(find(o.render(m.cx), "start-magpie-error")), ["magpie CLI not found on PATH"]);
 
-  // remote or invalid config keeps Retry but hides Start Magpie
+  // privacy toggle updates cached start error at render time and recovery clears it
+  o.startGatewayError = { kind: "exit", code: 2, raw: "/Users/alice/secret boom" };
+  o.masked = false;
+  assert.deepEqual(texts(find(o.render(m.cx), "start-magpie-error")), ["/Users/alice/secret boom"]);
+  o.masked = true;
+  assert.deepEqual(texts(find(o.render(m.cx), "start-magpie-error")), ["Failed to start Magpie (exit 2)"]);
+
+  o.applyTraceSnapshot({ object: "trace", seq: 1, totals: { requests: 0, rerouted: 0, errors: 0 }, routes: [] }, m.cx);
+  assert.equal(o.startGatewayError, null, "recovery clears cached start error");
+
+  o.offline = "Remote trace error: connection refused";
+  o.failCount = 3;
+  o.startGatewayError = { kind: "pending" };
+  assert.deepEqual(texts(find(o.render(m.cx), "start-magpie-error")), ["Start requested — gateway not reachable yet; click Retry"]);
+  o.startGatewayError = null;
+
+  // remote, invalid config, non-local baseUrl, or discovered custom port keeps Retry but hides Start Magpie
   o.remote = "prod-box";
   const remoteTree = o.render(m.cx);
   assert.notEqual(find(remoteTree, "offline-retry"), null);
   assert.equal(find(remoteTree, "start-magpie"), null);
   o.remote = null;
 
+  o.baseUrl = "http://192.168.1.50:3425";
+  assert.notEqual(find(o.render(m.cx), "offline-retry"), null);
+  assert.equal(find(o.render(m.cx), "start-magpie"), null);
+
+  o.baseUrl = "http://127.0.0.1:4425";
+  o.discoveredBaseUrl = "http://127.0.0.1:4425";
+  assert.notEqual(find(o.render(m.cx), "offline-retry"), null);
+  assert.equal(find(o.render(m.cx), "start-magpie"), null);
+  o.baseUrl = "http://127.0.0.1:3425";
+  o.discoveredBaseUrl = "";
+
   o.configError = true;
   assert.equal(find(o.render(m.cx), "start-magpie"), null);
+  o.configError = false;
+
+  o.demo = true;
+  const demoTree = o.render(m.cx);
+  assert.notEqual(find(demoTree, "offline-retry"), null);
+  assert.equal(find(demoTree, "start-magpie"), null);
 });
 
 test("fmtAgo formats seconds, minutes, hours, and days cleanly without premature 0.xh rounding", async () => {
