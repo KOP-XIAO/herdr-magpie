@@ -101,11 +101,20 @@ test("the update pill: only when a newer release exists, right after the title",
   assert.match(demoBadge.__node.args.tooltip, /Demo mode/);
 });
 
-test("version badge visibility across offline, narrow-profile, and checking states", async () => {
+test("version badge visibility across offline, narrow-profile, non-ready, and checking states", async () => {
   const { o, cx } = await demo();
   o.demo = false;
-  o.configReady = true;
+  o.configReady = false;
   o.modVersion = "0.7.1";
+  const pendingBadge = find(o.render(cx), "mod-version");
+  assert.deepEqual(texts(pendingBadge), ["v0.7.1"]);
+  assert.ok(!pendingBadge.__node.methods.has("cursor_pointer"), "not clickable before configReady");
+  assert.ok(!pendingBadge.__node.args.on_click, "no click handler before configReady");
+  assert.ok(!pendingBadge.__node.args.on_hover, "no hover handler before configReady");
+  assert.match(pendingBadge.__node.args.tooltip, /Loading configuration…/);
+  assert.doesNotMatch(pendingBadge.__node.args.tooltip, /Click to check/);
+
+  o.configReady = true;
   o.offline = "Gateway unreachable";
   assert.deepEqual(texts(find(o.render(cx), "mod-version")), ["v0.7.1"], "visible even while gateway is offline");
   o.offline = "";
@@ -114,11 +123,19 @@ test("version badge visibility across offline, narrow-profile, and checking stat
   o.size = { width: 295, height: 200 };
   assert.equal(find(o.render(cx), "mod-version"), null, "yields on narrow panels when profiles control is shown");
 
+  o.remoteLabel = "localhost · 127.0.0.1:3425";
+  o.size = { width: 325, height: 200 };
+  o.upd.latest = "0.7.1";
+  const midTree = o.render(cx);
+  assert.deepEqual(texts(find(midTree, "mod-version")), ["v0.7.1"], "visible at 310..339px");
+  assert.equal(texts(find(midTree, "open-magpie"))[0], ":3425", "host compacts at < 340px when version badge & profile toggle share the header");
+
   o.size = { width: 340, height: 200 };
-  o.manualCheckState = "checking";
+  o.updateChecking = true;
   const checkingBadge = find(o.render(cx), "mod-version");
   assert.deepEqual(texts(checkingBadge), ["v0.7.1…"]);
   assert.match(checkingBadge.__node.args.tooltip, /Checking for updates…/);
+  assert.ok(!checkingBadge.__node.methods.has("cursor_pointer"));
 });
 
 test("version badge, update pill, masked toggle, and footer refresh carry informative tooltips", async () => {
@@ -136,6 +153,8 @@ test("version badge, update pill, masked toggle, and footer refresh carry inform
     fetchedAt: Date.now(),
     triedAt: Date.now(),
     fails: 0,
+    missedVer: "",
+    misses: 0,
   };
 
   const vTip = find(o.render(cx), "mod-version").__node.args.tooltip;
@@ -144,6 +163,14 @@ test("version badge, update pill, masked toggle, and footer refresh carry inform
   assert.match(vTip, /v0\.7\.1 \(2026-11-28\)/);
   assert.match(vTip, /• Refined request diagnostic card/);
 
+  // floor boundary checks: 59.9m -> 59m, 23.9h -> 23h, 24h -> 1d
+  o.upd.checkedAt = Date.now() - (59 * 60 + 55) * 1000;
+  assert.match(find(o.render(cx), "mod-version").__node.args.tooltip, /checked 59m ago/);
+  o.upd.checkedAt = Date.now() - (23 * 3600 + 3500) * 1000;
+  assert.match(find(o.render(cx), "mod-version").__node.args.tooltip, /checked 23h ago/);
+  o.upd.checkedAt = Date.now() - 24 * 3600 * 1000;
+  assert.match(find(o.render(cx), "mod-version").__node.args.tooltip, /checked 1d ago/);
+
   o.upd.latest = "0.7.2";
   const uTip = find(o.render(cx), "mod-update").__node.args.tooltip;
   assert.match(uTip, /herdr-magpie 0\.7\.1 → 0\.7\.2/);
@@ -151,6 +178,7 @@ test("version badge, update pill, masked toggle, and footer refresh carry inform
   assert.match(uTip, /• Add header version badge/);
 
   o.upd.latest = "0.7.1";
+  o.upd.checkedAt = Date.now() - 5 * 60 * 1000;
   o.upd.fails = 2;
   const errTip = find(o.render(cx), "mod-version").__node.args.tooltip;
   assert.match(errTip, /Last update check failed \(last ok 5m ago\) · Click to retry/);

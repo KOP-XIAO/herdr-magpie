@@ -106,15 +106,18 @@ function utf8ToBase64(str) {
 
 function cleanReleaseLine(s) {
   let line = String(s || "")
+    .replace(/!\[([^\]]*)\]\([^)]+\)/g, "$1")
     .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
     .replace(/(\*\*|__|`)/g, "")
     .replace(/\s+/g, " ")
     .trim();
   if (!line) return "";
-  if (line.length > RELEASE_NOTES_LINE_MAX) {
-    const cut = line.slice(0, RELEASE_NOTES_LINE_MAX - 1);
+  const chars = Array.from(line);
+  if (chars.length > RELEASE_NOTES_LINE_MAX) {
+    let cut = chars.slice(0, RELEASE_NOTES_LINE_MAX - 1).join("");
     const sp = cut.lastIndexOf(" ");
-    line = `${(sp > RELEASE_NOTES_LINE_MAX * 0.6 ? cut.slice(0, sp) : cut).trimEnd()}…`;
+    if (sp > cut.length * 0.6) cut = cut.slice(0, sp);
+    line = `${cut.trimEnd()}…`;
   }
   return line;
 }
@@ -156,9 +159,13 @@ function parseReleaseNotes(raw, maxCount = RELEASE_NOTES_MAX) {
         }
         continue;
       }
-      if (fallbackNotes.length < 2 && !/^\s*[-*#>]/.test(rawLine)) {
+      if (
+        fallbackNotes.length < 2
+        && !/^\s*[-*#>|]/.test(rawLine)
+        && !/^\s*([-*_])(?:\s*\1){2,}\s*$/.test(rawLine)
+      ) {
         const cleaned = cleanReleaseLine(rawLine);
-        if (cleaned) fallbackNotes.push(cleaned);
+        if (cleaned && !/^full changelog\s*:/i.test(cleaned)) fallbackNotes.push(cleaned);
       }
     }
     const finalNotes = notes.length > 0 ? notes : fallbackNotes.slice(0, RELEASE_NOTES_BULLETS);
@@ -171,9 +178,9 @@ function parseReleaseNotes(raw, maxCount = RELEASE_NOTES_MAX) {
 function fmtCheckAgo(ms) {
   if (ms < 0) ms = 0;
   if (ms < 60000) return "just now";
-  if (ms < 3600000) return `${Math.round(ms / 60000)}m ago`;
-  if (ms < 86400000) return `${Math.round(ms / 3600000)}h ago`;
-  return `${Math.round(ms / 86400000)}d ago`;
+  if (ms < 3600000) return `${Math.floor(ms / 60000)}m ago`;
+  if (ms < 86400000) return `${Math.floor(ms / 3600000)}h ago`;
+  return `${Math.floor(ms / 86400000)}d ago`;
 }
 
 const ICON_PATTERNS = [
@@ -491,9 +498,8 @@ export default class Routing extends View {
     this.updateBusy = false;
     this.updateError = "";
     this.loadUpdateState();
-    this.relNotes = { items: [], fetchedAt: 0, triedAt: 0, fails: 0 };
+    this.relNotes = { items: [], fetchedAt: 0, triedAt: 0, fails: 0, missedVer: "", misses: 0 };
     this.releaseNotesLoading = false;
-    this.manualCheckState = ""; // "" | "checking" | "up-to-date" | "error"
     this.loadReleaseNotes();
     this.stageStyle = "minimal";
     this.stageHovered = false;
@@ -2475,7 +2481,7 @@ export default class Routing extends View {
 
   maybeCheckUpdate(cx, reason) {
     if (!this.updateDue(reason, Date.now())) return;
-    this.checkLatest().then((moved) => { if (moved) cx.notify(); }).catch(() => {});
+    this.checkLatest().then(() => cx?.notify(), () => cx?.notify());
   }
 
   // releases/latest redirects to the newest published, non-draft, non-prerelease
@@ -2499,7 +2505,6 @@ export default class Routing extends View {
       const v = await this.latestRelease();
       this.upd.checkedAt = Date.now();
       this.upd.fails = 0;
-      if (this.manualCheckState === "error") this.manualCheckState = "";
       if (v) this.upd.latest = v;
       if (v && v !== before) this.updateError = "";
     } catch (_) {
@@ -2530,9 +2535,11 @@ export default class Routing extends View {
         }
         this.relNotes.items = items;
       }
-      if (Number.isFinite(d?.fetchedAt)) this.relNotes.fetchedAt = d.fetchedAt;
-      if (Number.isFinite(d?.triedAt)) this.relNotes.triedAt = d.triedAt;
-      if (Number.isFinite(d?.fails)) this.relNotes.fails = d.fails;
+      if (Number.isFinite(d?.fetchedAt) && d.fetchedAt >= 0) this.relNotes.fetchedAt = d.fetchedAt;
+      if (Number.isFinite(d?.triedAt) && d.triedAt >= 0) this.relNotes.triedAt = d.triedAt;
+      if (Number.isFinite(d?.fails) && d.fails >= 0) this.relNotes.fails = Math.floor(d.fails);
+      if (typeof d?.missedVer === "string" && SEMVER.test(d.missedVer)) this.relNotes.missedVer = d.missedVer;
+      if (Number.isFinite(d?.misses) && d.misses >= 0) this.relNotes.misses = Math.floor(d.misses);
     } catch (_) { /* ignore storage errors */ }
   }
 
@@ -2554,10 +2561,17 @@ export default class Routing extends View {
         : RELEASE_NOTES_RETRY[Math.min(r.fails, RELEASE_NOTES_RETRY.length) - 1];
       return now - r.triedAt >= wait;
     }
-    if (r.fetchedAt === 0 || force) return true;
+    const want = this.upd.latest || "";
+    const misses = want && r.missedVer === want ? r.misses : 0;
+    if (r.fetchedAt === 0) return true;
+    if (force) return misses > 0 ? (now - r.triedAt >= 60000) : true;
     const top = r.items[0]?.version || "";
-    const missingNewer = Boolean(this.upd.latest) && (!top || this.newerThan(this.upd.latest, top));
-    if (missingNewer && now - r.triedAt >= 60000) return true;
+    const missingNewer = Boolean(want) && (!top || this.newerThan(want, top));
+    if (missingNewer) {
+      if (misses === 0) return now - r.triedAt >= 60000;
+      if (misses >= RELEASE_NOTES_RETRY.length) return now - r.fetchedAt >= RELEASE_NOTES_TTL;
+      return now - r.triedAt >= RELEASE_NOTES_RETRY[misses - 1];
+    }
     return now - r.fetchedAt >= RELEASE_NOTES_TTL;
   }
 
@@ -2571,13 +2585,22 @@ export default class Routing extends View {
       // Keep curl flags strictly within minimal allowlists (no custom headers):
       // GitHub REST API accepts curl's default User-Agent cleanly.
       const r = await exec("curl", ["-fsSL", "--max-time", "10",
-        `https://api.github.com/repos/${UPDATE_REPO}/releases?per_page=4`], { timeout: 15000 });
+        `https://api.github.com/repos/${UPDATE_REPO}/releases?per_page=10`], { timeout: 15000 });
       if (r.code !== 0) throw new Error((r.stderr || "").trim() || `curl exited ${r.code}`);
       const parsed = JSON.parse(r.stdout || "");
       if (!Array.isArray(parsed)) throw new Error("invalid releases payload");
       this.relNotes.items = parseReleaseNotes(parsed, RELEASE_NOTES_MAX);
       this.relNotes.fetchedAt = Date.now();
       this.relNotes.fails = 0;
+      const top = this.relNotes.items[0]?.version || "";
+      const want = this.upd.latest || "";
+      if (want && (!top || this.newerThan(want, top))) {
+        this.relNotes.misses = this.relNotes.missedVer === want ? this.relNotes.misses + 1 : 1;
+        this.relNotes.missedVer = want;
+      } else {
+        this.relNotes.missedVer = "";
+        this.relNotes.misses = 0;
+      }
       ok = true;
     } catch (_) {
       this.relNotes.fails += 1; // keep any previously cached notes silently
@@ -2596,24 +2619,15 @@ export default class Routing extends View {
 
   async manualCheckUpdate(cx) {
     if (this.demo || !this.configReady || this.updateBusy || this.updateChecking) return false;
-    this.manualCheckState = "checking";
-    cx?.notify();
     let moved = false;
     try {
-      moved = await this.checkLatest();
-      if (this.upd.fails > 0) {
-        this.manualCheckState = "error";
-      } else if (this.updateReady()) {
-        this.manualCheckState = "";
-        this.maybeFetchReleaseNotes(cx, { force: true });
-      } else {
-        this.manualCheckState = "up-to-date";
-        this.maybeFetchReleaseNotes(cx);
+      const p = this.checkLatest();
+      cx?.notify();
+      moved = await p;
+      if (this.upd.fails === 0) {
+        this.maybeFetchReleaseNotes(cx, this.updateReady() ? { force: true } : undefined);
       }
     } finally {
-      if (this.manualCheckState === "checking") {
-        this.manualCheckState = this.upd.fails > 0 ? "error" : "";
-      }
       cx?.notify();
     }
     return moved;
@@ -2631,9 +2645,11 @@ export default class Routing extends View {
     const title = `herdr-magpie v${this.modVersion}`;
     if (this.demo) return `${title}\nDemo mode`;
     let status;
-    if (this.updateChecking || this.manualCheckState === "checking") {
+    if (!this.configReady) {
+      status = "Loading configuration…";
+    } else if (this.updateChecking) {
       status = "Checking for updates…";
-    } else if (this.manualCheckState === "error" || this.upd.fails > 0) {
+    } else if (this.upd.fails > 0) {
       const lastOk = this.upd.checkedAt > 0 ? ` (last ok ${fmtCheckAgo(Date.now() - this.upd.checkedAt)})` : "";
       status = `Last update check failed${lastOk} · Click to retry`;
     } else if (this.upd.checkedAt > 0) {
@@ -2659,14 +2675,15 @@ export default class Routing extends View {
 
   versionBadge(t, g, updatePill, hasProfiles) {
     if (!this.modVersion || updatePill || (hasProfiles && g.W < 310)) return null;
-    const checking = !this.demo && (this.updateChecking || this.manualCheckState === "checking");
+    const interactive = !this.demo && this.configReady;
+    const checking = interactive && this.updateChecking;
     return div().id("mod-version").flex_none().px(3).py(0.5).rounded(4)
       .text_size(9.5)
       .text_color(checking ? t.accent : t.dim)
-      .when(!this.demo && !checking && !this.updateBusy, (el) => el
+      .when(interactive && !checking && !this.updateBusy, (el) => el
         .cursor_pointer()
         .hover((s) => s.text_color(t.foreground).bg(t.hover)))
-      .when(!this.demo, (el) => el
+      .when(interactive, (el) => el
         .on_hover((isOn, cx2) => { if (isOn) this.maybeFetchReleaseNotes(cx2); })
         .on_click((_, cx2) => { cx2.stop_propagation(); this.manualCheckUpdate(cx2); }))
       .tooltip(this.versionTooltip())
@@ -4036,7 +4053,7 @@ export default class Routing extends View {
     const hasProfiles = cliCtrl.writable && this.profiles.length > 0;
     const versionBadge = this.versionBadge(t, g, updatePill, hasProfiles);
     const rawRemote = String(this.remoteLabel || "");
-    const headerHost = (hasProfiles && Boolean(updatePill) && g.W < 340)
+    const headerHost = (hasProfiles && (Boolean(updatePill) || Boolean(versionBadge)) && g.W < 340)
       ? ((/:\d+$/.exec(rawRemote)?.[0]) || rawRemote.replace(/^localhost\s*·\s*/i, ""))
       : this.remoteLabel;
     const showQuotaHover = !this.quotaOpen && Boolean(this.hoveredQuotaProv && this.quotas?.[this.hoveredQuotaProv]) && !this.agentMenu && !this.profileMenuOpen;
