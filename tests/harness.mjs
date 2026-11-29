@@ -169,6 +169,8 @@ function hostModules(env, paths, shared, themeOverride) {
       notify: (n) => env.notify(n),
       shared: (k) => shared.get(k),
       setShared: (k, v) => { shared.set(k, v); return null; },
+      checking: env.checking ?? (() => false),
+      layout: env.layout ?? (() => null),
       // herdr's window(): the platform is what the mod branches on. A test
       // hands in its own answer (windows, or null as `herdr-app check` sees);
       // the default is the Linux panel most installs run on.
@@ -195,7 +197,7 @@ export function realExec(cmd, args = [], opts = {}) {
 //   home    what appHome() answers: the folder holding mods/ and layouts/.
 //   window  what herdr's window() answers: a function returning the window's
 //           metadata, or null as it does during `herdr-app check`.
-export async function loadMod({ source, home, exec, store, window: windowFn, theme: themeOverride } = {}) {
+export async function loadMod({ source, home, exec, store, window: windowFn, theme: themeOverride, checking: checkingFn, layout: layoutFn } = {}) {
   const src = source ?? fs.readFileSync(MAIN, "utf8");
   const notes = [];
   const env = {
@@ -205,6 +207,8 @@ export async function loadMod({ source, home, exec, store, window: windowFn, the
     readTextFile: async (p) => fs.readFileSync(p, "utf8"),
     notify: (n) => { notes.push(n); },
     window: windowFn,
+    checking: checkingFn,
+    layout: layoutFn,
   };
   const st = store ?? storage();
   const shared = new Map();
@@ -260,12 +264,12 @@ export async function loadMod({ source, home, exec, store, window: windowFn, the
 
   // The context Herdr hands a view. Nothing here runs timers or background
   // work: a test calls the method it means to test.
-  const cx = { redraws: 0 };
+  const cx = { redraws: 0, spawns: [], timers: [] };
   cx.notify = () => { cx.redraws++; };
-  cx.spawn = () => {};
+  cx.spawn = (fn) => { cx.spawns.push(fn); };
   cx.sleep = async () => {};
   cx.stop_propagation = () => {};
-  cx.timer = { every: () => {}, after: () => {} };
+  cx.timer = { every: (ms, fn) => { cx.timers.push({ ms, fn }); }, after: () => {} };
   cx.listener = (f) => f;
 
   // An instance with the fields init() sets, without init()'s polling.

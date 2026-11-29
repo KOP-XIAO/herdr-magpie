@@ -268,7 +268,80 @@ test("a demo stage folds as demo.json says and never touches the person's own fo
 test("before the gateway answers, the panel says so instead of drawing a stage", async () => {
   const m = await loadMod();
   const o = m.make();
-  const s = texts(o.render(m.cx)).join(" | ");
+  const tree = o.render(m.cx);
+  const s = texts(tree).join(" | ");
   assert.ok(s.includes("Connecting to Magpie…"), s);
   assert.ok(!s.includes("Requests"), "no stage yet");
+  assert.equal(find(tree, "offline-retry"), null, "no retry button on initial connect");
+  assert.equal(find(tree, "start-magpie"), null, "no start button on initial connect");
+});
+
+test("offline error state renders Retry and local-only Start Magpie controls", async () => {
+  const m = await loadMod();
+  const o = m.make({ demo: false, configReady: true, offline: "Remote trace error: connection refused", failCount: 3 });
+
+  const localTree = o.render(m.cx);
+  assert.deepEqual(texts(find(localTree, "offline-retry")), ["Retry"]);
+  assert.deepEqual(texts(find(localTree, "start-magpie")), ["Start Magpie"]);
+
+  o.startingGateway = true;
+  assert.deepEqual(texts(find(o.render(m.cx), "start-magpie")), ["Starting…"]);
+  o.startingGateway = false;
+
+  o.startGatewayError = { kind: "not_found" };
+  assert.deepEqual(texts(find(o.render(m.cx), "start-magpie-error")), ["magpie CLI not found on PATH"]);
+
+  // privacy toggle updates cached start error at render time and recovery clears it
+  o.startGatewayError = { kind: "exit", code: 2, raw: "/Users/alice/secret boom" };
+  o.masked = false;
+  assert.deepEqual(texts(find(o.render(m.cx), "start-magpie-error")), ["/Users/alice/secret boom"]);
+  o.masked = true;
+  assert.deepEqual(texts(find(o.render(m.cx), "start-magpie-error")), ["Failed to start Magpie (exit 2)"]);
+
+  o.applyTraceSnapshot({ object: "trace", seq: 1, totals: { requests: 0, rerouted: 0, errors: 0 }, routes: [] }, m.cx);
+  assert.equal(o.startGatewayError, null, "recovery clears cached start error");
+
+  o.offline = "Remote trace error: connection refused";
+  o.failCount = 3;
+  o.startGatewayError = { kind: "pending" };
+  assert.deepEqual(texts(find(o.render(m.cx), "start-magpie-error")), ["Start requested — gateway not reachable yet; click Retry"]);
+  o.startGatewayError = null;
+
+  // remote, invalid config, non-local baseUrl, or discovered custom port keeps Retry but hides Start Magpie
+  o.remote = "prod-box";
+  const remoteTree = o.render(m.cx);
+  assert.notEqual(find(remoteTree, "offline-retry"), null);
+  assert.equal(find(remoteTree, "start-magpie"), null);
+  o.remote = null;
+
+  o.baseUrl = "http://192.168.1.50:3425";
+  assert.notEqual(find(o.render(m.cx), "offline-retry"), null);
+  assert.equal(find(o.render(m.cx), "start-magpie"), null);
+
+  o.baseUrl = "http://127.0.0.1:4425";
+  o.discoveredBaseUrl = "http://127.0.0.1:4425";
+  assert.notEqual(find(o.render(m.cx), "offline-retry"), null);
+  assert.equal(find(o.render(m.cx), "start-magpie"), null);
+  o.baseUrl = "http://127.0.0.1:3425";
+  o.discoveredBaseUrl = "";
+
+  o.configError = true;
+  assert.equal(find(o.render(m.cx), "start-magpie"), null);
+  o.configError = false;
+
+  o.demo = true;
+  const demoTree = o.render(m.cx);
+  assert.notEqual(find(demoTree, "offline-retry"), null);
+  assert.equal(find(demoTree, "start-magpie"), null);
+});
+
+test("fmtAgo formats seconds, minutes, hours, and days cleanly without premature 0.xh rounding", async () => {
+  const m = await loadMod();
+  const o = m.make();
+  assert.equal(o.fmtAgo(15 * 1000), "just now");
+  assert.equal(o.fmtAgo(2 * 60 * 1000), "2m ago");
+  assert.equal(o.fmtAgo(5 * 60 * 1000), "5m ago");
+  assert.equal(o.fmtAgo((59 * 60 + 55) * 1000), "59m ago");
+  assert.equal(o.fmtAgo(2 * 3600 * 1000), "2h ago");
+  assert.equal(o.fmtAgo(25 * 3600 * 1000), "1d ago");
 });

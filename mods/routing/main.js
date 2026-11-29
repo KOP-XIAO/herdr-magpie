@@ -7,7 +7,7 @@
 
 import { View, div, svg, image, PathBuilder } from "gpui-kit";
 import { h_flex, v_flex, Scrollbar } from "gpui-base";
-import { theme, exec, settings, appHome, readTextFile, notify, window as herdrWindow } from "herdr";
+import { theme, exec, settings, appHome, readTextFile, notify, window as herdrWindow, checking, layout } from "herdr";
 // `window` here is gpui-shell's global window object (its paint_path is an
 // element constructor), not herdr's window() — a function that only reports
 // metadata. Importing the herdr one shadows the global and breaks render.
@@ -30,6 +30,8 @@ const RELEASE_NOTES_BULLETS = 3;
 const RELEASE_NOTES_LINE_MAX = 96;
 const SEMVER = /^\d+\.\d+\.\d+$/;
 const FRAME = 33;          // ms between animation frames (~30 FPS) when animating
+const QUOTA_POLL_MS = 60000;
+const QUOTA_POLL_BG_MS = 300000;
 const MAX_AGENTS = 4;      // the stage's four, as in magpie
 const MAX_ACCOUNTS = 6;
 const STAGE_STYLES = ["minimal", "stream", "magpie"];
@@ -181,6 +183,68 @@ function fmtCheckAgo(ms) {
   if (ms < 3600000) return `${Math.floor(ms / 60000)}m ago`;
   if (ms < 86400000) return `${Math.floor(ms / 3600000)}h ago`;
   return `${Math.floor(ms / 86400000)}d ago`;
+}
+
+function isModVisibleInLayout(root, modName) {
+  if (!root || typeof root !== "object") return true;
+  let foundAny = false;
+  let foundVisible = false;
+  const walk = (node, visible) => {
+    if (!node || typeof node !== "object") return;
+    const nodeVisible = visible && node.hidden !== true;
+    if (node.content?.mod === modName) {
+      foundAny = true;
+      if (nodeVisible) foundVisible = true;
+    }
+    if (Array.isArray(node.children)) {
+      const activeId = node.type === "stack" && typeof node.active === "string" ? node.active : "";
+      for (const child of node.children) {
+        walk(child, activeId ? (nodeVisible && child?.id === activeId) : nodeVisible);
+      }
+    }
+  };
+  walk(root, true);
+  return foundAny ? foundVisible : true;
+}
+
+function parseGatewayInfo(raw) {
+  let d = raw;
+  if (typeof raw === "string") {
+    const trimmed = raw.replace(/^\uFEFF/, "").trim();
+    if (!trimmed) return null;
+    try { d = JSON.parse(trimmed); } catch (_) { return null; }
+  }
+  if (!d || typeof d !== "object" || Array.isArray(d)) return null;
+  const cand = (typeof d.url === "string" && d.url.trim())
+    ? d.url.trim()
+    : (typeof d.addr === "string" ? d.addr.trim() : "");
+  if (!cand) return null;
+  const m = /^(?:(https?):\/\/)?(\[[0-9a-fA-F:]+\]|[^/:?#]*):(\d+)\/?$/i.exec(cand);
+  if (!m) return null;
+  const scheme = (m[1] || "http").toLowerCase();
+  const port = Number(m[3]);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
+  let host = (m[2] || "").toLowerCase();
+  if (host === "" || host === "0.0.0.0" || host === "[::]") host = "127.0.0.1";
+  else if (host !== "127.0.0.1" && host !== "localhost" && host !== "[::1]") return null;
+  const hostPort = `${host}:${port}`;
+  return {
+    baseUrl: `${scheme}://${hostPort}`,
+    hostPort,
+    pid: Number.isFinite(d.pid) ? d.pid : null,
+    serves: typeof d.serves === "string" ? d.serves : "",
+    version: typeof d.version === "string" ? d.version : "",
+  };
+}
+
+function loopbackBaseAliases(url) {
+  const out = new Set();
+  const m = /^(https?:\/\/)(\[[0-9a-fA-F:]+\]|[^/:?#]+)(:\d+)\/?$/i.exec(String(url || "").trim());
+  if (!m) return out;
+  const prefix = m[1].toLowerCase();
+  const suffix = m[3];
+  for (const h of ["127.0.0.1", "localhost", "[::1]"]) out.add(`${prefix}${h}${suffix}`);
+  return out;
 }
 
 const ICON_PATTERNS = [
@@ -459,8 +523,21 @@ export default class Routing extends View {
     this.remote = null;
     this.remoteLabel = "localhost · 127.0.0.1:3425";
     this.baseUrl = DEFAULT_BASE_URL;
+    this.explicitBaseUrl = false;
+    this.explicitLabel = false;
+    this.discoveredBaseUrl = "";
+    this.gatewayMeta = null;
+    this.startingGateway = false;
+    this.startGatewayError = null;
+    this._pauseWaiters = new Set();
+    this._backoffWaiters = new Set();
+    this._quotaSleepWaiters = new Set();
+    this.pollPaused = false;
+    this.quotaPaused = false;
     this.configReady = false;
+    this.targetDiscovering = false;
     this.configError = false; // config.json exists but does not parse: never fall back to default-local CLI control
+    this.localProviderIcons = new Map();
     this.providerIcons = new Map();
     this.totals = { requests: 0, rerouted: 0, errors: 0 };
     this.agents = [];   // [{id, color}]
@@ -517,10 +594,18 @@ export default class Routing extends View {
     this.agentWrites = new Map();
     this.agentWriteSeq = 0;
     this.agentWriteDoneSeq = new Map();
+    this.discoverySeq = 0;
+    this.targetEpoch = 0;
     this.traceGen = 0;
+    this.traceOkSeq = 0;
+    this.traceRefreshSeq = 0;
     this.traceInFlight = null;
     this.quotaFetchSeq = 0;
     this.quotaInFlight = null;
+    this.profilesLoadSeq = 0;
+    this._lastPanelVisible = null;
+    this._quotaSleepIsBg = false;
+    this._quotaSleepShortened = false;
     this.quotaHistory = new Map();
     this.alertsEnabled = true;
     this.alertCooldowns = new Map();
@@ -533,6 +618,8 @@ export default class Routing extends View {
     this._fitCache = new Map();
     this._flatCache = new Map();
     this._curveCache = new Map();
+
+    if (checking?.()) return; // herdr-app check: construct & render without spawning processes or timers
 
     cx.spawn(async (cx) => {
       await this.initTarget(cx);
@@ -547,6 +634,9 @@ export default class Routing extends View {
     });
     cx.timer.every(FRAME, (cx) => {
       if (this.demo) return;
+      const { winVisible, panelVisible } = this.readVisibility();
+      this.syncVisibility(winVisible, panelVisible);
+      if (!panelVisible) return;
       const now = Date.now();
       let changed = false;
       let goneAny = false;
@@ -573,6 +663,85 @@ export default class Routing extends View {
     });
   }
 
+  isWindowVisible() {
+    try { return herdrWindow?.()?.visible !== false; } catch (_) { return true; }
+  }
+
+  readVisibility() {
+    const winVisible = this.isWindowVisible();
+    if (!winVisible) return { winVisible: false, panelVisible: false };
+    try { return { winVisible: true, panelVisible: isModVisibleInLayout(layout?.(), "routing") }; }
+    catch (_) { return { winVisible: true, panelVisible: true }; }
+  }
+
+  isPanelVisible() {
+    return this.readVisibility().panelVisible;
+  }
+
+  syncVisibility(winVisible, panelVisible) {
+    const prevVisible = this._lastPanelVisible;
+    this._lastPanelVisible = panelVisible;
+    const wantsPolling = winVisible && (panelVisible || this.alertsEnabled);
+    if (this._pauseWaiters.size && wantsPolling) {
+      this.wakePausedLoops();
+    }
+    if (prevVisible !== true && panelVisible === true && this._quotaSleepIsBg) {
+      this._quotaSleepShortened = true;
+      this.wakeQuotaSleep();
+    }
+    if (prevVisible !== false && panelVisible === false) {
+      if (this.retireHiddenFlights()) {
+        this.trimRoutes();
+        this.recompute();
+      }
+    }
+  }
+
+  wantsBackgroundPolling() {
+    const { winVisible, panelVisible } = this.readVisibility();
+    return winVisible && (panelVisible || this.alertsEnabled);
+  }
+
+  waitForResume() {
+    return new Promise((resolve) => { this._pauseWaiters.add(resolve); });
+  }
+
+  sleepWithWaiters(cx, ms, waiters) {
+    let resolveWake;
+    const wakeP = new Promise((r) => {
+      resolveWake = r;
+      waiters.add(r);
+    });
+    const sleepP = cx?.sleep ? cx.sleep(ms) : Promise.resolve();
+    return Promise.race([sleepP, wakeP]).finally(() => {
+      waiters.delete(resolveWake);
+    });
+  }
+
+  drainWaiters(waiters) {
+    if (!waiters.size) return;
+    const list = [...waiters];
+    waiters.clear();
+    for (const resolve of list) resolve();
+  }
+
+  wakePausedLoops() { this.drainWaiters(this._pauseWaiters); }
+  wakeBackoff() { this.drainWaiters(this._backoffWaiters); }
+  wakeQuotaSleep() { this.drainWaiters(this._quotaSleepWaiters); }
+
+  retireHiddenFlights() {
+    if (!this.flights.size) return false;
+    let retired = false;
+    for (const [id] of this.flights) {
+      const r = this.routes.get(id);
+      if (!r || r.done) {
+        this.flights.delete(id);
+        retired = true;
+      }
+    }
+    return retired;
+  }
+
   execOpts(timeout = 30000) {
     return this.remote ? { on: this.remote, timeout } : { timeout };
   }
@@ -580,13 +749,15 @@ export default class Routing extends View {
   cliControlState() {
     if (this.demo) return { targetOk: false, writable: false, reason: "Disabled in demo mode" };
     if (!this.configReady) return { targetOk: false, writable: false, reason: "Loading configuration…" };
+    if (this.targetDiscovering) return { targetOk: false, writable: false, reason: "Discovering gateway…" };
     if (this.configError) return { targetOk: false, writable: false, reason: "config.json is invalid — CLI controls disabled" };
     if (this.remote) return { targetOk: false, writable: false, reason: "CLI controls unavailable for remote gateway" };
-    const norm = String(this.baseUrl || DEFAULT_BASE_URL).replace(/\/$/, "").toLowerCase();
-    const def = DEFAULT_BASE_URL.replace(/\/$/, "").toLowerCase();
-    const localhostAlias = def.replace("127.0.0.1", "localhost");
-    const ipv6Alias = def.replace("127.0.0.1", "[::1]");
-    if (norm !== def && norm !== localhostAlias && norm !== ipv6Alias) {
+    const rawBase = this.explicitBaseUrl
+      ? String(this.baseUrl ?? "")
+      : String(this.baseUrl || DEFAULT_BASE_URL);
+    const norm = rawBase.trim().replace(/\/+$/, "").toLowerCase();
+    const allowed = loopbackBaseAliases(DEFAULT_BASE_URL);
+    if (!allowed.has(norm)) {
       return { targetOk: false, writable: false, reason: `CLI controls target local ${DEFAULT_BASE_URL} only` };
     }
     if (this.offline) return { targetOk: true, writable: false, reason: "Gateway offline — CLI controls disabled" };
@@ -637,9 +808,16 @@ export default class Routing extends View {
           } else {
             cfg = parsed;
             if (cfg.remote !== undefined) this.remote = cfg.remote || null;
-            if (cfg.baseUrl) this.baseUrl = String(cfg.baseUrl).replace(/\/$/, "");
-            if (cfg.label) this.remoteLabel = String(cfg.label);
-            else if (this.remote) this.remoteLabel = `${this.remote} · ${this.baseUrl.replace(/^https?:\/\//, "")}`;
+            if (Object.hasOwn(cfg, "baseUrl") && cfg.baseUrl !== undefined && cfg.baseUrl !== null) {
+              this.baseUrl = String(cfg.baseUrl).trim().replace(/\/+$/, "");
+              this.explicitBaseUrl = true;
+            }
+            if (cfg.label) {
+              this.remoteLabel = String(cfg.label);
+              this.explicitLabel = true;
+            } else if (this.remote) {
+              this.remoteLabel = `${this.remote} · ${this.baseUrl.replace(/^https?:\/\//, "")}`;
+            }
             if (cfg.stageStyle && STAGE_STYLES.includes(cfg.stageStyle)) this.stageStyle = cfg.stageStyle;
           }
         } catch (_) {
@@ -658,7 +836,17 @@ export default class Routing extends View {
       cx.notify();
       return;
     }
-    this.configReady = true;
+    if (!this.configError && !this.explicitBaseUrl) {
+      this.targetDiscovering = true;
+      this.configReady = true;
+      try {
+        await this.discoverGateway({ cx }).catch(() => {});
+      } finally {
+        this.targetDiscovering = false;
+      }
+    } else {
+      this.configReady = true;
+    }
     this.discoverProviders().then(() => cx.notify()).catch(() => {});
     if (!this.configError) this.loadProfiles(cx).catch(() => {});
     this.readModVersion().then(() => {
@@ -733,6 +921,7 @@ export default class Routing extends View {
     this.loaded = true;
     this.configReady = true;
     this.offline = "";
+    this.startGatewayError = null;
     cx.notify();
   }
 
@@ -744,14 +933,16 @@ export default class Routing extends View {
     try { return herdrWindow?.()?.platform === "windows"; } catch (_) { return false; }
   }
 
-  async discoverProviders() {
+  async readMagpieConfigFile(filename) {
+    if (!/^[a-z0-9._-]+$/i.test(filename)) return { status: "error", content: "" };
+    // magpie's config files sit next to each other: under XDG_CONFIG_HOME
+    // when that is set (absolute paths only), else in the profile's .config.
+    // On Windows neither /bin/sh nor ~/ exists, so the same probe is phrased
+    // for PowerShell; a remote host always gets the shell form.
+    // Exit code 3 is reserved for a genuinely missing file so callers never
+    // treat transient read errors or half-written files as deletion.
+    let r;
     try {
-      // magpie's providers.json sits next to the rest of its config: under
-      // XDG_CONFIG_HOME when that is set (absolute paths only), else in the
-      // profile's .config. On Windows neither /bin/sh nor ~/ exists, so the
-      // same probe is phrased for PowerShell; a remote host always gets the
-      // shell form, whatever the panel's own platform is.
-      let r;
       if (!this.remote && this.isWindows()) {
         // magpie's appdir rules, phrased for PowerShell: an XDG_CONFIG_HOME
         // that is a full path (a drive one, or a UNC share spelled either
@@ -764,21 +955,143 @@ export default class Routing extends View {
         const ps = "[Console]::OutputEncoding=[Text.Encoding]::UTF8;"
           + "$xdg = [string]$env:XDG_CONFIG_HOME;"
           + "$p = $null;"
-          + "if ($xdg -match '^[A-Za-z]:[\\\\/]|^[\\\\/]{2}') { $p = Join-Path (Join-Path $xdg 'magpie') 'providers.json' }"
-          + "elseif (-not [string]::IsNullOrEmpty($env:USERPROFILE)) { $p = Join-Path (Join-Path (Join-Path $env:USERPROFILE '.config') 'magpie') 'providers.json' };"
-          + "if ($p -and (Test-Path -LiteralPath $p)) { Get-Content -Raw -Encoding UTF8 -LiteralPath $p }";
+          + "try {"
+          + ` if ($xdg -match '^[A-Za-z]:[\\\\/]|^[\\\\/]{2}') { $p = Join-Path (Join-Path $xdg 'magpie') '${filename}' }`
+          + ` elseif (-not [string]::IsNullOrEmpty($env:USERPROFILE)) { $p = Join-Path (Join-Path (Join-Path $env:USERPROFILE '.config') 'magpie') '${filename}' };`
+          + " if (-not $p) { exit 1 };"
+          + " Get-Content -Raw -Encoding UTF8 -LiteralPath $p -ErrorAction Stop"
+          + "} catch [System.Management.Automation.ItemNotFoundException], [System.IO.FileNotFoundException], [System.IO.DirectoryNotFoundException] { exit 3 }"
+          + " catch { exit 1 }";
         r = await exec("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", ps], this.execOpts(10000));
       } else {
         const sh = 'if [ -n "$XDG_CONFIG_HOME" ] && [ "${XDG_CONFIG_HOME#/}" != "$XDG_CONFIG_HOME" ]; then'
-          + ' cat "$XDG_CONFIG_HOME/magpie/providers.json" 2>/dev/null;'
-          + ' else cat ~/.config/magpie/providers.json 2>/dev/null; fi || true';
+          + ` p="$XDG_CONFIG_HOME/magpie/${filename}"; dir="$XDG_CONFIG_HOME/magpie"; root="$XDG_CONFIG_HOME"; parent="";`
+          + ' elif [ -n "$HOME" ] && [ "${HOME#/}" != "$HOME" ]; then'
+          + ` p="$HOME/.config/magpie/${filename}"; dir="$HOME/.config/magpie"; root="$HOME/.config"; parent="$HOME";`
+          + " else exit 1; fi;"
+          + ' if [ -e "$p" ] || [ -L "$p" ]; then cat "$p";'
+          + ' elif [ -d "$dir" ] && [ -x "$dir" ]; then exit 3;'
+          + ' elif [ -d "$root" ] && [ -x "$root" ] && [ ! -e "$dir" ] && [ ! -L "$dir" ]; then exit 3;'
+          + ' elif [ -n "$parent" ] && [ -d "$parent" ] && [ -x "$parent" ] && [ ! -e "$root" ] && [ ! -L "$root" ]; then exit 3;'
+          + " else exit 1; fi";
         r = await exec("sh", ["-c", sh], this.execOpts(10000));
       }
-      if (!r.stdout) return;
-      const d = JSON.parse(r.stdout);
+    } catch (_) {
+      return { status: "error", content: "" };
+    }
+    if (r?.code === 0) return { status: "ok", content: r.stdout || "" };
+    if (r?.code === 3) return { status: "missing", content: "" };
+    return { status: "error", content: "" };
+  }
+
+  switchTarget(nextBaseUrl, cx = null) {
+    this.baseUrl = nextBaseUrl;
+    this.targetEpoch += 1;
+    this.traceGen += 1;
+    this.traceRefreshSeq += 1;
+    this.traceInFlight = null;
+    this.traceBusy = false;
+    this.quotaFetchSeq += 1;
+    this.quotaInFlight = null;
+    this.quotaBusy = false;
+    this.profilesLoadSeq += 1;
+    this.profilesInFlight = null;
+    this.profiles = [];
+    this.profilesLoaded = false;
+    this.activeProfile = "";
+    this.seq = 0;
+    this.pid = null;
+    this.loaded = false;
+    this.failCount = 0;
+    this.offline = "Connecting to Magpie…";
+    this.startGatewayError = null;
+    this.providerIcons = new Map(this.localProviderIcons);
+    this.dragProvider = null;
+    this.overProvider = null;
+    this.dragAcct = null;
+    this.overAcct = null;
+    this.routes.clear();
+    this.flights.clear();
+    this.shakes.clear();
+    this.ticks.clear();
+    this.totals = { requests: 0, rerouted: 0, errors: 0 };
+    this.agents = [];
+    this.accounts = [];
+    this.hoveredAgent = null;
+    this.hoveredAcct = null;
+    this.selectedAgent = null;
+    this.selectedAcct = null;
+    this.expandedRouteId = null;
+    this.quotas = {};
+    this.quotasAt = 0;
+    this.quotaHistory.clear();
+    this.prevQuotaLeft.clear();
+    this.prevQuotaTier.clear();
+    this.alertCooldowns.clear();
+    this.notifiedErrors.clear();
+    this.hoveredQuotaProv = null;
+    this.closeMenus(cx);
+    this.wakeBackoff();
+    this.wakeQuotaSleep();
+  }
+
+  async discoverGateway({ allowReset = false, cx = null, expectedGen = null, expectedOkSeq = null, expectedEpoch = null } = {}) {
+    if (this.demo || this.configError || this.explicitBaseUrl) return false;
+    const mySeq = ++this.discoverySeq;
+    try {
+      const res = await this.readMagpieConfigFile("gateway.json");
+      if (
+        mySeq !== this.discoverySeq ||
+        this.demo || this.configError || this.explicitBaseUrl ||
+        (expectedGen != null && expectedGen !== this.traceGen) ||
+        (expectedOkSeq != null && expectedOkSeq !== this.traceOkSeq) ||
+        (expectedEpoch != null && expectedEpoch !== this.targetEpoch)
+      ) {
+        return false;
+      }
+      if (res.status === "ok") {
+        const info = parseGatewayInfo(res.content);
+        if (!info) return false;
+        const changed = info.baseUrl !== this.baseUrl;
+        this.discoveredBaseUrl = info.baseUrl;
+        this.gatewayMeta = info;
+        if (!this.explicitLabel) {
+          this.remoteLabel = this.remote ? `${this.remote} · ${info.hostPort}` : `localhost · ${info.hostPort}`;
+        }
+        if (changed) {
+          this.switchTarget(info.baseUrl, cx);
+          return true;
+        }
+        return false;
+      }
+      if (res.status === "missing" && allowReset && (this.discoveredBaseUrl || this.baseUrl !== DEFAULT_BASE_URL)) {
+        const changed = this.baseUrl !== DEFAULT_BASE_URL;
+        this.discoveredBaseUrl = "";
+        this.gatewayMeta = null;
+        if (!this.explicitLabel) {
+          const defHost = DEFAULT_BASE_URL.replace(/^https?:\/\//, "");
+          this.remoteLabel = this.remote ? `${this.remote} · ${defHost}` : `localhost · ${defHost}`;
+        }
+        if (changed) {
+          this.switchTarget(DEFAULT_BASE_URL, cx);
+        }
+        return changed;
+      }
+    } catch (_) { /* optional discovery */ }
+    return false;
+  }
+
+  async discoverProviders() {
+    try {
+      const res = await this.readMagpieConfigFile("providers.json");
+      if (res.status !== "ok" || !res.content) return;
+      const d = JSON.parse(res.content);
       for (const p of d.providers || []) {
         if (p.id && p.icon && !String(p.icon).startsWith("file:")) {
-          this.providerIcons.set(String(p.id).toLowerCase(), String(p.icon));
+          const key = String(p.id).toLowerCase();
+          const val = String(p.icon);
+          this.localProviderIcons.set(key, val);
+          this.providerIcons.set(key, val);
         }
       }
     } catch (_) { /* optional discovery */ }
@@ -829,14 +1142,20 @@ export default class Routing extends View {
         else if (!prev?.done) this.maybeAlertError(r);
       }
     }
+    const panelVisible = this.isPanelVisible();
+    if (!panelVisible) this.retireHiddenFlights();
     this.trimRoutes(d.ids);
     this.loaded = true;
     this.failCount = 0;
+    this.traceOkSeq += 1;
     const reconnected = Boolean(this.offline);
     if (reconnected && fromPoll) this.maybeCheckUpdate(cx, "online");
     this.offline = "";
+    this.startGatewayError = null;
     this.recompute();
-    for (const r of toStart) if (this.routes.has(r.id)) this.start(r);
+    for (const r of toStart) {
+      if (this.routes.has(r.id) && (panelVisible || !r.done)) this.start(r);
+    }
     if ((reconnected || !this.profilesLoaded) && this.cliControlState().targetOk) {
       this.loadProfiles(cx).catch(() => {});
     }
@@ -846,22 +1165,42 @@ export default class Routing extends View {
 
   async poll(cx) {
     for (;;) {
+      if (!this.wantsBackgroundPolling()) {
+        this.pollPaused = true;
+        await this.waitForResume();
+        this.pollPaused = false;
+        continue;
+      }
       let sentGen = this.traceGen;
+      let sentOkSeq = this.traceOkSeq;
       try {
         const sentAfter = this.seq;
         sentGen = this.traceGen;
+        sentOkSeq = this.traceOkSeq;
         const url = `${this.baseUrl}/v1/magpie/trace?after=${sentAfter}${this.loaded ? "&wait=1" : ""}`;
         const r = await exec("curl", ["-sS", "--max-time", "35", url], this.execOpts(40000));
         const d = JSON.parse(r.stdout);
         this.applyTraceSnapshot(d, cx, { sentAfter, sentGen, fromPoll: true });
       } catch (e) {
-        // A request the superseded generation sent out must never write
-        // this one off the air: its refusal, its unparseable answer, even
-        // its truncated body all describe the dead gateway, not the one
-        // now in charge. Failures of the CURRENT generation count as they
-        // always did.
-        if (sentGen !== this.traceGen) continue;
+        // A request the superseded generation sent out (or a request from
+        // before a concurrent recovery/switch) must never write this one off
+        // the air: its refusal, its unparseable answer, even its truncated
+        // body describe the old attempt, not the active target.
+        if (sentGen !== this.traceGen || sentOkSeq !== this.traceOkSeq) continue;
         this.failCount = (this.failCount || 0) + 1;
+        if (this.failCount >= 3 && this.failCount % 3 === 0 && !this.explicitBaseUrl && !this.configError) {
+          const moved = await this.discoverGateway({
+            allowReset: true,
+            cx,
+            expectedGen: sentGen,
+            expectedOkSeq: sentOkSeq,
+          }).catch(() => false);
+          if (moved) {
+            cx.notify();
+            continue;
+          }
+          if (sentGen !== this.traceGen || sentOkSeq !== this.traceOkSeq) continue;
+        }
         if (!this.routes.size || this.failCount >= 3) {
           this.offline = `Remote trace error: ${String(e).slice(0, 240)}`;
           this.loaded = false;
@@ -869,7 +1208,7 @@ export default class Routing extends View {
           this.closeMenus(cx);
           cx.notify();
         }
-        await cx.sleep(4000);
+        await this.sleepWithWaiters(cx, 4000, this._backoffWaiters);
       }
     }
   }
@@ -1367,6 +1706,7 @@ export default class Routing extends View {
   async refreshAll(cx) {
     if (this.demo) return;
     if (this.traceInFlight) return this.traceInFlight;
+    const mySeq = ++this.traceRefreshSeq;
     this.traceBusy = true;
     cx?.notify();
     this.traceInFlight = (async () => {
@@ -1381,9 +1721,11 @@ export default class Routing extends View {
         }
       } catch (_) { /* keep existing state */ }
       finally {
-        this.traceBusy = false;
-        this.traceInFlight = null;
-        cx?.notify();
+        if (mySeq === this.traceRefreshSeq) {
+          this.traceBusy = false;
+          this.traceInFlight = null;
+          cx?.notify();
+        }
       }
     })();
     this.fetchQuotas(cx).catch(() => {});
@@ -1393,16 +1735,42 @@ export default class Routing extends View {
   // provider quotas, refreshed on its own slower beat
   async pollQuota(cx) {
     for (;;) {
+      if (!this.wantsBackgroundPolling()) {
+        this.quotaPaused = true;
+        await this.waitForResume();
+        this.quotaPaused = false;
+        continue;
+      }
+      const fetchEpoch = this.targetEpoch;
       try { await this.fetchQuotas(cx); } catch (e) { /* keep the last numbers */ }
-      await cx.sleep(60000);
+      if (this.targetEpoch !== fetchEpoch) continue;
+      let sleepBase = 0;
+      const panelVisible = this.isPanelVisible();
+      let isBg = !panelVisible;
+      let nextWait = panelVisible ? QUOTA_POLL_MS : QUOTA_POLL_BG_MS;
+      for (;;) {
+        if (nextWait <= 0 || this.targetEpoch !== fetchEpoch) break;
+        sleepBase = Date.now();
+        this._quotaSleepIsBg = isBg;
+        this._quotaSleepShortened = false;
+        try {
+          await this.sleepWithWaiters(cx, nextWait, this._quotaSleepWaiters);
+        } finally {
+          this._quotaSleepIsBg = false;
+        }
+        if (this.targetEpoch !== fetchEpoch) break;
+        if (!this.wantsBackgroundPolling()) break;
+        if (this._quotaSleepShortened && this.isPanelVisible()) {
+          nextWait = Math.max(0, sleepBase + QUOTA_POLL_MS - Date.now());
+          isBg = false;
+          continue;
+        }
+        break;
+      }
     }
   }
 
-  fmtAgo(ms) {
-    if (ms < 0) ms = 0;
-    if (ms < 90000) return `${Math.max(1, Math.round(ms / 60000))}m ago`;
-    return `${(ms / 3600000).toFixed(1)}h ago`;
-  }
+  fmtAgo(ms) { return fmtCheckAgo(ms); }
   fmtUntil(iso) {
     if (!iso) return "";
     const ms = Date.parse(iso) - Date.now();
@@ -2007,6 +2375,9 @@ export default class Routing extends View {
   toggleAlerts(cx) {
     this.alertsEnabled = !this.alertsEnabled;
     this.saveAlertPrefs();
+    if (this.alertsEnabled && this.wantsBackgroundPolling()) {
+      this.wakePausedLoops();
+    }
     cx.notify();
   }
 
@@ -2033,17 +2404,20 @@ export default class Routing extends View {
 
   async loadProfiles(cx) {
     if (!this.cliControlState().targetOk) {
+      this.profilesLoadSeq += 1;
       this.profiles = [];
       this.profilesLoaded = false;
+      this.profilesInFlight = null;
       this.activeProfile = "";
       this.profileMenuOpen = false;
       return;
     }
     if (this.profilesInFlight) return this.profilesInFlight;
+    const mySeq = ++this.profilesLoadSeq;
     this.profilesInFlight = (async () => {
       try {
         const r = await this.runMagpieCli(["profiles"], 10000);
-        if (!this.cliControlState().targetOk) return;
+        if (mySeq !== this.profilesLoadSeq || !this.cliControlState().targetOk) return;
         this.profilesLoaded = true;
         if (r?.code !== 0 && !r?.stdout) return;
         const list = parseProfiles(r.stdout || "");
@@ -2054,7 +2428,9 @@ export default class Routing extends View {
         cx?.notify();
       } catch (_) { /* magpie CLI optional */ }
       finally {
-        this.profilesInFlight = null;
+        if (mySeq === this.profilesLoadSeq) {
+          this.profilesInFlight = null;
+        }
       }
     })();
     return this.profilesInFlight;
@@ -2064,10 +2440,12 @@ export default class Routing extends View {
     // a profile switch rewrites every agent's config at once: it never runs
     // beside a single-agent write, and never beside another profile switch
     if (!this.cliControlState().writable || this.profileBusy || this.agentWrites.size > 0) return;
+    const startEpoch = this.targetEpoch;
     this.profileBusy = name;
     try {
       cx?.notify();
       const r = await this.runMagpieCli(["use", name], 15000);
+      if (this.targetEpoch !== startEpoch) return;
       if (r?.code === 0) {
         this.activeProfile = name;
         this.profileMenuOpen = false;
@@ -2086,8 +2464,10 @@ export default class Routing extends View {
         notify({ title: "Magpie Profile Error", level: "error", timeout: 6000, body: msg });
       }
     } catch (e) {
-      notify({ title: "Magpie Profile Error", level: "error", timeout: 6000,
-        body: this.masked ? "Failed to switch profile" : String(e?.message || e) });
+      if (this.targetEpoch === startEpoch) {
+        notify({ title: "Magpie Profile Error", level: "error", timeout: 6000,
+          body: this.masked ? "Failed to switch profile" : String(e?.message || e) });
+      }
     } finally {
       this.profileBusy = "";
       cx?.notify();
@@ -2100,6 +2480,135 @@ export default class Routing extends View {
       await this.runMagpieCli(["panel"], 8000);
     } catch (_) { /* ignore */ }
     cx?.notify();
+  }
+
+  formatStartGatewayError() {
+    const err = this.startGatewayError;
+    if (!err) return "";
+    if (typeof err === "string") return this.masked ? "Failed to start Magpie" : err;
+    if (err.kind === "not_found") return "magpie CLI not found on PATH";
+    if (err.kind === "pending") return "Start requested — gateway not reachable yet; click Retry";
+    if (err.kind === "exit") {
+      if (this.masked) return `Failed to start Magpie${err.code != null ? ` (exit ${err.code})` : ""}`;
+      return err.raw || `Failed to start Magpie${err.code != null ? ` (exit ${err.code})` : ""}`;
+    }
+    if (err.kind === "exception") {
+      if (this.masked) return "Failed to start Magpie";
+      return err.raw || "Failed to start Magpie";
+    }
+    return "";
+  }
+
+  async retryGateway(cx) {
+    if (this.demo) {
+      this.startGatewayError = null;
+      await this.loadDemo(cx);
+      return Boolean(this.loaded && !this.offline);
+    }
+    const startEpoch = this.targetEpoch;
+    const startOkSeq = this.traceOkSeq;
+    const prevOffline = this.offline;
+    const prevFails = this.failCount || 0;
+    this.startGatewayError = null;
+    this.failCount = 0;
+    this.offline = "Connecting to Magpie…";
+    cx?.notify();
+    let moved = false;
+    if (!this.configError && !this.explicitBaseUrl) {
+      moved = await this.discoverGateway({ allowReset: true, cx, expectedEpoch: startEpoch }).catch(() => false);
+    }
+    if (!moved && this.targetEpoch !== startEpoch) {
+      return Boolean(this.loaded && !this.offline);
+    }
+    const activeEpoch = this.targetEpoch;
+    if (this.wantsBackgroundPolling()) this.wakePausedLoops();
+    this.wakeBackoff();
+    await this.refreshAll(cx);
+    if (this.targetEpoch !== activeEpoch) {
+      return Boolean(this.loaded && !this.offline);
+    }
+    if (!this.loaded && this.offline === "Connecting to Magpie…" && this.traceOkSeq === startOkSeq) {
+      this.failCount = moved ? 1 : Math.max(prevFails, 1);
+      this.offline = (!moved && prevOffline && prevOffline !== "Connecting to Magpie…")
+        ? prevOffline
+        : `Magpie gateway unreachable (${this.baseUrl})`;
+      cx?.notify();
+    }
+    return Boolean(this.loaded && !this.offline);
+  }
+
+  async startMagpie(cx) {
+    if (this.startingGateway || !this.cliControlState().targetOk) return false;
+    const startEpoch = this.targetEpoch;
+    const startOkSeq = this.traceOkSeq;
+    this.startingGateway = true;
+    this.startGatewayError = null;
+    try {
+      cx?.notify();
+      let r;
+      if (this.isWindows()) {
+        const ps = "$cmd = Get-Command magpie -ErrorAction SilentlyContinue;"
+          + " if (-not $cmd) { [Console]::Error.WriteLine('magpie not found on PATH'); exit 127 };"
+          + " Start-Process -FilePath $cmd.Source -ArgumentList 'tray' -WindowStyle Hidden";
+        r = await exec("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", ps], this.execOpts(10000));
+      } else {
+        r = await this.runMagpieCli(["daemon", "start"], 8000);
+        if (r?.code !== 0) {
+          if (this.targetEpoch !== startEpoch || !this.cliControlState().targetOk) return false;
+          const sh = 'PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH";'
+            + ' command -v magpie >/dev/null 2>&1 || { echo "magpie not found on PATH" >&2; exit 127; };'
+            + ' nohup magpie tray </dev/null >/dev/null 2>&1 &';
+          r = await exec("sh", ["-c", sh], this.execOpts(8000));
+        }
+      }
+      if (r?.code !== 0) {
+        if (this.targetEpoch === startEpoch && this.traceOkSeq === startOkSeq && (!this.loaded || this.offline)) {
+          if (r?.code === 127) {
+            this.startGatewayError = { kind: "not_found" };
+          } else {
+            const raw = stripAnsi(r?.stderr || r?.stdout || "").trim().split(/\r?\n/).pop() || "";
+            this.startGatewayError = { kind: "exit", code: r?.code ?? null, raw };
+          }
+        }
+        return false;
+      }
+      if (this.targetEpoch !== startEpoch || this.traceOkSeq !== startOkSeq) {
+        return Boolean(this.loaded && !this.offline);
+      }
+      if (cx?.sleep) await cx.sleep(1200);
+      if (this.targetEpoch !== startEpoch || this.traceOkSeq !== startOkSeq) {
+        return Boolean(this.loaded && !this.offline);
+      }
+      const moved = await this.discoverGateway({ allowReset: true, cx, expectedEpoch: startEpoch }).catch(() => false);
+      if (!moved && this.targetEpoch !== startEpoch) {
+        return Boolean(this.loaded && !this.offline);
+      }
+      const postDiscoveryEpoch = this.targetEpoch;
+      if (this.wantsBackgroundPolling()) this.wakePausedLoops();
+      this.wakeBackoff();
+      await this.refreshAll(cx);
+      if (this.targetEpoch !== postDiscoveryEpoch) {
+        return Boolean(this.loaded && !this.offline);
+      }
+      if (this.loaded && !this.offline) {
+        this.startGatewayError = null;
+        return true;
+      }
+      if (!this.loaded && this.offline === "Connecting to Magpie…") {
+        this.failCount = Math.max(this.failCount || 0, 1);
+        this.offline = `Magpie gateway unreachable (${this.baseUrl})`;
+      }
+      this.startGatewayError = { kind: "pending" };
+      return false;
+    } catch (e) {
+      if (this.targetEpoch === startEpoch && this.traceOkSeq === startOkSeq && (!this.loaded || this.offline)) {
+        this.startGatewayError = { kind: "exception", raw: String(e?.message || e).slice(0, 140) };
+      }
+      return false;
+    } finally {
+      this.startingGateway = false;
+      try { cx?.notify(); } catch (_) { /* keep lock released even if notify throws */ }
+    }
   }
 
   async openAgentMenu(agentId, rowIndex, cx) {
@@ -2164,6 +2673,7 @@ export default class Routing extends View {
     // single-agent write never starts beside it. Writes of OTHER agents
     // stay parallel, as they always were.
     if (!cliAgent || this.profileBusy || this.agentWrites.has(cliAgent)) return;
+    const startEpoch = this.targetEpoch;
     const seq = ++this.agentWriteSeq;
     this.agentWrites.set(cliAgent, { op: modelId, seq });
     try {
@@ -2172,8 +2682,11 @@ export default class Routing extends View {
       }
       cx?.notify();
       const r = await this.runMagpieCli([cliAgent, modelId], 12000);
+      if (this.targetEpoch !== startEpoch) return;
       if (r?.code === 0) {
+        if (!this.cliControlState().targetOk) return;
         const stRes = await this.runMagpieCli([cliAgent], 8000).catch(() => null);
+        if (this.targetEpoch !== startEpoch) return;
         const st = parseAgentStatus(stRes?.stdout || "");
         const resolvedModel = st.model || modelId.replace(/^magpie\//, "");
         this.agentWriteDoneSeq.set(cliAgent, seq);
@@ -2196,7 +2709,7 @@ export default class Routing extends View {
         }
       }
     } catch (e) {
-      if (this.agentMenu?.cliAgent === cliAgent) {
+      if (this.targetEpoch === startEpoch && this.agentMenu?.cliAgent === cliAgent) {
         this.agentMenu = { ...this.agentMenu, error: this.masked ? "Failed to switch model" : String(e?.message || e) };
       }
     } finally {
@@ -2212,6 +2725,7 @@ export default class Routing extends View {
     if (!this.cliControlState().writable) return;
     const cliAgent = resolveCliAgent(agentId);
     if (!cliAgent || this.profileBusy || this.agentWrites.has(cliAgent)) return;
+    const startEpoch = this.targetEpoch;
     const op = `effort:${effort}`;
     const seq = ++this.agentWriteSeq;
     this.agentWrites.set(cliAgent, { op, seq });
@@ -2221,6 +2735,7 @@ export default class Routing extends View {
       }
       cx?.notify();
       const r = await this.runMagpieCli([cliAgent, "effort", effort], 12000);
+      if (this.targetEpoch !== startEpoch) return;
       if (r?.code === 0) {
         this.agentWriteDoneSeq.set(cliAgent, seq);
         if (this.agentMenu?.cliAgent === cliAgent) {
@@ -2236,7 +2751,7 @@ export default class Routing extends View {
         }
       }
     } catch (e) {
-      if (this.agentMenu?.cliAgent === cliAgent) {
+      if (this.targetEpoch === startEpoch && this.agentMenu?.cliAgent === cliAgent) {
         this.agentMenu = { ...this.agentMenu, error: this.masked ? "Failed to set effort" : String(e?.message || e) };
       }
     } finally {
@@ -3314,6 +3829,8 @@ export default class Routing extends View {
   }
 
   render(cx) {
+    const { winVisible, panelVisible } = this.readVisibility();
+    this.syncVisibility(winVisible, panelVisible);
     const t = theme();
     const pal = statusPalette(t);
     const now = Date.now();
@@ -4090,7 +4607,31 @@ export default class Routing extends View {
               })
               .child(div().text_size(9).font_medium().text_color(t.muted).child(this.activeProfile || "Profile"))
               .child(div().text_size(8.5).text_color(t.dim).child("▾")))))
-        .when(this.offline, el => el.child(div().px(12).py(16).text_size(11.5).text_color(t.muted).child(this.offline)))
+        .when(this.offline, el => {
+          const showRecovery = this.failCount > 0 || Boolean(this.startGatewayError) || (this.offline && this.offline !== "Connecting to Magpie…");
+          const canStartLocal = this.cliControlState().targetOk;
+          const startErrText = this.formatStartGatewayError();
+          const startErrColor = this.startGatewayError?.kind === "pending" ? pal.warn : pal.err;
+          return el.child(v_flex().px(12).py(16).gap(10)
+            .child(div().text_size(11.5).text_color(t.muted).child(this.offline))
+            .when(showRecovery, box => box.child(h_flex().gap(6).items_center().flex_wrap()
+              .child(div().id("offline-retry").px(8).py(3).rounded(5).text_size(10.5).font_medium()
+                .bg(t.canvas).border(1).border_color(t.border).text_color(t.foreground)
+                .cursor_pointer().hover(s => s.bg(t.hover).border_color(t.selected))
+                .tooltip(this.demo ? "Reload demo.json" : "Re-discover gateway.json & retry trace connection")
+                .on_click((_, cx2) => { cx2.stop_propagation(); this.spawnAction(cx2, (cx3) => this.retryGateway(cx3)); })
+                .child("Retry"))
+              .when(canStartLocal, row => row
+                .child(div().id("start-magpie").px(8).py(3).rounded(5).text_size(10.5).font_medium()
+                  .bg(t.accent).text_color(t.canvas)
+                  .when(this.startingGateway, btn => btn.opacity(0.55))
+                  .when(!this.startingGateway, btn => btn.cursor_pointer().hover(s => s.opacity(0.85)))
+                  .tooltip("Start local Magpie gateway (daemon / tray)")
+                  .on_click((_, cx2) => { cx2.stop_propagation(); this.spawnAction(cx2, (cx3) => this.startMagpie(cx3)); })
+                  .child(this.startingGateway ? "Starting…" : "Start Magpie")))))
+            .when(Boolean(startErrText), box => box.child(
+              div().id("start-magpie-error").text_size(10).text_color(startErrColor).child(startErrText))));
+        })
         .when(!this.offline, el => el
           .child(div().id("stage-card").relative().mx(10).mb(8).p(6).rounded(10).bg(t.canvas).border(1).border_color(t.border)
             .on_hover((isOn, cx2) => { if (this.stageHovered !== isOn) { this.stageHovered = isOn; cx2.notify(); } })

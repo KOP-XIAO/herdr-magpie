@@ -614,6 +614,38 @@ test("on Windows provider discovery is phrased for PowerShell, follows magpie's 
   assert.equal(calls[0][0], "sh", "a remote host is probed over sh even from a Windows panel");
   assert.ok(!calls.some((c) => c[0] === "powershell.exe"), "never PowerShell for a remote host");
   assert.equal(opts[0]?.on, o3.remote, "the probe is exec'd on the remote host, not the panel's");
+
+  // discoverGateway reuses the same PowerShell/XDG rules on Windows and distinguishes missing (exit 3) from errors
+  const gwCalls = [];
+  const m4 = await loadMod({
+    window: () => ({ platform: "windows" }),
+    exec: async (cmd, args = []) => {
+      gwCalls.push([cmd, ...(args || [])]);
+      return { code: 0, stdout: JSON.stringify({ addr: "127.0.0.1:4123" }), stderr: "" };
+    },
+  });
+  const o4 = m4.make({ configReady: true });
+  await o4.discoverGateway();
+  assert.equal(gwCalls[0][0], "powershell.exe");
+  assert.ok(gwCalls[0][4].includes("XDG_CONFIG_HOME") && gwCalls[0][4].includes("gateway.json"));
+  assert.ok(gwCalls[0][4].includes("ItemNotFoundException") && gwCalls[0][4].includes("exit 3"),
+    "PowerShell probe reserves exit 3 strictly for typed missing-path exceptions");
+  assert.ok(gwCalls[0][4].includes("if (-not $p) { exit 1 }"),
+    "PowerShell probe treats unresolved config root as error (exit 1), not missing");
+  assert.equal(o4.baseUrl, "http://127.0.0.1:4123");
+
+  const shCalls = [];
+  const m5 = await loadMod({
+    exec: async (cmd, args = []) => {
+      shCalls.push([cmd, ...(args || [])]);
+      return { code: 3, stdout: "", stderr: "" };
+    },
+  });
+  const o5 = m5.make({ configReady: true });
+  const shRes = await o5.readMagpieConfigFile("gateway.json");
+  assert.equal(shRes.status, "missing");
+  assert.ok(shCalls[0][2].includes("-d \"$dir\"") && shCalls[0][2].includes("-x \"$dir\"") && shCalls[0][2].includes("exit 3"),
+    "Unix probe checks directory traversability before exiting 3");
 });
 
 test("install.ps1, the Windows installer, never poisons a successful install's exit code", () => {
