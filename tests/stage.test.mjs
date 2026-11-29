@@ -6,8 +6,19 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { spawnSync } from "node:child_process";
 import { pathToFileURL } from "node:url";
 import { loadMod, find, texts, storage, tmpdir, ROOT, MAIN } from "./harness.mjs";
+
+function deferred() {
+  let resolve, reject;
+  const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+  return { promise, resolve, reject };
+}
+
+async function flushMicrotasks(rounds = 8) {
+  for (let i = 0; i < rounds; i++) await Promise.resolve();
+}
 
 // Total recorder nodes in a rendered tree: what one frame costs to build.
 function nodeCount(tree) {
@@ -2524,7 +2535,9 @@ test("visibility-aware frame timer and polling pause when hidden and resume imme
   let layoutDoc = { id: "root", children: [{ id: "panel", hidden: false, children: [{ id: "panel-body", type: "stack", active: "routing", children: [{ id: "routing", content: { mod: "routing" } }] }] }] };
   const execCalls = [];
   const quotaSleeps = [];
-  let traceWaitResolve = null;
+  let traceWaitDef = null;
+  let onTraceWait = null;
+  let onQuotaSleep = null;
   let quotaCount = 0;
 
   const m = await loadMod({
@@ -2539,19 +2552,46 @@ test("visibility-aware frame timer and polling pause when hidden and resume imme
         return { code: 0, stdout: JSON.stringify({ data: [] }) };
       }
       if (joined.includes("/v1/magpie/trace")) {
-        return new Promise((res) => { traceWaitResolve = () => res({ code: 0, stdout: JSON.stringify({ object: "trace", seq: 1, totals: { requests: 0, rerouted: 0, errors: 0 }, routes: [] }) }); });
+        traceWaitDef = deferred();
+        onTraceWait?.();
+        await traceWaitDef.promise;
+        return { code: 0, stdout: JSON.stringify({ object: "trace", seq: 1, totals: { requests: 0, rerouted: 0, errors: 0 }, routes: [] }) };
       }
       return { code: 0, stdout: "" };
     },
   });
   m.cx.sleep = (ms) => {
-    if (ms >= 60000) return new Promise((res) => quotaSleeps.push({ ms, res }));
+    if (ms >= 60000) {
+      return new Promise((res) => {
+        quotaSleeps.push({ ms, res });
+        onQuotaSleep?.();
+      });
+    }
     return Promise.resolve();
   };
 
   const o = m.make({ configReady: true, offline: "" });
   const frameTimer = m.cx.timers.find((t) => t.ms === 33);
   assert.ok(frameTimer, "33ms frame timer registered");
+
+  let parkedCount = 0;
+  let parkedTarget = 0;
+  let parkedSignal = null;
+  const origWait = o.waitForResume.bind(o);
+  o.waitForResume = () => {
+    parkedCount += 1;
+    if (parkedTarget && parkedCount >= parkedTarget) parkedSignal?.resolve();
+    return origWait();
+  };
+  const nextParked = async (target, fn) => {
+    parkedCount = 0;
+    parkedTarget = target;
+    const d = deferred();
+    parkedSignal = d;
+    fn();
+    await d.promise;
+    parkedSignal = null;
+  };
 
   // Give an active route so frame timer would normally tick once a second
   o.routes.set(1, { id: 1, agent: "claude", time: new Date(Date.now() - 2000).toISOString(), done: false, tries: [] });
@@ -2576,48 +2616,59 @@ test("visibility-aware frame timer and polling pause when hidden and resume imme
   frameTimer.fn(m.cx);
   assert.equal(m.cx.redraws, beforeDraw + 1, "runs frame redraw when routing is visible or absent from layout");
 
-  // poll() & pollQuota() park cleanly while hidden with !alertsEnabled, then resume on toggleAlerts / render
+  // poll() & pollQuota() park cleanly while hidden with !alertsEnabled
   layoutDoc = { id: "root", children: [{ id: "panel", hidden: true, children: [{ id: "routing", content: { mod: "routing" } }] }] };
   o.alertsEnabled = false;
-  void o.poll(m.cx);
-  void o.pollQuota(m.cx);
-  await new Promise((r) => setTimeout(r, 15));
+  await nextParked(2, () => {
+    void o.poll(m.cx);
+    void o.pollQuota(m.cx);
+  });
   assert.equal(o.pollPaused, true, "poll parks while panel is hidden with alerts off");
   assert.equal(o.quotaPaused, true, "pollQuota parks while panel is hidden with alerts off");
   assert.equal(execCalls.length, 0, "zero exec calls while paused");
 
   // Toggling alerts on while window is visible wakes paused loops immediately (with 5m background quota interval)
+  const wakeTrace1 = deferred();
+  const wakeQuota1 = deferred();
+  onTraceWait = () => wakeTrace1.resolve();
+  onQuotaSleep = () => wakeQuota1.resolve();
   o.toggleAlerts(m.cx);
-  await new Promise((r) => setTimeout(r, 15));
+  await Promise.all([wakeTrace1.promise, wakeQuota1.promise]);
   assert.equal(quotaCount, 1, "pollQuota woke on alertsEnabled toggle");
   assert.equal(quotaSleeps.at(-1)?.ms, 300000, "uses slowed 5m quota interval while panel is hidden with alerts ON");
-  assert.equal(typeof traceWaitResolve, "function", "poll woke and sent trace request");
+  assert.ok(traceWaitDef, "poll woke and sent trace request");
   assert.equal(o.pollPaused, false);
 
   // Now hide window entirely and resolve pending trace & quota sleeps -> both loops park cleanly
   winVisible = false;
-  traceWaitResolve();
-  traceWaitResolve = null;
-  quotaSleeps.splice(0).forEach((s) => s.res());
-  await new Promise((r) => setTimeout(r, 15));
+  await nextParked(2, () => {
+    traceWaitDef.resolve();
+    traceWaitDef = null;
+    quotaSleeps.splice(0).forEach((s) => s.res());
+  });
   assert.equal(o.pollPaused, true, "poll parks again when window becomes invisible");
   assert.equal(o.quotaPaused, true, "pollQuota parks again when window becomes invisible");
 
   // Revealing panel in render() wakes both loops immediately (and uses normal 60s quota interval)
   winVisible = true;
   layoutDoc = { id: "root", children: [{ id: "panel", hidden: false, children: [{ id: "panel-body", type: "stack", active: "routing", children: [{ id: "routing", content: { mod: "routing" } }] }] }] };
+  const wakeTrace2 = deferred();
+  const wakeQuota2 = deferred();
+  onTraceWait = () => wakeTrace2.resolve();
+  onQuotaSleep = () => wakeQuota2.resolve();
   o.render(m.cx);
-  await new Promise((r) => setTimeout(r, 15));
+  await Promise.all([wakeTrace2.promise, wakeQuota2.promise]);
   assert.equal(o.pollPaused, false, "render() wakes paused poll when panel becomes visible");
   assert.equal(quotaCount, 2, "render() wakes paused pollQuota too");
   assert.equal(quotaSleeps.at(-1)?.ms, 60000, "restores 60s quota interval while panel is visible");
-  assert.equal(typeof traceWaitResolve, "function", "resumed trace polling after render");
+  assert.ok(traceWaitDef, "resumed trace polling after render");
 
   // Park both background loops before exiting test cleanly
   winVisible = false;
-  traceWaitResolve();
-  quotaSleeps.splice(0).forEach((s) => s.res());
-  await new Promise((r) => setTimeout(r, 10));
+  await nextParked(2, () => {
+    traceWaitDef.resolve();
+    quotaSleeps.splice(0).forEach((s) => s.res());
+  });
 });
 
 test("gateway.json auto-discovery adopts dynamic loopback ports for telemetry while scoping CLI writes to default local gateway", async () => {
@@ -2716,6 +2767,71 @@ test("gateway.json auto-discovery adopts dynamic loopback ports for telemetry wh
   assert.equal(oGone.baseUrl, "http://127.0.0.1:3425", "resets to DEFAULT_BASE_URL only when file is missing (exit 3)");
 });
 
+test("Unix shell probe classifies missing files vs unsearchable parents, unreadable files, and empty roots using real filesystem state", async () => {
+  if (process.platform === "win32") return;
+  const xdg = tmpdir("gwreal");
+  const magpieDir = path.join(xdg, "magpie");
+  const gwPath = path.join(magpieDir, "gateway.json");
+
+  let probeEnv = { PATH: process.env.PATH, XDG_CONFIG_HOME: xdg, HOME: xdg };
+  const m = await loadMod({
+    home: ROOT,
+    exec: async (cmd, args = []) => {
+      const r = spawnSync(cmd, args, { env: probeEnv, encoding: "utf8" });
+      return { code: r.status ?? 1, stdout: r.stdout || "", stderr: r.stderr || "" };
+    },
+  });
+  const o = m.make({ configReady: true, baseUrl: "http://127.0.0.1:4425", discoveredBaseUrl: "http://127.0.0.1:4425" });
+
+  try {
+    // 1. Traversable XDG root without magpie/ subdir -> missing (reset allowed)
+    assert.equal((await o.readMagpieConfigFile("gateway.json")).status, "missing");
+
+    // 2. Empty magpie/ dir without gateway.json -> missing
+    fs.mkdirSync(magpieDir, { recursive: true });
+    assert.equal((await o.readMagpieConfigFile("gateway.json")).status, "missing");
+
+    // 3. Real readable gateway.json -> ok
+    fs.writeFileSync(gwPath, JSON.stringify({ addr: "127.0.0.1:4425" }));
+    const okRes = await o.readMagpieConfigFile("gateway.json");
+    assert.equal(okRes.status, "ok");
+
+    // 4. Unset XDG and empty HOME -> error (never missing!)
+    const prevEnv = probeEnv;
+    probeEnv = { PATH: process.env.PATH, HOME: "" };
+    assert.equal((await o.readMagpieConfigFile("gateway.json")).status, "error");
+    assert.equal(await o.discoverGateway({ allowReset: true }), false);
+    assert.equal(o.baseUrl, "http://127.0.0.1:4425");
+    probeEnv = prevEnv;
+
+    if (typeof process.getuid === "function" && process.getuid() !== 0) {
+      // 5. Unreadable gateway.json -> error
+      fs.chmodSync(gwPath, 0o000);
+      assert.equal((await o.readMagpieConfigFile("gateway.json")).status, "error");
+      assert.equal(await o.discoverGateway({ allowReset: true }), false);
+      assert.equal(o.baseUrl, "http://127.0.0.1:4425");
+      fs.chmodSync(gwPath, 0o600);
+
+      // 6. Unsearchable parent magpie/ directory -> MUST be error (never exit 3 / missing)
+      fs.chmodSync(magpieDir, 0o000);
+      assert.equal((await o.readMagpieConfigFile("gateway.json")).status, "error");
+      assert.equal(await o.discoverGateway({ allowReset: true }), false);
+      assert.equal(o.baseUrl, "http://127.0.0.1:4425", "unsearchable parent never resets custom port to default 3425");
+      fs.chmodSync(magpieDir, 0o700);
+
+      // 7. Unsearchable XDG root -> MUST be error
+      fs.chmodSync(xdg, 0o000);
+      assert.equal((await o.readMagpieConfigFile("gateway.json")).status, "error");
+      assert.equal(await o.discoverGateway({ allowReset: true }), false);
+      assert.equal(o.baseUrl, "http://127.0.0.1:4425");
+    }
+  } finally {
+    try { fs.chmodSync(xdg, 0o700); } catch (_) {}
+    try { fs.chmodSync(magpieDir, 0o700); } catch (_) {}
+    try { fs.chmodSync(gwPath, 0o600); } catch (_) {}
+  }
+});
+
 test("retryGateway and startMagpie handle Unix daemon fallback, Windows Start-Process, masked errors, and trace recovery", async () => {
   // Unix: daemon start non-zero falls back to nohup magpie tray -> discovers port -> trace succeeds
   const unixCalls = [];
@@ -2786,6 +2902,8 @@ test("retryGateway and startMagpie handle Unix daemon fallback, Windows Start-Pr
 test("repeated repaints and frame ticks never abort timed pollQuota or poll failure backoff sleeps early", async () => {
   let winVisible = true;
   const sleeps = [];
+  const backoffEntered = deferred();
+  const quotaEntered = deferred();
   let traceCount = 0;
   let quotaCount = 0;
   const m = await loadMod({
@@ -2806,35 +2924,73 @@ test("repeated repaints and frame ticks never abort timed pollQuota or poll fail
   });
   m.cx.sleep = (ms) => {
     if (ms < 4000) return Promise.resolve();
-    return new Promise((res) => sleeps.push({ ms, res }));
+    return new Promise((res) => {
+      sleeps.push({ ms, res });
+      if (ms === 4000) backoffEntered.resolve();
+      if (ms === 60000) quotaEntered.resolve();
+    });
   };
 
   const o = m.make({ configReady: true, offline: "" });
   const frameTimer = m.cx.timers.find((t) => t.ms === 33);
   void o.poll(m.cx);
   void o.pollQuota(m.cx);
-  await new Promise((r) => setTimeout(r, 20));
+  await Promise.all([backoffEntered.promise, quotaEntered.promise]);
   assert.equal(traceCount, 1);
   assert.equal(quotaCount, 1);
-  assert.ok(sleeps.some((s) => s.ms === 4000), "poll entered 4s failure backoff");
-  assert.ok(sleeps.some((s) => s.ms === 60000), "pollQuota entered 60s interval");
 
   // Repaint and tick frames repeatedly while visible: neither sleep may wake early
   for (let i = 0; i < 10; i++) {
     o.render(m.cx);
     frameTimer.fn(m.cx);
   }
-  await new Promise((r) => setTimeout(r, 20));
+  await flushMicrotasks();
   assert.equal(traceCount, 1, "repaints never defeat poll 4s failure backoff");
   assert.equal(quotaCount, 1, "repaints never defeat pollQuota 60s interval");
 
-  // Park cleanly
+  // Park cleanly on explicit waitForResume signals
+  const pDone = deferred();
+  let parked = 0;
+  const origWait = o.waitForResume.bind(o);
+  o.waitForResume = () => { if (++parked >= 2) pDone.resolve(); return origWait(); };
   winVisible = false;
   sleeps.splice(0).forEach((s) => s.res());
-  await new Promise((r) => setTimeout(r, 15));
+  await pDone.promise;
 });
 
-test("explicit non-local or custom baseUrl blocks startMagpie action with zero exec calls", async () => {
+test("explicit invalid/non-local baseUrl or pre-discovery state disables targetOk with zero exec calls", async () => {
+  // 1. Pre-discovery window (#5): configReady=true + targetDiscovering=true -> Open Panel not clickable
+  const preDiscDef = deferred();
+  const preCalls = [];
+  const mPre = await loadMod({
+    home: tmpdir("predisc"),
+    exec: async (_cmd, args = []) => {
+      const joined = args.join(" ");
+      preCalls.push(joined);
+      if (joined.includes("gateway.json")) {
+        await preDiscDef.promise;
+        return { code: 0, stdout: JSON.stringify({ addr: "127.0.0.1:4425" }) };
+      }
+      return { code: 0, stdout: "{}" };
+    },
+  });
+  const oPre = mPre.make({ offline: "" });
+  const initP = oPre.initTarget(mPre.cx);
+  await flushMicrotasks();
+  assert.equal(oPre.targetDiscovering, true, "marked discovering while awaiting initial gateway.json");
+  assert.equal(oPre.cliControlState().targetOk, false, "targetOk stays false before initial discovery completes");
+  const openBtnWhileDiscovering = find(oPre.render(mPre.cx), "open-magpie")?.__node;
+  assert.ok(!openBtnWhileDiscovering?.args?.on_click, "#open-magpie is not clickable while discovering");
+  const callsBeforeOpen = preCalls.length;
+  await oPre.openMagpiePanel(mPre.cx);
+  assert.equal(preCalls.length, callsBeforeOpen, "openMagpiePanel refuses to execute while discovering");
+  preDiscDef.resolve();
+  await initP;
+  assert.equal(oPre.targetDiscovering, false);
+  assert.equal(oPre.baseUrl, "http://127.0.0.1:4425");
+  assert.equal(oPre.cliControlState().targetOk, false, "resolved non-default port stays read-only");
+
+  // 2. Explicit non-local baseUrl blocks Start Magpie
   const nonLocalHome = tmpdir("nonlocal");
   fs.mkdirSync(path.join(nonLocalHome, "mods/routing"), { recursive: true });
   fs.writeFileSync(path.join(nonLocalHome, "mods/routing/config.json"), JSON.stringify({ baseUrl: "http://10.0.0.5:3425" }));
@@ -2854,19 +3010,39 @@ test("explicit non-local or custom baseUrl blocks startMagpie action with zero e
   assert.equal(await o.startMagpie(m.cx), false);
   assert.equal(startExecs, 0, "explicit non-local baseUrl performs zero exec calls");
 
-  o.baseUrl = "http://127.0.0.1:4425";
-  o.discoveredBaseUrl = "http://127.0.0.1:4425";
-  o.explicitBaseUrl = false;
-  assert.equal(await o.startMagpie(m.cx), false);
-  assert.equal(startExecs, 0, "discovered custom port performs zero exec calls in startMagpie");
+  // 3. Explicit-but-invalid baseUrl ("/" or whitespace) never falls back to DEFAULT_BASE_URL (#7)
+  for (const rawUrl of ["/", "   "]) {
+    const badUrlHome = tmpdir("badurl");
+    fs.mkdirSync(path.join(badUrlHome, "mods/routing"), { recursive: true });
+    fs.writeFileSync(path.join(badUrlHome, "mods/routing/config.json"), JSON.stringify({ baseUrl: rawUrl }));
+    let execs = 0;
+    const mBad = await loadMod({
+      home: badUrlHome,
+      exec: async (_cmd, args = []) => {
+        const j = args.join(" ");
+        if (!j.includes("providers.json") && !j.includes("github.com")) execs += 1;
+        return { code: 0, stdout: "" };
+      },
+    });
+    const oBad = mBad.make({ offline: "err", failCount: 3 });
+    await oBad.initTarget(mBad.cx);
+    assert.equal(oBad.explicitBaseUrl, true);
+    assert.equal(oBad.cliControlState().targetOk, false, `${JSON.stringify(rawUrl)} refuses default fallback`);
+    assert.equal(find(oBad.render(mBad.cx), "start-magpie"), null);
+    execs = 0;
+    assert.equal(await oBad.startMagpie(mBad.cx), false);
+    assert.equal(execs, 0);
+  }
 });
 
-test("hidden panel with alerts enabled processes alerts while bounding routes <= 60 and flights empty", async () => {
+test("hidden panel with alerts enabled bounds routes <= 60 without rescanning unchanged flights every frame", async () => {
+  let layoutCalls = 0;
+  let winVisible = true;
   const layoutDoc = { id: "root", children: [{ id: "panel", hidden: false, children: [{ id: "panel-body", type: "stack", active: "files", children: [{ id: "files", content: { mod: "files" } }, { id: "routing", content: { mod: "routing" } }] }] }] };
   const m = await loadMod({
     home: ROOT,
-    window: () => ({ platform: "linux", visible: true }),
-    layout: () => layoutDoc,
+    window: () => ({ platform: "linux", visible: winVisible }),
+    layout: () => { layoutCalls += 1; return layoutDoc; },
   });
   const o = m.make({ configReady: true, offline: "", loaded: true, pid: 100, seq: 1 });
   o.alertsEnabled = true;
@@ -2910,12 +3086,29 @@ test("hidden panel with alerts enabled processes alerts while bounding routes <=
   assert.ok(o.routes.size <= 60, `routes capped <= 60 when hidden with alerts on (got ${o.routes.size})`);
   assert.equal(o.flights.size, 0, "completed flights do not accumulate while hidden");
   assert.equal(m.notes.length, 1, "error alerts still fire while routing panel is hidden");
+
+  // #8: Steady-state hidden ticks evaluate layout once per visible-window frame (0 when minimized) and skip redundant flight scans
+  let retireCalls = 0;
+  const origRetire = o.retireHiddenFlights.bind(o);
+  o.retireHiddenFlights = () => { retireCalls += 1; return origRetire(); };
+  layoutCalls = 0;
+  frameTimer.fn(m.cx);
+  frameTimer.fn(m.cx);
+  assert.equal(layoutCalls, 2, "layout evaluated once per frame when window visible");
+  assert.equal(retireCalls, 0, "steady-state hidden frames do not rescan flights");
+
+  winVisible = false;
+  layoutCalls = 0;
+  frameTimer.fn(m.cx);
+  assert.equal(layoutCalls, 0, "minimized window skips layout() altogether");
 });
 
 test("window restore while routing tab stays hidden wakes paused background polling without spuriously redrawing", async () => {
   let winVisible = true;
   const layoutDoc = { id: "root", children: [{ id: "panel", hidden: false, children: [{ id: "panel-body", type: "stack", active: "files", children: [{ id: "files", content: { mod: "files" } }, { id: "routing", content: { mod: "routing" } }] }] }] };
-  let traceWaitResolve = null;
+  let traceWaitDef = null;
+  let onTraceWait = null;
+  let onQuotaSleep = null;
   const quotaSleeps = [];
   let traceCalls = 0;
   let quotaCalls = 0;
@@ -2931,51 +3124,67 @@ test("window restore while routing tab stays hidden wakes paused background poll
       }
       if (joined.includes("/v1/magpie/trace")) {
         traceCalls += 1;
-        return new Promise((res) => {
-          traceWaitResolve = () => res({ code: 0, stdout: JSON.stringify({ object: "trace", pid: 100, seq: traceCalls, totals: { requests: 0, rerouted: 0, errors: 0 }, routes: [] }) });
-        });
+        traceWaitDef = deferred();
+        onTraceWait?.();
+        await traceWaitDef.promise;
+        return { code: 0, stdout: JSON.stringify({ object: "trace", pid: 100, seq: traceCalls, totals: { requests: 0, rerouted: 0, errors: 0 }, routes: [] }) };
       }
       return { code: 0, stdout: "" };
     },
   });
-  m.cx.sleep = (ms) => (ms >= 60000 ? new Promise((res) => quotaSleeps.push({ ms, res })) : Promise.resolve());
+  m.cx.sleep = (ms) => (ms >= 60000
+    ? new Promise((res) => { quotaSleeps.push({ ms, res }); onQuotaSleep?.(); })
+    : Promise.resolve());
 
   const o = m.make({ configReady: true, offline: "" });
   o.alertsEnabled = true;
   const frameTimer = m.cx.timers.find((t) => t.ms === 33);
+  const t1 = deferred(), q1 = deferred();
+  onTraceWait = () => t1.resolve();
+  onQuotaSleep = () => q1.resolve();
   void o.poll(m.cx);
   void o.pollQuota(m.cx);
-  await new Promise((r) => setTimeout(r, 15));
+  await Promise.all([t1.promise, q1.promise]);
   assert.equal(traceCalls, 1);
   assert.equal(quotaCalls, 1);
 
   // Minimize window and release in-flight awaits -> both loops park
+  let parked = 0;
+  const bothParked = deferred();
+  const origWait = o.waitForResume.bind(o);
+  o.waitForResume = () => { if (++parked >= 2) bothParked.resolve(); return origWait(); };
   winVisible = false;
-  traceWaitResolve();
-  traceWaitResolve = null;
+  traceWaitDef.resolve();
+  traceWaitDef = null;
   quotaSleeps.splice(0).forEach((s) => s.res());
-  await new Promise((r) => setTimeout(r, 15));
+  await bothParked.promise;
   assert.equal(o.pollPaused, true);
   assert.equal(o.quotaPaused, true);
 
   // Restore window while routing remains hidden on active:"files"; tick frame timer (no render())
   winVisible = true;
+  const t2 = deferred(), q2 = deferred();
+  onTraceWait = () => t2.resolve();
+  onQuotaSleep = () => q2.resolve();
   const redrawsBefore = m.cx.redraws;
   frameTimer.fn(m.cx);
   assert.equal(m.cx.redraws, redrawsBefore, "frame timer itself skips panel redraw while hidden");
-  await new Promise((r) => setTimeout(r, 15));
+  await Promise.all([t2.promise, q2.promise]);
   assert.equal(o.pollPaused, false, "poll wakes immediately on window restore even while routing tab is hidden");
   assert.equal(o.quotaPaused, false, "pollQuota wakes immediately on window restore even while routing tab is hidden");
   assert.equal(traceCalls, 2);
   assert.equal(quotaCalls, 2);
 
+  parked = 0;
+  const endParked = deferred();
+  o.waitForResume = () => { if (++parked >= 2) endParked.resolve(); return origWait(); };
   winVisible = false;
-  traceWaitResolve?.();
+  traceWaitDef.resolve();
   quotaSleeps.splice(0).forEach((s) => s.res());
-  await new Promise((r) => setTimeout(r, 15));
+  await endParked.promise;
 });
 
-test("concurrent discovery commits in sequence order and stale poll failure never overwrites manual recovery", async () => {
+test("concurrent discovery commits in sequence order and stale poll failure never overwrites or resets a recovered custom target", async () => {
   // Part A: Reverse-resolving deferred discoverGateway probes
   const gwResolvers = [];
   const m = await loadMod({
@@ -2999,9 +3208,11 @@ test("concurrent discovery commits in sequence order and stale poll failure neve
   assert.equal(await p1, false, "stale slower discovery probe never overwrites newer target");
   assert.equal(o.baseUrl, "http://127.0.0.1:4525");
 
-  // Part B: poll() failure reaches await discoverGateway(); manual refreshAll recovers while it awaits
+  // Part B (#1): Discovered non-default port 4425 hits 3rd poll failure -> awaits discoverGateway({ allowReset: true });
+  // manual refreshAll recovers on 4425 while delayed probe later reports `missing` (exit 3) -> MUST NOT reset to 3425 or wipe routes!
   let winVisible = true;
-  let resolvePollGw = null;
+  const gwProbeEntered = deferred();
+  const gwProbeResult = deferred();
   let pollMode = "fail";
   const mPoll = await loadMod({
     home: ROOT,
@@ -3009,39 +3220,67 @@ test("concurrent discovery commits in sequence order and stale poll failure neve
     exec: async (_cmd, args = []) => {
       const joined = args.join(" ");
       if (joined.includes("gateway.json")) {
-        return new Promise((res) => { resolvePollGw = res; });
+        gwProbeEntered.resolve();
+        return gwProbeResult.promise;
       }
       if (joined.includes("/v1/magpie/quotas")) return { code: 0, stdout: JSON.stringify({ data: [] }) };
       if (joined.includes("/v1/magpie/trace")) {
         if (pollMode === "fail" && joined.includes("wait=1")) throw new Error("transient failure");
         if (pollMode === "hang") return new Promise(() => {});
-        return { code: 0, stdout: JSON.stringify({ object: "trace", pid: 100, seq: 5, totals: { requests: 0, rerouted: 0, errors: 0 }, routes: [] }) };
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            object: "trace",
+            pid: 100,
+            seq: 5,
+            totals: { requests: 1, rerouted: 0, errors: 0 },
+            routes: [{ id: 88, agent: "claude", done: true, status: 200, tries: [] }],
+          }),
+        };
       }
       return { code: 0, stdout: "" };
     },
   });
-  const op = mPoll.make({ configReady: true, loaded: true, offline: "", pid: 100, seq: 4, failCount: 2 });
+  const op = mPoll.make({
+    configReady: true,
+    baseUrl: "http://127.0.0.1:4425",
+    discoveredBaseUrl: "http://127.0.0.1:4425",
+    loaded: true,
+    offline: "",
+    pid: 100,
+    seq: 4,
+    failCount: 2,
+  });
+  op.routes.set(1, { id: 1, agent: "claude", done: true, status: 200, tries: [] });
   void op.poll(mPoll.cx);
-  await new Promise((r) => setTimeout(r, 15));
-  assert.equal(typeof resolvePollGw, "function", "poll reached failCount === 3 and paused on discoverGateway()");
+  await gwProbeEntered.promise;
 
-  // Manual refreshAll recovers on the SAME gateway (routes empty, same traceGen) while probe awaits
+  // Manual refreshAll recovers on custom port 4425 while delayed missing probe is still out
   pollMode = "recover";
   await op.refreshAll(mPoll.cx);
   assert.equal(op.loaded, true);
   assert.equal(op.offline, "");
+  assert.ok(op.routes.has(88));
 
-  // Resolve poll's deferred gateway.json with missing/unchanged -> stale failure MUST NOT clobber recovery
+  // Resolve delayed gateway.json probe with `missing` (exit 3) -> MUST NOT tear down 4425!
+  const parked = deferred();
+  op.waitForResume = () => { parked.resolve(); return new Promise(() => {}); };
   pollMode = "hang";
-  resolvePollGw({ code: 3, stdout: "" });
   winVisible = false;
-  await new Promise((r) => setTimeout(r, 15));
+  gwProbeResult.resolve({ code: 3, stdout: "" });
+  await parked.promise;
+  assert.equal(op.baseUrl, "http://127.0.0.1:4425", "stale failure probe never resets recovered custom target back to 3425");
+  assert.equal(op.discoveredBaseUrl, "http://127.0.0.1:4425");
   assert.equal(op.loaded, true, "stale poll failure must not clear loaded after recovery");
   assert.equal(op.offline, "", "stale poll failure must not overwrite offline after recovery");
+  assert.ok(op.routes.has(88), "recovered routes stay intact");
 });
 
-test("switching gateways isolates in-flight requests, routes, pid, quotas, and burn-rate history", async () => {
-  const pendingA = { quota: null, trace: null };
+test("switching gateways isolates in-flight single-flight slots, routes, icons, drag state, CLI tails, and quota wakeups", async () => {
+  const aQuotaEntered = deferred(), aQuotaRes = deferred();
+  const aTraceEntered = deferred(), aTraceRes = deferred();
+  const bQuotaEntered = deferred(), bQuotaRes = deferred();
+  const bTraceEntered = deferred(), bTraceRes = deferred();
   let gwPort = 4525;
   const m = await loadMod({
     home: ROOT,
@@ -3050,40 +3289,38 @@ test("switching gateways isolates in-flight requests, routes, pid, quotas, and b
       if (joined.includes("gateway.json")) {
         return { code: 0, stdout: JSON.stringify({ addr: `127.0.0.1:${gwPort}` }) };
       }
-      if (joined.includes("3425/v1/magpie/quotas")) {
-        return new Promise((res) => { pendingA.quota = res; });
+      if (joined.includes("providers.json")) {
+        return { code: 0, stdout: JSON.stringify({ providers: [{ id: "localprov", icon: "anthropic" }] }) };
       }
-      if (joined.includes("3425/v1/magpie/trace")) {
-        return new Promise((res) => { pendingA.trace = res; });
-      }
-      if (joined.includes("4525/v1/magpie/quotas")) {
-        return {
-          code: 0,
-          stdout: JSON.stringify({ data: [{ provider: "codex", user: "b@example.com", windows: [{ name: "5 hours", remaining: 80 }] }] }),
-        };
-      }
-      if (joined.includes("4525/v1/magpie/trace")) {
-        return {
-          code: 0,
-          stdout: JSON.stringify({ object: "trace", pid: 100, seq: 1, totals: { requests: 1, rerouted: 0, errors: 0 }, routes: [{ id: 2, agent: "codex", done: true, status: 200, tries: [] }] }),
-        };
-      }
+      if (joined.includes("3425/v1/magpie/quotas")) { aQuotaEntered.resolve(); return aQuotaRes.promise; }
+      if (joined.includes("3425/v1/magpie/trace")) { aTraceEntered.resolve(); return aTraceRes.promise; }
+      if (joined.includes("4525/v1/magpie/quotas")) { bQuotaEntered.resolve(); return bQuotaRes.promise; }
+      if (joined.includes("4525/v1/magpie/trace")) { bTraceEntered.resolve(); return bTraceRes.promise; }
       return { code: 0, stdout: "" };
     },
   });
   m.cx.sleep = async () => {};
 
   const o = m.make({ configReady: true, loaded: true, offline: "", pid: 100, seq: 10 });
-  o.routes.set(1, { id: 1, agent: "claude", done: true, status: 200, tries: [] });
+  await o.discoverProviders();
+  o.applyTraceSnapshot({
+    object: "trace",
+    pid: 100,
+    seq: 11,
+    totals: { requests: 1, rerouted: 0, errors: 0 },
+    routes: [{ id: 1, agent: "claude", done: true, status: 200, tries: [], order: [{ provider: "sharedprov", icon: "openai" }] }],
+  }, m.cx);
   o.quotas = { claude: { name: "Claude", accounts: [{ allow: [{ label: "5h", left: 50 }] }] } };
   o.quotaHistory.set("claude", [{ at: Date.now(), left: 50 }]);
   o.prevQuotaLeft.set("claude", 50);
+  o.dragProvider = "claude";
+  o.overProvider = "codex";
+  o.dragAcct = { prov: "claude", key: "a1" };
+  o.overAcct = "a2";
 
   const pQuotaA = o.fetchQuotas(m.cx);
   const pTraceA = o.refreshAll(m.cx);
-  await new Promise((r) => setTimeout(r, 10));
-  assert.equal(typeof pendingA.quota, "function");
-  assert.equal(typeof pendingA.trace, "function");
+  await Promise.all([aQuotaEntered.promise, aTraceEntered.promise]);
 
   assert.equal(await o.discoverGateway(), true);
   assert.equal(o.baseUrl, "http://127.0.0.1:4525");
@@ -3092,26 +3329,145 @@ test("switching gateways isolates in-flight requests, routes, pid, quotas, and b
   assert.deepEqual(o.quotas, {}, "quotas cleared on target switch");
   assert.equal(o.quotaHistory.size, 0, "quotaHistory cleared on target switch");
   assert.equal(o.prevQuotaLeft.size, 0, "prevQuotaLeft cleared on target switch");
-  assert.equal(o.quotaInFlight, null, "stale quota single-flight detached on switch");
-  assert.equal(o.traceInFlight, null, "stale trace single-flight detached on switch");
+  assert.equal(o.providerIcons.get("localprov"), "anthropic", "installed providers.json icon survives switch");
+  assert.equal(o.providerIcons.has("sharedprov"), false, "target-learned icon cleared on switch");
+  assert.equal(o.dragProvider, null, "provider drag source cleared on switch");
+  assert.equal(o.overProvider, null);
+  assert.equal(o.dragAcct, null, "account drag source cleared on switch");
+  assert.equal(o.overAcct, null);
 
-  // Target B launches fresh requests (doesn't reuse A) and ignores late A responses even when pid === 100 matches
-  await Promise.all([o.fetchQuotas(m.cx), o.refreshAll(m.cx)]);
-  assert.ok(o.quotas.codex && !o.quotas.claude, "B's quotas loaded");
-  assert.ok(o.routes.has(2) && !o.routes.has(1), "B's routes loaded without A leakage");
+  // Start B BEFORE releasing A so A's `finally` runs while B is genuinely in flight!
+  const pQuotaB = o.fetchQuotas(m.cx);
+  const slotQuotaB = o.quotaInFlight;
+  const pTraceB = o.refreshAll(m.cx);
+  const slotTraceB = o.traceInFlight;
+  await Promise.all([bQuotaEntered.promise, bTraceEntered.promise]);
+  assert.ok(slotQuotaB && o.quotaInFlight === slotQuotaB);
+  assert.ok(slotTraceB && o.traceInFlight === slotTraceB);
 
-  pendingA.quota({ code: 0, stdout: JSON.stringify({ data: [{ provider: "claude", user: "a@example.com", windows: [{ name: "5 hours", remaining: 99 }] }] }) });
-  pendingA.trace({ code: 0, stdout: JSON.stringify({ object: "trace", pid: 100, seq: 11, totals: { requests: 1, rerouted: 0, errors: 0 }, routes: [{ id: 99, agent: "claude", done: true, status: 200, tries: [] }] }) });
+  aQuotaRes.resolve({ code: 0, stdout: JSON.stringify({ data: [{ provider: "claude", user: "a@example.com", windows: [{ name: "5 hours", remaining: 99 }] }] }) });
+  aTraceRes.resolve({ code: 0, stdout: JSON.stringify({ object: "trace", pid: 100, seq: 12, totals: { requests: 1, rerouted: 0, errors: 0 }, routes: [{ id: 99, agent: "claude", done: true, status: 200, tries: [] }] }) });
   await Promise.all([pQuotaA, pTraceA]);
-  await new Promise((r) => setTimeout(r, 10));
 
-  assert.ok(!o.quotas.claude && o.quotas.codex, "late A quota never overwrites B");
-  assert.ok(!o.routes.has(99) && o.routes.has(2), "late A trace never enters B even with matching pid");
+  // Crucial invariant: late A's `finally` MUST NOT clear B's active slots!
+  assert.equal(o.quotaInFlight, slotQuotaB, "late A quota never clears B's active single-flight slot");
+  assert.equal(o.traceInFlight, slotTraceB, "late A trace never clears B's active single-flight slot");
+  assert.equal(o.quotaBusy, true);
+  assert.equal(o.traceBusy, true);
+  assert.ok(!o.quotas.claude && !o.routes.has(99), "late A payloads dropped");
+
+  bQuotaRes.resolve({ code: 0, stdout: JSON.stringify({ data: [{ provider: "codex", user: "b@example.com", windows: [{ name: "5 hours", remaining: 80 }] }] }) });
+  bTraceRes.resolve({ code: 0, stdout: JSON.stringify({ object: "trace", pid: 100, seq: 1, totals: { requests: 1, rerouted: 0, errors: 0 }, routes: [{ id: 2, agent: "codex", done: true, status: 200, tries: [] }] }) });
+  await Promise.all([pQuotaB, pTraceB]);
+  assert.ok(o.quotas.codex && !o.quotas.claude);
+  assert.ok(o.routes.has(2) && !o.routes.has(99));
   assert.equal(o.quotaBusy, false);
   assert.equal(o.traceBusy, false);
+
+  // CLI writes in flight across switch release locks cleanly without stale UI write-backs / follow-up status queries
+  const useEntered = deferred(), useRes = deferred();
+  const modelEntered = deferred(), modelRes = deferred();
+  const cliAfterSwitch = [];
+  const mCli = await loadMod({
+    home: ROOT,
+    exec: async (_cmd, args = []) => {
+      const joined = args.join(" ");
+      if (joined.includes("'use'")) { useEntered.resolve(); return useRes.promise; }
+      if (joined.includes("'claude' 'claude/sonnet'")) { modelEntered.resolve(); return modelRes.promise; }
+      cliAfterSwitch.push(joined);
+      return { code: 0, stdout: "" };
+    },
+  });
+  const oc = mCli.make({ configReady: true, loaded: true, offline: "" });
+  const pProf = oc.applyProfile("Saver", mCli.cx);
+  await useEntered.promise;
+  oc.switchTarget("http://127.0.0.1:4525", mCli.cx);
+  useRes.resolve({ code: 0, stdout: "" });
+  await pProf;
+  assert.equal(oc.profileBusy, "", "profile write lock still releases cleanly");
+  assert.equal(oc.activeProfile, "", "stale applyProfile never restores activeProfile after switch");
+  assert.equal(mCli.notes.length, 0, "stale applyProfile fires zero toasts after switch");
+
+  const oc2 = mCli.make({ configReady: true, loaded: true, offline: "" });
+  const pMod = oc2.setAgentModel("claude", "claude/sonnet", mCli.cx);
+  await modelEntered.promise;
+  oc2.switchTarget("http://127.0.0.1:4525", mCli.cx);
+  cliAfterSwitch.length = 0;
+  modelRes.resolve({ code: 0, stdout: "" });
+  await pMod;
+  assert.equal(oc2.agentWrites.size, 0, "agent write lock still releases cleanly");
+  assert.equal(cliAfterSwitch.length, 0, "stale setAgentModel skips follow-up local status query after switch");
+  assert.equal(mCli.notes.length, 0, "stale setAgentModel fires zero toasts after switch");
 });
 
-test("startMagpie handles throwing notify lock safety, pending detached status, and demo Retry reload", async () => {
+test("pollQuota immediately re-queries after target switch during fetch and shortens 300s sleep on reveal transition", async () => {
+  let winVisible = true;
+  let layoutDoc = { id: "root", children: [{ id: "panel", hidden: true, children: [{ id: "routing", content: { mod: "routing" } }] }] };
+  const qAEntered = deferred(), qARes = deferred();
+  const qBEntered = deferred();
+  const sleeps = [];
+  let qASleepEntered = deferred();
+
+  const m = await loadMod({
+    home: ROOT,
+    window: () => ({ platform: "linux", visible: winVisible }),
+    layout: () => layoutDoc,
+    exec: async (_cmd, args = []) => {
+      const joined = args.join(" ");
+      if (joined.includes("3425/v1/magpie/quotas")) {
+        qAEntered.resolve();
+        return qARes.promise;
+      }
+      if (joined.includes("4525/v1/magpie/quotas")) {
+        qBEntered.resolve();
+        return { code: 0, stdout: JSON.stringify({ data: [] }) };
+      }
+      return { code: 0, stdout: "" };
+    },
+  });
+  m.cx.sleep = (ms) => {
+    if (ms < 10000) return Promise.resolve();
+    return new Promise((res) => {
+      sleeps.push({ ms, res });
+      qASleepEntered.resolve();
+    });
+  };
+
+  const o = m.make({ configReady: true, offline: "" });
+  o.alertsEnabled = true;
+  void o.pollQuota(m.cx);
+  await qAEntered.promise;
+
+  // Target switches while pollQuota is awaiting A's fetch (no sleep waiter registered yet!)
+  o.switchTarget("http://127.0.0.1:4525", m.cx);
+  qARes.resolve({ code: 0, stdout: JSON.stringify({ data: [] }) });
+  await qBEntered.promise;
+  assert.equal(sleeps.length, 0, "switch during fetchQuotas skips 300s/60s sleep and queries B immediately");
+
+  // Wait for B's 300s background sleep while hidden, then reveal panel via render() -> shortens to 60s foreground sleep!
+  await qASleepEntered.promise;
+  assert.equal(sleeps.at(-1)?.ms, 300000);
+  qASleepEntered = deferred();
+  layoutDoc = { id: "root", children: [{ id: "panel", hidden: false, children: [{ id: "panel-body", type: "stack", active: "routing", children: [{ id: "routing", content: { mod: "routing" } }] }] }] };
+  o.render(m.cx);
+  await qASleepEntered.promise;
+  assert.ok(sleeps.at(-1)?.ms <= 60000, `reveal shortens background 300s sleep to <= 60s (got ${sleeps.at(-1)?.ms})`);
+
+  // Repeated render while visible never wakes the 60s sleep again
+  const countBefore = sleeps.length;
+  o.render(m.cx);
+  o.render(m.cx);
+  await flushMicrotasks();
+  assert.equal(sleeps.length, countBefore, "subsequent visible renders never wake the foreground quota sleep");
+
+  const parked = deferred();
+  o.waitForResume = () => { parked.resolve(); return new Promise(() => {}); };
+  winVisible = false;
+  sleeps.splice(0).forEach((s) => s.res());
+  await parked.promise;
+});
+
+test("startMagpie and retryGateway isolate async tails across target switches, fallback gating, Retry visibility, and demo Retry", async () => {
   // 1. Throwing notify never jams startingGateway lock
   const mLock = await loadMod({ home: ROOT, exec: async () => ({ code: 0, stdout: "" }) });
   const oLock = mLock.make({ configReady: true, offline: "err", failCount: 3 });
@@ -3121,23 +3477,68 @@ test("startMagpie handles throwing notify lock safety, pending detached status, 
   assert.equal(await oLock.startMagpie(mLock.cx), false);
   assert.equal(oLock.startingGateway, false, "throwing notify never jams startingGateway");
 
-  // 2. Detached launch exits 0 but gateway stays unreachable -> returns false with calm pending message
+  // 2. While `daemon start` awaits, target switches to read-only 4525 -> Unix fallback NEVER runs `nohup magpie tray`
+  const dsEntered = deferred(), dsRes = deferred();
+  let launchedTray = false;
+  const mSwitch = await loadMod({
+    home: ROOT,
+    exec: async (_cmd, args = []) => {
+      const joined = args.join(" ");
+      if (joined.includes("'daemon' 'start'")) { dsEntered.resolve(); return dsRes.promise; }
+      if (joined.includes("nohup magpie tray")) { launchedTray = true; return { code: 0, stdout: "" }; }
+      return { code: 0, stdout: "" };
+    },
+  });
+  const oSwitch = mSwitch.make({ configReady: true, offline: "Remote trace error", failCount: 3 });
+  const pStart = oSwitch.startMagpie(mSwitch.cx);
+  await dsEntered.promise;
+  oSwitch.switchTarget("http://127.0.0.1:4525", mSwitch.cx);
+  dsRes.resolve({ code: 2, stdout: "", stderr: "daemon exit 2" });
+  assert.equal(await pStart, false);
+  assert.equal(launchedTray, false, "switch to read-only target blocks Unix tray fallback");
+  assert.equal(oSwitch.startGatewayError, null, "stale failed Start never populates startGatewayError onto new target");
+
+  // 3. Unix detached fallback (`daemon start` exits 1, `nohup magpie tray` exits 0) writes gateway.json 4425 that stays unreachable
+  // -> returns false with pending hint, and BOTH Retry button AND pending hint render visibly!
+  const fbCalls = [];
   const mPending = await loadMod({
     home: ROOT,
     exec: async (_cmd, args = []) => {
       const joined = args.join(" ");
-      if (joined.includes("'daemon' 'start'")) return { code: 0, stdout: "" };
-      if (joined.includes("gateway.json")) return { code: 3, stdout: "" };
+      fbCalls.push(joined);
+      if (joined.includes("'daemon' 'start'")) return { code: 1, stdout: "" };
+      if (joined.includes("nohup magpie tray")) return { code: 0, stdout: "" };
+      if (joined.includes("gateway.json")) return { code: 0, stdout: JSON.stringify({ addr: "127.0.0.1:4425" }) };
       if (joined.includes("/v1/magpie/trace")) throw new Error("connection refused");
       return { code: 0, stdout: "" };
     },
   });
   const oPending = mPending.make({ configReady: true, offline: "Remote trace error: connection refused", failCount: 3 });
   assert.equal(await oPending.startMagpie(mPending.cx), false);
+  assert.ok(fbCalls.some((s) => s.includes("nohup magpie tray")), "exercised Unix detached tray fallback");
+  assert.equal(oPending.baseUrl, "http://127.0.0.1:4425");
   assert.deepEqual(oPending.startGatewayError, { kind: "pending" });
   assert.equal(oPending.formatStartGatewayError(), "Start requested — gateway not reachable yet; click Retry");
+  const pendingTree = oPending.render(mPending.cx);
+  assert.deepEqual(texts(find(pendingTree, "offline-retry")), ["Retry"], "Retry remains visible after Start-driven switch");
+  assert.deepEqual(texts(find(pendingTree, "start-magpie-error")), ["Start requested — gateway not reachable yet; click Retry"]);
 
-  // 3. Demo mode Retry reloads demo.json with zero network/exec calls
+  // 4. Retry tail: Retry moving A->B failure resets failCount to 1 (does NOT inherit A's prevFails)
+  const mRetryMove = await loadMod({
+    home: ROOT,
+    exec: async (_cmd, args = []) => {
+      const j = args.join(" ");
+      if (j.includes("gateway.json")) return { code: 0, stdout: JSON.stringify({ addr: "127.0.0.1:4425" }) };
+      if (j.includes("/v1/magpie/trace")) throw new Error("unreachable");
+      return { code: 0, stdout: "" };
+    },
+  });
+  const oRetryMove = mRetryMove.make({ configReady: true, offline: "Old error on 3425", failCount: 5 });
+  assert.equal(await oRetryMove.retryGateway(mRetryMove.cx), false);
+  assert.equal(oRetryMove.failCount, 1, "moving targets during Retry starts failCount fresh at 1");
+  assert.equal(oRetryMove.offline, "Magpie gateway unreachable (http://127.0.0.1:4425)");
+
+  // 5. Demo mode Retry reloads demo.json with zero network/exec calls
   const demoHome = tmpdir("demoretry");
   fs.mkdirSync(path.join(demoHome, "mods/routing"), { recursive: true });
   fs.writeFileSync(path.join(demoHome, "mods/routing/config.json"), JSON.stringify({ demo: true }));

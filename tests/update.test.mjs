@@ -628,7 +628,10 @@ test("on Windows provider discovery is phrased for PowerShell, follows magpie's 
   await o4.discoverGateway();
   assert.equal(gwCalls[0][0], "powershell.exe");
   assert.ok(gwCalls[0][4].includes("XDG_CONFIG_HOME") && gwCalls[0][4].includes("gateway.json"));
-  assert.ok(gwCalls[0][4].includes("exit 3"), "PowerShell probe uses exit 3 for missing files");
+  assert.ok(gwCalls[0][4].includes("ItemNotFoundException") && gwCalls[0][4].includes("exit 3"),
+    "PowerShell probe reserves exit 3 strictly for typed missing-path exceptions");
+  assert.ok(gwCalls[0][4].includes("if (-not $p) { exit 1 }"),
+    "PowerShell probe treats unresolved config root as error (exit 1), not missing");
   assert.equal(o4.baseUrl, "http://127.0.0.1:4123");
 
   const shCalls = [];
@@ -641,7 +644,8 @@ test("on Windows provider discovery is phrased for PowerShell, follows magpie's 
   const o5 = m5.make({ configReady: true });
   const shRes = await o5.readMagpieConfigFile("gateway.json");
   assert.equal(shRes.status, "missing");
-  assert.ok(shCalls[0][2].includes("exit 3"), "Unix probe uses exit 3 for missing files");
+  assert.ok(shCalls[0][2].includes("-d \"$dir\"") && shCalls[0][2].includes("-x \"$dir\"") && shCalls[0][2].includes("exit 3"),
+    "Unix probe checks directory traversability before exiting 3");
 });
 
 test("install.ps1, the Windows installer, never poisons a successful install's exit code", () => {
