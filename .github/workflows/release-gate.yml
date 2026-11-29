@@ -37,12 +37,22 @@ jobs:
         with:
           node-version: "22"
 
+      - name: Run PR checks (syntax, JSON, tests)
+        if: ${{ github.event_name == 'pull_request' }}
+        run: |
+          node --check mods/routing/main.js
+          node --check mods/tabs-routing/main.js
+          for f in layouts/Magpie.json mods/routing/mod.json mods/tabs-routing/mod.json mods/routing/demo.json mods/routing/config.example.json; do
+            node -e 'JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"))' "$f"
+          done
+          HM_REQUIRE_UPDATERS=1 node --test --test-reporter=spec tests/*.test.mjs
+
       - name: Run release-check (--out dist)
-        if: ${{ github.event_name != 'workflow_dispatch' || inputs.mode != 'published' }}
+        if: ${{ github.event_name != 'pull_request' && (github.event_name != 'workflow_dispatch' || inputs.mode != 'published') }}
         run: bash scripts/release-check.sh --out dist
 
       - name: Upload release assets
-        if: ${{ github.event_name != 'workflow_dispatch' || inputs.mode != 'published' }}
+        if: ${{ github.event_name != 'pull_request' && (github.event_name != 'workflow_dispatch' || inputs.mode != 'published') }}
         uses: actions/upload-artifact@v4
         with:
           name: release-assets
