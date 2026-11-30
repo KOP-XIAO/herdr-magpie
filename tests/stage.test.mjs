@@ -20,6 +20,42 @@ async function flushMicrotasks(rounds = 8) {
   for (let i = 0; i < rounds; i++) await Promise.resolve();
 }
 
+// The trace a live gateway answers with: one sequence, nothing routed yet.
+const TRACE = { object: "trace", seq: 1, totals: { requests: 1, rerouted: 0, errors: 0 }, routes: [] };
+// The quotas body every fixture answers with, so a fetch is cheap and empty.
+const QUOTAS = { code: 0, stdout: JSON.stringify({ data: [] }) };
+
+// The fixture the three tests below share: a visible Linux window, the routing
+// panel in the layout (hidden on request), and an exec that answers only the
+// commands the scenario names — everything else succeeds silently. With
+// holdGw, gateway.json's read is parked until release() answers it, and
+// `entered` says when that read began.
+async function fixture(answers, { holdGw = false, hidden = false } = {}) {
+  const gw = deferred(), entered = deferred();
+  const quotas = { fetches: 0 };
+  const m = await loadMod({
+    home: ROOT,
+    window: () => ({ platform: "linux", visible: true }),
+    layout: () => ({ id: "root", children: [{ id: "routing", hidden, content: { mod: "routing" } }] }),
+    exec: async (_cmd, args = []) => {
+      const joined = args.join(" ");
+      if (holdGw && joined.includes("gateway.json")) { entered.resolve(); return gw.promise; }
+      const hit = Object.keys(answers).find((k) => joined.includes(k));
+      if (hit) return answers[hit]();
+      if (joined.includes("/v1/magpie/quotas")) quotas.fetches += 1;
+      return QUOTAS;
+    },
+  });
+  return {
+    m,
+    // a stage mid-failure: where every recovery tail below starts from
+    stage: (over = {}) => m.make({ configReady: true, offline: "Remote trace error: refused", failCount: 3, ...over }),
+    entered: entered.promise,
+    release: (addr) => gw.resolve({ code: 0, stdout: JSON.stringify({ addr }) }),
+    quotas,
+  };
+}
+
 // Total recorder nodes in a rendered tree: what one frame costs to build.
 function nodeCount(tree) {
   const seen = new Set();
@@ -3561,4 +3597,173 @@ test("startMagpie and retryGateway isolate async tails across target switches, f
   assert.equal(oDemo.loaded, true);
   assert.equal(oDemo.routes.has(7), true);
   assert.equal(demoExecs, 0, "demo Retry never runs exec");
+});
+
+test("a just-recovered target never earns a duplicate tray, a Start switch, or a stuck Connecting Retry", async () => {
+  // 1. The default gateway brings itself back while `daemon start` is still
+  //    pending: a successful trace must keep the Unix tray fallback from
+  //    running at all, instead of leaving a second copy of the daemon.
+  const ds = deferred(), dsRes = deferred();
+  let trayLaunches = 0;
+  const f1 = await fixture({
+    "'daemon' 'start'": () => { ds.resolve(); return dsRes.promise; },
+    "nohup magpie tray": () => { trayLaunches += 1; return { code: 0, stdout: "" }; },
+  });
+  const o1 = f1.stage();
+  const p1 = o1.startMagpie(f1.m.cx);
+  await ds.promise;
+  o1.applyTraceSnapshot(TRACE, f1.m.cx, { fromPoll: false });
+  assert.equal(o1.offline, "", "the default target is reachable again");
+  dsRes.resolve({ code: 2, stdout: "", stderr: "daemon start refused" });
+  assert.equal(await p1, false, "a recovered Start reports no further work");
+  assert.equal(trayLaunches, 0, "zero tray fallback once the gateway recovered on its own");
+  assert.equal(o1.startGatewayError, null, "no stale Start error on a recovered target");
+
+  // 1b. The gateway recovers during discovery, then drops again: the Start
+  //     that sampled the pre-recovery ok-seq must not resample it and park a
+  //     "pending" error on a target that already answered.
+  const dropped = deferred();
+  const f1b = await fixture({
+    "'daemon' 'start'": () => ({ code: 0, stdout: "" }),
+    "/v1/magpie/trace": () => { dropped.resolve(); throw new Error("gateway gone again"); },
+  }, { holdGw: true });
+  // A poll that fails once and then parks on its 4s backoff: the real path
+  // that takes a recovered target back offline.
+  f1b.m.cx.sleep = (ms) => (ms > 3000 ? new Promise(() => {}) : Promise.resolve());
+  const o1b = f1b.stage({ alertsEnabled: true });
+  const p1b = o1b.startMagpie(f1b.m.cx);
+  await f1b.entered;
+  assert.ok(o1b.applyTraceSnapshot(TRACE, f1b.m.cx, { fromPoll: false }), "the gateway recovered once");
+  assert.equal(o1b.offline, "", "and it reads as reachable");
+  void o1b.poll(f1b.m.cx);
+  await dropped.promise;
+  assert.notEqual(o1b.offline, "", "the next failed poll takes it back offline");
+  f1b.release("127.0.0.1:4499");
+  assert.equal(await p1b, false, "Start reports no further work on the offline target");
+  assert.equal(o1b.startGatewayError, null, "the recovered-then-lost target never gets a Start error");
+
+  // 2. The gateway recovers while `discoverGateway` reads gateway.json: the
+  //    late result must not switch the target out from under that recovery.
+  const f2 = await fixture({ "'daemon' 'start'": () => ({ code: 0, stdout: "" }) }, { holdGw: true });
+  f2.m.cx.sleep = async () => {};
+  const o2 = f2.stage();
+  const p2 = o2.startMagpie(f2.m.cx);
+  await f2.entered;
+  o2.applyTraceSnapshot(TRACE, f2.m.cx, { fromPoll: false });
+  f2.release("127.0.0.1:4499");
+  assert.equal(await p2, true, "Start settles on the recovered target");
+  assert.equal(o2.baseUrl, "http://127.0.0.1:3425", "the late discovery result never switches away from the recovered default target");
+  assert.equal(o2.offline, "", "and it stays reachable");
+
+  // 3. Retry moves A->B while A recovers and B's first refresh fails: B must
+  //    leave "Connecting to Magpie…" with a fresh, retryable failure — never
+  //    parked in Connecting because A's recovery looked like B's answer.
+  const f3 = await fixture({}, { holdGw: true });
+  const o3 = f3.stage({ failCount: 5 });
+  const p3 = o3.retryGateway(f3.m.cx);
+  await f3.entered;
+  // The old target answers while the new one's port is being read: a real
+  // snapshot of the pre-move target, exactly the window the tail must ignore.
+  const oldRecovered = o3.applyTraceSnapshot(TRACE, f3.m.cx, { fromPoll: false });
+  assert.ok(oldRecovered && o3.offline === "", "the old target recovered during discovery");
+  f3.release("127.0.0.1:4599");
+  assert.equal(await p3, false, "Retry reports the new target as unreachable");
+  assert.equal(o3.baseUrl, "http://127.0.0.1:4599", "Retry did move to the discovered target");
+  assert.notEqual(o3.offline, "Connecting to Magpie…", "the new target never sticks on Connecting");
+  assert.equal(o3.failCount, 1, "the moved target starts a fresh, retryable failure");
+  assert.notEqual(find(o3.render(f3.m.cx), "offline-retry"), null, "Retry stays offered on the moved target");
+});
+
+test("a 300s background quota sleep still shortens when the panel was already visible", async () => {
+  // Every quota interval is long; only the fetch's 800ms busy delay is short.
+  // Anything above a second is held, so no test time is spent sleeping.
+  const quotaSleeps = [];
+  const bgSleep = deferred();
+  let onSleep = null;
+  // The panel is hidden, so pollQuota parks in the 300s background interval
+  // while alerts keep it awake.
+  const { m, quotas } = await fixture({}, { hidden: true });
+  m.cx.sleep = (ms) => {
+    if (ms <= 1000) return Promise.resolve();
+    let res;
+    const p = new Promise((r) => { res = r; });
+    quotaSleeps.push({ ms, res, p });
+    onSleep?.();
+    return p;
+  };
+
+  // A clock the test can walk forward, restored whatever happens below.
+  const realNow = Date.now;
+  let clock = 1700000000000;
+  Date.now = () => clock;
+  const o = m.make({ configReady: true, offline: "", alertsEnabled: true });
+  try {
+    // The panel reported visible last time round — the exact state the
+    // shortening used to miss.
+    o._lastPanelVisible = true;
+    const loop = o.pollQuota(m.cx);
+    onSleep = () => bgSleep.resolve();
+    await bgSleep.promise;
+    assert.equal(quotaSleeps.length, 1, "the hidden fetch parked in one background sleep");
+    assert.equal(quotaSleeps[0].ms, 300000, "that sleep is the 300s background interval");
+    assert.equal(o._quotaSleepIsBg, true, "the sleep is flagged as background");
+
+    // Becoming visible shortens the parked sleep even though _lastPanelVisible
+    // was already true before the call.
+    o.syncVisibility(true, true);
+    assert.equal(o._quotaSleepShortened, true, "the background sleep is marked shortened");
+
+    // 10s into the 300s: the shortened wait is what is left of the 60s
+    // foreground interval, not a fresh 60s after another fetch.
+    clock += 10000;
+    const shortened = deferred();
+    onSleep = () => { if (quotaSleeps.length >= 2) shortened.resolve(); };
+    o.isPanelVisible = () => true;
+    await shortened.promise;
+    assert.equal(quotas.fetches, 1, "the shortened wait never re-fetched the quotas");
+    const second = quotaSleeps[1];
+    assert.equal(second.ms, 50000, `the shortened wait is the remainder of 60s, not a new 60s (got ${second.ms})`);
+
+    // A repeat reveal must not wake the already-shortened 50s sleep again.
+    let woke = false;
+    void second.p.then(() => { woke = true; });
+    const waiters = [...o._quotaSleepWaiters];
+    o.syncVisibility(true, true);
+    await flushMicrotasks(16);
+    assert.equal(woke, false, "an already-visible panel does not wake the shortened sleep again");
+    assert.equal(o._quotaSleepWaiters.size, waiters.length, "and its waiter set is untouched");
+    assert.equal([...o._quotaSleepWaiters][0], waiters[0], "by the same waiter reference");
+    assert.equal(quotas.fetches, 1, "and the quotas were not queried again");
+    assert.equal(quotaSleeps.length, 2, "and no third sleep is queued");
+
+    // Park the loop cleanly so no background work outlives the test: a
+    // waitForResume that throws a sentinel, and the loop's own promise that
+    // catches it.
+    const PARK = Symbol("park");
+    o.waitForResume = () => { throw PARK; };
+    o.alertsEnabled = false;
+    quotaSleeps.splice(1).forEach((s) => s.res());
+    await loop.catch((e) => {
+      if (e !== PARK) throw e;
+    });
+  } finally {
+    Date.now = realNow;
+    quotaSleeps.forEach((s) => s.res());
+  }
+});
+
+test("a hidden repaint of the demo stage keeps demo.json's finished flights", async () => {
+  const { m } = await fixture({}, { hidden: true });
+  const o = m.make({ demo: true });
+  await o.loadDemo(m.cx);
+  const finished = [...o.flights.values()].find((f) => o.routes.get(f.id)?.done);
+  assert.ok(finished, "demo.json holds a flight whose request already finished");
+  const { id: finishedId, state: finishedState, seat: finishedSeat } = finished;
+
+  // Hide the panel and repaint: the demo picture must survive intact.
+  assert.equal(o.isPanelVisible(), false, "the panel is hidden");
+  assert.doesNotThrow(() => o.render(m.cx));
+  assert.ok(o.flights.has(finishedId), "the finished flight survives a hidden repaint");
+  assert.equal(o.flights.get(finishedId).state, finishedState, "and keeps its completed animation state");
+  assert.equal(o.flights.get(finishedId).seat, finishedSeat, "and keeps the seat it landed on");
 });
