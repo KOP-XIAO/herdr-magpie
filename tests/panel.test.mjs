@@ -5,7 +5,8 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { loadMod, storage, texts, find, ROOT } from "./harness.mjs";
+import { readFileSync } from "node:fs";
+import { loadMod, storage, texts, find, hover, REPO, ROOT } from "./harness.mjs";
 
 // the stage demo.json describes, as config.json's "demo": true loads it
 async function demo() {
@@ -54,6 +55,16 @@ test("filtering by an agent puts its chip after the title and counts only its re
   assert.deepEqual(header(draw()), ["Requests", "Claude", "×", "1 active", "1 recent"]);
 });
 
+test("the footer shows retries only when the retry count is positive", async () => {
+  const { o, draw } = await demo();
+  const footer = () => draw().find((text) => text.startsWith("pid "));
+  o.totals = { ...o.totals, requests: 142, rerouted: 0 };
+  assert.equal(footer(), "pid 48210 · 142 calls");
+
+  o.totals.rerouted = 2;
+  assert.equal(footer(), "pid 48210 · 142 calls · 2 retried");
+});
+
 test("the old labels are gone", async () => {
   const { line } = await demo();
   assert.doesNotMatch(line(), /IN FLIGHT|in flight|RECENT|REQUESTS|\d+ live/);
@@ -68,77 +79,315 @@ test("a request's expanded try list says active, not in flight", async () => {
   assert.deepEqual(row.slice(-3), ["#1", "Somewhere", "active"], row.join(" | "));
 });
 
-test("the update pill: only when a newer release exists, right after the title", async () => {
+test("the brand zone: at rest only the title, and the version only while hovered", async () => {
   const { o, cx, draw } = await demo();
   o.demo = false; // a demo stage never offers an update
   o.modVersion = "1.2.3";
-
   o.upd.latest = "1.2.3";
-  assert.equal(find(o.render(cx), "mod-update"), null, "on the latest release: no pill");
-  assert.deepEqual(texts(find(o.render(cx), "mod-version")), ["v1.2.3"], "subtle version badge sits next to the title");
-  assert.deepEqual(draw().slice(0, 3), ["Magpie", "v1.2.3", o.remoteLabel], "version badge follows title directly with no separator dot");
 
+  // At rest the header is one quiet line: the word Magpie, then the sync
+  // button. No arrow, no version, no pill, no notes card.
+  const rest = draw();
+  assert.equal(rest[0], "Magpie", "at rest: the header opens with the plain title");
+  assert.equal(find(o.render(cx), "brand-version"), null, "at rest: no version number");
+  assert.equal(find(o.render(cx), "brand-pill"), null, "at rest: no version pill");
+  assert.equal(find(o.render(cx), "brand-notes-card"), null, "at rest: no release-notes card");
+  assert.equal(find(o.render(cx), "brand-dot"), null, "at rest and up to date: no dot");
+  assert.equal(find(o.render(cx), "mod-version"), null, "the old always-on version badge is gone");
+  assert.equal(find(o.render(cx), "mod-update"), null, "the old always-on update pill is gone");
+  assert.ok(rest.includes("mods/routing/icons/sync.svg"), "the double-arc sync icon is in the header");
+  assert.ok(!rest.some((s) => s === "↗"), "no permanent jump arrow beside the title");
+  assert.match(find(o.render(cx), "open-magpie").__node.args.tooltip, /Open Magpie ↗/);
+
+  // Stage "ver": the number fades in beside the title.
+  hover(o, cx, "open-magpie");
+  const version = find(o.render(cx), "brand-version").__node;
+  assert.equal(version.args.opacity, 0, "the stable version node starts transparent");
+  assert.deepEqual(version.args.transition, ["opacity", { duration: 150 }]);
+  cx.advance(16);
+  assert.equal(find(o.render(cx), "brand-version").__node.args.opacity, 1);
+  assert.deepEqual(texts(find(o.render(cx), "brand-version")), ["v1.2.3"], "hovering Magpie reveals the version beside it");
+  assert.equal(find(o.render(cx), "brand-pill"), null, "still a label, not a pill");
+  const ver = draw();
+  assert.ok(ver.indexOf("v1.2.3") > ver.indexOf("Magpie"), "the version sits after the title");
+  assert.ok(ver.indexOf("v1.2.3") < ver.indexOf("mods/routing/icons/sync.svg"), "the version never pushes the sync button out of the header");
+
+  // Stage "pill": the pointer is in the version slot, so the number becomes
+  // the clickable capsule in place.
+  hover(o, cx, "brand-version-slot");
+  hover(o, cx, "open-magpie", false);
+  const pill = find(o.render(cx), "brand-pill");
+  assert.ok(pill, "the version slot holds the pill");
+  assert.deepEqual(texts(pill), ["↑ v1.2.3"], "no newer release: the pill re-checks, showing the current version");
+  assert.ok(pill.__node.methods.has("cursor_pointer"), "the pill is clickable in place");
+  assert.equal(find(o.render(cx), "brand-version"), null, "the label yields to the pill");
+  assert.equal(pill.__node.args.opacity, 0);
+  assert.deepEqual(pill.__node.args.transition, ["opacity", { duration: 150 }]);
+  cx.advance(16);
+  assert.equal(find(o.render(cx), "brand-pill").__node.args.opacity, 1);
+
+  // The title's leave can't close a still-hovered slot. The card opens at 250 ms.
+  o.relNotes.items = ["1.2.3", "1.2.2", "1.2.1", "1.2.0"].map((version) => ({ version, notes: ["First note", "Second note"] }));
+  cx.advance(233);
+  assert.ok(find(o.render(cx), "brand-pill"));
+  assert.equal(find(o.render(cx), "brand-notes-card"), null);
+  cx.advance(1);
+  const tree = o.render(cx);
+  const card = find(tree, "brand-notes-card");
+  const zone = find(tree, "brand-notes-zone");
+  const bridge = find(zone, "brand-notes-bridge").__node;
+  assert.equal(tree.__node.kids.at(-1), zone, "notes paint above the Stage as a root child");
+  assert.equal(bridge.args.w, card.__node.args.w);
+  assert.ok(bridge.args.h > 0);
+  assert.equal(zone.__node.args.top, 10 + find(tree, "brand-version-slot").__node.args.h,
+    "the bridge touches the bottom of the slot");
+  assert.ok(card, "resting on the pill opens the notes card");
+  assert.deepEqual(texts(find(o.render(cx), "brand-pill")), ["↑ v1.2.3"], "the pill stays put");
+  assert.ok(texts(card).includes("v1.2.3"), "the card names the version");
+  assert.ok(texts(card).some((s) => s.includes("First note")), "the card lists release notes");
+  assert.ok(texts(card).includes("Release notes ↗"), "the card links out");
+  assert.equal(texts(card).filter((s) => s.includes("First note")).length, 3);
+  assert.ok(!texts(card).some((s) => /^(Install|Update)$/.test(s)), "no redundant install button inside the card");
+
+  hover(o, cx, "brand-version-slot", false);
+  cx.advance(179);
+  hover(o, cx, "brand-notes-zone");
+  cx.advance(250);
+  assert.ok(find(o.render(cx), "brand-notes-card"), "slow movement across the bridge keeps the link available");
+  o.remote = "remote-machine";
+  const stops = cx.stops;
+  find(o.render(cx), "brand-notes-link").__node.args.on_click({}, cx);
+  assert.equal(cx.stops, stops + 1);
+  assert.deepEqual(cx.openedUrls, [`https://github.com/${REPO}/releases`]);
+  hover(o, cx, "brand-notes-zone", false);
+  cx.advance(180);
+  assert.equal(find(o.render(cx), "brand-version-slot"), null);
+
+  // A newer release changes the capsule's tooltip and its busy label.
+  hover(o, cx, "open-magpie");
+  hover(o, cx, "brand-version-slot");
   o.upd.latest = "1.3.0";
-  assert.equal(find(o.render(cx), "mod-version"), null, "version badge yields to update pill");
-  assert.deepEqual(draw().slice(0, 4), ["Magpie", "·", "mods/routing/icons/update.svg", "Update 1.3.0"]);
+  assert.deepEqual(texts(find(o.render(cx), "brand-pill")), ["↑ v1.2.3"], "the pill keeps naming the installed version");
+  assert.match(find(o.render(cx), "brand-pill").__node.args.tooltip, /Click to install 1\.3\.0/);
 
   o.updateBusy = true;
-  assert.ok(texts(find(o.render(cx), "mod-update")).includes("Updating…"));
+  assert.ok(texts(find(o.render(cx), "brand-pill")).includes("Updating…"));
   o.updateBusy = false;
 
-  o.modVersion = "";
-  assert.equal(find(o.render(cx), "mod-update"), null, "version unknown: never guesses");
-  assert.equal(find(o.render(cx), "mod-version"), null, "version unknown: no version badge");
-  assert.deepEqual(draw().slice(0, 2), ["Magpie", o.remoteLabel]);
   o.modVersion = "2.0.0";
-  assert.equal(find(o.render(cx), "mod-update"), null, "a build ahead of the latest release: no pill");
-  assert.deepEqual(texts(find(o.render(cx), "mod-version")), ["v2.0.0"]);
+  assert.deepEqual(texts(find(o.render(cx), "brand-pill")), ["↑ v2.0.0"], "a build ahead of the latest release: the pill just re-checks");
+  assert.match(find(o.render(cx), "brand-pill").__node.args.tooltip, /Click to check for updates/);
 
-  o.modVersion = "1.2.3"; o.demo = true;
-  assert.equal(find(o.render(cx), "mod-update"), null, "demo mode: no pill");
-  const demoBadge = find(o.render(cx), "mod-version");
-  assert.deepEqual(texts(demoBadge), ["v1.2.3"]);
-  assert.match(demoBadge.__node.args.tooltip, /Demo mode/);
+  // Exit horizontally, then re-enter just before the old close deadline.
+  hover(o, cx, "open-magpie", false);
+  cx.advance(70);
+  hover(o, cx, "brand-version-slot", false);
+  cx.advance(179);
+  hover(o, cx, "brand-version-slot");
+  cx.advance(1);
+  assert.ok(find(o.render(cx), "brand-pill"), "the old close was cancelled");
+  cx.advance(249);
+  assert.ok(find(o.render(cx), "brand-notes-card"));
+  hover(o, cx, "brand-version-slot", false);
+  cx.advance(179);
+  assert.ok(find(o.render(cx), "brand-pill"));
+  cx.advance(1);
+  assert.equal(find(o.render(cx), "brand-version-slot"), null, "horizontal exit closes in 180 ms");
+
+  // Leave the slot for the title and return. Stay below 250 ms on each visit.
+  hover(o, cx, "open-magpie");
+  hover(o, cx, "brand-version-slot");
+  cx.advance(100);
+  hover(o, cx, "brand-version-slot", false);
+  cx.advance(50);
+  hover(o, cx, "brand-version-slot");
+  cx.advance(100);
+  assert.equal(find(o.render(cx), "brand-notes-card"), null, "the first card timer was cancelled");
+  cx.advance(150);
+  assert.ok(find(o.render(cx), "brand-notes-card"));
+
+  o.modVersion = "";
+  assert.equal(find(o.render(cx), "brand-version-slot"), null, "unknown version leaves no hit area");
+  o.modVersion = "1.2.3";
+  o.demo = true;
+  assert.equal(find(o.render(cx), "brand-notes-card"), null, "demo mode: no notes card");
+  assert.ok(!find(o.render(cx), "brand-pill").__node.methods.has("cursor_pointer"), "demo mode: the pill is not clickable");
 });
 
-test("version badge visibility across offline, narrow-profile, non-ready, and checking states", async () => {
+test("the resting blue dot only shows while a newer release is known and the zone is closed", async () => {
+  const { o, cx } = await demo();
+  o.demo = false;
+  o.modVersion = "1.2.3";
+  o.upd.latest = "1.2.3";
+  assert.equal(find(o.render(cx), "brand-dot"), null, "up to date: no dot at rest");
+
+  o.upd.latest = "1.3.0";
+  const dot = find(o.render(cx), "brand-dot").__node;
+  assert.equal(dot.args.size, 5);
+  assert.equal(dot.args.bg, "#60a5fa", "the dark theme uses a defined blue instead of its accent");
+  const light = await loadMod({ theme: { surface: "#fff", accent: "#e83399" } });
+  const lightView = light.make({ modVersion: "1.2.3" });
+  lightView.upd.latest = "1.3.0";
+  assert.equal(find(lightView.render(light.cx), "brand-dot").__node.args.bg, "#2563eb");
+
+  hover(o, cx, "open-magpie");
+  assert.equal(find(o.render(cx), "brand-dot"), null);
+  hover(o, cx, "brand-version-slot");
+  assert.equal(find(o.render(cx), "brand-dot"), null);
+  cx.advance(250);
+  assert.equal(find(o.render(cx), "brand-dot"), null);
+  hover(o, cx, "open-magpie", false);
+  hover(o, cx, "brand-version-slot", false);
+  cx.advance(180);
+  assert.ok(find(o.render(cx), "brand-dot"));
+  o.demo = true;
+  assert.equal(find(o.render(cx), "brand-dot"), null, "demo mode never claims an update");
+});
+
+test("the three refresh semantics stay isolated: sync, quota and version never cross", async () => {
+  const requests = [];
+  const m = await loadMod({ exec: async (_cmd, args) => {
+    const url = new URL(args.at(-1));
+    requests.push(url.pathname);
+    const data = url.pathname.endsWith("/trace")
+      ? { object: "trace", seq: 11, pid: 123, totals: { requests: 11, rerouted: 0, errors: 0 }, routes: [] }
+      : { data: [] };
+    return { code: 0, stdout: JSON.stringify(data) };
+  } });
+  const { cx } = m;
+  const o = m.make({ loaded: true, offline: "", configReady: true });
+  const draw = () => texts(o.render(cx));
+
+  // The top-bar sync button carries the double-arc icon and only refreshes the
+  // panel's own data — no version check rides along.
+  const syncBtn = find(o.render(cx), "refresh-all");
+  assert.deepEqual(texts(syncBtn), ["mods/routing/icons/sync.svg"], "the top bar uses the double-arc sync icon");
+  assert.equal(syncBtn.__node.args.tooltip, "Refresh trace & quotas");
+  assert.ok(draw().indexOf("mods/routing/icons/sync.svg") < draw().indexOf("Agent Quota"), "sync-all sits in the top header ahead of Agent Quota");
+  assert.equal(syncBtn.__node.args.on_click !== undefined, true);
+
+  let checked = 0;
+  o.maybeCheckUpdate = () => { checked++; };
+  const clickAndRun = (button) => {
+    const { spawns, stops } = cx;
+    const before = spawns.length;
+    button.__node.args.on_click({}, cx);
+    assert.equal(cx.stops, stops + 1);
+    assert.equal(spawns.length, before + 1, "the event queues a host task");
+    return spawns.at(-1)({ notify: cx.notify, sleep: cx.sleep });
+  };
+  o.updateChecking = true;
+  const whileChecking = find(o.render(cx), "refresh-all");
+  assert.equal(whileChecking.__node.args.tooltip, "Refresh trace & quotas");
+  assert.ok(!whileChecking.__node.kids[0].__node.methods.has("loop"));
+  o.updateChecking = false;
+  await clickAndRun(syncBtn);
+  assert.deepEqual(requests.splice(0), ["/v1/magpie/trace", "/v1/magpie/quotas"]);
+  assert.equal(o.pid, 123);
+  assert.equal(o.totals.requests, 11);
+  assert.ok(o.quotasAt > 0);
+  assert.equal(checked, 0, "clicking sync-all never triggers a version check");
+
+  o.quotasAt = 1;
+  const quotaBtn = find(o.render(cx), "quota-refresh");
+  assert.deepEqual(texts(quotaBtn), ["mods/routing/icons/refresh.svg"]);
+  assert.equal(quotaBtn.__node.args.tooltip, "Refresh quotas");
+  await clickAndRun(quotaBtn);
+  assert.deepEqual(requests, ["/v1/magpie/quotas"]);
+  assert.ok(o.quotasAt > 1, "quota refresh updates its timestamp");
+  assert.equal(checked, 0, "clicking quota-refresh never triggers a version check");
+  const icon = (name) => readFileSync(new URL(`../mods/routing/icons/${name}.svg`, import.meta.url), "utf8");
+  assert.notEqual(icon("sync"), icon("refresh"));
+  assert.equal((icon("refresh").match(/a\d/gi) || []).length, 1, "quota uses a single arc");
+});
+
+test("the brand zone's pill is inert until the config is ready and stays inside the frame", async () => {
   const { o, cx } = await demo();
   o.demo = false;
   o.configReady = false;
   o.modVersion = "0.7.1";
-  const pendingBadge = find(o.render(cx), "mod-version");
-  assert.deepEqual(texts(pendingBadge), ["v0.7.1"]);
-  assert.ok(!pendingBadge.__node.methods.has("cursor_pointer"), "not clickable before configReady");
-  assert.ok(!pendingBadge.__node.args.on_click, "no click handler before configReady");
-  assert.ok(!pendingBadge.__node.args.on_hover, "no hover handler before configReady");
-  assert.match(pendingBadge.__node.args.tooltip, /Loading configuration…/);
-  assert.doesNotMatch(pendingBadge.__node.args.tooltip, /Click to check/);
+  hover(o, cx, "open-magpie");
+  hover(o, cx, "brand-version-slot");
+  const pendingPill = find(o.render(cx), "brand-pill");
+  assert.ok(pendingPill, "the pill is drawn once the version is known");
+  assert.ok(!pendingPill.__node.methods.has("cursor_pointer"), "not clickable before configReady");
+  assert.ok(!pendingPill.__node.args.on_click, "no click handler before configReady");
+  assert.match(pendingPill.__node.args.tooltip, /Click to check for updates/);
 
   o.configReady = true;
   o.offline = "Gateway unreachable";
-  assert.deepEqual(texts(find(o.render(cx), "mod-version")), ["v0.7.1"], "visible even while gateway is offline");
+  assert.ok(find(o.render(cx), "brand-pill"), "the pill is drawn even while the gateway is offline");
+  assert.equal(find(o.render(cx), "refresh-all"), null, "the sync button yields while offline");
   o.offline = "";
 
-  o.profiles = [{ name: "default" }];
-  o.size = { width: 295, height: 200 };
-  assert.equal(find(o.render(cx), "mod-version"), null, "yields on narrow panels when profiles control is shown");
-
+  // A long profile name plus an open version capsule must still fit the frame:
+  // the profile text truncates, and the capsule is an overlay that costs the
+  // header no layout width.
+  o.profiles = [{ name: "Work-Production-US", active: true, summary: "" }];
+  o.activeProfile = "Work-Production-US";
   o.remoteLabel = "localhost · 127.0.0.1:3425";
-  o.size = { width: 325, height: 200 };
-  o.upd.latest = "0.7.1";
-  const midTree = o.render(cx);
-  assert.deepEqual(texts(find(midTree, "mod-version")), ["v0.7.1"], "visible at 310..339px");
-  assert.equal(texts(find(midTree, "open-magpie"))[0], ":3425", "host compacts at < 340px when version badge & profile toggle share the header");
+  o.size = { width: 280, height: 200 };
+  o.upd.latest = "0.8.0";
+  const profileName = (tree) => find(tree, "profile-toggle")?.__node.kids
+    .find((k) => k.__node?.methods?.has("truncate"));
+  hover(o, cx, "open-magpie", false);
+  hover(o, cx, "brand-version-slot", false);
+  cx.advance(180);
+  const resting = o.render(cx);
+  assert.equal(find(resting, "brand-version-slot"), null);
+  assert.equal(profileName(resting)?.__node.args.max_w, 84);
+
+  hover(o, cx, "open-magpie");
+  hover(o, cx, "brand-version-slot");
+  const narrowTree = o.render(cx);
+  assert.deepEqual(texts(profileName(narrowTree)), ["Work-Production-US"]);
+  assert.equal(profileName(narrowTree)?.__node.args.max_w, 84, "hovering leaves the profile's text budget intact");
+  assert.ok(find(narrowTree, "brand-pill"));
+  const slot = find(narrowTree, "brand-version-slot").__node;
+  assert.ok(slot.methods.has("absolute") && !slot.methods.has("relative"),
+    "the version slot stays out of the header's flex flow");
+  assert.equal(slot.args.left, "100%");
+
+  cx.advance(250);
+  const notes = find(o.render(cx), "brand-notes-card").__node;
+  assert.equal(notes.args.w, 260);
+  assert.ok(notes.methods.has("overflow_hidden"));
+
+  find(o.render(cx), "profile-toggle").__node.args.on_click({}, cx);
+  const menu = find(o.render(cx), "profile-menu-popover");
+  assert.ok(texts(menu).includes("Switch Profile"));
+  assert.equal(menu.__node.args.w, 260);
+  assert.equal(menu.__node.args.right, 10);
+  assert.ok(menu.__node.methods.has("overflow_hidden"));
+  o.profileMenuOpen = false;
+
+  o.remote = "a-very-long-remote-machine-name-that-does-not-fit-in-the-top-bar";
+  const remoteTree = o.render(cx);
+  const actions = find(remoteTree, "header-actions").__node;
+  const host = find(remoteTree, "remote-host-tag").__node;
+  const sync = find(remoteTree, "refresh-all").__node;
+  assert.equal(actions.args.min_w, 0);
+  assert.ok(!actions.methods.has("flex_none"), "the remote action group can shrink");
+  assert.equal(host.args.min_w, 0);
+  assert.ok(host.args.max_w <= 100 && host.methods.has("truncate"));
+  assert.ok(sync.methods.has("flex_none") && sync.args.size === 20);
+  o.remote = null;
+
+  o.size = { width: 281, height: 200 };
+  assert.equal(profileName(o.render(cx))?.__node.args.max_w, 120);
+  o.size = { width: 185, height: 200 };
+  assert.ok(find(o.render(cx), "brand-pill"), "the capsule is drawn even at the narrowest width");
 
   o.size = { width: 340, height: 200 };
   o.updateChecking = true;
-  const checkingBadge = find(o.render(cx), "mod-version");
-  assert.deepEqual(texts(checkingBadge), ["v0.7.1…"]);
-  assert.match(checkingBadge.__node.args.tooltip, /Checking for updates…/);
-  assert.ok(!checkingBadge.__node.methods.has("cursor_pointer"));
+  const checkingPill = find(o.render(cx), "brand-pill");
+  assert.ok(checkingPill, "the pill is drawn while checking");
+  assert.match(checkingPill.__node.args.tooltip, /Checking for updates…/);
+  assert.ok(texts(checkingPill).includes("Checking…"), "and it says so in place");
+  assert.ok(!checkingPill.__node.methods.has("cursor_pointer"), "a check in flight is not clickable again");
 });
 
-test("version badge, update pill, masked toggle, and footer refresh carry informative tooltips", async () => {
+test("the brand zone's version tooltip, the masked toggle, and the two refresh buttons carry informative tooltips", async () => {
   const { o, cx } = await demo();
   o.demo = false;
   o.configReady = true;
@@ -147,7 +396,7 @@ test("version badge, update pill, masked toggle, and footer refresh carry inform
   o.upd.checkedAt = Date.now() - 5 * 60 * 1000;
   o.relNotes = {
     items: [
-      { version: "0.7.2", date: "2026-11-30", notes: ["Add header version badge", "Lazy GitHub release notes hover"] },
+      { version: "0.7.2", date: "2026-11-30", notes: ["Add the brand version zone", "Lazy GitHub release notes hover"] },
       { version: "0.7.1", date: "2026-11-28", notes: ["Refined request diagnostic card"] },
     ],
     fetchedAt: Date.now(),
@@ -157,7 +406,10 @@ test("version badge, update pill, masked toggle, and footer refresh carry inform
     misses: 0,
   };
 
-  const vTip = find(o.render(cx), "mod-version").__node.args.tooltip;
+  // The version label's tooltip is the one place the whole version story
+  // still lives in full: status, and the cached release notes.
+  hover(o, cx, "open-magpie");
+  const vTip = find(o.render(cx), "brand-version").__node.args.tooltip;
   assert.match(vTip, /herdr-magpie v0\.7\.1/);
   assert.match(vTip, /Up to date · checked 5m ago/);
   assert.match(vTip, /v0\.7\.1 \(2026-11-28\)/);
@@ -165,28 +417,55 @@ test("version badge, update pill, masked toggle, and footer refresh carry inform
 
   // floor boundary checks: 59.9m -> 59m, 23.9h -> 23h, 24h -> 1d
   o.upd.checkedAt = Date.now() - (59 * 60 + 55) * 1000;
-  assert.match(find(o.render(cx), "mod-version").__node.args.tooltip, /checked 59m ago/);
+  assert.match(find(o.render(cx), "brand-version").__node.args.tooltip, /checked 59m ago/);
   o.upd.checkedAt = Date.now() - (23 * 3600 + 3500) * 1000;
-  assert.match(find(o.render(cx), "mod-version").__node.args.tooltip, /checked 23h ago/);
+  assert.match(find(o.render(cx), "brand-version").__node.args.tooltip, /checked 23h ago/);
   o.upd.checkedAt = Date.now() - 24 * 3600 * 1000;
-  assert.match(find(o.render(cx), "mod-version").__node.args.tooltip, /checked 1d ago/);
+  assert.match(find(o.render(cx), "brand-version").__node.args.tooltip, /checked 1d ago/);
 
+  // A newer release changes the capsule's promise, not the title's tooltip.
   o.upd.latest = "0.7.2";
-  const uTip = find(o.render(cx), "mod-update").__node.args.tooltip;
-  assert.match(uTip, /herdr-magpie 0\.7\.1 → 0\.7\.2/);
-  assert.match(uTip, /v0\.7\.2 \(2026-11-30\)/);
-  assert.match(uTip, /• Add header version badge/);
+  o.upd.checkedAt = Date.now() - 5 * 60 * 1000;
+  hover(o, cx, "brand-version-slot");
+  const uTip = find(o.render(cx), "brand-pill").__node.args.tooltip;
+  assert.match(uTip, /Click to install 0\.7\.2/);
 
   o.upd.latest = "0.7.1";
-  o.upd.checkedAt = Date.now() - 5 * 60 * 1000;
   o.upd.fails = 2;
-  const errTip = find(o.render(cx), "mod-version").__node.args.tooltip;
+  hover(o, cx, "brand-version-slot", false);
+  hover(o, cx, "open-magpie", false);
+  cx.advance(180);
+  hover(o, cx, "open-magpie");
+  const errTip = find(o.render(cx), "brand-version").__node.args.tooltip;
   assert.match(errTip, /Last update check failed \(last ok 5m ago\) · Click to retry/);
+  o.upd.fails = 0;
 
   assert.match(find(o.render(cx), "toggle-masked").__node.args.tooltip, /Privacy masking ON/);
   o.masked = false;
   assert.match(find(o.render(cx), "toggle-masked").__node.args.tooltip, /Privacy masking OFF/);
-  assert.equal(find(o.render(cx), "refresh-all").__node.args.tooltip, "Refresh trace, quotas & check updates");
+
+  const drawn = texts(o.render(cx));
+  const refreshBtn = find(o.render(cx), "refresh-all");
+  assert.deepEqual(texts(refreshBtn), ["mods/routing/icons/sync.svg"], "header refresh uses the double-arc vector SVG");
+  assert.ok(drawn.indexOf("mods/routing/icons/sync.svg") < drawn.indexOf("Agent Quota"), "refresh-all sits in the top header ahead of Agent Quota");
+  assert.equal(refreshBtn.__node.args.tooltip, "Refresh trace & quotas");
+
+  o.traceBusy = true;
+  assert.equal(find(o.render(cx), "refresh-all").__node.args.tooltip, "Refreshing…");
+  o.traceBusy = false;
+
+  const quotaRefreshBtn = find(o.render(cx), "quota-refresh");
+  assert.deepEqual(texts(quotaRefreshBtn), ["mods/routing/icons/refresh.svg"], "quota refresh uses the single-arrow SVG icon");
+  assert.equal(quotaRefreshBtn.__node.args.tooltip, "Refresh quotas");
+  o.quotaBusy = true;
+  assert.equal(find(o.render(cx), "quota-refresh").__node.args.tooltip, "Refreshing quotas…");
+  o.quotaBusy = false;
+
+  const alertsOn = find(o.render(cx), "toggle-alerts");
+  assert.deepEqual(texts(alertsOn), ["mods/routing/icons/bell.svg", "Alerts"]);
+  o.alertsEnabled = false;
+  const alertsMuted = find(o.render(cx), "toggle-alerts");
+  assert.deepEqual(texts(alertsMuted), ["mods/routing/icons/bell-off.svg", "Muted"]);
 });
 
 test("the demo still shows cache hits, tok/s and a multi-account two-window quota", async () => {

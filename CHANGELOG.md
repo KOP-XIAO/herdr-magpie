@@ -9,6 +9,30 @@ together at one version.
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-11-30
+
+### Added
+
+- The single-line Routing header reveals update controls across one continuous hover area. A blue dot on **Magpie** signals a known update. Hover over **Magpie** to reveal the installed version, then move onto the version to reveal the action in the same spot. Click it to install a known update or check for a release. Resting on the action opens a read-only card with up to three recent release entries and a link to the full notes.
+- Routing recognizes the active Profile reported by current Magpie CLI output, including checkmark markers (PR #6).
+
+### Changed
+
+- Removed the always-visible update arrow and the background-polling hover hint. The update arrow appears when the version action is revealed.
+- Each refresh has its own scope. Header sync refreshes trace and quota data, the **Agent Quota** refresh fetches only quotas and updates their timestamp, and the version action handles release checks and upgrades.
+- Refined the narrow panel layout in PR #6. Stage pills align to the right where space allows and truncate cleanly, the quota strip clips to the available width, and request rows keep their model labels and metrics readable. The notification toggle uses matching bell and muted-bell SVGs on macOS, Linux and Windows.
+
+### Fixed
+
+- Hide the retry count and its separator when the count is zero.
+- Extend **Masked** redaction to account identities and address-bearing aliases across the Stage and Requests, and hide raw CLI errors and account details in masked menus and notifications.
+- Guard against stale Profile reads after a switch, overlapping or superseded trace and quota refreshes, and races between version checks and queued installs.
+
+### Notes
+
+- The `Magpie` layout (`layouts/`) and `tabs-routing` are unchanged. They ship together with the updated `routing` mod as `v0.10.0`.
+- To upgrade from `v0.9.0`, use its **Update X.Y.Z** pill or rerun the installer. On macOS or Linux, run `curl -fsSL https://dorokuma.github.io/hm | bash`. On Windows, run `irm https://dorokuma.github.io/hm.ps1 | iex` in PowerShell. The same commands work for new installations. No configuration migration is required. The panel updater preserves `config.json`, fold state and row order.
+
 ## [0.9.0] - 2026-11-30
 
 ### Added

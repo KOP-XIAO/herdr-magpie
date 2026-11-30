@@ -27,6 +27,9 @@ const RELEASE_NOTES_TTL = 6 * 60 * 60 * 1000;
 const RELEASE_NOTES_RETRY = [5, 15, 60].map((m) => m * 60 * 1000);
 const RELEASE_NOTES_MAX = 2;
 const RELEASE_NOTES_BULLETS = 3;
+const HEADER_GUTTER = 12;
+const HEADER_TOP = 10;
+const BRAND_HEIGHT = 20;
 const RELEASE_NOTES_LINE_MAX = 96;
 const SEMVER = /^\d+\.\d+\.\d+$/;
 const FRAME = 33;          // ms between animation frames (~30 FPS) when animating
@@ -443,10 +446,15 @@ const parseAgentModels = (stdout) => {
 const parseProfiles = (stdout) => {
   const out = [];
   for (const raw of stripAnsi(stdout).split(/\r?\n/)) {
-    if (!/^\s{2}[^\s]/.test(raw)) continue;
     if (/^\s*(magpie:|20\d\d\/|\+|!)/.test(raw)) continue;
+    const activeMatch = /^\s*[✓✔*●]\s+([^\s:]+)(?:\s{2,}(.*))?$/.exec(raw);
+    if (activeMatch) {
+      out.push({ name: activeMatch[1].trim(), summary: (activeMatch[2] || "").trim(), active: true });
+      continue;
+    }
+    if (!/^\s{2}[^\s]/.test(raw)) continue;
     const m = /^\s{2}([^\s:]+)\s{2,}(.+)$/.exec(raw);
-    if (m) out.push({ name: m[1].trim(), summary: m[2].trim() });
+    if (m) out.push({ name: m[1].trim(), summary: m[2].trim(), active: false });
   }
   return out;
 };
@@ -564,6 +572,12 @@ export default class Routing extends View {
     this.quotasAt = 0;
     this.quotaOpen = false;
     this.quotaBusy = false;
+    this.brandStage = "";
+    this.brandHovered = new Set();
+    this.brandFadeVisible = false;
+    this.brandFadeSeq = 0;
+    this.brandLeaveSeq = 0;
+    this.brandCardSeq = 0;
     this.expandedProviders = new Set();
     this.expandedAccounts = new Set();
     this.providerOrder = [];
@@ -580,6 +594,7 @@ export default class Routing extends View {
     // shows a known update at once and does not ask GitHub again
     this.upd = { latest: "", checkedAt: 0, triedAt: 0, fails: 0, seen: "" };
     this.updateChecking = false;
+    this.updateCheckInFlight = null;
     this.updateBusy = false;
     this.updateError = "";
     this.loadUpdateState();
@@ -908,7 +923,14 @@ export default class Routing extends View {
     this.totals = { requests: 0, rerouted: 0, errors: 0, ...(d.totals || {}) };
     this.agents = (d.agents || []).map((a) => ({ id: String(a.id || a), color: hueOf(a.id || a) }));
     this.accounts = (d.accounts || []).map((a) => ({
-      key: a.key, name: a.name || a.key, who: a.who || "", model: a.model || "",
+      key: a.key,
+      name: a.name || a.key,
+      provider: a.provider || "",
+      icon: a.icon || "",
+      who: a.who || "",
+      plan: a.plan || "",
+      kind: a.kind || "",
+      model: a.model || "",
     }));
     this.routes.clear();
     for (const r of d.routes || []) {
@@ -1041,6 +1063,7 @@ export default class Routing extends View {
     this.overProvider = null;
     this.dragAcct = null;
     this.overAcct = null;
+    this.resetBrandZone();
     this.routes.clear();
     this.flights.clear();
     this.shakes.clear();
@@ -1708,29 +1731,30 @@ export default class Routing extends View {
     cx?.notify();
     const t0 = Date.now();
     this.quotaInFlight = (async () => {
+      const r = await exec("curl", ["-sS", "--max-time", "20", `${this.baseUrl}/v1/magpie/quotas`],
+        this.execOpts(25000));
+      const d = JSON.parse(r?.stdout || "{}");
+      if (mySeq !== this.quotaFetchSeq) return;
+      if (!Array.isArray(d?.data)) {
+        throw new Error(d?.error?.message || "invalid quota payload");
+      }
+      const qNow = Date.now();
+      this.quotas = this.groupQuotaEntries(d.data, qNow);
+      this.quotasAt = qNow;
+      this.recordQuotaTelemetry(qNow);
+      cx?.notify();
+    })().finally(async () => {
       try {
-        const r = await exec("curl", ["-sS", "--max-time", "20", `${this.baseUrl}/v1/magpie/quotas`],
-          this.execOpts(25000));
-        const d = JSON.parse(r?.stdout || "{}");
-        if (mySeq !== this.quotaFetchSeq) return;
-        if (!Array.isArray(d?.data)) {
-          throw new Error(d?.error?.message || "invalid quota payload");
-        }
-        const qNow = Date.now();
-        this.quotas = this.groupQuotaEntries(d.data, qNow);
-        this.quotasAt = qNow;
-        this.recordQuotaTelemetry(qNow);
-        cx?.notify();
-      } finally {
         const held = Date.now() - t0;
         if (held < 800 && cx?.sleep) await cx.sleep(800 - held);
+      } finally {
         if (mySeq === this.quotaFetchSeq) {
           this.quotaBusy = false;
           this.quotaInFlight = null;
           cx?.notify();
         }
       }
-    })();
+    });
     return this.quotaInFlight;
   }
 
@@ -1836,7 +1860,7 @@ export default class Routing extends View {
     }
   }
 
-  // Resolve a seat actually tried by `r` into { key, name, who, model }, using
+  // Resolve a seat actually tried by `r` into { key, name, who, plan, kind, model }, using
   // `r.order` only as metadata lookup rather than populating untried fallbacks.
   seatEntry(r, tr) {
     if (!tr) return null;
@@ -1846,10 +1870,17 @@ export default class Routing extends View {
     const key = tr.id || meta?.id || tr.who || meta?.who ||
       ((tr.provider || meta?.provider) ? `${tr.provider || meta?.provider}/${tr.name || meta?.name || ""}` : "");
     if (!key) return null;
+    // Retain the source so Masked can distinguish a missing label from an alias.
+    const label = tr.name || meta?.name || tr.provider || meta?.provider;
     return {
       key,
-      name: provLabel(tr.name || meta?.name || tr.provider || meta?.provider || tr.who || meta?.who || key),
+      name: provLabel(label || tr.who || meta?.who || key),
+      nameIsIdentity: !label,
+      provider: String(tr.provider || meta?.provider || ""),
+      icon: String(tr.icon || meta?.icon || ""),
       who: tr.who || meta?.who || "",
+      plan: String(tr.plan || meta?.plan || ""),
+      kind: String(tr.kind || meta?.kind || ""),
       model: tr.model || meta?.model || r.served || r.model || "",
     };
   }
@@ -1978,6 +2009,214 @@ export default class Routing extends View {
     return out;
   }
 
+  resolveSeatIcon(a) {
+    const direct = String(a?.icon || "").trim();
+    if (direct && !direct.startsWith("file:") && (PNG_ICONS.has(direct) || MONO_SVGS.has(direct))) {
+      return direct;
+    }
+    for (const cand of [a?.provider, a?.key, a?.name]) {
+      const resolved = resolveIconName(cand, this.providerIcons);
+      if (resolved && resolved !== "generic") return resolved;
+    }
+    return "generic";
+  }
+
+  acctPillLayout(W = this.size.width || 336, agentW = null) {
+    const ax = W < 280 ? 2 : 5;
+    if (agentW == null) {
+      const AGENT_CHROME = 29;
+      const agentNeed = (this.agents || []).reduce(
+        (m, a) => Math.max(m, AGENT_CHROME + this.estTextW(agentLabel(a?.id), 11, true)), 56);
+      const agentMax = Math.min(104, Math.max(76, Math.round(W * 0.28)));
+      agentW = Math.max(56, Math.min(agentMax, agentNeed));
+    }
+    const BORDER = 2, PAD_X = 5, SEP_GAP = 4, SEP_W = 1, DIVIDER_W = SEP_GAP * 2 + SEP_W;
+    const rows = (this.accounts || []).map((a) => {
+      const model = shortModelName(a?.model, a?.provider || a?.key, a?.name);
+      const name = this.seatDisplayName(a);
+      const nameW = this.estTextW(name, 11, true);
+      const modelW = model ? this.estTextW(model, 9.5, false) : 0;
+      const fullNeed = BORDER + PAD_X * 2 + nameW + (model ? DIVIDER_W + modelW : 0);
+      return { a, name, model, nameW, modelW, fullNeed };
+    });
+
+    const minSky = Math.max(48, Math.round(W * 0.18));
+    const maxAcctW = Math.min(280, Math.max(92, W - 2 * ax - agentW - minSky));
+    const maxFullNeed = Math.max(0, ...rows.map((r) => r.fullNeed));
+    const pillW = Math.max(64, Math.min(maxAcctW, Math.round(maxFullNeed)));
+    const sx = Math.max(ax + agentW + minSky, W - ax - pillW);
+    const acctW = Math.max(64, Math.min(pillW, W - ax - sx));
+    return {
+      BORDER, PAD_X, SEP_GAP, SEP_W, DIVIDER_W,
+      ax, agentW, minSky, maxAcctW, pillW: acctW, sx, acctW,
+      sky: sx - (ax + agentW),
+      rows,
+    };
+  }
+
+  seatProviderLabel(provider, seat) {
+    const label = provLabel(provider);
+    if (!this.masked) return label;
+    const normalized = label.trim().toLowerCase();
+    const who = provLabel(seat?.who).trim().toLowerCase();
+    const fallback = seat?.nameIsIdentity ? String(seat.name || "").trim().toLowerCase() : "";
+    if (label.includes("@") || normalized === who || normalized === fallback) return "";
+    return label;
+  }
+
+  seatDisplayName(seat, provider = seat?.provider) {
+    const name = String(seat?.name || seat?.key || provider || "");
+    if (!this.masked) return name;
+    const who = provLabel(seat?.who).trim().toLowerCase();
+    const identity = seat?.nameIsIdentity || (!seat?.name && Boolean(seat?.key)) || (who && name.trim().toLowerCase() === who);
+    return identity || name.includes("@") ? (this.seatProviderLabel(provider, seat) || "Provider") : name;
+  }
+
+  seatHoverInfo(a, pal = null) {
+    if (!a) return null;
+    const safeProv = this.seatProviderLabel(a.provider, a);
+    const safeName = this.seatDisplayName(a);
+    const showProv = Boolean(safeProv && safeProv.toLowerCase() !== safeName.toLowerCase());
+    const seatIcon = this.resolveSeatIcon(a);
+
+    const provKey = String(a.provider || "").trim().toLowerCase();
+    let qGroup = provKey ? this.quotas?.[provKey] : null;
+    if (!qGroup && provKey && this.quotas) {
+      qGroup = Object.values(this.quotas).find((g) =>
+        String(g?.provider || "").toLowerCase() === provKey ||
+        String(g?.baseProvider || "").toLowerCase() === provKey
+      ) || null;
+    }
+    const qAccounts = qGroup?.accounts || [];
+    const rawWho = String(a.who || "").trim();
+    const whoLower = rawWho.toLowerCase();
+    let qAcct = null;
+    if (qAccounts.length > 0) {
+      if (whoLower) {
+        qAcct = qAccounts.find((q) =>
+          String(q.user || "").trim().toLowerCase() === whoLower ||
+          String(q.alias || "").trim().toLowerCase() === whoLower
+        ) || null;
+      }
+      if (!qAcct && qAccounts.length === 1) qAcct = qAccounts[0];
+    }
+
+    const titleWords = (s) => s.replace(/\b([a-z])([a-z]*)\b/g, (_, ch, rest) => ch.toUpperCase() + rest);
+    const rawPlan = String(a.plan || qAcct?.plan || "").trim();
+    const planCand = (rawPlan && !(this.masked && rawPlan.includes("@"))) ? titleWords(rawPlan) : "";
+    const planTxt = (planCand && planCand.toLowerCase() !== safeName.toLowerCase()) ? planCand : "";
+
+    const rawKind = String(a.kind || "").trim();
+    const kindKey = rawKind.toLowerCase();
+    const KIND_LABELS = { oauth: "OAuth", api: "API key", api_key: "API key", apikey: "API key", subscription: "Subscription", local: "Local CLI", cli: "Local CLI" };
+    let kindTxt = "";
+    if (rawKind && !(this.masked && rawKind.includes("@"))) {
+      kindTxt = KIND_LABELS[kindKey] || titleWords(rawKind);
+      if (kindTxt.toLowerCase() === safeName.toLowerCase() || (planTxt && kindTxt.toLowerCase() === planTxt.toLowerCase())) {
+        kindTxt = "";
+      }
+    }
+
+    const safeAlias = qAcct ? this.safeAcctAlias(qAcct) : "";
+    const hasIdentity = Boolean(rawWho || qAcct?.user);
+    let acctDisplay = "";
+    let acctIsHidden = false;
+    if (!this.masked) {
+      acctDisplay = rawWho || String(qAcct?.user || "").trim() || safeAlias || "";
+    } else if (safeAlias) {
+      acctDisplay = safeAlias;
+    } else if (hasIdentity) {
+      acctDisplay = "Hidden (Masked)";
+      acctIsHidden = true;
+    }
+
+    const rawModel = String(a.model || "").trim();
+
+    let activeCount = 0, recentCount = 0, errCount = 0;
+    for (const r of this.routes.values()) {
+      const matched = (r.tries || []).some((tr) => tr.id === a.key || this.seatEntry(r, tr)?.key === a.key);
+      if (!matched) continue;
+      if (!r.done) activeCount++;
+      else {
+        recentCount++;
+        if (r.status && r.status >= 400) errCount++;
+      }
+    }
+    const statParts = [];
+    if (activeCount) statParts.push(`${activeCount} active`);
+    if (recentCount) statParts.push(`${recentCount} recent`);
+    if (errCount) statParts.push(`${errCount} err`);
+    const statsTxt = statParts.join(" · ");
+
+    let quotaBadge = null;
+    if (qAcct?.balance) {
+      quotaBadge = { text: String(qAcct.balance), color: pal?.ok || "#16a34a" };
+    } else if (typeof qAcct?.left === "number" && Number.isFinite(qAcct.left)) {
+      const pct = Math.round(qAcct.left);
+      quotaBadge = {
+        text: pct <= 0 ? "Exhausted" : `${pct}% left`,
+        color: qAcct.left < 10 ? (pal?.err || "#dc2626") : qAcct.left < 30 ? (pal?.warn || "#d97706") : (pal?.ok || "#16a34a"),
+      };
+    }
+
+    return {
+      safeProv, safeName, showProv, seatIcon,
+      planTxt, kindTxt, rawModel,
+      acctDisplay, acctIsHidden, statsTxt, quotaBadge,
+    };
+  }
+
+  agentHoverInfo(a) {
+    if (!a) return null;
+    const label = agentLabel(a.id);
+    const iconName = resolveIconName(a.id, this.providerIcons);
+    let activeCount = 0, recentCount = 0, errCount = 0;
+    let latestActive = null, latestDone = null;
+    for (const r of this.routes.values()) {
+      if ((r.agent || "agent") !== a.id) continue;
+      if (!r.done) {
+        activeCount++;
+        if (!latestActive || r.id > latestActive.id) latestActive = r;
+      } else {
+        recentCount++;
+        if (r.status && r.status >= 400) errCount++;
+        if (!latestDone || r.id > latestDone.id) latestDone = r;
+      }
+    }
+    const latestRoute = latestActive || latestDone;
+    let routeTxt = "";
+    if (latestRoute) {
+      const lastTry = latestRoute.tries?.length ? latestRoute.tries[latestRoute.tries.length - 1] : null;
+      const seatKey = lastTry ? this.seatOf(latestRoute, latestRoute.tries.length - 1) : null;
+      const onStage = seatKey ? this.acctOf(seatKey) : null;
+      const seatRow = onStage || (lastTry && (this.masked || !seatKey) ? this.seatEntry(latestRoute, lastTry) : null);
+      const safeSeatName = this.seatDisplayName(seatRow, seatRow?.provider || latestRoute.provider);
+      const rawModel = String(latestRoute.served || latestRoute.model || seatRow?.model || "").trim();
+      routeTxt = [safeSeatName, rawModel].filter(Boolean).join(" · ");
+    }
+    const statParts = [];
+    if (activeCount) statParts.push(`${activeCount} active`);
+    if (recentCount) statParts.push(`${recentCount} recent`);
+    if (errCount) statParts.push(`${errCount} err`);
+    const statsTxt = statParts.join(" · ");
+
+    const cliAgent = resolveCliAgent(a.id);
+    const pillCli = this.cliControlState();
+    const canCli = Boolean(cliAgent && pillCli.writable);
+    const selected = this.selectedAgent === a.id;
+    let hint;
+    if (canCli) {
+      hint = selected
+        ? "Click pill to clear filter · Right-click to switch model / effort"
+        : "Click pill to filter · Right-click to switch model / effort";
+    } else if (cliAgent && pillCli.reason) {
+      hint = selected ? `Click pill to clear filter · ${pillCli.reason}` : `Click pill to filter · ${pillCli.reason}`;
+    } else {
+      hint = selected ? "Click pill to clear filter" : "Click pill to filter requests";
+    }
+    return { id: a.id, color: a.color, label, iconName, activeCount, statsTxt, routeTxt, hint };
+  }
+
   geometry() {
     const W = this.size.width || 336;
     // Adaptive height: fit active stage rows with symmetric top/bottom padding
@@ -1992,29 +2231,12 @@ export default class Routing extends View {
       (m, a) => Math.max(m, AGENT_CHROME + this.estTextW(agentLabel(a?.id), 11, true)), 56);
     const agentMax = Math.min(104, Math.max(76, Math.round(W * 0.28)));
     const agentW = Math.max(56, Math.min(agentMax, agentNeed));
-
-    const BORDER = 2, PAD_X = 6, DOT = 6, DOT_GAP = 5, SEP_GAP = 4, SEP_W = 1, DIVIDER_W = SEP_GAP * 2 + SEP_W;
-    const hasModel = (this.accounts || []).some((a) => Boolean(shortModelName(a?.model, "", a?.name)));
-    const chromeW = BORDER + PAD_X * 2 + DOT + DOT_GAP + (hasModel ? DIVIDER_W : 0);
-    let rawNameW = 0, rawModelW = 0;
-    for (const a of this.accounts || []) {
-      rawNameW = Math.max(rawNameW, this.estTextW(a?.name, 11, true));
-      const mLabel = shortModelName(a?.model, "", a?.name);
-      if (mLabel) rawModelW = Math.max(rawModelW, this.estTextW(mLabel, 9.5, false));
-    }
-
-    // Reserve at least minSky for the S-curve corridor on narrow panels;
-    // when W is wider, anchor the account pills flush to the right edge (W - ax)
-    // so the middle wire corridor stretches naturally.
-    const minSky = Math.max(48, Math.round(W * 0.18));
-    const maxAcctW = Math.min(280, Math.max(92, W - 2 * ax - agentW - minSky));
-    const pillW = Math.max(64, Math.min(maxAcctW, Math.round(rawNameW + rawModelW + chromeW)));
-    const sx = Math.max(ax + agentW + minSky, W - ax - pillW);
-    const acctW = Math.max(64, Math.min(pillW, W - ax - sx));
-    const sky = sx - (ax + agentW);
+    const acctLayout = this.acctPillLayout(W, agentW);
+    const { acctW, sx, sky } = acctLayout;
     return {
       W, H, agentW, acctW, sky,
       gapX: (ax + agentW + sx) / 2, // the middle of the sky between the columns
+      acctLayout,
       agent: (i) => ({ x1: ax, x2: ax + agentW, cy: cy(i) }),
       acct: (i) => ({ x1: sx, x2: sx + acctW, cy: cy(i) }),
     };
@@ -2481,11 +2703,12 @@ export default class Routing extends View {
   }
 
   closeMenus(cx) {
-    if (!this.agentMenu && !this.profileMenuOpen) return;
+    const wasOpen = Boolean(this.agentMenu || this.profileMenuOpen || this.brandStage);
     this.agentMenuGen += 1;
     this.agentMenu = null;
     this.profileMenuOpen = false;
-    cx?.notify();
+    this.resetBrandZone();
+    if (wasOpen) cx?.notify();
   }
 
   async loadProfiles(cx) {
@@ -2508,7 +2731,10 @@ export default class Routing extends View {
         if (r?.code !== 0 && !r?.stdout) return;
         const list = parseProfiles(r.stdout || "");
         this.profiles = list;
-        if (this.activeProfile && !list.some((p) => p.name === this.activeProfile)) {
+        const marked = list.find((p) => p.active);
+        if (marked) {
+          this.activeProfile = marked.name;
+        } else if (this.activeProfile && !list.some((p) => p.name === this.activeProfile)) {
           this.activeProfile = "";
         }
         cx?.notify();
@@ -2533,6 +2759,9 @@ export default class Routing extends View {
       const r = await this.runMagpieCli(["use", name], 15000);
       if (this.targetEpoch !== startEpoch) return;
       if (r?.code === 0) {
+        // A list requested before this write can still describe the old profile.
+        this.profilesLoadSeq += 1;
+        this.profilesInFlight = null;
         this.activeProfile = name;
         this.profileMenuOpen = false;
         // the rewrite this switch just performed invalidates any agent menu
@@ -2718,6 +2947,8 @@ export default class Routing extends View {
     const startWriteSeq = this.agentWriteDoneSeq.get(cliAgent) || 0;
     this.profileMenuOpen = false;
     this.hoveredQuotaProv = null;
+    this.hoveredAcct = null;
+    this.hoveredAgent = null;
     this.agentMenu = {
       agent: agentId,
       cliAgent,
@@ -3099,7 +3330,7 @@ export default class Routing extends View {
   }
 
   // releases/latest redirects to the newest published, non-draft, non-prerelease
-  // tag; the tag is read off the final address. Resolves to whether the answer moved.
+  // tag, which is read off the final address.
   async latestRelease() {
     // /dev/null is the bit bucket on every Unix; on Windows the same idea
     // is spelled NUL (curl.exe there is the real curl, only the name differs)
@@ -3111,23 +3342,36 @@ export default class Routing extends View {
   }
 
   async checkLatest() {
-    if (this.updateChecking) return false;
+    const { moved } = await this.checkLatestResult();
+    return moved;
+  }
+
+  checkLatestResult() {
+    if (this.updateCheckInFlight) return this.updateCheckInFlight;
     this.updateChecking = true;
     const before = this.upd.latest;
     this.upd.triedAt = Date.now();
-    try {
-      const v = await this.latestRelease();
-      this.upd.checkedAt = Date.now();
-      this.upd.fails = 0;
-      if (v) this.upd.latest = v;
-      if (v && v !== before) this.updateError = "";
-    } catch (_) {
-      this.upd.fails += 1; // offline or blocked: the kept answer stands, the retry is scheduled
-    } finally {
-      this.updateChecking = false;
-      this.saveUpdateState();
-    }
-    return this.upd.latest !== before;
+    const check = (async () => {
+      let version = "";
+      try {
+        version = await this.latestRelease();
+        this.upd.checkedAt = Date.now();
+        this.upd.fails = 0;
+        if (version) this.upd.latest = version;
+        if (version && version !== before) this.updateError = "";
+      } catch (_) {
+        this.upd.fails += 1; // offline or blocked: the kept answer stands, the retry is scheduled
+      }
+      return { moved: this.upd.latest !== before, version };
+    })().finally(() => {
+      if (this.updateCheckInFlight === check) {
+        this.updateCheckInFlight = null;
+        this.updateChecking = false;
+        this.saveUpdateState();
+      }
+    });
+    this.updateCheckInFlight = check;
+    return check;
   }
 
   loadReleaseNotes() {
@@ -3228,7 +3472,7 @@ export default class Routing extends View {
 
   maybeFetchReleaseNotes(cx, opts) {
     if (!this.releaseNotesDue(Date.now(), opts)) return;
-    this.fetchReleaseNotes(cx).catch(() => {});
+    return this.fetchReleaseNotes(cx).catch(() => {});
   }
 
   async manualCheckUpdate(cx) {
@@ -3239,7 +3483,7 @@ export default class Routing extends View {
       cx?.notify();
       moved = await p;
       if (this.upd.fails === 0) {
-        this.maybeFetchReleaseNotes(cx, this.updateReady() ? { force: true } : undefined);
+        await this.maybeFetchReleaseNotes(cx, this.updateReady() ? { force: true } : undefined);
       }
     } finally {
       cx?.notify();
@@ -3268,11 +3512,17 @@ export default class Routing extends View {
       status = `Last update check failed${lastOk} · Click to retry`;
     } else if (this.upd.checkedAt > 0) {
       const ago = fmtCheckAgo(Date.now() - this.upd.checkedAt);
-      if (this.upd.latest && this.newerThan(this.modVersion, this.upd.latest)) {
+      if (this.upd.latest && this.newerThan(this.upd.latest, this.modVersion)) {
+        // a newer release is known: the capsule beside the title is the one
+        // that installs it, and this line is the version story behind it
+        status = `v${this.upd.latest} is available · checked ${ago}`;
+      } else if (this.upd.latest && this.newerThan(this.modVersion, this.upd.latest)) {
         status = `Ahead of latest release v${this.upd.latest} · Click to check`;
       } else {
         status = `Up to date · checked ${ago} · Click to check for updates`;
       }
+    } else if (this.upd.latest && this.newerThan(this.upd.latest, this.modVersion)) {
+      status = `v${this.upd.latest} is available`;
     } else {
       status = "Click to check for updates";
     }
@@ -3285,23 +3535,6 @@ export default class Routing extends View {
       notesPart = `\n\nRelease notes unavailable (github.com/${UPDATE_REPO}/releases)`;
     }
     return `${title}\n${status}${notesPart}`;
-  }
-
-  versionBadge(t, g, updatePill, hasProfiles) {
-    if (!this.modVersion || updatePill || (hasProfiles && g.W < 310)) return null;
-    const interactive = !this.demo && this.configReady;
-    const checking = interactive && this.updateChecking;
-    return div().id("mod-version").flex_none().px(3).py(0.5).rounded(4)
-      .text_size(9.5)
-      .text_color(checking ? t.accent : t.dim)
-      .when(interactive && !checking && !this.updateBusy, (el) => el
-        .cursor_pointer()
-        .hover((s) => s.text_color(t.foreground).bg(t.hover)))
-      .when(interactive, (el) => el
-        .on_hover((isOn, cx2) => { if (isOn) this.maybeFetchReleaseNotes(cx2); })
-        .on_click((_, cx2) => { cx2.stop_propagation(); this.manualCheckUpdate(cx2); }))
-      .tooltip(this.versionTooltip())
-      .child(checking ? `v${this.modVersion}…` : `v${this.modVersion}`);
   }
 
   // One shell run that leaves the last good install standing unless every step
@@ -3443,8 +3676,7 @@ export default class Routing extends View {
     this.updateError = "";
     cx.notify();
     try {
-      await this.checkLatest(); // a release may have landed since the button appeared
-      const v = this.upd.latest;
+      const { version: v } = await this.checkLatestResult(); // reuse a pending check or ask before installing
       if (!SEMVER.test(v) || !this.newerThan(v, this.modVersion)) return; // nothing newer after all
       // eight minutes either way; on Windows the updater is the PowerShell
       // one, and only ever on the panel's own machine (a remote host keeps
@@ -3470,29 +3702,6 @@ export default class Routing extends View {
   // The one control that is only there when it is needed: a pill in the top
   // bar, after "· n live", that names the release it moves to. While the
   // install is the newest release the bar is exactly as it was.
-  updatePill(t) {
-    if (this.demo || !this.updateReady()) return null;
-    const v = this.upd.latest;
-    const matched = this.relNotes.items.find((it) => it.version === v);
-    const notesPart = matched
-      ? `\n\n${this.formatReleaseBlock([matched])}`
-      : (this.releaseNotesLoading ? "\n\nLoading release notes…" : "");
-    const tip = `herdr-magpie ${this.modVersion} → ${v}\n`
-      + "Downloads the release from GitHub, checks its sha256 and installs it. "
-      + "The panel reloads by itself; your gateway settings are kept."
-      + notesPart
-      + (this.updateError ? `\n\nLast try failed: ${this.updateError}` : "");
-    return h_flex().id("mod-update").h(17).pl(6).pr(8).gap(3).rounded_full().items_center().flex_none()
-      .bg(t.accent).text_color(t.canvas)
-      .when(this.updateBusy, (el) => el.opacity(0.55))
-      .when(!this.updateBusy, (el) => el.cursor_pointer().hover((s) => s.opacity(0.85)))
-      .on_hover((isOn, cx2) => { if (isOn) this.maybeFetchReleaseNotes(cx2); })
-      .on_click((_, cx2) => { cx2.stop_propagation(); this.updateMod(cx2); })
-      .tooltip(tip)
-      .child(svg("mods/routing/icons/update.svg").size(10).flex_none().text_color(t.canvas))
-      .child(div().text_size(10).font_medium().child(this.updateBusy ? "Updating…" : `Update ${v}`));
-  }
-
   quotaPanel(t) {
     const W = this.size.width || 336;
     const pal = statusPalette(t);
@@ -3843,36 +4052,10 @@ export default class Routing extends View {
         .concat(withMetrics.filter(([, , s]) => !s.allow.length && !s.bestBalance && !s.allErr))
         .concat(withMetrics.filter(([, , s]) => s.allErr))
         .slice(0, 6);
-      const quotaTip = (id, group) => {
-        const rate = this.burnRateOf(id);
-        const lines = [
-          `${provLabel(group.name || id)}${rate ? ` · ~${rate.pctPerHr}%/h (${rate.estHoursLeft}h left)` : ""}`,
-        ];
-        const accts = this.orderedAccounts(id, group.accounts);
-        for (let idx = 0; idx < accts.length; idx++) {
-          const q = accts[idx];
-          const lbl = this.safeAcctAlias(q) || (!this.masked && q.user ? q.user : (accts.length > 1 ? `Account ${q.num || idx + 1}` : ""));
-          const parts = [];
-          for (const h of q.allow || []) {
-            const p = h.pace && h.long ? `${Math.round(h.pace.left)}% / ${Math.round(h.long.left)}%` : `${Math.round(h.left)}%`;
-            const reset = h.resetsAt ? ` (${this.fmtUntil(h.resetsAt)})` : "";
-            parts.push(`${h.label ? `${h.label} ` : ""}${p}${reset}`);
-          }
-          if (!parts.length && q.balance) parts.push(String(q.balance));
-          else if (!parts.length && q.error) parts.push(shortQuotaError(q.error, this.masked).slice(0, 60));
-          else if (!parts.length && typeof q.left === "number" && Number.isFinite(q.left)) {
-            const pct = Math.round(q.left);
-            parts.push(pct <= 0 ? "Exhausted" : `${pct}%${q.leftResetsAt ? ` (${this.fmtUntil(q.leftResetsAt)})` : ""}`);
-          } else if (!parts.length) parts.push("Ready");
-          lines.push(`${lbl ? `${lbl}: ` : ""}${parts.join(" · ")}`);
-        }
-        return lines.join("\n");
-      };
       const summaryChips = chipProviders.map(([id, group, s]) => {
         const nameMax = s.count > 1 ? 62 : 76;
         const nameTxt = this.fitText(shortName(id, group.name), 9, nameMax, false);
         return h_flex().id(`quota-chip-${id}`).items_center().gap(4).flex_none()
-          .tooltip(quotaTip(id, group))
           .on_hover((isOn, cx2) => {
             if (isOn) this.hoveredQuotaProv = id;
             else if (this.hoveredQuotaProv === id) this.hoveredQuotaProv = null;
@@ -3912,13 +4095,17 @@ export default class Routing extends View {
           .child(div().text_size(9.5).text_color(t.dim).pl(6)
             .child(this.quotasAt ? `Updated ${this.fmtAgo(Date.now() - this.quotasAt)}` : ""))
           .child(div().flex_1())
-          .child(div().text_size(9.5).text_color(t.accent).cursor_pointer()
+          .child(h_flex().id("quota-refresh").size(18).rounded(4).items_center().justify_center().flex_none()
+            .cursor_pointer()
+            .hover(s => s.bg(t.hover).text_color(t.foreground))
+            .tooltip(this.quotaBusy ? "Refreshing quotas…" : "Refresh quotas")
             .on_click((_, cx2) => {
               cx2.stop_propagation();
-              this.fetchQuotas(cx2).catch(() => {});
-              this.maybeCheckUpdate(cx2, "asked");
+              this.spawnAction(cx2, (cx3) => this.fetchQuotas(cx3).catch(() => {}));
             })
-            .child(this.quotaBusy ? "Refreshing…" : "Refresh")))
+            .child(svg("mods/routing/icons/refresh.svg").size(10.5).flex_none()
+              .text_color(this.quotaBusy ? t.accent : t.dim)
+              .when(this.quotaBusy, ic => ic.loop("opacity", { from: 0.4, to: 1.0, period: 800 })))))
         .child(this.quotaOpen ? body : summaryRow);
     } catch (e) {
       return div().mx(10).mb(6).p(8).rounded(10).bg(t.canvas).border(1).border_color(t.border)
@@ -3972,6 +4159,236 @@ export default class Routing extends View {
       }
     }
     return [...wirePairs.values()].sort((a, b) => Number(a.live) - Number(b.live));
+  }
+
+  brandHasUpdate() {
+    return !this.demo && Boolean(this.upd.latest) && Boolean(this.modVersion)
+      && this.newerThan(this.upd.latest, this.modVersion);
+  }
+
+  // The progressive hover has two deliberately separate waits: 180 ms before
+  // closing the whole zone, 250 ms before the notes card appears. Generations
+  // make callbacks harmless after re-entry; cancelling the old timer avoids
+  // accumulating wakeups while the pointer moves inside the zone.
+  cancelBrandTransition(field) {
+    const task = this[field];
+    if (task && task.cancel) task.cancel();
+    this[field] = null;
+  }
+
+  resetBrandZone() {
+    this.brandLeaveSeq += 1;
+    this.brandCardSeq += 1;
+    this.brandFadeSeq += 1;
+    this.cancelBrandTransition("_brandLeaveTimer");
+    this.cancelBrandTransition("_brandCardTimer");
+    this.cancelBrandTransition("_brandFadeTimer");
+    this.brandHovered.clear();
+    this.brandStage = "";
+    this.brandFadeVisible = false;
+  }
+
+  hoverBrand(zone, isOn, cx) {
+    if (isOn) this.enterBrandZone(zone, cx);
+    else this.leaveBrandZone(zone, cx);
+  }
+
+  enterBrandZone(zone, cx) {
+    if (this.brandHovered.has(zone)) return;
+    this.brandHovered.add(zone);
+    this.brandLeaveSeq += 1;
+    this.cancelBrandTransition("_brandLeaveTimer");
+    if (!this.brandStage) this.fadeInBrandStage("ver", cx);
+    if (zone !== "slot") return;
+    if (this.brandStage === "ver") this.fadeInBrandStage("pill", cx);
+    if (this.demo) return;
+    if (this.brandStage !== "card") this.openBrandCard(cx);
+    cx.stop_propagation();
+    this.spawnAction(cx, (cx2) => this.maybeFetchReleaseNotes(cx2));
+  }
+
+  leaveBrandZone(zone, cx) {
+    if (!this.brandHovered.delete(zone)) return;
+    if (zone === "slot") {
+      this.brandCardSeq += 1;
+      this.cancelBrandTransition("_brandCardTimer");
+    }
+    if (this.brandHovered.size) return;
+    const seq = ++this.brandLeaveSeq;
+    this._brandLeaveTimer = cx.timer.after(180, (cx2) => {
+      if (seq !== this.brandLeaveSeq) return;
+      this.resetBrandZone();
+      cx2.notify();
+    });
+  }
+
+  openBrandCard(cx) {
+    const seq = ++this.brandCardSeq;
+    this._brandCardTimer = cx.timer.after(250, (cx2) => {
+      if (seq !== this.brandCardSeq) return;
+      this._brandCardTimer = null;
+      this.brandStage = "card";
+      cx2.notify();
+    });
+  }
+
+  fadeInBrandStage(stage, cx) {
+    this.brandStage = stage;
+    this.brandFadeVisible = false;
+    this.cancelBrandTransition("_brandFadeTimer");
+    const seq = ++this.brandFadeSeq;
+    // Give the newly mounted version or capsule an opacity of zero before
+    // changing the target on the same node for the host transition.
+    this._brandFadeTimer = cx.timer.after(16, (cx2) => {
+      if (seq !== this.brandFadeSeq) return;
+      this._brandFadeTimer = null;
+      this.brandFadeVisible = true;
+      cx2.notify();
+    });
+    cx.notify();
+  }
+
+  // The click keeps the intent shown by the capsule when it was rendered.
+  brandPillAction(cx, intent) {
+    if (this.demo || !this.configReady || this.updateBusy) return;
+    if (intent === "check") return this.manualCheckUpdate(cx);
+    if (intent === "install" && this.brandHasUpdate()) return this.updateMod(cx);
+  }
+
+  renderBrandZone(t, cliCtrl, rawRemote) {
+    const hasUpdate = this.brandHasUpdate();
+    const showVersion = Boolean(this.brandStage && this.modVersion);
+    return h_flex().id("brand-zone").items_center().flex_none().relative().h(BRAND_HEIGHT)
+      .child(this.renderBrandTitle(t, cliCtrl, rawRemote))
+      .when(hasUpdate && !showVersion, el => el.child(
+        div().id("brand-dot").absolute().right(-1).top(-1).size(5).rounded_full()
+          .bg(isLightTheme(t) ? "#2563eb" : "#60a5fa").border(1).border_color(t.surface).flex_none()))
+      .when(showVersion, el => el.child(this.renderBrandVersionSlot(t, hasUpdate)));
+  }
+
+  renderBrandTitle(t, cliCtrl, rawRemote) {
+    // The title. Always "Magpie", never an arrow: the ↗ the old header
+    // carried is now the hover tip's, and only while the pointer is here.
+    // A target that cannot be opened keeps the title as plain text — no
+    // pointer, no click handler — so a dead click is never offered.
+    return div().id("open-magpie").px(2).h(BRAND_HEIGHT).rounded(4).flex_none().flex().items_center()
+      .text_color(t.foreground)
+      .on_hover((isOn, cx2) => this.hoverBrand("title", isOn, cx2))
+      .when(cliCtrl.targetOk, el => el
+        .cursor_pointer()
+        .hover((s) => s.text_color(t.accent))
+        .tooltip("Open Magpie ↗")
+        .on_click((_, cx2) => {
+          cx2.stop_propagation();
+          this.spawnAction(cx2, (cx3) => this.openMagpiePanel(cx3));
+        }))
+      .when(!cliCtrl.targetOk, el => el
+        .tooltip(cliCtrl.reason ? `${rawRemote} · ${cliCtrl.reason}` : rawRemote))
+      .child(div().text_size(13).font_semibold().child("Magpie"));
+  }
+
+  renderBrandVersionSlot(t, hasUpdate) {
+    const version = this.brandStage === "ver"
+      ? this.renderBrandVersion(t)
+      : this.renderBrandCapsule(t, hasUpdate);
+    // The one in-flow child sizes the overlay. The stable slot owns hover
+    // while the label gives way to the capsule under the pointer.
+    return h_flex().id("brand-version-slot").absolute().left("100%").top(0).h(BRAND_HEIGHT)
+      .pl(2).items_center()
+      .on_hover((isOn, cx2) => this.hoverBrand("slot", isOn, cx2))
+      .child(version);
+  }
+
+  brandVersionNode(id, opacity = 1) {
+    return div().id(id).h(BRAND_HEIGHT).flex().items_center().flex_none().whitespace_nowrap()
+      .opacity(this.brandFadeVisible ? opacity : 0)
+      .transition("opacity", { duration: 150 });
+  }
+
+  renderBrandVersion(t) {
+    return this.brandVersionNode("brand-version").px(3).rounded(4)
+      .text_size(11).font_medium().text_color(t.muted)
+      .tooltip(this.versionTooltip())
+      .child(`v${this.modVersion}`);
+  }
+
+  brandCapsuleState(hasUpdate) {
+    const interactive = !this.demo && this.configReady;
+    if (!this.demo && this.updateBusy) {
+      return { label: "Updating…", tooltip: "Installing the new release…", interactive: false, opacity: 0.55 };
+    }
+    if (interactive && this.updateChecking) {
+      return { label: "Checking…", tooltip: "Checking for updates…", interactive: false, opacity: 0.55 };
+    }
+    return {
+      label: `↑ v${this.modVersion}`,
+      tooltip: hasUpdate ? `Click to install ${this.upd.latest}` : "Click to check for updates",
+      interactive,
+      opacity: 1,
+    };
+  }
+
+  renderBrandCapsule(t, hasUpdate) {
+    const { label, tooltip, interactive, opacity } = this.brandCapsuleState(hasUpdate);
+    const intent = hasUpdate ? "install" : "check";
+    return this.brandVersionNode("brand-pill", opacity).px(6).rounded_full()
+      .text_size(10.5).font_semibold()
+      .bg(hasUpdate ? rgba(t.accent, 0.14) : t.canvas)
+      .border(1).border_color(hasUpdate ? rgba(t.accent, 0.45) : t.border)
+      .text_color(hasUpdate ? t.accent : t.muted)
+      .when(interactive, el => el
+        .cursor_pointer()
+        .hover((s) => s.bg(hasUpdate ? rgba(t.accent, 0.22) : t.hover))
+        .on_click((_, cx2) => {
+          cx2.stop_propagation();
+          this.spawnAction(cx2, (cx3) => this.brandPillAction(cx3, intent));
+        }))
+      .tooltip(this.updateError ? `${tooltip}\nLast try failed: ${this.updateError}` : tooltip)
+      .child(label);
+  }
+
+  // Read-only release notes. The capsule above owns the install action.
+  renderBrandNotesCard(t, g, hasUpdate) {
+    const items = (this.relNotes.items || []).slice(0, RELEASE_NOTES_BULLETS);
+    const notesRows = items.map((it) => {
+      const first = (it.notes || [])[0] || "";
+      const line = `v${it.version}${first ? ` · ${first}` : ""}`;
+      return h_flex().items_center().gap(5).min_w(0)
+        .child(div().size(4).rounded_full().bg(t.border).flex_none())
+        .child(div().text_size(9).text_color(t.muted).min_w(0).truncate().flex_1().child(line));
+    });
+    const cardW = Math.min(264, Math.max(1, g.W - 20));
+    const card = v_flex().id("brand-notes-card").w(cardW).overflow_hidden()
+      .p(9).gap(5).rounded(9).bg(t.surface).border(1).border_color(t.border)
+      .child(h_flex().items_center().gap(6)
+        .child(div().text_size(10.5).font_semibold().text_color(t.foreground).child(`v${this.modVersion}`))
+        .when(hasUpdate, el => el.child(div().px(5).py(0.5).rounded(4).flex_none()
+          .bg(rgba(t.accent, 0.14)).border(1).border_color(rgba(t.accent, 0.4))
+          .text_size(8.5).font_semibold().text_color(t.accent).child(`${this.upd.latest} available`)))
+        .child(div().flex_1().min_w(4)))
+      .when(notesRows.length > 0, el => el.child(v_flex().gap(2).children(notesRows)))
+      .when(notesRows.length === 0 && this.releaseNotesLoading, el => el
+        .child(div().text_size(9).text_color(t.dim).child("Loading release notes…")))
+      .when(notesRows.length === 0 && !this.releaseNotesLoading, el => el
+        .child(div().text_size(9).text_color(t.dim).child("No release notes cached.")))
+      .child(h_flex().items_center()
+        .child(div().id("brand-notes-link").text_size(9).font_medium().text_color(t.accent).flex_none()
+          .cursor_pointer().hover(s => s.text_color(t.foreground))
+          .tooltip(`github.com/${UPDATE_REPO}/releases`)
+          .on_click((_, cx2) => {
+            cx2.stop_propagation();
+            cx2.open_url(`https://github.com/${UPDATE_REPO}/releases`);
+          })
+          .child("Release notes ↗")))
+      .when(Boolean(this.updateError), el => el.child(div().text_size(9)
+        .text_color(statusPalette(t).err).child(`Last try failed: ${this.updateError}`)));
+    // The bridge starts at the slot's bottom edge and meets the card in flow.
+    // One hover region covers both through the entire crossing.
+    return v_flex().id("brand-notes-zone").absolute().left(HEADER_GUTTER).top(HEADER_TOP + BRAND_HEIGHT)
+      .w(cardW).gap(0)
+      .on_hover((isOn, cx2) => this.hoverBrand("card", isOn, cx2))
+      .child(div().id("brand-notes-bridge").w(cardW).h(8).flex_none())
+      .child(card);
   }
 
   render(cx) {
@@ -4297,9 +4714,6 @@ export default class Routing extends View {
       const cliAgent = resolveCliAgent(a.id);
       const pillCli = this.cliControlState();
       const canCli = Boolean(cliAgent && pillCli.writable);
-      const pillTip = canCli
-        ? "Click to filter · Right-click to switch model / effort"
-        : (cliAgent && pillCli.reason ? `Click to filter · ${pillCli.reason}` : "Click to filter");
       const iconName = resolveIconName(a.id, this.providerIcons);
       const leading = iconName !== "generic"
         ? div().id(`agent-icon-${a.id}`).size(13).flex_none().flex().items_center().justify_center()
@@ -4313,7 +4727,6 @@ export default class Routing extends View {
         .bg(selected ? t.selected : on ? rgba(a.color, 0.08) : hovered ? t.raised : t.canvas)
         .border(1).border_color(selected ? t.accent : on ? rgba(a.color, 0.85) : hovered ? t.selected : t.border)
         .when(!on && hasLive && !hovered && !selected, el => el.opacity(0.48))
-        .tooltip(pillTip)
         .on_hover((isOn, cx2) => {
           if (isOn) this.hoveredAgent = a.id;
           else if (this.hoveredAgent === a.id) this.hoveredAgent = null;
@@ -4335,60 +4748,41 @@ export default class Routing extends View {
         .when(showCliHint, el => el.child(div().absolute().right(3).top(4).bottom(4).px(3).rounded(4)
           .bg((selected && t.selected) ? t.selected : t.raised).flex().items_center().text_size(10).text_color(t.muted).child("⋯"))));
     }
-    // Account chips: compact layout with 1px hairline divider (`|`) and zero-overflow accounting.
-    //   pillW = BORDER(2) + PAD_X*2(12) + DOT(6) + DOT_GAP(5) [+ DIVIDER_W(9)] + name + model
-    const BORDER = 2, PAD_X = 6, DOT = 6, DOT_GAP = 5, SEP_GAP = 4, SEP_W = 1, DIVIDER_W = SEP_GAP * 2 + SEP_W;
-    const acctModels = this.accounts.map((a) => shortModelName(a.model, "", a.name));
-    const hasModel = acctModels.some(Boolean);
-    const chromeW = BORDER + PAD_X * 2 + DOT + DOT_GAP + (hasModel ? DIVIDER_W : 0);
+    // Account chips: clean text-only single-row pills with 1px hairline divider (`|`) and model-first width budget.
+    const {
+      BORDER, PAD_X, SEP_GAP, SEP_W, DIVIDER_W,
+      acctW: pillW, rows: acctRows,
+    } = g.acctLayout;
 
-    let rawNameW = 0, rawModelW = 0;
-    for (let j = 0; j < this.accounts.length; j++) {
-      const a = this.accounts[j];
-      rawNameW = Math.max(rawNameW, this.estTextW(a.name, 11, true));
-      if (acctModels[j]) rawModelW = Math.max(rawModelW, this.estTextW(acctModels[j], 9.5, false));
-    }
-
-    const pillW = g.acctW;
-    const innerW = Math.max(48, pillW - chromeW);
-
-    let nameColB = rawNameW, modelColB = rawModelW;
-    if (rawNameW + rawModelW > innerW) {
-      nameColB = Math.min(rawNameW, Math.round(innerW * 0.55));
-      modelColB = innerW - nameColB;
-      if (rawModelW <= modelColB) {
-        modelColB = rawModelW;
-        nameColB = innerW - modelColB;
-      }
-    }
-
-    for (let j = 0; j < this.accounts.length; j++) {
-      const a = this.accounts[j], b = g.acct(j);
+    for (let j = 0; j < acctRows.length; j++) {
+      const spec = acctRows[j];
+      const a = spec.a;
+      const b = g.acct(j);
       const hot = liveSeats.get(a.key);
       const hovered = this.hoveredAcct === a.key;
       const selected = this.selectedAcct === a.key;
       const errShake = this.shakes.has(a.key);
-      const aNameW = this.estTextW(a.name, 11, true);
-      const aModel = acctModels[j];
-      const aModelW = aModel ? this.estTextW(aModel, 9.5, false) : 0;
-      let rowNameMax = nameColB;
-      let rowModelMax = modelColB;
-      if (!aModel) {
-        rowNameMax = innerW + (hasModel ? DIVIDER_W : 0);
-        rowModelMax = 0;
-      } else {
-        const availModel = Math.max(0, innerW - Math.min(aNameW, nameColB));
-        if (aModelW <= availModel && aNameW > nameColB) {
-          rowModelMax = aModelW;
-          rowNameMax = Math.min(aNameW, Math.max(0, innerW - rowModelMax));
-        } else {
-          rowNameMax = Math.min(aNameW, nameColB);
-          rowModelMax = Math.min(aModelW, Math.max(0, innerW - rowNameMax));
-        }
-      }
-      const nameTxt = this.fitText(a.name, 11, rowNameMax, true);
-      const modelTxt = aModel ? this.fitText(aModel, 9.5, rowModelMax, false) : "";
       const hotColor = errShake ? pal.err : hot;
+
+      let rowNameMax = 0, rowModelMax = 0, nameTxt = "", modelTxt = "";
+      if (!spec.model) {
+        rowNameMax = Math.max(0, pillW - BORDER - PAD_X * 2);
+        nameTxt = this.fitText(spec.name, 11, rowNameMax, true);
+      } else {
+        const rowInnerW = Math.max(0, pillW - BORDER - PAD_X * 2 - DIVIDER_W);
+        if (spec.nameW + spec.modelW <= rowInnerW) {
+          rowNameMax = spec.nameW;
+          rowModelMax = spec.modelW;
+        } else {
+          // Model-first budget: keep the served model readable while reserving a compact floor for relay/seat names.
+          const minNameW = Math.min(spec.nameW, Math.max(28, Math.round(rowInnerW * 0.30)));
+          rowModelMax = Math.min(spec.modelW, Math.max(0, rowInnerW - minNameW));
+          rowNameMax = Math.min(spec.nameW, Math.max(0, rowInnerW - rowModelMax));
+        }
+        nameTxt = this.fitText(spec.name, 11, rowNameMax, true);
+        modelTxt = this.fitText(spec.model, 9.5, rowModelMax, false);
+      }
+
       children.push(h_flex().id(`acct-pill-${a.key}`).absolute().left(b.x1 + shake(a.key)).top(b.cy - 13)
         .w(pillW).h(26).overflow_hidden()
         .items_center().px(PAD_X).rounded(7).cursor_pointer()
@@ -4406,18 +4800,15 @@ export default class Routing extends View {
           this.selectedAgent = null;
           cx2.notify();
         })
-        .child(h_flex().items_center().gap(DOT_GAP).flex_none().min_w(0).overflow_hidden()
-          .max_w(DOT + DOT_GAP + rowNameMax)
-          .child(div().id(`acct-dot-${a.key}`).size(DOT).rounded(3)
-            .bg(errShake ? pal.err : hot ? hot : "#8a6d3f").flex_none()
-            .when(hot, el => el.loop("opacity", { from: 1, to: .4, period: 1200 })))
-          .child(div().text_size(11).font_semibold().min_w(0).max_w(rowNameMax)
+        .when(Boolean(nameTxt), el => el
+          .child(div().text_size(11).font_semibold().flex_none().min_w(0).max_w(rowNameMax)
             .overflow_hidden().whitespace_nowrap()
             .text_color((hot || hovered || selected) ? t.foreground : t.muted)
             .child(nameTxt)))
-        .when(Boolean(modelTxt), el => el
+        .when(Boolean(nameTxt && modelTxt), el => el
           .child(div().mx(SEP_GAP).w(SEP_W).h(10).flex_none()
-            .bg(hot ? rgba(hotColor, 0.35) : t.border))
+            .bg(hot ? rgba(hotColor, 0.35) : t.border)))
+        .when(Boolean(modelTxt), el => el
           .child(div().text_size(9.5).text_color(t.dim).flex_1().min_w(0).max_w(rowModelMax)
             .overflow_hidden().whitespace_nowrap()
             .child(modelTxt))));
@@ -4452,11 +4843,12 @@ export default class Routing extends View {
       const group = r.group?.ref || r.group?.id || "";
       const seatKey = r.tries?.length ? this.seatOf(r, r.tries.length - 1) : null;
       const acctRow = seatKey ? this.acctOf(seatKey) : null;
-      const acct = acctRow?.name || r.provider || "?";
+      const seat = acctRow || (this.masked ? this.seatEntry(r, r.tries?.at(-1)) : null);
+      const acct = seat ? this.seatDisplayName(seat) : this.seatDisplayName(null, r.provider || "?");
       const rawModel = r.served || r.model || "";
       const displayModel = (rawModel && rawModel !== group) ? rawModel : (acctRow?.model || "");
       const model = displayModel || rawModel || "?";
-      const cleanModel = shortModelName(displayModel, r.provider, acct);
+      const cleanModel = shortModelName(displayModel, r.provider, acctRow?.name || r.provider);
       const badgeRaw = (group && cleanModel && group !== cleanModel)
         ? `${group} · ${cleanModel}`
         : (cleanModel || group || "");
@@ -4599,8 +4991,8 @@ export default class Routing extends View {
         }
         if (bList.length) diagBadges = h_flex().gap(4).items_center().flex_wrap().pt(1).children(bList);
         const tryRows = (r.tries || []).map((tr, idx) => {
-          const tSeat = this.acctOf(tr.id);
-          const tName = tSeat?.name || provLabel(tr.name || tr.id || "?");
+          const tSeat = this.acctOf(tr.id) || (this.masked ? this.seatEntry(r, tr) : null);
+          const tName = tSeat ? this.seatDisplayName(tSeat) : this.seatDisplayName(null, provLabel(tr.name || tr.id || "?"));
           const tFail = tr.done && tr.status && tr.status >= 400;
           const tCol = !tr.done ? pal.pulse : tFail ? pal.err : pal.ok;
           const tStat = !tr.done ? "active" : `${tr.status || "ok"}${tr.ms ? ` · ${this.fmtMs(tr.ms)}` : ""}`;
@@ -4626,21 +5018,20 @@ export default class Routing extends View {
         .when(Boolean(timingBlock), el => el.child(timingBlock))
         .when(Boolean(diagFooter), el => el.child(diagFooter)) : null;
       const timeW = this.estTextW(time, 10, false);
-      const topAvail = Math.max(80, rowInnerW - 54 - timeW);
+      const topAvail = Math.max(80, rowInnerW - 48 - timeW);
       const agentMax = Math.min(84, Math.max(32, Math.floor(topAvail * 0.34)));
       const agentTxt = this.fitText(agentDisp, 11.5, agentMax, true);
       const afterAgent = Math.max(24, topAvail - this.estTextW(agentTxt, 11.5, true));
       const acctNeed = this.estTextW(acct, 11, true);
-      const minBadgeTotal = badgeRaw ? 48 : 0;
+      const minBadgeTotal = badgeRaw ? 64 : 0;
       const acctMax = acctNeed + minBadgeTotal <= afterAgent
         ? acctNeed
         : Math.max(28, Math.min(110, afterAgent - minBadgeTotal));
       const acctTxt = this.fitText(acct, 11, acctMax, true);
-      // badge chrome is 22px, not 20: px(6)*2 + border(2) + ml(2) shell = 16,
-      // plus the gap(4) the badge adds as a seventh flex child — the row's
-      // fixed chrome with a badge is 76px (icon 13 + 7 gaps 28 + arrow 12 +
-      // shell 16 + spacer 2 + dot 5), so the text budget must shrink by 2.
-      const badgeRem = afterAgent - this.estTextW(acctTxt, 11, true) - 22;
+      // Line 1 fixed chrome is 48px without a badge (icon 13 + arrow 10 + spacer 2
+      // + dot 5 + 6×gap(3) 18) and 61px with one (+ 1×gap(3) 3 + badge shell px(4)*2
+      // + border 2 = 10), so the badge adds 13px of chrome beyond topAvail.
+      const badgeRem = afterAgent - this.estTextW(acctTxt, 11, true) - 13;
       const groupPrefixW = (group && cleanModel && group !== cleanModel) ? this.estTextW(`${group} · `, 9.5, false) : 0;
       const preferModelOnly = Boolean(group && cleanModel && group !== cleanModel
         && badgeRem - groupPrefixW < Math.min(this.estTextW(cleanModel, 9.5, false), 26));
@@ -4652,7 +5043,7 @@ export default class Routing extends View {
       const statW = this.estTextW(stat, 10, false);
       const remShown = (r.done && !this.masked && shown) ? (line2W - statW - 8) : 0;
       const shownDoneTxt = remShown >= 28 ? this.fitText(shown, 10, Math.min(120, remShown), false) : "";
-      const fbRem = line2W - statW - 22;
+      const fbRem = line2W - statW - 14;
       const fbPreferModelOnly = Boolean(group && cleanModel && group !== cleanModel
         && fbRem - groupPrefixW < Math.min(this.estTextW(cleanModel, 9.5, false), 26));
       const fbChosen = fbPreferModelOnly ? cleanModel : badgeRaw;
@@ -4686,17 +5077,18 @@ export default class Routing extends View {
           this.expandedRouteId = expanded ? null : r.id;
           cx2.notify();
         })
-        .child(h_flex().items_center().gap(4).min_w(0).overflow_hidden()
+        .child(h_flex().items_center().gap(3).min_w(0).overflow_hidden()
           .child(iconEl(agent, 13, t.muted, this.providerIcons))
           .child(div().text_size(11.5).font_semibold().text_color(t.foreground).flex_none().whitespace_nowrap().child(agentTxt))
-          .child(div().text_size(10.5).text_color(t.dim).flex_none().child("→"))
+          .child(div().text_size(10).text_color(t.dim).flex_none().child("→"))
           .when(Boolean(acctTxt), row => row.child(
             div().text_size(11).font_semibold().text_color(whoColor).flex_none().whitespace_nowrap().child(acctTxt)))
           .when(Boolean(badgeTxt), row => row.child(
-            div().ml(2).px(6).py(1).rounded(6).flex_none()
+            div().px(4).py(1).rounded(5).flex_none()
               .bg(t.canvas).border(1).border_color(t.border)
               .text_size(9.5).text_color(t.foreground)
               .overflow_hidden().whitespace_nowrap()
+              .when(badgeTxt !== badgeRaw, el => el.tooltip(badgeRaw))
               .child(badgeTxt)))
           .child(div().flex_1().min_w(2))
           .child(div().id(`req-dot-${r.id}`).size(5).rounded(3).bg(dotColor).flex_none()
@@ -4709,10 +5101,11 @@ export default class Routing extends View {
             .child(div().text_size(10).text_color(t.dim).flex_none().whitespace_nowrap().child(shownDoneTxt)))))
         .when(!r.done, el => el.child(h_flex().items_center().pl(plW).min_w(0).overflow_hidden()
           .when(Boolean(fallbackBadge), row => row.child(
-            div().px(6).py(1).rounded(6).flex_none()
+            div().px(4).py(1).rounded(5).flex_none()
               .bg(t.canvas).border(1).border_color(t.border)
               .text_size(9.5).text_color(t.foreground)
               .overflow_hidden().whitespace_nowrap()
+              .when(fallbackBadge !== badgeRaw, el => el.tooltip(badgeRaw))
               .child(fallbackBadge)))
           .when(showPhase, row => row.child(h_flex().items_center().gap(4).min_w(0).overflow_hidden()
             .child(div().text_size(10).font_medium().text_color(pal.warn).flex_none().whitespace_nowrap().child(activePhase))
@@ -4723,7 +5116,8 @@ export default class Routing extends View {
         .when(Boolean(detailBlock), el => el.child(detailBlock));
     };
 
-    const filterLabel = this.selectedAgent ? agentLabel(this.selectedAgent) : (this.selectedAcct ? (this.acctOf(this.selectedAcct)?.name || this.selectedAcct) : null);
+    const filterLabel = this.selectedAgent ? agentLabel(this.selectedAgent) : (this.selectedAcct
+      ? this.seatDisplayName(this.acctOf(this.selectedAcct) || { key: this.selectedAcct }) : null);
     const list = v_flex().id("requests-list").flex_1().min_h(0)
       .overflow_y_scrollbar().px(10).pb(4).gap(0);
     // No sub-headers: a section label that comes and goes with every request
@@ -4734,48 +5128,63 @@ export default class Routing extends View {
       list.child(div().px(2).py(12).text_size(11).text_color(t.dim).child((filterLabel || activeFilter) ? "No matching requests." : "No request yet."));
     }
 
-    const updatePill = this.updatePill(t);
     const cliCtrl = this.cliControlState();
     const hasProfiles = cliCtrl.writable && this.profiles.length > 0;
-    const versionBadge = this.versionBadge(t, g, updatePill, hasProfiles);
     const rawRemote = String(this.remoteLabel || "");
-    const headerHost = (hasProfiles && (Boolean(updatePill) || Boolean(versionBadge)) && g.W < 340)
-      ? ((/:\d+$/.exec(rawRemote)?.[0]) || rawRemote.replace(/^localhost\s*·\s*/i, ""))
-      : this.remoteLabel;
     const showQuotaHover = !this.quotaOpen && Boolean(this.hoveredQuotaProv && this.quotas?.[this.hoveredQuotaProv]) && !this.agentMenu && !this.profileMenuOpen;
-    const popoverChildren = (!this.offline && ((cliCtrl.writable && (this.agentMenu || this.profileMenuOpen)) || showQuotaHover)) ? this.renderPopovers(t, g) : [];
+    const hoveredSeat = (!this.agentMenu && !this.profileMenuOpen && !showQuotaHover && this.hoveredAcct) ? this.acctOf(this.hoveredAcct) : null;
+    const hoveredAgentObj = (!this.agentMenu && !this.profileMenuOpen && !showQuotaHover && !hoveredSeat && this.hoveredAgent) ? (this.agents.find((a) => a.id === this.hoveredAgent) || null) : null;
+    const popoverChildren = (!this.offline && ((cliCtrl.writable && (this.agentMenu || this.profileMenuOpen)) || showQuotaHover || Boolean(hoveredSeat) || Boolean(hoveredAgentObj))) ? this.renderPopovers(t, g) : [];
+    const brandZone = this.renderBrandZone(t, cliCtrl, rawRemote);
+    const showBrandNotes = this.brandStage === "card" && !this.demo && Boolean(this.modVersion);
+    const refreshBusy = Boolean(this.traceBusy || this.quotaBusy);
+    const showRemote = Boolean(this.remote) && !hasProfiles;
+    const syncBtn = !this.offline
+      ? h_flex().id("refresh-all").size(20).rounded(5).items_center().justify_center().flex_none()
+        .cursor_pointer()
+        .hover(s => s.bg(t.hover).text_color(t.foreground))
+        .on_click((_, cx2) => {
+          cx2.stop_propagation();
+          this.spawnAction(cx2, async (cx3) => {
+            const trace = this.refreshAll(cx3);
+            await Promise.allSettled([trace, this.quotaInFlight]);
+          });
+        })
+        .tooltip(refreshBusy ? "Refreshing…" : "Refresh trace & quotas")
+        .child(svg("mods/routing/icons/sync.svg").size(11.5).flex_none()
+          .text_color(refreshBusy ? t.accent : t.dim)
+          .when(refreshBusy, ic => ic.loop("opacity", { from: 0.4, to: 1.0, period: 800 })))
+      : null;
     return div().relative().size_full().bg(t.surface).text_color(t.foreground)
       .child(v_flex().size_full()
-        .child(h_flex().px(12).pt(10).pb(6).gap(6).items_center()
-          .child(div().text_size(13).font_semibold().child("Magpie"))
-          .when(Boolean(updatePill), el => el
-            .child(div().text_size(11).text_color(t.dim).flex_none().child("·"))
-            .child(updatePill))
-          .when(Boolean(versionBadge), el => el.child(versionBadge))
-          .child(div().flex_1())
-          .child(h_flex().id("open-magpie").gap(3).items_center().min_w(0).text_color(t.dim)
-            .when(cliCtrl.targetOk, el => el.cursor_pointer()
-              .hover(s => s.text_color(t.foreground))
-              .tooltip(`${rawRemote} · Click to open Magpie panel`)
-              .on_click((_, cx2) => { this.spawnAction(cx2, (cx3) => this.openMagpiePanel(cx3)); }))
-            .when(!cliCtrl.targetOk && Boolean(cliCtrl.reason), el => el.tooltip(`${rawRemote} · ${cliCtrl.reason}`))
-            .child(div().text_size(9.5).min_w(0).truncate().child(headerHost))
-            .when(cliCtrl.targetOk, el => el.child(div().text_size(9).text_color(t.accent).flex_none().child("↗"))))
-          .when(hasProfiles, el => el
-            .child(h_flex().id("profile-toggle").px(5).py(1).gap(3).rounded(4).items_center().flex_none()
-              .cursor_pointer().bg(this.profileMenuOpen ? t.selected : t.canvas)
-              .border(1).border_color(this.profileMenuOpen ? t.accent : t.border)
-              .hover(s => s.bg(t.hover))
-              .tooltip("Switch Magpie routing profile")
-              .on_click((_, cx2) => {
-                cx2.stop_propagation();
-                this.agentMenu = null;
-                this.hoveredQuotaProv = null;
-                this.profileMenuOpen = !this.profileMenuOpen;
-                cx2.notify();
-              })
-              .child(div().text_size(9).font_medium().text_color(t.muted).child(this.activeProfile || "Profile"))
-              .child(div().text_size(8.5).text_color(t.dim).child("▾")))))
+        .child(h_flex().px(HEADER_GUTTER).pt(HEADER_TOP).pb(6).gap(8).items_center()
+          .child(brandZone)
+          .child(div().flex_1().min_w(6))
+          .child(h_flex().id("header-actions").items_center().gap(6).min_w(0)
+            .when(!showRemote, el => el.flex_none())
+            .when(Boolean(syncBtn), el => el.child(syncBtn))
+            .when(showRemote, el => el
+              .child(div().id("remote-host-tag").text_size(9.5).text_color(t.dim)
+                .min_w(0).max_w(g.W <= 280 ? 96 : 120).truncate().child(this.remote)))
+            .when(hasProfiles, el => el
+              .child(h_flex().id("profile-toggle").px(5).py(1).gap(3).rounded(4).items_center().flex_none()
+                .cursor_pointer().bg(this.profileMenuOpen ? t.selected : t.canvas)
+                .border(1).border_color(this.profileMenuOpen ? t.accent : t.border)
+                .hover(s => s.bg(t.hover))
+                .tooltip("Switch Magpie routing profile")
+                .on_click((_, cx2) => {
+                  cx2.stop_propagation();
+                  this.agentMenu = null;
+                  this.hoveredQuotaProv = null;
+                  this.hoveredAcct = null;
+                  this.hoveredAgent = null;
+                  const nextOpen = !this.profileMenuOpen;
+                  this.profileMenuOpen = nextOpen;
+                  if (nextOpen) this.spawnAction(cx2, (cx3) => this.loadProfiles(cx3));
+                  cx2.notify();
+                })
+                .child(div().text_size(9).font_medium().text_color(t.muted).max_w(g.W <= 280 ? 84 : 120).truncate().child(this.activeProfile || "Profile"))
+                .child(div().text_size(8.5).text_color(t.dim).flex_none().child("▾"))))))
         .when(this.offline, el => {
           // The same "still worth doing" question the queue asks: a card parked
           // on a Retry's first connect shows neither button, so a click that
@@ -4880,8 +5289,9 @@ export default class Routing extends View {
           .child(list)
           .child(h_flex().px(12).py(6).gap(6).items_center().border_t(1).border_color(t.border)
             .child(div().text_size(10).text_color(t.dim).truncate().flex_1().min_w(0)
-              .child(`pid ${this.pid || "—"} · ${this.totals.requests} calls · ${this.totals.rerouted} retried`))
-            .child(div().id("toggle-alerts").px(5).py(1).rounded(4).text_size(9.5).flex_none()
+              .child(`pid ${this.pid || "—"} · ${this.totals.requests} calls`
+                + (this.totals.rerouted > 0 ? ` · ${this.totals.rerouted} retried` : "")))
+            .child(h_flex().id("toggle-alerts").px(5).py(1).gap(3.5).rounded(4).items_center().flex_none()
               .cursor_pointer()
               .bg(this.alertsEnabled ? t.canvas : t.surface)
               .border(1).border_color(this.alertsEnabled ? t.border : t.surface)
@@ -4889,13 +5299,10 @@ export default class Routing extends View {
               .hover(s => s.bg(t.hover).text_color(t.foreground))
               .tooltip(this.alertsEnabled ? "Quota & error notifications ON (click to mute)" : "Notifications muted (click to enable)")
               .on_click((_, cx2) => { cx2.stop_propagation(); this.toggleAlerts(cx2); })
-              .child(this.alertsEnabled ? "Alerts" : "Muted"))
-            .child(div().id("refresh-all").px(4).py(1).rounded(4).text_size(11).flex_none()
-              .text_color(this.traceBusy || this.quotaBusy ? t.accent : t.dim)
-              .cursor_pointer().hover(s => s.bg(t.hover).text_color(t.foreground))
-              .tooltip("Refresh trace, quotas & check updates")
-              .on_click((_, cx2) => { this.refreshAll(cx2); this.maybeCheckUpdate(cx2, "asked"); })
-              .child("⟳")))))
+              .child(svg(`mods/routing/icons/${this.alertsEnabled ? "bell" : "bell-off"}.svg`).size(10.5).flex_none()
+                .text_color(this.alertsEnabled ? t.accent : t.dim))
+              .child(div().text_size(9.5).child(this.alertsEnabled ? "Alerts" : "Muted"))))))
+      .when(showBrandNotes, el => el.child(this.renderBrandNotesCard(t, g, this.brandHasUpdate())))
       .children(popoverChildren);
   }
 
@@ -4968,7 +5375,7 @@ export default class Routing extends View {
               }))))));
     }
     if (showProfileMenu) {
-      const popW = Math.min(264, Math.max(200, g.W));
+      const popW = Math.min(264, Math.max(200, g.W - 20));
       out.push(v_flex().id("profile-menu-popover").absolute().right(10).top(34).w(popW).overflow_hidden()
         .p(8).gap(4).rounded(8).bg(t.surface).border(1).border_color(t.accent)
         .on_mouse_down("left", (_e, cx2) => cx2.stop_propagation())
@@ -4990,7 +5397,7 @@ export default class Routing extends View {
             .child(h_flex().items_center().justify_between()
               .child(div().text_size(10).font_semibold().text_color(isCur ? t.foreground : t.muted).child(p.name))
               .when(isCur, el => el.child(div().text_size(9).text_color(t.accent).child("active"))))
-            .child(div().text_size(8.5).text_color(t.dim).truncate().child(p.summary));
+            .when(Boolean(p.summary), el => el.child(div().text_size(8.5).text_color(t.dim).truncate().child(p.summary)));
         })));
     }
     if (!this.quotaOpen && this.hoveredQuotaProv && this.quotas?.[this.hoveredQuotaProv] && !this.agentMenu && !this.profileMenuOpen) {
@@ -5048,6 +5455,80 @@ export default class Routing extends View {
             .text_size(8.5).text_color(rate.estHoursLeft < 4 ? pal.warn : t.accent).flex_none()
             .child(`~${rate.pctPerHr}%/h · ~${rate.estHoursLeft}h`))))
         .children(acctCards));
+    }
+    const showQuotaHover = !this.quotaOpen && Boolean(this.hoveredQuotaProv && this.quotas?.[this.hoveredQuotaProv]) && !this.agentMenu && !this.profileMenuOpen;
+    const hoveredSeat = (!this.agentMenu && !this.profileMenuOpen && !showQuotaHover && this.hoveredAcct) ? this.acctOf(this.hoveredAcct) : null;
+    const hoveredAgentObj = (!this.agentMenu && !this.profileMenuOpen && !showQuotaHover && !hoveredSeat && this.hoveredAgent) ? (this.agents.find((a) => a.id === this.hoveredAgent) || null) : null;
+    if (hoveredSeat || hoveredAgentObj) {
+      const tagBadge = (lbl, color = t.muted) => div().px(5).py(1).rounded(4).bg(t.canvas).border(1).border_color(t.border)
+        .text_size(8.5).text_color(color).flex_none().child(lbl);
+      const infoRow = (label, valEl) => h_flex().items_center().gap(6).min_w(0)
+        .child(div().w(44).text_size(8.5).text_color(t.dim).flex_none().child(label))
+        .child(valEl);
+      const pushStageHoverCard = (id, headerRow, detailRows, hintTxt) => {
+        out.push(v_flex().id(id).absolute().left(10).right(10).max_w(312).top(g.H + 54).overflow_hidden()
+          .p(8).gap(5).rounded(8).bg(t.surface).border(1).border_color(t.border)
+          .child(headerRow)
+          .when(detailRows.length > 0, el => el.child(v_flex().p(6).gap(3).rounded(6).bg(t.canvas).border(1).border_color(t.border)
+            .children(detailRows)))
+          .child(div().text_size(8.5).text_color(t.dim).child(hintTxt)));
+      };
+
+      if (hoveredSeat) {
+        const info = this.seatHoverInfo(hoveredSeat, pal);
+        const detailRows = [];
+        if (info.rawModel) {
+          detailRows.push(infoRow("Model",
+            div().text_size(9.5).text_color(t.foreground).truncate().min_w(0).flex_1().child(info.rawModel)));
+        }
+        if (info.acctDisplay) {
+          detailRows.push(infoRow("Account",
+            div().text_size(9.5).text_color(info.acctIsHidden ? t.dim : t.foreground).truncate().min_w(0).flex_1().child(info.acctDisplay)));
+        }
+        if (info.statsTxt || info.quotaBadge) {
+          detailRows.push(infoRow("Traffic",
+            h_flex().items_center().gap(6).min_w(0).flex_1()
+              .child(div().text_size(9).text_color(t.muted).truncate().min_w(0).flex_1().child(info.statsTxt || "Idle"))
+              .when(Boolean(info.quotaBadge), row => row.child(
+                div().text_size(8.5).font_semibold().text_color(info.quotaBadge.color).flex_none().child(info.quotaBadge.text)))));
+        }
+        pushStageHoverCard(
+          "acct-hover-card",
+          h_flex().items_center().gap(6).min_w(0)
+            .when(info.seatIcon !== "generic", el => el.child(iconNamed(info.seatIcon, 13, t.muted)))
+            .child(div().text_size(11).font_semibold().text_color(t.foreground).truncate().min_w(0).child(info.safeName))
+            .when(info.showProv, el => el.child(div().text_size(8.5).text_color(t.dim).flex_none().child(info.safeProv)))
+            .child(div().flex_1().min_w(4))
+            .when(Boolean(info.planTxt), el => el.child(tagBadge(info.planTxt)))
+            .when(Boolean(info.kindTxt), el => el.child(tagBadge(info.kindTxt))),
+          detailRows,
+          this.selectedAcct === hoveredSeat.key ? "Click pill to clear filter" : "Click pill to filter requests",
+        );
+      } else if (hoveredAgentObj) {
+        const info = this.agentHoverInfo(hoveredAgentObj);
+        const detailRows = [];
+        if (info.routeTxt) {
+          detailRows.push(infoRow("Route",
+            div().text_size(9.5).text_color(t.foreground).truncate().min_w(0).flex_1().child(info.routeTxt)));
+        }
+        if (info.statsTxt) {
+          detailRows.push(infoRow("Traffic",
+            div().text_size(9).text_color(t.muted).truncate().min_w(0).flex_1().child(info.statsTxt)));
+        }
+        const leadIcon = info.iconName !== "generic"
+          ? iconNamed(info.iconName, 13, info.color)
+          : div().size(6).rounded(3).bg(info.color).flex_none();
+        pushStageHoverCard(
+          "agent-hover-card",
+          h_flex().items_center().gap(6).min_w(0)
+            .child(leadIcon)
+            .child(div().text_size(11).font_semibold().text_color(t.foreground).truncate().min_w(0).child(info.label))
+            .child(div().flex_1().min_w(4))
+            .child(tagBadge(info.activeCount > 0 ? "Active" : "Idle", info.activeCount > 0 ? pal.ok : t.dim)),
+          detailRows,
+          info.hint,
+        );
+      }
     }
     return out;
   }

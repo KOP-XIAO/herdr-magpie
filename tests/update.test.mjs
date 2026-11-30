@@ -13,7 +13,7 @@ import { spawnSync } from "node:child_process";
 import { pathToFileURL } from "node:url";
 import {
   loadMod, storage, offlineExec, fakeRelease, packTree, treeVersion, oldInstall,
-  releasedMods, stubHerdrApp, sha256, tmpdir, find, texts, MAIN, REPO, ROOT,
+  releasedMods, stubHerdrApp, sha256, tmpdir, find, texts, hover, MAIN, REPO, ROOT,
 } from "./harness.mjs";
 
 const V = treeVersion();
@@ -136,6 +136,31 @@ async function installAt(from, { source, dir, latest }) {
   return { home, r, m, o };
 }
 
+function queueCapsuleClick({ o, m: { cx } }) {
+  const { spawns, stops } = cx;
+  const before = spawns.length;
+  find(o.render(cx), "brand-pill").__node.args.on_click({}, cx);
+  assert.equal(cx.stops, stops + 1);
+  assert.equal(spawns.length, before + 1, "the click queues an asynchronous host action");
+  const action = spawns.at(-1);
+  return () => action({ notify: cx.notify, sleep: cx.sleep });
+}
+
+function clickCapsule(installation) {
+  return queueCapsuleClick(installation)();
+}
+
+function openCapsule(o, cx) {
+  hover(o, cx, "open-magpie");
+  hover(o, cx, "brand-version-slot");
+}
+
+function closeCapsule(o, cx) {
+  hover(o, cx, "brand-version-slot", false);
+  hover(o, cx, "open-magpie", false);
+  cx.advance(180);
+}
+
 function assertInstalled({ home, r, m, o }, from, to) {
   assert.equal(o.updateError, "", "no error");
   assert.equal(fs.readFileSync(path.join(r, "VERSION"), "utf8").trim(), to, "VERSION on disk");
@@ -157,15 +182,20 @@ test(`clicking the pill installs this checkout as ${V} over an older install`, a
   const t = await installAt("0.0.1", { dir, latest: V });
   await t.o.checkLatest();
   assert.ok(t.o.updateReady(), "the pill is shown");
-  await t.o.updateMod(t.m.cx);
+  openCapsule(t.o, t.m.cx);
+  await clickCapsule(t);
   assertInstalled(t, "0.0.1", V);
   t.o.announceVersion();
   assert.equal(t.m.notes.length, 1, "the toast is not repeated");
 });
 
-test("clicking the pill when nothing newer exists after all installs nothing", async () => {
+test("clicking the pill with no known newer release checks GitHub and installs nothing", async () => {
   const t = await installAt(V, { dir: packTree(), latest: V });
-  await t.o.updateMod(t.m.cx);
+  openCapsule(t.o, t.m.cx);
+  await clickCapsule(t);
+  const calls = t.m.env.exec.calls;
+  assert.equal(calls.filter((args) => args.at(-1).endsWith("/releases/latest")).length, 1);
+  assert.ok(calls.every(([cmd]) => cmd === "curl"), "no install script ran");
   assert.equal(fs.readFileSync(path.join(t.r, "main.js"), "utf8"), "// the previous version\n");
   assert.equal(t.m.notes.length, 0);
 });
@@ -187,6 +217,109 @@ const good = {
   "mods/routing/main.js": "// new\n", "mods/routing/VERSION": "9.9.9\n",
   "mods/tabs-routing/main.js": "// tabs\n", "layouts/Magpie.json": "{}\n",
 };
+
+test("a queued capsule click keeps the check or install intent the user saw", async () => {
+  const latest = "9.9.9";
+  const t = await installAt("0.0.1", { dir: fakeRelease(latest, good), latest });
+  const { o, m: { cx, env: { exec } } } = t;
+  openCapsule(o, cx);
+  assert.equal(find(o.render(cx), "brand-pill").__node.args.tooltip, "Click to check for updates");
+  const runCheck = queueCapsuleClick(t);
+  await o.checkLatest(); // background result arrives before the queued click starts
+  assert.equal(o.upd.latest, latest);
+  const beforeCheck = exec.calls.length;
+  await runCheck();
+
+  const clickCalls = exec.calls.slice(beforeCheck);
+  assert.deepEqual({
+    main: fs.readFileSync(path.join(t.r, "main.js"), "utf8"),
+    version: fs.readFileSync(path.join(t.r, "VERSION"), "utf8").trim(),
+    checks: clickCalls.filter((args) => args.at(-1).endsWith("/releases/latest")).length,
+    installs: clickCalls.filter(([cmd]) => cmd !== "curl").map(([cmd]) => cmd),
+  }, { main: "// the previous version\n", version: "0.0.1", checks: 1, installs: [] });
+
+  assert.equal(find(o.render(cx), "brand-pill").__node.args.tooltip, `Click to install ${latest}`);
+  const runInstall = queueCapsuleClick(t);
+  o.upd.latest = o.modVersion;
+  const beforeInstall = exec.calls.length;
+  await runInstall();
+  assert.equal(exec.calls.length, beforeInstall, "an ineligible queued install does nothing");
+});
+
+test("a queued install waits for the background release check", async (t) => {
+  const current = "0.0.1";
+  const latest = "9.9.9";
+  const dir = fakeRelease(latest, good);
+  const tag = (v) => ({ code: 0, stdout: `https://github.com/${REPO}/releases/tag/v${v}` });
+  const cases = [
+    { name: "installed version", reply: tag(current), cached: current },
+    { name: "check times out", reply: { code: 28, stderr: "Operation timed out" }, cached: latest, fails: 1 },
+    { name: "no valid tag", reply: tag(`${latest}-rc.1`), cached: latest },
+    { name: "same newer version as the cache", reply: tag(latest), cached: latest, install: true },
+  ];
+
+  for (const { name, reply, cached, fails = 0, install = false } of cases) {
+    await t.test(name, async () => {
+      const home = tmpdir("home");
+      const r = oldInstall(home, current);
+      const files = ["main.js", "VERSION"];
+      const readFiles = () => files.map((file) => fs.readFileSync(path.join(r, file)));
+      const before = readFiles();
+      const release = Promise.withResolvers();
+      const exec = offlineExec({ dir });
+      let checks = 0;
+      const m = await loadMod({
+        home,
+        exec(cmd, args, opts) {
+          if (cmd === "curl" && args.at(-1).endsWith("/releases/latest")) {
+            checks += 1;
+            return release.promise;
+          }
+          return exec(cmd, args, opts);
+        },
+      });
+      const { cx } = m;
+      const o = m.make({ configReady: true });
+      await o.readModVersion();
+      o.upd.latest = latest;
+      openCapsule(o, cx);
+      assert.equal(find(o.render(cx), "brand-pill").__node.args.tooltip, `Click to install ${latest}`);
+      const runInstall = queueCapsuleClick({ o, m });
+
+      cx.timers.find(({ ms }) => ms === M).fn(cx);
+      assert.equal(o.updateChecking, true, "the minute timer started a check");
+      const installing = runInstall();
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.deepEqual(exec.calls, [], "no install command before the check settles");
+      release.resolve(reply);
+      await installing;
+
+      assert.equal(checks, 1, "the install shared the background request");
+      assert.equal(o.upd.latest, cached);
+      assert.equal(o.upd.fails, fails);
+      assert.deepEqual({
+        commands: exec.calls.map(([cmd]) => cmd),
+        files: readFiles(),
+      }, {
+        commands: install ? ["sh"] : [],
+        files: install ? files.map((file) => Buffer.from(good[`mods/routing/${file}`])) : before,
+      });
+    });
+  }
+});
+
+test("a failed install remains visible in the capsule and read-only release notes", () => {
+  const o = fresh({ modVersion: "0.7.1", updateError: "checksum mismatch" });
+  o.upd.latest = "0.7.2";
+  openCapsule(o, mod.cx);
+  mod.cx.advance(250);
+  const tree = o.render(mod.cx);
+  const failure = "Last try failed: checksum mismatch";
+  assert.deepEqual({
+    tooltip: find(tree, "brand-pill").__node.args.tooltip,
+    card: texts(find(tree, "brand-notes-card")).filter((text) => text.includes("checksum mismatch")),
+  }, { tooltip: `Click to install 0.7.2\n${failure}`, card: [failure] });
+});
 
 test("refused: the archive does not match its published sha256", async () => {
   await assertRefused(fakeRelease("9.9.9", good, { checksum: "0".repeat(64) }), "9.9.9", /checksum mismatch/);
@@ -779,16 +912,18 @@ test("release notes fetch cleans markdown, skips drafts/prereleases, keeps 2 ver
   const m = await loadMod({ exec, store });
   const o = m.make({ configReady: true, modVersion: "0.7.2" });
 
-  // Render alone never hits the releases API
-  const badge = find(o.render(m.cx), "mod-version");
-  assert.ok(badge, "version badge rendered");
-  assert.equal(exec.calls.length, 0, "no network call until hovered");
+  hover(o, m.cx, "open-magpie");
+  assert.ok(find(o.render(m.cx), "brand-version"), "version label rendered on hover");
+  assert.equal(exec.calls.length, 0, "rendering the version makes no request");
 
-  // Hovering triggers lazy fetch
-  badge.__node.args.on_hover(false, m.cx);
-  assert.equal(exec.calls.length, 0, "mouse-leave triggers nothing");
-  badge.__node.args.on_hover(true, m.cx);
-  await new Promise((r) => setTimeout(r, 10));
+  const { spawns } = m.cx;
+  const before = spawns.length;
+  hover(o, m.cx, "brand-version-slot", false);
+  assert.equal(spawns.length, before, "slot leave queues no fetch");
+  hover(o, m.cx, "brand-version-slot");
+  assert.equal(spawns.length, before + 1);
+  assert.equal(exec.calls.length, 0, "the request waits for an asynchronous host context");
+  await spawns.at(-1)({ notify: m.cx.notify });
 
   assert.equal(exec.calls.length, 1, "one releases API fetch on hover");
   assert.deepEqual(exec.calls[0], [
@@ -814,8 +949,8 @@ test("release notes fetch cleans markdown, skips drafts/prereleases, keeps 2 ver
   // Reloaded mod restores cache and skips re-fetch within TTL
   const reloaded = m.make({ configReady: true, modVersion: "0.7.2" });
   assert.equal(reloaded.relNotes.items.length, 2);
-  find(reloaded.render(m.cx), "mod-version").__node.args.on_hover(true, m.cx);
-  await new Promise((r) => setTimeout(r, 10));
+  openCapsule(reloaded, m.cx);
+  await m.cx.spawns.at(-1)({ notify: m.cx.notify });
   assert.equal(exec.calls.length, 1, "served from cache within 6h TTL");
 });
 
@@ -871,12 +1006,12 @@ test("release notes handle malformed payloads, silent error backoff, empty repos
   oUpd.relNotes.triedAt = Date.now() - 2 * M;
   oUpd.upd.latest = "0.7.2";
   serveLatest = sampleReleases; // 0.7.2 now published
-  find(oUpd.render(mUpd.cx), "mod-update").__node.args.on_hover(true, mUpd.cx);
-  await new Promise((r) => setTimeout(r, 10));
-  assert.equal(oUpd.relNotes.items[0].version, "0.7.2", "update pill hover picks up newer release notes");
+  openCapsule(oUpd, mUpd.cx);
+  await mUpd.cx.spawns.at(-1)({ notify: mUpd.cx.notify });
+  assert.equal(oUpd.relNotes.items[0].version, "0.7.2", "capsule hover picks up newer release notes");
 });
 
-test("clicking the version badge checks for updates and refreshes release notes", async () => {
+test("clicking the version capsule checks for updates and refreshes release notes", async () => {
   let latestVer = "0.7.1";
   let shouldFail = false;
   const exec = offlineExec({ latest: () => latestVer, fail: false, releases: sampleReleases });
@@ -890,32 +1025,40 @@ test("clicking the version badge checks for updates and refreshes release notes"
   const o = m.make({ configReady: true, modVersion: "0.7.1" });
 
   // Click when already on latest
-  await find(o.render(m.cx), "mod-version").__node.args.on_click({}, m.cx);
-  await new Promise((r) => setTimeout(r, 10));
+  openCapsule(o, m.cx);
+  await clickCapsule({ o, m });
   assert.equal(o.upd.latest, "0.7.1");
   assert.equal(o.upd.fails, 0);
   assert.equal(o.updateChecking, false);
-  assert.equal(find(o.render(m.cx), "mod-update"), null);
-  assert.match(find(o.render(m.cx), "mod-version").__node.args.tooltip, /Up to date · checked just now/);
+  assert.deepEqual(texts(find(o.render(m.cx), "brand-pill")), ["↑ v0.7.1"], "the capsule stays put and now just re-checks");
+  assert.match(find(o.render(m.cx), "brand-pill").__node.args.tooltip, /Click to check for updates/);
+  closeCapsule(o, m.cx);
+  hover(o, m.cx, "open-magpie");
+  assert.match(find(o.render(m.cx), "brand-version").__node.args.tooltip, /Up to date · checked just now/);
 
   // Simulate failure on click
   shouldFail = true;
-  await o.manualCheckUpdate(m.cx);
+  hover(o, m.cx, "brand-version-slot");
+  await clickCapsule({ o, m });
+  closeCapsule(o, m.cx);
+  hover(o, m.cx, "open-magpie");
   assert.equal(o.upd.fails, 1);
   assert.equal(o.updateChecking, false);
   assert.equal(m.notes.length, 0, "manual check failure stays quiet without toast");
-  assert.match(find(o.render(m.cx), "mod-version").__node.args.tooltip, /Last update check failed/);
+  assert.match(find(o.render(m.cx), "brand-version").__node.args.tooltip, /Last update check failed/);
 
-  // Click discovers newer release -> swaps to Update pill and fetches matching notes
+  // Click discovers newer release -> the capsule upgrades and fetches matching notes
   shouldFail = false;
   latestVer = "0.7.2";
-  assert.equal(await o.manualCheckUpdate(m.cx), true);
+  hover(o, m.cx, "brand-version-slot");
+  await clickCapsule({ o, m });
   assert.ok(o.updateReady());
-  assert.equal(find(o.render(m.cx), "mod-version"), null, "version badge swaps out for Update pill");
-  await new Promise((r) => setTimeout(r, 10));
-  const pillTip = find(o.render(m.cx), "mod-update").__node.args.tooltip;
-  assert.match(pillTip, /herdr-magpie 0\.7\.1 → 0\.7\.2/);
-  assert.match(pillTip, /v0\.7\.2 \(2026-11-29\)/);
+  const pill = find(o.render(m.cx), "brand-pill");
+  assert.ok(pill, "the capsule now offers the newer release");
+  assert.equal(o.relNotes.items[0].version, "0.7.2");
+  const pillTip = pill.__node.args.tooltip;
+  assert.match(pillTip, /Click to install 0\.7\.2/);
+  assert.ok(pill.__node.methods.has("cursor_pointer"), "and it is clickable");
 
   // Never runs in demo mode or when configReady is false
   const mDemo = await loadMod();
@@ -927,56 +1070,39 @@ test("clicking the version badge checks for updates and refreshes release notes"
   assert.equal(await oNotReady.fetchReleaseNotes(mDemo.cx), false);
 });
 
-test("footer refresh-all settles checking state via maybeCheckUpdate even when moved === false or failing", async () => {
-  let latestAnswer = { code: 0, stdout: `https://github.com/${REPO}/releases/tag/v0.7.1`, stderr: "" };
-  let resolveLatest = null;
-  const exec = async (cmd, args = []) => {
-    const joined = args.join(" ");
-    if (joined.includes("/v1/magpie/trace")) {
-      return { code: 0, stdout: JSON.stringify({ object: "trace", seq: 1, totals: { requests: 0, rerouted: 0, errors: 0 }, routes: [] }), stderr: "" };
-    }
-    if (joined.includes("/v1/magpie/quotas")) {
-      return { code: 0, stdout: JSON.stringify({ data: [] }), stderr: "" };
-    }
-    if (joined.includes("/releases/latest")) {
-      return new Promise((r) => { resolveLatest = r; });
-    }
-    throw new Error(`unexpected exec ${cmd} ${joined}`);
-  };
-  const m = await loadMod({ exec });
+test("the capsule clears its checking state when a version check settles after hover ends", async () => {
+  let release = Promise.withResolvers();
+  const m = await loadMod({ exec: async (_cmd, args) => args.at(-1).endsWith("/releases/latest")
+    ? release.promise : { code: 0, stdout: "[]" } });
+  const { cx } = m;
   const o = m.make({ configReady: true, modVersion: "0.7.1", offline: "", loaded: true });
   o.upd.latest = "0.7.1";
   o.upd.checkedAt = Date.now() - 20 * M;
 
-  const refreshBtn = find(o.render(m.cx), "refresh-all");
-  refreshBtn.__node.args.on_click({}, m.cx);
-
-  assert.equal(o.updateChecking, true, "update check starts immediately on refresh-all click");
-  assert.deepEqual(texts(find(o.render(m.cx), "mod-version")), ["v0.7.1…"], "badge shows checking state while pending");
-
-  const redrawsBeforeSettle = m.cx.redraws;
-  resolveLatest(latestAnswer);
-  await new Promise((r) => setTimeout(r, 15));
-
-  assert.equal(o.updateChecking, false);
-  assert.ok(m.cx.redraws > redrawsBeforeSettle, "notifies even when moved === false so badge does not stay stuck");
-  const settledBadge = find(o.render(m.cx), "mod-version");
-  assert.deepEqual(texts(settledBadge), ["v0.7.1"], "badge clears ellipsis after settled check");
-  assert.ok(settledBadge.__node.methods.has("cursor_pointer"));
-  assert.match(settledBadge.__node.args.tooltip, /Up to date · checked just now/);
-
-  // Failure path also notifies and updates tooltip
-  o.upd.triedAt = Date.now() - 20 * M;
-  o.upd.checkedAt = Date.now() - 20 * M;
-  resolveLatest = null;
-  find(o.render(m.cx), "refresh-all").__node.args.on_click({}, m.cx);
+  openCapsule(o, cx);
+  const checking = clickCapsule({ o, m });
   assert.equal(o.updateChecking, true);
-  const redrawsBeforeErr = m.cx.redraws;
-  resolveLatest({ code: 6, stdout: "", stderr: "offline" });
-  await new Promise((r) => setTimeout(r, 15));
+  closeCapsule(o, cx);
+  assert.equal(find(o.render(cx), "brand-pill"), null);
+  const beforeSettle = cx.redraws;
+  release.resolve({ code: 0, stdout: `https://github.com/${REPO}/releases/tag/v0.7.1` });
+  await checking;
   assert.equal(o.updateChecking, false);
-  assert.ok(m.cx.redraws > redrawsBeforeErr, "notifies on failed update check");
-  assert.match(find(o.render(m.cx), "mod-version").__node.args.tooltip, /Last update check failed/);
+  assert.ok(cx.redraws > beforeSettle, "even an unchanged version triggers a redraw");
+  openCapsule(o, cx);
+  assert.deepEqual(texts(find(o.render(cx), "brand-pill")), ["↑ v0.7.1"]);
+
+  release = Promise.withResolvers();
+  const failing = clickCapsule({ o, m });
+  assert.equal(o.updateChecking, true);
+  const beforeErr = cx.redraws;
+  release.resolve({ code: 6, stdout: "", stderr: "offline" });
+  await failing;
+  assert.equal(o.updateChecking, false);
+  assert.ok(cx.redraws > beforeErr);
+  closeCapsule(o, cx);
+  hover(o, cx, "open-magpie");
+  assert.match(find(o.render(cx), "brand-version").__node.args.tooltip, /Last update check failed/);
 });
 
 test("release notes clean images, non-BMP emoji pairs, tables, rules, and Full Changelog footers", async () => {
