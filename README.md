@@ -96,12 +96,13 @@ flowchart LR
 <details>
 <summary><b>Updating &amp; Auto-Check Schedule</b></summary>
 
-The panel updates itself. When a newer release is published, an
-**`↑ Update x.y.z`** pill appears in the panel's top bar, right after the `Magpie` title.
-Click it: the release archive is downloaded from GitHub, its `sha256` is
-verified, the files are laid over the install and Herdr reloads the panel. Your
-`mods/routing/config.json` (gateway, remote, demo) is kept, and so are your fold
-state and row order. While you are on the newest release the pill is not there.
+A blue dot on **Magpie** signals a known update. Hover over **Magpie** to see the
+installed version, then move onto the version number to reveal the clickable
+**`↑ vX.Y.Z`** pill. Click it to install a known update or check GitHub when no
+update is known. Pause over the pill to see recent release notes and open the full
+notes in your browser. An update downloads the release from GitHub, verifies its
+`sha256`, and reloads the panel in Herdr. Your `mods/routing/config.json`, fold
+state, and row order are preserved.
 
 The mod looks for a release:
 
@@ -109,13 +110,15 @@ The mod looks for a release:
   update shows at once from the kept answer, without asking again);
 - every 6 hours while it runs, by the wall clock, so a laptop that slept is
   checked as it wakes;
-- when you press **Refresh** on Agent Quota, at most once in 10 minutes;
 - again after a look that failed: after 2, 10 and 30 minutes, then hourly, and
   as soon as the gateway is reachable again.
 
 A look is one `HEAD` request to `github.com/dorokuma/herdr-magpie/releases/latest`
 from your own machine. Nothing is sent, no token is used, and demo mode never
 looks.
+
+The top-bar sync button refreshes trace and quota data. The single-arrow button
+in **Agent Quota** refreshes only quotas and updates the quota timestamp.
 
 Older installs without the update pill can run the two install lines above once.
 

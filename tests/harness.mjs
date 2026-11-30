@@ -43,7 +43,11 @@ function recorder(label, seed) {
       if (k === Symbol.toPrimitive) return () => `[${label}]`;
       if (typeof k === "symbol") return undefined;
       if (k === "id") return (v) => { node.id = String(v); return p; };
-      if (k === "child") return (c) => { node.kids.push(c); return p; };
+      if (k === "child") return (c) => {
+        if (c == null) throw new TypeError(`.child() received ${c} on ${node.id ?? label}`);
+        node.kids.push(c);
+        return p;
+      };
       if (k === "children") return (cs) => { for (const c of cs || []) node.kids.push(c); return p; };
       if (k === "when") return (cond, f) => { if (cond && typeof f === "function") f(p); return p; };
       if (k === "when_some") return (v, f) => { if (v != null && typeof f === "function") f(p, v); return p; };
@@ -60,10 +64,10 @@ function recorder(label, seed) {
         // loop()'s from/to is kept too, so a beam's breathing bounds are the
         // ones the frame actually asked for, and border_color the ring's.
         if (["opacity", "cursor_pointer", "text_color", "bg", "tooltip", "on_hover", "on_click",
-          "size", "left", "top", "border_color", "loop"].includes(k)) {
+          "size", "left", "right", "top", "h", "w", "min_w", "max_w", "border_color", "loop", "transition"].includes(k)) {
           // loop("opacity", {from,to}) keeps the whole spec, so a breathing
           // bound is the one the frame asked for rather than a test's guess.
-          node.args[String(k)] = k === "loop" ? a[1] : a[0];
+          node.args[String(k)] = k === "loop" ? a[1] : k === "transition" ? a : a[0];
         }
         return p;
       };
@@ -156,6 +160,10 @@ export function find(tree, id) {
   return walk(tree);
 }
 
+export function hover(o, cx, id, isOn = true) {
+  find(o.render(cx), id).__node.args.on_hover(isOn, cx);
+}
+
 const palette = new Proxy({}, { get: (_t, k) => (typeof k === "symbol" ? undefined : "#808080") });
 
 function hostModules(env, paths, shared, themeOverride) {
@@ -237,7 +245,7 @@ export async function loadMod({ source, home, exec, store, window: windowFn, the
       if (k === "paint_path") return paintPathRecorder();
       const inner = windowStandIn;
       if (k === "id") return (v) => { inner.__node.id = String(v); return windowProxy; };
-      if (k === "child") return (c) => { inner.__node.kids.push(c); return windowProxy; };
+      if (k === "child") return (c) => { inner.child(c); return windowProxy; };
       if (k === "children") return (cs) => { for (const c of cs || []) inner.__node.kids.push(c); return windowProxy; };
       if (k === "when") return (cond, f) => { if (cond && typeof f === "function") f(windowProxy); return windowProxy; };
       if (k === "when_some") return (v, f) => { if (v != null && typeof f === "function") f(windowProxy, v); return windowProxy; };
@@ -271,14 +279,35 @@ export async function loadMod({ source, home, exec, store, window: windowFn, the
   const Routing = (await import(pathToFileURL(file).href)).default;
   if (typeof Routing !== "function") throw new Error("main.js has no default export class");
 
-  // The context Herdr hands a view. Nothing here runs timers or background
-  // work: a test calls the method it means to test.
-  const cx = { redraws: 0, spawns: [], timers: [] };
+  // Background tasks are queued for tests to run with their own context.
+  // One-shot UI timers run only when the test advances the clock.
+  const cx = { redraws: 0, stops: 0, openedUrls: [], spawns: [], timers: [] };
   cx.notify = () => { cx.redraws++; };
   cx.spawn = (fn) => { cx.spawns.push(fn); };
   cx.sleep = async () => {};
-  cx.stop_propagation = () => {};
-  cx.timer = { every: (ms, fn) => { cx.timers.push({ ms, fn }); }, after: () => {} };
+  cx.stop_propagation = () => { cx.stops++; };
+  cx.open_url = (url) => { cx.openedUrls.push(url); };
+  let now = 0;
+  const pending = new Set();
+  cx.timer = {
+    every: (ms, fn) => { cx.timers.push({ ms, fn }); },
+    after: (ms, fn) => {
+      const task = { at: now + ms, fn };
+      pending.add(task);
+      return { cancel: () => pending.delete(task) };
+    },
+  };
+  cx.advance = (ms) => {
+    const until = now + ms;
+    for (;;) {
+      const next = [...pending].sort((a, b) => a.at - b.at)[0];
+      if (!next || next.at > until) break;
+      pending.delete(next);
+      now = next.at;
+      next.fn(cx);
+    }
+    now = until;
+  };
   cx.listener = (f) => f;
 
   // An instance with the fields init() sets, without init()'s polling.

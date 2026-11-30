@@ -8,7 +8,7 @@ import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { pathToFileURL } from "node:url";
-import { loadMod, find, texts, storage, tmpdir, ROOT, MAIN } from "./harness.mjs";
+import { loadMod, find, texts, hover, storage, tmpdir, ROOT, MAIN } from "./harness.mjs";
 
 function deferred() {
   let resolve, reject;
@@ -183,8 +183,11 @@ test("a burst of 65 short pig requests never orphans or flickers an active strea
   const tree = o.render(m.cx);
   assert.notEqual(find(tree, "wire-core-pi-anyrouter"), null, "pi -> anyrouter has a live breathing wire");
   assert.notEqual(find(tree, "wire-core-pig-devin"), null, "pig -> devin has a live breathing wire");
-  assert.notEqual(find(tree, "acct-dot-anyrouter"), null, "breathing dots carry stable element ids");
-  assert.notEqual(find(tree, "acct-dot-devin"), null, "breathing dots carry stable element ids");
+  assert.notEqual(find(tree, "port-live-s:anyrouter"), null, "live destination port dots carry stable element ids");
+  assert.notEqual(find(tree, "port-live-s:devin"), null, "live destination port dots carry stable element ids");
+  assert.equal(find(tree, "acct-icon-devin"), null, "account pills omit icons to keep custom relays clean");
+  assert.equal(find(tree, "acct-dot-anyrouter"), null, "redundant internal pill dots are omitted");
+  assert.equal(find(tree, "acct-dot-devin"), null, "redundant internal pill dots are omitted");
 
   // Once #181 finishes and its return flight completes, both pi and anyrouter leave together.
   o.routes.set(181, { ...slow, done: true, status: 200, tries: [{ id: "anyrouter", model: "claude-fable-5-2", done: true, status: 200 }] });
@@ -414,7 +417,7 @@ test("display capitalization preserves internal IDs and compact right chip keeps
   assert.ok(texts(find(tree, "agent-pill-agy")).includes("Agy"));
   assert.ok(texts(find(tree, "agent-pill-mybot")).includes("Mybot"));
 
-  // Compact right chip strips matching provider prefix and fits untruncated even at W=246
+  // Compact right chip strips matching provider prefix and fits untruncated text-only even at W=246
   assert.deepEqual(texts(find(tree, "acct-pill-codex")), ["Codex", "gpt-6.2-sol"]);
 
   // At standard panel width (W=320), non-matching prefixes (qwen/qwen-3) are preserved untruncated
@@ -461,6 +464,122 @@ test("display capitalization preserves internal IDs and compact right chip keeps
   const protoFiltered = protoO.render(m.cx);
   assert.notEqual(find(protoFiltered, "req-row-1"), null);
   assert.ok(texts(find(protoFiltered, "clear-filter")).includes("Constructor"));
+});
+
+test("account pills stay text-only without dots or icons, favor models on custom relays, and surface privacy-safe hover cards", async () => {
+  const m = await loadMod();
+  const o = m.make({ loaded: true, offline: "", size: { width: 246, height: 600 }, masked: true });
+  o.agents = [
+    { id: "codex", color: "#5e95d7" },
+    { id: "alma", color: "#849e4a" },
+    { id: "magpie", color: "#00a6b0" },
+  ];
+  o.accounts = [
+    { key: "codex", provider: "codex", icon: "codex-color", name: "ChatGPT", who: "user@example.invalid", plan: "plus", kind: "oauth", model: "codex/gpt-6.1-sol" },
+  ];
+  o.quotas = {
+    codex: {
+      provider: "codex",
+      name: "ChatGPT",
+      accounts: [{ key: "user@example.invalid", user: "user@example.invalid", plan: "plus", left: 82, windows: [] }],
+    },
+  };
+  o.routes.set(1, {
+    id: 1,
+    agent: "codex",
+    model: "codex/gpt-6.1-sol",
+    done: false,
+    tries: [{ id: "codex", name: "ChatGPT", done: false }],
+  });
+
+  // Narrow W=246: clean text-only pill fits both ChatGPT and gpt-6.1-sol without icon, dot, or overlapping OS tooltip
+  const narrowTree = o.render(m.cx);
+  const narrowPill = find(narrowTree, "acct-pill-codex");
+  assert.equal(find(narrowTree, "acct-dot-codex"), null);
+  assert.equal(find(narrowTree, "acct-icon-codex"), null);
+  assert.deepEqual(texts(narrowPill), ["ChatGPT", "gpt-6.1-sol"]);
+  assert.equal(narrowPill.__node.args.tooltip, undefined, "right pill relies exclusively on #acct-hover-card with no duplicate native tooltip");
+  assert.equal(find(narrowTree, "agent-pill-codex").__node.args.tooltip, undefined, "left pill relies exclusively on #agent-hover-card with no duplicate native tooltip");
+  assert.equal(find(narrowTree, "acct-hover-card"), null);
+  assert.equal(find(narrowTree, "agent-hover-card"), null);
+
+  // Hovering agent-pill-codex mounts #agent-hover-card cleanly
+  o.configReady = true;
+  o.hoveredAgent = "codex";
+  const hoverAgentTree = o.render(m.cx);
+  const agentCardTxt = texts(find(hoverAgentTree, "agent-hover-card")).join(" ");
+  assert.match(agentCardTxt, /Codex/);
+  assert.match(agentCardTxt, /Active/);
+  assert.match(agentCardTxt, /ChatGPT · codex\/gpt-6\.1-sol/);
+  assert.match(agentCardTxt, /1 active/);
+  assert.match(agentCardTxt, /Right-click to switch model \/ effort/);
+  assert.ok(agentCardTxt.includes("mods/routing/icons/codex-color.png"));
+
+  // Hovering acct-pill-codex takes priority over agent-hover-card and shows masked account placeholder
+  o.hoveredAcct = "codex";
+  const hoverMaskedTree = o.render(m.cx);
+  assert.equal(find(hoverMaskedTree, "agent-hover-card"), null);
+  const cardMaskedTxt = texts(find(hoverMaskedTree, "acct-hover-card")).join(" ");
+  assert.match(cardMaskedTxt, /ChatGPT/);
+  assert.match(cardMaskedTxt, /codex/);
+  assert.match(cardMaskedTxt, /Plus/);
+  assert.match(cardMaskedTxt, /OAuth/);
+  assert.match(cardMaskedTxt, /codex\/gpt-6\.1-sol/);
+  assert.match(cardMaskedTxt, /Hidden \(Masked\)/);
+  assert.match(cardMaskedTxt, /1 active/);
+  assert.match(cardMaskedTxt, /82% left/);
+  assert.ok(cardMaskedTxt.includes("mods/routing/icons/codex-color.png"));
+  assert.equal(cardMaskedTxt.includes("@"), false, "masked hover card never exposes email addresses");
+  o.hoveredAgent = null;
+
+  // Unmasked reveals account identity (`who`) in #acct-hover-card
+  o.masked = false;
+  const hoverShownTree = o.render(m.cx);
+  assert.equal(find(hoverShownTree, "acct-pill-codex").__node.args.tooltip, undefined);
+  const cardShownTxt = texts(find(hoverShownTree, "acct-hover-card")).join(" ");
+  assert.ok(cardShownTxt.includes("user@example.invalid"));
+  assert.equal(cardShownTxt.includes("Hidden (Masked)"), false);
+
+  // Higher-priority popovers hide #acct-hover-card cleanly
+  o.hoveredQuotaProv = "codex";
+  assert.equal(find(o.render(m.cx), "acct-hover-card"), null);
+  o.hoveredQuotaProv = null;
+  o.profileMenuOpen = true;
+  assert.equal(find(o.render(m.cx), "acct-hover-card"), null);
+  o.profileMenuOpen = false;
+  o.hoveredAcct = null;
+  o.masked = true;
+
+  // gpt-6.2-astra also fits 100% untruncated alongside ChatGPT at W=246
+  o.accounts = [
+    { key: "codex", provider: "codex", icon: "codex-color", name: "ChatGPT", who: "user@example.invalid", model: "codex/gpt-6.2-astra" },
+  ];
+  assert.deepEqual(texts(find(o.render(m.cx), "acct-pill-codex")), ["ChatGPT", "gpt-6.2-astra"]);
+
+  // Multiple seats on stage remain distinguishable
+  o.accounts = [
+    { key: "codex-a", provider: "codex", icon: "codex-color", name: "Work GPT", who: "work@example.invalid", model: "codex/gpt-6.1-sol" },
+    { key: "codex-b", provider: "codex", icon: "codex-color", name: "Home GPT", who: "home@example.invalid", model: "codex/gpt-6.1-sol" },
+  ];
+  const dupTree = o.render(m.cx);
+  const dupA = texts(find(dupTree, "acct-pill-codex-a"));
+  const dupB = texts(find(dupTree, "acct-pill-codex-b"));
+  assert.equal(dupA.at(-1), "gpt-6.1-sol");
+  assert.equal(dupB.at(-1), "gpt-6.1-sol");
+  assert.ok(dupA[0].startsWith("Work"), `Expected Work prefix to stay visible, got ${JSON.stringify(dupA)}`);
+  assert.ok(dupB[0].startsWith("Home"), `Expected Home prefix to stay visible, got ${JSON.stringify(dupB)}`);
+
+  // Custom long relay preserves full model and readable relay prefix without icon or dot
+  o.accounts = [
+    { key: "myrelay", name: "MyLongRelaySite", who: "", model: "gpt-6.1-sol" },
+  ];
+  const relayTree = o.render(m.cx);
+  assert.equal(find(relayTree, "acct-icon-myrelay"), null);
+  assert.equal(find(relayTree, "acct-dot-myrelay"), null);
+  const relayTexts = texts(find(relayTree, "acct-pill-myrelay"));
+  assert.equal(relayTexts.length, 2);
+  assert.ok(relayTexts[0].startsWith("MyLon") && relayTexts[0].length < "MyLongRelaySite".length);
+  assert.equal(relayTexts[1], "gpt-6.1-sol");
 });
 
 test("two-line request rows render route badge on line 1, live telemetry phases on active line 2, and compact metrics on done rows", async () => {
@@ -576,7 +695,7 @@ test("two-line request rows render route badge on line 1, live telemetry phases 
     // directly — the timestamp must sit inside line 1, phase/elapsed inside
     // line 2 — and assert concrete rendered fields, meaningful truncated
     // prefixes, no ellipses, and the timestamp width budget against the
-    // actual fixed chrome (76px with a badge, 56px without).
+    // actual fixed chrome (61px with a badge, 48px without).
     o.size = { width: 246, height: 600 };
     const rowInnerW = (o.geometry().W + 14) - 4;
     const narrowTree = o.render(m.cx);
@@ -636,10 +755,10 @@ test("two-line request rows render route badge on line 1, live telemetry phases 
       assert.equal(l1.length, hasBadge ? 6 : 5, `row ${id} line 1 shape matches its badge presence`);
       const timeIdx = l1.length - 1;
       const badgeIdx = hasBadge ? 4 : -1;
-      // Fixed chrome measured off the row's flex children: icon 13 + arrow 12
-      // + spacer min 2 + dot 5 + gaps (6×4=24, or 7×4=28 once the badge joins)
-      // + badge shell (ml 2 + px 12 + border 2 = 16) = 56px, or 76px with a badge.
-      const fixedChrome = hasBadge ? 76 : 56;
+      // Fixed chrome measured off the row's flex children: icon 13 + arrow 10
+      // + spacer min 2 + dot 5 + gaps (6×3=18, or 7×3=21 once the badge joins)
+      // + badge shell (px 8 + border 2 = 10) = 48px, or 61px with a badge.
+      const fixedChrome = hasBadge ? 61 : 48;
       const line1Used = fixedChrome + o.estTextW(l1[timeIdx], 10, false) +
         o.estTextW(l1[1], 11.5, true) + o.estTextW(l1[3], 11, true) +
         (hasBadge ? o.estTextW(l1[badgeIdx], 9.5, false) : 0);
@@ -647,6 +766,51 @@ test("two-line request rows render route badge on line 1, live telemetry phases 
     }
   } finally {
     Date.now = realNow;
+  }
+});
+
+test("request row line 1 model badge fits common model names untruncated at narrow widths and exposes full tooltip when truncated", async () => {
+  const m = await loadMod();
+  const o = m.make({ loaded: true, offline: "", size: { width: 246, height: 600 } });
+  const rowInnerW = (o.geometry().W + 14) - 4;
+  o.agents = [{ id: "codex", color: "#5e95d7" }];
+  o.accounts = [{ key: "codex", provider: "codex", name: "ChatGPT", model: "codex/gpt-6.2-astra" }];
+  const t = "2026-11-30T07:13:49.000Z";
+  const samples = [
+    { id: 1, model: "gpt-6.2-astra", expectFull: true },
+    { id: 2, model: "gpt-5.4-codex", expectFull: true },
+    { id: 3, model: "gemini-2.5-pro", expectFull: true },
+    { id: 4, model: "claude-sonnet-4-5-20250929", expectFull: false },
+  ];
+  for (const s of samples) {
+    o.routes.set(s.id, {
+      id: s.id,
+      agent: "codex",
+      model: s.model,
+      served: s.model,
+      time: t,
+      done: true,
+      status: 200,
+      tokens: 180000,
+      ms: 6600,
+      tries: [{ id: "codex", name: "ChatGPT", done: true, status: 200 }],
+    });
+  }
+  const tree = o.render(m.cx);
+  for (const s of samples) {
+    const l1Node = find(tree, `req-row-${s.id}`).__node.kids[0];
+    const l1 = texts(l1Node);
+    assert.equal(l1[1], "Codex");
+    assert.equal(l1[3], "ChatGPT");
+    if (s.expectFull) {
+      assert.equal(l1[4], s.model, `${s.model} fits untruncated on narrow line 1`);
+    } else {
+      assert.ok(l1[4].length < s.model.length && s.model.startsWith(l1[4]));
+      const badgeEl = l1Node.__node.kids.find((k) => texts(k).includes(l1[4]));
+      assert.equal(badgeEl?.__node?.args?.tooltip, s.model, "truncated badge carries full model name in tooltip");
+    }
+    const line1Used = 61 + o.estTextW(l1[5], 10, false) + o.estTextW(l1[1], 11.5, true) + o.estTextW(l1[3], 11, true) + o.estTextW(l1[4], 9.5, false);
+    assert.ok(line1Used <= rowInnerW, `row ${s.id} fits within ${rowInnerW}px (used ${line1Used}px)`);
   }
 });
 
@@ -1182,6 +1346,82 @@ test("magpie CLI quick-switch menus parse agent status, models, effort, and prof
   assert.equal(find(o.render(m.cx), "profile-toggle"), null);
 });
 
+test("modern magpie profiles checkmark output detects active profile and single/empty-summary profiles cleanly", async () => {
+  let profileOutput = [
+    "✓ Default  agy Orchestrator (Neon) · codex codex/gpt-6.2-sol",
+    "  Saver    codex codex/gpt-6-astra",
+  ].join("\n");
+  const execMock = async (_cmd, args) => {
+    const raw = args.join(" ");
+    if (raw.includes("'profiles'") || raw === "profiles") {
+      return { code: 0, stdout: profileOutput };
+    }
+    return { code: 0, stdout: "" };
+  };
+  const m = await loadMod({ home: ROOT, exec: execMock });
+  const o = m.make({ loaded: true, offline: "", configReady: true, size: { width: 320, height: 600 } });
+  await o.loadProfiles(m.cx);
+
+  assert.equal(o.profiles.length, 2);
+  assert.equal(o.activeProfile, "Default");
+  assert.deepEqual(texts(find(o.render(m.cx), "profile-toggle")), ["Default", "▾"]);
+
+  o.profileMenuOpen = true;
+  const menuTree = o.render(m.cx);
+  assert.notEqual(find(menuTree, "pick-profile-Default"), null);
+  assert.ok(texts(find(menuTree, "pick-profile-Default")).includes("active"));
+  assert.notEqual(find(menuTree, "pick-profile-Saver"), null);
+
+  // Single active profile with no trailing summary still renders cleanly
+  o.profileMenuOpen = false;
+  profileOutput = "✓ Solo\n";
+  await o.loadProfiles(m.cx);
+  assert.equal(o.profiles.length, 1);
+  assert.equal(o.activeProfile, "Solo");
+  o.profileMenuOpen = true;
+  assert.deepEqual(texts(find(o.render(m.cx), "pick-profile-Solo")), ["Solo", "active"]);
+});
+
+test("an older Profile menu read cannot undo a successful profile switch", async () => {
+  const a = { code: 0, stdout: "✓ Default\n  Saver  codex saver-model\n" };
+  const b = { code: 0, stdout: "  Default  codex default-model\n✓ Saver\n" };
+  const replies = [Promise.resolve(a), Promise.withResolvers(), Promise.withResolvers()];
+  let reads = 0;
+  const m = await loadMod({ exec: async (_cmd, args) => {
+    if (args.join(" ").includes("'profiles'")) {
+      const reply = replies[reads++];
+      return reply.promise ?? reply;
+    }
+    return { code: 0, stdout: "" };
+  } });
+  const { cx } = m;
+  const o = m.make({ loaded: true, offline: "", configReady: true });
+  await o.loadProfiles(cx);
+  const draw = () => texts(find(o.render(cx), "profile-toggle"));
+  assert.deepEqual(draw(), ["Default", "▾"]);
+
+  const { spawns, stops } = cx;
+  const before = spawns.length;
+  find(o.render(cx), "profile-toggle").__node.args.on_click({}, cx);
+  assert.equal(cx.stops, stops + 1);
+  assert.equal(spawns.length, before + 1);
+  assert.equal(reads, 1, "opening the menu queues its read on the host");
+  const stale = spawns.at(-1)({ notify: cx.notify });
+  find(o.render(cx), "pick-profile-Saver").__node.args.on_click({}, cx);
+  await spawns.at(-1)({ notify: cx.notify });
+  assert.deepEqual(draw(), ["Saver", "▾"]);
+  const fresh = o.loadProfiles(cx);
+  replies[1].resolve(a);
+  await stale;
+  assert.deepEqual(draw(), ["Saver", "▾"], "the late read still describes Default");
+  assert.ok(o.profilesInFlight, "the older read cannot clear the post-switch read");
+  replies[2].resolve(b);
+  await fresh;
+  assert.equal(reads, 3);
+  assert.equal(o.profilesInFlight, null);
+  assert.deepEqual(draw(), ["Saver", "▾"]);
+});
+
 test("CLI controls enforce configReady, loopback baseUrl/remote target, and CLI agent allowlist + per-agent write locks", async () => {
   const cliCmds = [];
   let releaseModelWrite;
@@ -1297,6 +1537,18 @@ test("CLI controls enforce configReady, loopback baseUrl/remote target, and CLI 
   oe.applyTraceSnapshot({ object: "trace", seq: 2, routes: [], ids: [] }, mEmptyProf.cx);
   await Promise.resolve();
   assert.equal(profileExecCount, 1);
+});
+
+test("a failed busy-state sleep clears the quota refresh slot and permits a retry", async () => {
+  const m = await loadMod({ exec: async () => ({ code: 0, stdout: '{"data":[]}' }) });
+  const o = m.make();
+  await assert.rejects(o.fetchQuotas({ sleep: async () => { throw new Error("sleep interrupted"); }, notify() {} }),
+    /sleep interrupted/);
+  assert.equal(o.quotaInFlight, null);
+  assert.equal(o.quotaBusy, false);
+  o.quotasAt = 1;
+  await o.fetchQuotas(m.cx);
+  assert.ok(o.quotasAt > 1);
 });
 
 test("masked privacy redacts quota errors and error notifications, and fetchQuotas/refreshAll synchronize safely", async () => {
@@ -1600,11 +1852,12 @@ test("quota burn-rate calculation and proactive error/quota alert cooldowns beha
     assert.match(m.notes[0].title, /Low Quota: Codex/);
     assert.match(m.notes[0].body, /12% remaining · ~36%\/h/);
 
-    // Collapsed quota hover card shows structured window details + burn rate without blocking backdrop
+    // Collapsed quota hover card shows structured window details + burn rate without blocking backdrop or overlapping OS tooltip
     o.quotaOpen = false;
     o.hoveredQuotaProv = "codex";
     const hoverTree = o.render(m.cx);
     assert.equal(find(hoverTree, "popover-backdrop"), null);
+    assert.equal(find(hoverTree, "quota-chip-codex").__node.args.tooltip, undefined, "summary chip avoids duplicate native tooltip over #quota-hover-card");
     const hoverCard = find(hoverTree, "quota-hover-card");
     assert.notEqual(hoverCard, null);
     assert.match(texts(hoverCard).join(" "), /62500 credits/);
@@ -2029,6 +2282,53 @@ test("agent and profile menus render their write-in-flight disable states", asyn
   assert.ok(profRow.__node.methods.has("on_click"), "the profile options go live again once the write is over");
 });
 
+test("Masked protects identities produced by seatEntry across the Stage and Requests", async () => {
+  const m = await loadMod();
+  const { cx } = m;
+  const o = m.make({ loaded: true, offline: "", size: { width: 420, height: 600 } });
+  for (const who of ["sample-account-481", "sample@example.invalid"]) {
+    const r = { id: 1, agent: "codex", model: "test-model", done: true, tries: [{ who, done: true }] };
+    o.routes.set(r.id, r);
+    o.recompute();
+    assert.equal(o.acctOf(who).name, who, "seatEntry fell back to the account identity");
+    o.selectedAcct = who;
+    o.hoveredAcct = who;
+    o.expandedRouteId = r.id;
+    const render = () => o.render(cx);
+    o.masked = true;
+    const masked = render();
+    assert.equal(o.geometry().acctLayout.rows[0].nameW, o.estTextW("Provider", 11, true));
+    for (const id of [`acct-pill-${who}`, "acct-hover-card", `req-row-${r.id}`, "clear-filter"]) {
+      const node = find(masked, id);
+      assert.ok(node, `${id} is rendered and the selected key still matches`);
+      assert.match(texts(node).join(" "), /Provider/);
+      assert.ok(!texts(node).join(" ").includes(who));
+    }
+    o.masked = false;
+    const shown = render();
+    assert.ok(texts(find(shown, "acct-hover-card")).includes(who));
+    assert.ok(texts(find(shown, "clear-filter")).includes(who));
+    assert.equal(o.geometry().acctLayout.rows[0].nameW, o.estTextW(who, 11, true));
+  }
+
+  const id = "sample-account-481";
+  const r = { id: 1, agent: "codex", provider: id, model: "test-model", done: true, tries: [{ id }] };
+  o.routes.set(r.id, r);
+  o.recompute();
+  assert.equal(o.acctOf(id).nameIsIdentity, true);
+  o.hoveredAcct = null;
+  hover(o, cx, "agent-pill-codex");
+  const agentRoute = () => texts(find(o.render(cx), "agent-hover-card"))
+    .filter((text) => text.endsWith(" · test-model"));
+  o.masked = false;
+  assert.deepEqual(agentRoute(), [`${id} · test-model`], "Shown keeps the identity fallback");
+  o.masked = true;
+  assert.ok(texts(find(o.render(cx), `acct-pill-${id}`)).includes("Provider"));
+  assert.deepEqual(agentRoute(), ["Provider · test-model"], "Masked hides the identity repeated as the route provider");
+  r.provider = "Anthropic";
+  assert.deepEqual(agentRoute(), ["Anthropic · test-model"], "Masked keeps an independent provider label");
+});
+
 test("masked account labels never show an address-bearing alias while chosen aliases stay visible everywhere", async () => {
   const m = await loadMod({ home: ROOT });
   const o = m.make({ loaded: true, offline: "", size: { width: 340, height: 600 } });
@@ -2438,10 +2738,14 @@ test("adaptive light-theme status palette, narrow model-only badge fallback, and
   const tree = o.render(m.cx);
   assert.ok(texts(find(tree, "req-row-1")).includes("gemini-2.5-pro"), "clean model name survives without group truncation");
   assert.ok(texts(find(tree, "agent-pill-claude")).includes("⋯"), "hovered CLI agent pill shows ⋯ hint");
-  assert.ok(texts(find(tree, "open-magpie")).includes("↗"), "clickable local gateway shows ↗ hint");
+  // The permanent ↗ beside the title is gone: the title now carries it in its
+  // hover tooltip instead, so the resting header stays one quiet line.
+  assert.ok(!texts(find(tree, "open-magpie")).includes("↗"), "no permanent ↗ glyph beside the title");
+  assert.match(find(tree, "open-magpie").__node.args.tooltip, /Open Magpie ↗/);
+  assert.ok(find(tree, "open-magpie").__node.methods.has("cursor_pointer"), "a clickable gateway still marks the title clickable");
   const openMagpieNode = find(tree, "open-magpie").__node;
   assert.equal(openMagpieNode.args.text_color, "#808080", "parent #open-magpie owns base text_color so hover can override");
-  assert.equal(openMagpieNode.kids[0].__node.methods.has("text_color"), false, "host label child inherits hover text_color");
+  assert.equal(openMagpieNode.kids[0].__node.methods.has("text_color"), false, "Magpie title child inherits hover text_color");
 
   // 4. P2 anti-cases: non-CLI agent or remote (non-writable) mode suppresses `⋯`
   o.agents = [{ id: "unknown-bot", color: "#5aa66c" }];
@@ -2454,7 +2758,9 @@ test("adaptive light-theme status palette, narrow model-only badge fallback, and
   o.remote = "http://remote:3425";
   const remoteTree = o.render(m.cx);
   assert.equal(texts(find(remoteTree, "agent-pill-claude")).includes("⋯"), false, "non-writable remote mode suppresses ⋯");
-  assert.equal(texts(find(remoteTree, "open-magpie")).includes("↗"), false, "non-clickable remote gateway omits ↗");
+  assert.ok(!texts(find(remoteTree, "open-magpie")).includes("↗"), "non-clickable remote gateway omits ↗");
+  assert.doesNotMatch(find(remoteTree, "open-magpie").__node.args.tooltip, /Open Magpie ↗/);
+  assert.ok(!find(remoteTree, "open-magpie").__node.methods.has("cursor_pointer"), "and the title is not clickable there");
 });
 
 test("full light-theme render() handles short/alpha/invalid hexes, narrow fallbackBadge, Timing contrast, and diagnostic edge cases", async () => {
@@ -3026,6 +3332,7 @@ test("explicit invalid/non-local baseUrl or pre-discovery state disables targetO
   assert.equal(oPre.cliControlState().targetOk, false, "targetOk stays false before initial discovery completes");
   const openBtnWhileDiscovering = find(oPre.render(mPre.cx), "open-magpie")?.__node;
   assert.ok(!openBtnWhileDiscovering?.args?.on_click, "#open-magpie is not clickable while discovering");
+  assert.ok(!openBtnWhileDiscovering?.methods?.has("cursor_pointer"), "and shows no pointer cursor while discovering");
   const callsBeforeOpen = preCalls.length;
   await oPre.openMagpiePanel(mPre.cx);
   assert.equal(preCalls.length, callsBeforeOpen, "openMagpiePanel refuses to execute while discovering");
