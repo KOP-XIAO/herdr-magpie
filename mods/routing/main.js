@@ -288,7 +288,10 @@ const resolveIconName = (rawId, customMap) => {
   const s = String(rawId || "").toLowerCase().replace(/^remote-magpie\//, "");
   const mapped = customMap?.get(s) || customMap?.get(rawId);
   if (mapped && (PNG_ICONS.has(mapped) || MONO_SVGS.has(mapped))) return mapped;
-  if (BUILTIN_ICONS[s]) return BUILTIN_ICONS[s];
+  // An own key only: `BUILTIN_ICONS[s]` alone answers "undefined" for a legal
+  // `constructor` and hands the lookup to Object.prototype's inherited members,
+  // which would name an SVG after a function instead of the unknown-client dot.
+  if (Object.prototype.hasOwnProperty.call(BUILTIN_ICONS, s)) return BUILTIN_ICONS[s];
   for (const [re, ic] of ICON_PATTERNS) if (re.test(s)) return ic;
   return "generic";
 };
@@ -480,7 +483,12 @@ const computeTimingPhases = (r, isLight = false) => {
 
 const hueOf = (id) => {
   const s = String(id || "");
-  if (HUES[s] !== undefined) return PALETTE[HUES[s]];
+  // An own key only: `HUES[s]` alone reads Object.prototype's inherited members
+  // for a legal agent id, so `constructor` answers a function, the palette is
+  // indexed with a non-number, and the wire loses its hue entirely.
+  // hasOwnProperty() keeps the lookup on the table's own keys and lets an
+  // inherited one fall through to the hash below, as every other id does.
+  if (Object.prototype.hasOwnProperty.call(HUES, s)) return PALETTE[HUES[s]];
   let h = 0;
   for (const ch of s) h = (h * 31 + ch.charCodeAt(0)) >>> 0;
   return PALETTE[h % PALETTE.length];
@@ -618,6 +626,9 @@ export default class Routing extends View {
     this._fitCache = new Map();
     this._flatCache = new Map();
     this._curveCache = new Map();
+    this._wirePhase = new Map(); // Stream's per-wire pulse phase slot
+    this._wirePhaseCursor = 0;
+    this._streamFocusFlow = false; // does the focus own a wire the last frame drew?
 
     if (checking?.()) return; // herdr-app check: construct & render without spawning processes or timers
 
@@ -654,9 +665,26 @@ export default class Routing extends View {
       for (const [k, t0] of this.shakes) if (now - t0 > 450) { this.shakes.delete(k); changed = true; }
       for (const [k, t0] of this.ticks) if (now - t0 > 400) { this.ticks.delete(k); changed = true; }
       const inFlightAny = [...this.routes.values()].some((r) => !r.done);
-      const needsFlow = inFlightAny && this.stageStyle !== "minimal";
+      // Only Stream animates a focus. Minimal and Magpie keep v0.8.0's
+      // in-flight-only pacing, so hovering a finished route there stays still
+      // instead of repainting an unchanged frame. Stream keeps its frames
+      // while a focused wire is on stage — a historical wire the focus lifted
+      // onto the stage keeps its pulse travelling — and goes still once the
+      // focus points at nothing it can draw, so an idle stage never repaints.
+      // The answer is the one the last frame reached, so this 33ms tick never
+      // rebuilds the wire list: hover, selection and every data change already
+      // repaint on their own.
+      // While the gateway is offline the stage card is not mounted, so there
+      // is no wire to travel and no beam to build: an unfinished route kept
+      // over a disconnect must not drive a frame that paints nothing. Flight
+      // bookkeeping above and the per-second route refresh below are
+      // unaffected — they describe the request list, which stays live.
+      const stageMounted = !this.offline;
+      const needsFlow = this.stageStyle === "stream"
+        ? (inFlightAny || this._streamFocusFlow)
+        : (inFlightAny && this.stageStyle !== "minimal");
       const needsFly = this.stageStyle !== "minimal" && [...this.flights.values()].some((f) => f.state === "fly");
-      const animating = needsFlow || needsFly || this.shakes.size > 0 || this.ticks.size > 0;
+      const animating = stageMounted && (needsFlow || needsFly || this.shakes.size > 0 || this.ticks.size > 0);
       const secTick = inFlightAny && (now - this.lastSecTick >= 1000);
       if (secTick) this.lastSecTick = now;
       if (animating || changed || secTick) cx.notify();
@@ -2392,9 +2420,64 @@ export default class Routing extends View {
     return exec("sh", ["-c", cmd], this.execOpts(timeout));
   }
 
+  // A recovery click is queued, not run: the click hands it here and the
+  // task runs on the next turn of the host's spawn queue. Between the two the
+  // target can answer, or move, or the user can click again — so what the click
+  // meant has to be re-read against the target that is in charge now, or an
+  // intent for a gateway that already came back would start a second one.
+  // `epoch` is the target's identity at click time; `okSeq` is how many
+  // successful traces it had then, so "the same target, no more answers since"
+  // is one pair of numbers.
+  recoveryIntentStale(epoch, okSeq) {
+    return this.targetEpoch !== epoch || this.traceOkSeq !== okSeq;
+  }
+
+  // Whether an offline recovery is still worth doing at all — the one
+  // question render() asks to decide whether to draw the buttons and the queue
+  // asks before it runs a task, so a card that draws no button queues nothing
+  // either. The Retry button is the read-only half: it re-reads gateway.json
+  // (or just reconnects, where discovery is skipped) and re-issues a trace, so
+  // it is offered for every offline target — remote, non-default and explicitly
+  // configured ones included. The Start button is the half that needs a local
+  // gateway to launch, so it is additionally behind the CLI control state's own
+  // targetOk: only the default local gateway may be started from here.
+  //
+  // "Connecting to Magpie…" on its own is not a fault. It is what a first
+  // connect that has not landed yet reads as, and it is also where a Retry
+  // already in flight parks the card: before its first await that Retry clears
+  // the failure count and the Start error and writes exactly that. A gateway
+  // that is loaded and answering never reads that way. So a card parked on that
+  // wait offers neither button — and a Start queued while one was still drawn
+  // is dropped rather than launching a gateway the panel has no evidence is
+  // down. A failure count, a Start error, or any other offline text is real
+  // evidence, and keeps both halves live even while the card is parked.
+  hasRecoverableFault({ local = false } = {}) {
+    if (this.offline === "Connecting to Magpie…"
+      && !(this.failCount > 0 || Boolean(this.startGatewayError))) return false;
+    if (this.demo) return Boolean(this.offline);
+    if (local && !this.cliControlState().targetOk) return false;
+    return Boolean(this.offline);
+  }
+
   spawnAction(cx, fn) {
     if (typeof cx?.spawn === "function") cx.spawn(async (cx2) => { await fn(cx2); });
     else fn(cx);
+  }
+
+  // The recovery buttons' shared queue: the click binds the target and its
+  // recovery generation, and the task re-reads both before doing anything a
+  // gateway would notice. An intent for a target that answered, moved, or
+  // switched away in the meantime is dropped rather than acted on. Only the
+  // local half — the Start button — asks for a target this machine may launch
+  // the CLI against; the read-only half is open to any offline target.
+  spawnRecovery(cx, fn, { local = false } = {}) {
+    const epoch = this.targetEpoch;
+    const okSeq = this.traceOkSeq;
+    this.spawnAction(cx, async (cx2) => {
+      if (this.recoveryIntentStale(epoch, okSeq)) return false;
+      if (!this.hasRecoverableFault({ local })) return false;
+      return fn(cx2);
+    });
   }
 
   closeMenus(cx) {
@@ -3844,6 +3927,53 @@ export default class Routing extends View {
     }
   }
 
+  // The wires a frame would draw on the stage, as {agent, key, live} — the
+  // same set render() walks, so a question about what is drawn can be answered
+  // without building a frame.
+  stageWires() {
+    const wirePairs = new Map();
+    for (const f of this.flights.values()) {
+      if (!f.seat || f.state === "gone" || f.state === "away") continue;
+      if (this.agentIndex(f.agent) < 0 || this.acctIndex(f.seat) < 0) continue;
+      const r = this.routes.get(f.id);
+      const isLive = Boolean(r && !r.done) && f.phase !== "back";
+      const pairKey = `${f.agent}\u0000${f.seat}`;
+      const prev = wirePairs.get(pairKey);
+      wirePairs.set(pairKey, {
+        agent: f.agent,
+        key: f.seat,
+        live: Boolean(prev?.live || isLive),
+        err: Boolean(prev?.err || f.err),
+      });
+    }
+    for (const r of [...this.routes.values()].filter(r => !r.done)) {
+      const agent = r.agent || "agent";
+      if (this.agentIndex(agent) < 0) continue;
+      const key = this.seatEntry(r, r.tries?.[r.tries.length - 1])?.key;
+      if (!key || this.acctIndex(key) < 0) continue;
+      const pairKey = `${agent}\u0000${key}`;
+      const prev = wirePairs.get(pairKey);
+      wirePairs.set(pairKey, { agent, key, live: true, err: prev?.err || false });
+    }
+    const focusAgent = this.hoveredAgent || this.selectedAgent;
+    const focusAcct = this.hoveredAcct || this.selectedAcct;
+    if (focusAgent || focusAcct) {
+      for (const r of this.routes.values()) {
+        const agent = r.agent || "agent";
+        const key = this.seatEntry(r, r.tries?.[r.tries.length - 1])?.key;
+        if (!key || this.agentIndex(agent) < 0 || this.acctIndex(key) < 0) continue;
+        const matchFocus = (focusAgent && agent === focusAgent) ||
+          (focusAcct && key === focusAcct);
+        if (!matchFocus) continue;
+        const pairKey = `${agent}\u0000${key}`;
+        if (!wirePairs.has(pairKey)) {
+          wirePairs.set(pairKey, { agent, key, live: false, err: Boolean(r.status && r.status >= 400) });
+        }
+      }
+    }
+    return [...wirePairs.values()].sort((a, b) => Number(a.live) - Number(b.live));
+  }
+
   render(cx) {
     const { winVisible, panelVisible } = this.readVisibility();
     // A hidden repaint of a demo stage would retire its finished flights:
@@ -3865,63 +3995,64 @@ export default class Routing extends View {
       }
     }
 
-    const children = [];
-
-    const animNow = this.demo ? 620 : now;
-    const wirePairs = new Map();
-    for (const f of this.flights.values()) {
-      if (!f.seat || f.state === "gone" || f.state === "away") continue;
-      if (this.agentIndex(f.agent) < 0 || this.acctIndex(f.seat) < 0) continue;
-      const r = this.routes.get(f.id);
-      const isLive = Boolean(r && !r.done) && f.phase !== "back";
-      const pairKey = `${f.agent}\u0000${f.seat}`;
-      const prev = wirePairs.get(pairKey);
-      wirePairs.set(pairKey, {
-        agent: f.agent,
-        key: f.seat,
-        live: Boolean(prev?.live || isLive),
-        err: Boolean(prev?.err || f.err),
-      });
-    }
+    // A route in flight owns a seat on stage even before its flight has picked
+    // one, so its seat and agent read as live.
     for (const r of [...this.routes.values()].filter(r => !r.done)) {
       const agent = r.agent || "agent";
       if (this.agentIndex(agent) < 0) continue;
       liveAgents.add(agent);
       const key = this.seatEntry(r, r.tries?.[r.tries.length - 1])?.key;
-      if (!key || this.acctIndex(key) < 0) continue;
-      liveSeats.set(key, hueOf(agent));
-      const pairKey = `${agent}\u0000${key}`;
-      const prev = wirePairs.get(pairKey);
-      wirePairs.set(pairKey, { agent, key, live: true, err: prev?.err || false });
-    }
-    const focusAgent = this.hoveredAgent || this.selectedAgent;
-    const focusAcct = this.hoveredAcct || this.selectedAcct;
-    if (focusAgent || focusAcct) {
-      for (const r of this.routes.values()) {
-        const agent = r.agent || "agent";
-        const key = this.seatEntry(r, r.tries?.[r.tries.length - 1])?.key;
-        if (!key || this.agentIndex(agent) < 0 || this.acctIndex(key) < 0) continue;
-        const matchFocus = (focusAgent && agent === focusAgent) ||
-          (focusAcct && key === focusAcct);
-        if (!matchFocus) continue;
-        const pairKey = `${agent}\u0000${key}`;
-        if (!wirePairs.has(pairKey)) {
-          wirePairs.set(pairKey, { agent, key, live: false, err: Boolean(r.status && r.status >= 400) });
-        }
-      }
+      if (key && this.acctIndex(key) >= 0) liveSeats.set(key, hueOf(agent));
     }
 
+    const children = [];
+
+    const animNow = this.demo ? 620 : now;
+    const focusAgent = this.hoveredAgent || this.selectedAgent;
+    const focusAcct = this.hoveredAcct || this.selectedAcct;
     const hovering = Boolean(focusAgent || focusAcct);
     const hasLive = liveAgents.size > 0 && !hovering;
-    const orderedWires = [...wirePairs.values()].sort((a, b) => Number(a.live) - Number(b.live));
-    let activeWireCount = 0;
-    for (const w of orderedWires) {
-      const matched = (focusAgent && w.agent === focusAgent) || (focusAcct && w.key === focusAcct);
-      if ((w.live || this.shakes.has(w.key)) && (!hovering || matched)) activeWireCount++;
+    // While the gateway is offline the stage card is not mounted at all —
+    // the card's .when(!this.offline) below — so the frame has no stage to draw
+    // on. Building the wire list, the curves and the paint paths for it would
+    // spend the frame on a picture nothing shows: an unfinished route kept
+    // over a disconnect gets no beams, and the next connected frame rebuilds
+    // them from the routes it still has.
+    const orderedWires = this.offline ? [] : this.stageWires();
+    // What the 33ms tick needs to know without asking: Stream keeps its frames
+    // coming while the focus owns a wire on stage. Hover, selection and every
+    // data change repaint on their own, so the tick only reads this flag. The
+    // stage is only mounted while the gateway is connected, so while offline
+    // there is nothing a focus could draw — the same guard the card's .when()
+    // applies.
+    this._streamFocusFlow = this.stageStyle === "stream" && !this.offline && hovering
+      && orderedWires.some((w) =>
+        (focusAgent && w.agent === focusAgent) || (focusAcct && w.key === focusAcct));
+    // One phase slot per wire on stage, in stage order, handed out by an
+    // ever-rising cursor: a wire keeps the slot it was first given, and a slot
+    // a wire left behind is never reused by a different wire. Magpie's
+    // original phase index was the count of active wires already drawn, so a
+    // focus that reorders orderedWires re-phased every live pulse.
+    if (this.stageStyle === "stream") {
+      const livePhaseKeys = new Set();
+      for (const w of orderedWires) livePhaseKeys.add(`${w.agent}\u0000${w.key}`);
+      for (const w of orderedWires) {
+        const key = `${w.agent}\u0000${w.key}`;
+        if (!this._wirePhase.has(key)) this._wirePhase.set(key, this._wirePhaseCursor++);
+      }
+      for (const key of [...this._wirePhase.keys()]) {
+        if (!livePhaseKeys.has(key)) this._wirePhase.delete(key);
+      }
     }
+    const phaseOf = (w) => this._wirePhase.get(`${w.agent}\u0000${w.key}`) ?? 0;
+    // Magpie's phase counter: one increment per active wire it draws, in draw
+    // order, which is the v0.8.0 algorithm and is kept untouched.
+    let magpieIdx = 0;
+    // A Stream frame draws one pulse per wire on stage (a secondary half-phase
+    // one included), so its budget is simply the wires Stream has.
+    const activeWireCount = orderedWires.length;
     const portDots = new Map();
     const birds = [];
-    let activeIdx = 0;
 
     const makeCurve = (c, width) => {
       const cache = this._curveCache;
@@ -3975,22 +4106,34 @@ export default class Routing extends View {
         (focusAcct && w.key === focusAcct);
       const dimFactor = hovering ? (matched ? 1 : 0.16) : (hasLive && !w.live && !shaking ? 0.35 : 1);
       const strokeW = matched ? 2 : (w.live ? 1.5 : 1.25);
-      const wireActive = (w.live || shaking) && (!hovering || matched);
+      // Stream draws a pulse on every wire on stage — a live one, a packet
+      // flying home, and a historical wire the focus lifted — and dims the
+      // ones the focus did not match. Magpie and Minimal keep the original
+      // v0.8.0 predicate, which drew only live / shaking wires while a focus
+      // was held and dimmed everything else.
+      const wireActive = this.stageStyle === "stream"
+        || (w.live || shaking) && (!hovering || matched);
 
       if (wireActive) {
         if (this.stageStyle === "stream") {
+          // Every final colour and opacity below is the focused one times this
+          // factor: the dimming rides on the wire's own hue as a colour
+          // multiplier applied once, so glow, core line, bloom, comet core,
+          // specular head and arrival ring dim together while the geometry
+          // stays untouched. Only the drawing thresholds keep the raw value.
+          const dim = (a) => a * dimFactor;
           const glowPath = makeCurve(c, 3.5);
           children.push(div().id(`wire-glow-${w.agent}-${w.key}`).absolute().left(0).top(0).size_full()
-            .loop("opacity", { from: 0.04, to: 0.10, period: 1600 })
+            .loop("opacity", { from: dim(0.04), to: dim(0.10), period: 1600 })
             .child(window.paint_path(glowPath, color).absolute().left(0).top(0).size_full()));
 
           const corePath = makeCurve(c, 1.25);
           children.push(div().id(`wire-core-${w.agent}-${w.key}`).absolute().left(0).top(0).size_full()
-            .child(window.paint_path(corePath, rgba(color, 0.24)).absolute().left(0).top(0).size_full()));
+            .child(window.paint_path(corePath, rgba(color, dim(0.24))).absolute().left(0).top(0).size_full()));
 
           const poly = getFlat(c);
           if (poly && poly.L > 12) {
-            const idx = activeIdx++;
+            const idx = phaseOf(w);
             const period = 1600;
             const tailLen = Math.min(56, poly.L * 0.55);
             const pulses = (poly.L > 115 && activeWireCount <= 3) ? [[0, 1.0], [0.5, 0.55]] : [[0, 1.0]];
@@ -4020,7 +4163,7 @@ export default class Routing extends View {
                   const frac = (k + 1) / bloomSegs;
                   const bloomPath = sliceCurvePath(poly, seg0, seg1, 3.6);
                   if (bloomPath) {
-                    children.push(window.paint_path(bloomPath, rgba(color, Math.pow(frac, 1.8) * 0.20 * op))
+                    children.push(window.paint_path(bloomPath, rgba(color, dim(Math.pow(frac, 1.8) * 0.20 * op)))
                       .absolute().left(0).top(0).size_full());
                   }
                 }
@@ -4035,7 +4178,7 @@ export default class Routing extends View {
                 const wSeg = 1.0 + 1.0 * frac;
                 const segPath = sliceCurvePath(poly, seg0, seg1, wSeg);
                 if (segPath) {
-                  children.push(window.paint_path(segPath, rgba(color, Math.pow(frac, 2.0) * 0.88 * op))
+                  children.push(window.paint_path(segPath, rgba(color, dim(Math.pow(frac, 2.0) * 0.88 * op)))
                     .absolute().left(0).top(0).size_full());
                 }
               }
@@ -4044,17 +4187,17 @@ export default class Routing extends View {
               const hp = this.pointAt(poly, headS);
               if (intensity >= 0.8) {
                 children.push(div().absolute().left(hp.x - 5).top(hp.y - 5).size(10).rounded(5)
-                  .bg(rgba(color, 0.14 * op)));
+                  .bg(rgba(color, dim(0.14 * op))));
               }
               children.push(div().absolute().left(hp.x - 2.5).top(hp.y - 2.5).size(5).rounded(2.5)
-                .bg(rgba(color, 0.48 * op)));
+                .bg(rgba(color, dim(0.48 * op))));
               children.push(div().absolute().left(hp.x - 1.1).top(hp.y - 1.1).size(2.2).rounded(1.1)
-                .bg(rgba(pal.light ? color : "#ffffff", 0.95 * op)));
+                .bg(rgba(pal.light ? color : "#ffffff", dim(0.95 * op))));
             }
 
             if (arrivalBloom > 0.02) {
               const rSize = 5 + arrivalBloom * 7;
-              const fade = 1 - arrivalBloom * 0.72;
+              const fade = dim(1 - arrivalBloom * 0.72);
               children.push(div().absolute().left(c.x3 - rSize / 2).top(c.y3 - rSize / 2)
                 .size(rSize).rounded(rSize / 2).border(1).border_color(rgba(color, 0.55 * fade)));
             }
@@ -4073,7 +4216,9 @@ export default class Routing extends View {
           if (this.stageStyle === "magpie") {
             const poly = getFlat(c);
             if (poly && poly.L > 12) {
-              const idx = activeIdx++;
+              // Magpie's own phase: the index of this wire among the active
+              // ones already drawn, exactly as v0.8.0 numbered them.
+              const idx = magpieIdx++;
               const shuttleMs = 2400;
               const u = ((animNow + idx * 1180) % shuttleMs) / shuttleMs;
               const goingLeft = u >= 0.5;
@@ -4107,16 +4252,22 @@ export default class Routing extends View {
           .opacity(baseOp));
       }
 
+      // Port dots keep the original predicate — a port breathes for a live or
+      // shaking wire that reaches it, never because Stream merely draws a
+      // pulse on a wire it can see.
+      const portActive = this.stageStyle === "stream"
+        ? (w.live || shaking) && (!hovering || matched)
+        : wireActive;
       const portOp = w.live ? 0.95 * dimFactor : (matched ? 0.75 : 0.45 * dimFactor);
       const p0Key = `a:${w.agent}`;
       const p1Key = `s:${w.key}`;
       const cur0 = portDots.get(p0Key);
-      if (!cur0 || portOp > cur0.op || wireActive) {
-        portDots.set(p0Key, { key: p0Key, x: c.x0, y: c.y0, color, op: portOp, live: Boolean(cur0?.live || wireActive) });
+      if (!cur0 || portOp > cur0.op || portActive) {
+        portDots.set(p0Key, { key: p0Key, x: c.x0, y: c.y0, color, op: portOp, live: Boolean(cur0?.live || portActive) });
       }
       const cur1 = portDots.get(p1Key);
-      if (!cur1 || portOp > cur1.op || wireActive) {
-        portDots.set(p1Key, { key: p1Key, x: c.x3, y: c.y3, color, op: portOp, live: Boolean(cur1?.live || wireActive) });
+      if (!cur1 || portOp > cur1.op || portActive) {
+        portDots.set(p1Key, { key: p1Key, x: c.x3, y: c.y3, color, op: portOp, live: Boolean(cur1?.live || portActive) });
       }
     }
 
@@ -4626,7 +4777,10 @@ export default class Routing extends View {
               .child(div().text_size(9).font_medium().text_color(t.muted).child(this.activeProfile || "Profile"))
               .child(div().text_size(8.5).text_color(t.dim).child("▾")))))
         .when(this.offline, el => {
-          const showRecovery = this.failCount > 0 || Boolean(this.startGatewayError) || (this.offline && this.offline !== "Connecting to Magpie…");
+          // The same "still worth doing" question the queue asks: a card parked
+          // on a Retry's first connect shows neither button, so a click that
+          // reached the queue while one was drawn queues nothing either.
+          const showRecovery = this.hasRecoverableFault();
           const canStartLocal = this.cliControlState().targetOk;
           const startErrText = this.formatStartGatewayError();
           const startErrColor = this.startGatewayError?.kind === "pending" ? pal.warn : pal.err;
@@ -4636,8 +4790,18 @@ export default class Routing extends View {
               .child(div().id("offline-retry").px(8).py(3).rounded(5).text_size(10.5).font_medium()
                 .bg(t.canvas).border(1).border_color(t.border).text_color(t.foreground)
                 .cursor_pointer().hover(s => s.bg(t.hover).border_color(t.selected))
-                .tooltip(this.demo ? "Reload demo.json" : "Re-discover gateway.json & retry trace connection")
-                .on_click((_, cx2) => { cx2.stop_propagation(); this.spawnAction(cx2, (cx3) => this.retryGateway(cx3)); })
+                // The tooltip must only promise what the click can do. Discovery
+                // is skipped for an explicitly configured baseUrl and while
+                // config.json is broken, so a Retry there reconnects to the
+                // configured address without re-reading gateway.json — the
+                // same condition retryGateway() itself checks before
+                // discovering.
+                .tooltip(this.demo
+                  ? "Reload demo.json"
+                  : (this.configError || this.explicitBaseUrl
+                    ? "Retry trace connection"
+                    : "Re-discover gateway.json & retry trace connection"))
+                .on_click((_, cx2) => { cx2.stop_propagation(); this.spawnRecovery(cx2, (cx3) => this.retryGateway(cx3)); })
                 .child("Retry"))
               .when(canStartLocal, row => row
                 .child(div().id("start-magpie").px(8).py(3).rounded(5).text_size(10.5).font_medium()
@@ -4645,7 +4809,7 @@ export default class Routing extends View {
                   .when(this.startingGateway, btn => btn.opacity(0.55))
                   .when(!this.startingGateway, btn => btn.cursor_pointer().hover(s => s.opacity(0.85)))
                   .tooltip("Start local Magpie gateway (daemon / tray)")
-                  .on_click((_, cx2) => { cx2.stop_propagation(); this.spawnAction(cx2, (cx3) => this.startMagpie(cx3)); })
+                  .on_click((_, cx2) => { cx2.stop_propagation(); this.spawnRecovery(cx2, (cx3) => this.startMagpie(cx3), { local: true }); })
                   .child(this.startingGateway ? "Starting…" : "Start Magpie")))))
             .when(Boolean(startErrText), box => box.child(
               div().id("start-magpie-error").text_size(10).text_color(startErrColor).child(startErrText))));

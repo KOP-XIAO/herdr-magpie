@@ -9,6 +9,36 @@ together at one version.
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-11-30
+
+### Added
+
+- With no explicit baseUrl, Routing reads Magpie's gateway.json on startup, on every third consecutive trace failure, and during manual recovery. Retry can re-read the file before reconnecting. Start decides whether to launch from the currently known local target; only after a successful launch may it re-read the file. There is no file watcher or pre-launch scan. Discovery itself never manages a gateway. (PR #5, by @KOP-XIAO)
+- Offline recovery on the stage card: a **Retry** button and a **Start Magpie** button. **Start Magpie** is offered only on a gateway this machine manages — the default local HTTP gateway at `127.0.0.1`, `localhost` or `[::1]` on port `3425`, however that address was reached; a gateway behind `remote`, or on any other host or port, is not this machine's to manage, so the CLI controls stay disabled there and say why. **Retry** is the read-only half and stays available for every offline target: it re-reads `gateway.json` and re-issues a trace where discovery is allowed, and only reconnects to the configured address where it is not (an explicit `baseUrl`, or a broken `config.json`). Writing an explicit `baseUrl` of `http://127.0.0.1:3425` skips auto-discovery but does **not** disable local management — `mods/routing/config.example.json` ships exactly that. A `Start` that fails reports `magpie CLI not found on PATH`, the exit status, or a pending hint instead of a silent no-op.
+- Lifecycle guards (PR #5): during `herdr-app check` the mod constructs and renders without spawning processes or timers; while the panel is hidden — the window is occluded or `routing` is not the visible mod in the layout — finished flights retire and the 33ms frame loop stays still, resuming the moment the panel is shown again.
+- Background polling keeps desktop alerts alive while the panel is not the visible one. Two states are distinct: while the whole window is hidden, both the trace long-poll and the quota poll pause and wake on reveal; while the window is visible but another mod is showing, they keep running if **Alerts** are on — the trace long-poll continues and quota is really re-fetched every 5 minutes instead of every 1 minute. With **Alerts** muted, both pause. A panel revealed during a background quota wait resumes on the foreground interval measured from the original start, not a fresh full wait. This still reaches the gateway while the panel is out of sight, which is what keeps quota and failure notifications working.
+- A queued recovery click is dropped if the panel has already received a successful trace or adopted a different gateway address. If Retry is already waiting for a connection and there is no remaining failure or Start error, a queued Start does not launch a process.
+- The quota strip's age label now reads `just now` / `3m ago` / `2h ago` / `1d ago` instead of rounding sub-minute ages up to `1m ago` and reporting hours as a decimal (`1.4h ago`), by reusing the update-check formatter.
+
+### Fixed
+
+- **Stream keeps the travelling beam on every visible connection.** A wire on the stage is drawn as a beam whether it is live, a packet flying home, or a historical wire a focus lifted — no wire in the set falls back to a plain line or is skipped. Hovering or selecting a capsule dims unrelated beams without restarting them, and an idle stage with a focus that owns no wire stops repainting an empty sky.
+- **A disconnect no longer paints a stage that is not there.** While the gateway is offline the stage card is not mounted, so the 33ms frame no longer asks for a repaint on account of a request kept from the last snapshot, and the frame builds no wire list, curves or paint paths for it. The request list, its per-second refresh, flight bookkeeping, quota polling and backoff are unaffected, and the stage returns the moment the gateway does.
+- Stream's per-wire pulse phase is a stable identity rather than a position in the draw order, so a focus that reorders the stage can no longer re-phase every live pulse; Magpie's own phase numbering is unchanged.
+- A Stream dim now rides on every layer of a beam at once — glow, core line, bloom, comet core, specular head and arrival ring — instead of dimming only some of them, and never applies twice.
+- Port dots keep their original predicate under Stream: a port breathes for a live or shaking wire that reaches it, never because Stream merely draws a pulse on a wire it can see.
+- Table lookups on a free-form agent id only ever consult the table's own keys. An agent legally called `constructor` used to read `Object.prototype`'s inherited members: `hueOf()` indexed the palette with a function and produced no colour for its wire, and the icon lookup asked for an SVG named after that function instead of the unknown-client dot. Both now fall through the same path any unrecognised id takes, and known and custom icons are unchanged.
+- Follow-up hardening for PR #5 (f8c5f7b): gateway discovery guards its asynchronous tails with the trace ok-sequence so a recovery of a superseded target can no longer write an error onto the target now in charge, and a demo repaint of a hidden stage no longer retires `demo.json`'s finished flights.
+
+### Changed
+
+- `mods/routing/main.js` reports the gateway it discovered (`localhost · host:port`, or `remote · host:port` behind `herdr-core`) in place of a hardcoded label, unless `config.json` sets `label` itself.
+
+### Notes
+
+- The `Magpie` layout (`layouts/`) and the `tabs-routing` mod are unchanged in this release; only `mods/routing` changed, and the version bump ships all three together as the release contract requires.
+- Upgrade from `v0.8.0` with the same entry points this release already ships: re-run the one-line installer (`curl -fsSL https://dorokuma.github.io/hm | bash` / `irm https://dorokuma.github.io/hm.ps1 | iex`), or use the panel's own **Update X.Y.Z** pill. No configuration migration is required — an existing `config.json` is left exactly as it is, and the discovery described above only fills in for a `baseUrl` that is absent.
+
 ## [0.8.0] - 2026-11-29
 
 ### Added

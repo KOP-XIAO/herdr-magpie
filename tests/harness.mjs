@@ -53,8 +53,17 @@ function recorder(label, seed) {
       // their argument too: 0.55 is the popovers' disabled dim.
       return (...a) => {
         node.methods.add(String(k));
-        if (["opacity", "cursor_pointer", "text_color", "bg", "tooltip", "on_hover", "on_click"].includes(k)) {
-          node.args[String(k)] = a[0];
+        // opacity()/cursor_pointer() keep their argument too: 0.55 is the
+        // popovers' disabled dim. size()/left()/top() keep theirs as well, so a
+        // test can read where the frame put a dot and how big it drew it — the
+        // geometry a head, a port or an arrival ring is matched by. A
+        // loop()'s from/to is kept too, so a beam's breathing bounds are the
+        // ones the frame actually asked for, and border_color the ring's.
+        if (["opacity", "cursor_pointer", "text_color", "bg", "tooltip", "on_hover", "on_click",
+          "size", "left", "top", "border_color", "loop"].includes(k)) {
+          // loop("opacity", {from,to}) keeps the whole spec, so a breathing
+          // bound is the one the frame asked for rather than a test's guess.
+          node.args[String(k)] = k === "loop" ? a[1] : a[0];
         }
         return p;
       };

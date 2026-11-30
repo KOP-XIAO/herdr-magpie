@@ -447,6 +447,15 @@ test("display capitalization preserves internal IDs and compact right chip keeps
   assert.ok(texts(find(protoTree, "agent-pill-constructor")).includes("Constructor"));
   assert.ok(texts(find(protoTree, "agent-pill-__proto__")).includes("__proto__"));
   assert.ok(texts(find(protoTree, "agent-pill-toString")).includes("ToString"));
+  // The icon table is an object literal like any other, so a legal `constructor`
+  // reaches Object.prototype's inherited members through a bare subscript and is
+  // told to load an SVG named after a function. Only an own-key lookup sends it
+  // down the same unknown-client path a genuinely unknown id takes, so the dot
+  // it already falls back to is what still renders.
+  assert.deepEqual(texts(find(protoTree, "agent-icon-constructor")), [],
+    "a legal constructor id gets the unknown-client dot, not an inherited-key icon path");
+  assert.deepEqual(texts(find(protoTree, "agent-icon-toString")), [],
+    "a legal toString id gets the unknown-client dot too");
 
   protoO.selectedAgent = "constructor";
   const protoFiltered = protoO.render(m.cx);
@@ -3573,6 +3582,22 @@ test("startMagpie and retryGateway isolate async tails across target switches, f
   assert.equal(await oRetryMove.retryGateway(mRetryMove.cx), false);
   assert.equal(oRetryMove.failCount, 1, "moving targets during Retry starts failCount fresh at 1");
   assert.equal(oRetryMove.offline, "Magpie gateway unreachable (http://127.0.0.1:4425)");
+  // The tooltip only promises re-discovery where discovery is reachable. This
+  // fixture has no config.json, so discovery is allowed and the tooltip says so.
+  const retryTip = find(oRetryMove.render(mRetryMove.cx), "offline-retry")?.__node?.args?.tooltip;
+  assert.equal(retryTip, "Re-discover gateway.json & retry trace connection",
+    "a discoverable target's Retry still promises re-discovery");
+  // An explicit baseUrl is the other side: retryGateway() skips
+  // discoverGateway() for it, so the tooltip must not claim otherwise.
+  oRetryMove.explicitBaseUrl = "http://127.0.0.1:3425";
+  const explicitTip = find(oRetryMove.render(mRetryMove.cx), "offline-retry")?.__node?.args?.tooltip;
+  assert.equal(explicitTip, "Retry trace connection",
+    "an explicitly configured baseUrl does not promise re-discovery it cannot do");
+  oRetryMove.explicitBaseUrl = "";
+  oRetryMove.configError = "config.json is invalid";
+  const brokenTip = find(oRetryMove.render(mRetryMove.cx), "offline-retry")?.__node?.args?.tooltip;
+  assert.equal(brokenTip, "Retry trace connection",
+    "a broken config does not promise re-discovery it cannot do");
 
   // 5. Demo mode Retry reloads demo.json with zero network/exec calls
   const demoHome = tmpdir("demoretry");
@@ -3597,6 +3622,301 @@ test("startMagpie and retryGateway isolate async tails across target switches, f
   assert.equal(oDemo.loaded, true);
   assert.equal(oDemo.routes.has(7), true);
   assert.equal(demoExecs, 0, "demo Retry never runs exec");
+});
+
+test("a queued recovery click is dropped once the target answers, moves, or switches away", async () => {
+  // The recovery buttons bind the target and its recovery generation at click
+  // time and re-read both before acting: the click is queued, and between the
+  // click and the task the gateway can answer, move, or be switched away from.
+  // Every case below drives the real on_click from the rendered tree and then
+  // awaits the task the host's spawn queue captured, so what is asserted is the
+  // code path the panel runs, not a helper called directly.
+  const click = async (m, o, id) => {
+    const el = find(o.render(m.cx), id);
+    assert.notEqual(el, null, `${id} is on the offline stage`);
+    const before = m.cx.spawns.length;
+    el.__node.args.on_click({}, m.cx);
+    const queued = m.cx.spawns.slice(before);
+    assert.equal(queued.length, 1, `${id} queues exactly one task`);
+    await queued[0](m.cx);
+  };
+  const stage = async (m, over = {}) => m.make({ configReady: true, offline: "Remote trace error: refused", failCount: 3, ...over });
+
+  // 1. Stale Start: the default gateway answers between the click and the task,
+  //    so nothing is launched and the recovered state is left alone.
+  const mStart = await loadMod({ home: ROOT, exec: async () => ({ code: 0, stdout: "" }) });
+  const oStart = await stage(mStart);
+  let startCalls = 0;
+  oStart.startMagpie = async () => { startCalls += 1; return true; };
+  const spawnsBefore = mStart.cx.spawns.length;
+  find(oStart.render(mStart.cx), "start-magpie").__node.args.on_click({}, mStart.cx);
+  const startTask = mStart.cx.spawns.at(-1);
+  assert.equal(mStart.cx.spawns.length - spawnsBefore, 1,
+    "the Start click queues exactly one recovery task");
+  assert.equal(typeof startTask, "function", "the queued Start task is runnable");
+  // The gateway answers: a fresh trace clears offline and bumps the ok-seq.
+  oStart.applyTraceSnapshot(TRACE, mStart.cx, { fromPoll: false });
+  assert.equal(oStart.offline, "", "the target is reachable again before the task runs");
+  await startTask(mStart.cx);
+  assert.equal(startCalls, 0, "a stale Start never launches the CLI");
+  assert.equal(oStart.startGatewayError, null, "and writes no Start error onto the recovered target");
+
+  // 2. Stale Retry, the same shape: a successful trace before the task runs.
+  const mRetry = await loadMod({ home: ROOT, exec: async () => ({ code: 0, stdout: "" }) });
+  const oRetry = await stage(mRetry);
+  let retryCalls = 0;
+  oRetry.retryGateway = async () => { retryCalls += 1; return true; };
+  find(oRetry.render(mRetry.cx), "offline-retry").__node.args.on_click({}, mRetry.cx);
+  const retryTask = mRetry.cx.spawns.at(-1);
+  oRetry.applyTraceSnapshot(TRACE, mRetry.cx, { fromPoll: false });
+  await retryTask(mRetry.cx);
+  assert.equal(retryCalls, 0, "a stale Retry never re-reads gateway.json");
+
+  // 3. Recovering and then dropping again: the fresh offline state still counts
+  //    as a fault for a *new* click, so a Retry after a re-drop is not the
+  //    stale one and does run.
+  oRetry.offline = "Remote trace error: refused";
+  oRetry.failCount = 3;
+  await click(mRetry, oRetry, "offline-retry");
+  assert.equal(retryCalls, 1, "a Retry clicked on the re-dropped target really ran");
+  assert.equal(oRetry.offline, "Remote trace error: refused", "the stub left the target offline, as a still-broken gateway would");
+  // 4. A target switch between the click and the task: the intent belonged to
+  //    the target that was in charge then, so it is dropped rather than acting
+  //    on whatever the switch left behind.
+  const mSwitch = await loadMod({ home: ROOT, exec: async () => ({ code: 0, stdout: "" }) });
+  const oSwitch = await stage(mSwitch);
+  let switchedRetry = 0;
+  oSwitch.retryGateway = async () => { switchedRetry += 1; return true; };
+  find(oSwitch.render(mSwitch.cx), "offline-retry").__node.args.on_click({}, mSwitch.cx);
+  const switchTask = mSwitch.cx.spawns.at(-1);
+  oSwitch.switchTarget("http://127.0.0.1:4599", mSwitch.cx);
+  await switchTask(mSwitch.cx);
+  assert.equal(switchedRetry, 0, "the switch alone stops the Retry from running");
+
+  // 5. Demo Retry stays a pure re-read of demo.json: it re-reads the fixture,
+  //    and never touches exec at all.
+  const demoHome = tmpdir("queued-demo");
+  fs.mkdirSync(path.join(demoHome, "mods/routing"), { recursive: true });
+  fs.writeFileSync(path.join(demoHome, "mods/routing/config.json"), JSON.stringify({ demo: true }));
+  fs.writeFileSync(path.join(demoHome, "mods/routing/demo.json"),
+    JSON.stringify({ routes: [{ id: 9, agent: "claude", done: true, status: 200, tries: [] }], quotas: [] }));
+  let demoExecs = 0;
+  const mDemoQ = await loadMod({ home: demoHome, exec: async () => { demoExecs += 1; return { code: 0, stdout: "" }; } });
+  const oDemoQ = mDemoQ.make();
+  await oDemoQ.initTarget(mDemoQ.cx);
+  assert.equal(oDemoQ.demo, true);
+  assert.equal(oDemoQ.offline, "", "a demo stage with a readable demo.json is not offline");
+  // The same drop still applies in demo mode: an offline demo that recovers
+  // before the task runs must not re-read demo.json a second time.
+  oDemoQ.offline = "demo.json: broken";
+  let demoLoads = 0;
+  const realLoadDemo = oDemoQ.loadDemo.bind(oDemoQ);
+  oDemoQ.loadDemo = async (cx) => { demoLoads += 1; return realLoadDemo(cx); };
+  find(oDemoQ.render(mDemoQ.cx), "offline-retry").__node.args.on_click({}, mDemoQ.cx);
+  const demoTask = mDemoQ.cx.spawns.at(-1);
+  oDemoQ.offline = "";
+  oDemoQ.traceOkSeq += 1;
+  await demoTask(mDemoQ.cx);
+  assert.equal(demoLoads, 0, "and demo.json is not re-read for it");
+  assert.equal(demoExecs, 0, "a demo Retry never runs exec, queued or not");
+});
+
+test("a queued Start does not launch while Retry is connecting without a fault", async () => {
+  // The default local gateway, offline for real, and two clicks on the same
+  // card: Retry first, Start second. Both clicks queue; only Retry has run, and
+  // the real retryGateway() has parked the card on "Connecting to Magpie…"
+  // before its first await — the failure count cleared, no Start error, the
+  // card redrawn. At that moment the card has hidden both buttons, so the
+  // second click's Start must not launch a CLI on the strength of a target the
+  // panel has no evidence is down.
+  //
+  // Everything below runs the panel's own path: the real on_click from the
+  // rendered tree, the real spawnRecovery queue, the real retryGateway() —
+  // with the discovery it calls parked on a promise this test holds. What the
+  // Start task would have done is counted on the recorded daemon/tray commands
+  // and on an entry probe, never on a button's absence.
+  const gw = deferred(), entered = deferred();
+  const cli = [];      // every `magpie …` command, in order
+  const launch = [];   // what the Start path entered at all
+  // gateway.json is held for the Retry's read and answers immediately after:
+  // a Start that gets past the guard has to settle, not park, so a regression
+  // fails an assertion instead of hanging the run.
+  let holdGw = true;
+  const m = await loadMod({
+    home: ROOT,
+    window: () => ({ platform: "linux", visible: true }),
+    exec: async (_cmd, args = []) => {
+      const joined = args.join(" ");
+      // Discovery parks: the Retry is held exactly where the real code waits
+      // for gateway.json, which is before its first await of any trace.
+      if (joined.includes("gateway.json")) {
+        if (!holdGw) return { code: 0, stdout: JSON.stringify({ addr: "127.0.0.1:3425" }) };
+        entered.resolve();
+        return gw.promise;
+      }
+      if (joined.includes("/v1/magpie/trace")) throw new Error("connection refused");
+      if (joined.includes("/v1/magpie/")) return { code: 0, stdout: JSON.stringify({ data: [] }) };
+      if (joined.includes("magpie")) { cli.push(joined); return { code: 0, stdout: "" }; }
+      return { code: 0, stdout: "" };
+    },
+  });
+  // The real Start path: startMagpie() itself, with the CLI it would run stubbed
+  // out at the command level above (a `magpie …` that answers success), so the
+  // probe is the entry to startMagpie rather than a replacement for it.
+  const realStartMagpie = m.Routing.prototype.startMagpie;
+  m.Routing.prototype.startMagpie = async function patched(cx) {
+    launch.push("startMagpie");
+    return realStartMagpie.call(this, cx);
+  };
+  const o = m.make({ configReady: true, offline: "Remote trace error: connection refused", failCount: 3 });
+  assert.equal(o.cliControlState().targetOk, true, "the default local gateway is this machine's to manage");
+  const redrawsBefore = m.cx.redraws;
+
+  // Click 1: Retry. The click queues the task; it has not run yet.
+  const spawnsAtStart = m.cx.spawns.length;
+  find(o.render(m.cx), "offline-retry").__node.args.on_click({}, m.cx);
+  assert.equal(m.cx.spawns.length - spawnsAtStart, 1, "the Retry click queues exactly one task");
+  const retryTask = m.cx.spawns.at(-1);
+  // Click 2: Start, still on the drawn card. It queues behind the first one.
+  const afterRetryClick = m.cx.spawns.length;
+  find(o.render(m.cx), "start-magpie").__node.args.on_click({}, m.cx);
+  assert.equal(m.cx.spawns.length, afterRetryClick + 1, "the Start click queues behind it, exactly one more task");
+  const startTask = m.cx.spawns.at(-1);
+
+  // Run Retry. The real retryGateway() clears the fault, writes the wait text,
+  // redraws — and then parks on discovery, which this test holds. The parked
+  // promise is held open for the rest of the test and closed before returning,
+  // so the Retry's own tail always runs to the end.
+  const retryRun = retryTask(m.cx);
+  await entered.promise;
+  await flushMicrotasks();
+  assert.equal(o.offline, "Connecting to Magpie…", "the Retry parked the card on its first connect");
+  assert.equal(o.failCount, 0, "and cleared the failure count on the way in");
+  assert.equal(o.startGatewayError, null, "and left no Start error behind");
+  assert.ok(m.cx.redraws > redrawsBefore, "and asked for a repaint, so the card was redrawn");
+  const parked = o.render(m.cx);
+  assert.equal(find(parked, "offline-retry"), null,
+    "the redrawn card hides Retry while it waits on that connect");
+  assert.equal(find(parked, "start-magpie"), null,
+    "and hides Start beside it, so nothing on screen still offers either");
+  const parkedTexts = texts(parked).join(" | ");
+  assert.ok(parkedTexts.includes("Connecting to Magpie…"), parkedTexts);
+  // The Retry now holds the only parked gateway.json read, so later ones answer
+  // immediately: a Start that wrongly gets past the guard below settles on a
+  // real command instead of parking, which makes a regression fail an
+  // assertion rather than hang the run.
+  holdGw = false;
+  // The epoch and ok-seq are the recovery generation the click bound, so a
+  // dropped task must be dropped for the wait — not because the target moved.
+  const epochAtClick = o.targetEpoch, okSeqAtClick = o.traceOkSeq;
+
+  // The queued Start runs now, while the Retry is still parked. It is
+  // dropped: the queue's own task answers false, and the Start path is never
+  // entered, so nothing at all records a launch.
+  assert.equal(await startTask(m.cx), undefined, "the queued Start task itself answers with nothing");
+  assert.equal(launch.length, 0, "and never entered startMagpie at all");
+  assert.deepEqual(cli, [], "so no magpie daemon/tray command was run");
+  assert.equal(o.startGatewayError, null, "and it wrote no Start error onto the parked card");
+  assert.equal(o.startingGateway, false, "and left no start in progress");
+  assert.equal(o.offline, "Connecting to Magpie…", "the Retry's wait text is untouched");
+  assert.equal(o.failCount, 0, "as is its cleared failure count");
+  assert.equal(o.targetEpoch, epochAtClick, "the queued Start did not bump the target epoch");
+  assert.equal(o.traceOkSeq, okSeqAtClick, "nor the ok-sequence");
+
+  // Close the Retry out: its parked read answers a move to the default address,
+  // which is no move at all, so the Retry's own trace refresh runs and fails —
+  // the card settles on a real fault again, with the buttons back.
+  gw.resolve({ code: 0, stdout: JSON.stringify({ addr: "127.0.0.1:3425" }) });
+  await retryRun;
+  assert.notEqual(o.offline, "Connecting to Magpie…", "the finished Retry leaves the wait text behind");
+  assert.ok(o.failCount >= 1, "and settles on a real, retryable failure");
+  const settled = o.render(m.cx);
+  assert.notEqual(find(settled, "offline-retry"), null, "so Retry is offered again");
+  assert.notEqual(find(settled, "start-magpie"), null, "and so is Start");
+  assert.equal(launch.length, 0, "nothing launched the CLI while the Retry was parked");
+});
+
+test("an offline Retry re-issues the trace on every target, while only a local target may launch the CLI", async () => {
+  // Retry is the read-only half of offline recovery: it re-reads gateway.json
+  // (or just reconnects, where discovery is skipped) and re-issues a trace, so
+  // it must be live for every offline target. Start is the half that needs a
+  // gateway this machine may launch the CLI against, so it stays behind the
+  // default local gateway alone. Both halves are driven through the rendered
+  // tree's own on_click, and the positive cases count the work they really did.
+  const HOME = ROOT;
+  // A trace that fails and a gateway.json read that answers nothing: the
+  // fixture both halves run against, with every exec recorded.
+  const harness = async ({ baseUrl, remote, explicit, config }) => {
+    const home = tmpdir("recovery");
+    if (config != null) {
+      fs.mkdirSync(path.join(home, "mods/routing"), { recursive: true });
+      fs.writeFileSync(path.join(home, "mods/routing/config.json"), JSON.stringify(config));
+    }
+    const calls = { traces: 0, gateway: 0, cli: 0, other: 0 };
+    const m = await loadMod({
+      home,
+      exec: async (cmd, args = []) => {
+        const j = args.join(" ");
+        if (j.includes("/v1/magpie/trace")) { calls.traces += 1; throw new Error("unreachable"); }
+        if (j.includes("/v1/magpie/")) { calls.other += 1; return { code: 0, stdout: "" }; }
+        if (j.includes("gateway.json")) { calls.gateway += 1; return { code: 3, stdout: "", stderr: "" }; }
+        if (j.includes("magpie")) { calls.cli += 1; return { code: 0, stdout: "", stderr: "" }; }
+        calls.other += 1;
+        return { code: 0, stdout: "" };
+      },
+    });
+    const o = m.make({ configReady: true, offline: "Remote trace error: refused", failCount: 3 });
+    if (remote) { o.remote = remote; o.remoteLabel = `${remote} · host:port`; }
+    if (baseUrl) o.baseUrl = baseUrl;
+    if (explicit) o.explicitBaseUrl = explicit;
+    return { m, o, calls, click: (id) => find(o.render(m.cx), id)?.__node?.args?.on_click };
+  };
+  const runQueued = async (m) => m.cx.spawns.at(-1)(m.cx);
+
+  // 1. The real offline default local gateway: a Start is recorded, and it is
+  //    the one that really launched the CLI.
+  const local = await harness({});
+  assert.equal(local.o.cliControlState().targetOk, true, "the default local gateway is this machine's to manage");
+  assert.notEqual(local.click("start-magpie"), undefined, "Start Magpie is offered on it");
+  local.click("start-magpie")({}, local.m.cx);
+  await runQueued(local.m);
+  assert.ok(local.calls.cli > 0, `Start really ran the magpie CLI (${local.calls.cli} call(s))`);
+
+  // 2. Every other offline target: Retry re-issues the trace, Start is absent.
+  //    A remote gateway and a non-default local one are not this machine's to
+  //    manage, so Start is absent there while Retry still runs. An explicitly
+  //    configured address is the third case, and the interesting one: writing
+  //    `http://127.0.0.1:3425` explicitly skips re-discovery, but it does not
+  //    disable local management — the default local address is still this
+  //    machine's gateway — so Start stays offered there. Re-reading gateway.json
+  //    is harmless for a remote target and still happens; only an explicit
+  //    baseUrl or a broken config skips it.
+  const cases = [
+    { name: "a remote gateway", over: { remote: "box", baseUrl: "http://10.0.0.5:3425" }, discovery: true, start: false },
+    { name: "a non-default local gateway", over: { baseUrl: "http://127.0.0.1:4425" }, discovery: true, start: false },
+    { name: "an explicitly configured local address", over: { explicit: "http://127.0.0.1:3425" }, discovery: false, start: true },
+  ];
+  for (const c of cases) {
+    const h = await harness(c.over);
+    assert.equal(h.o.cliControlState().targetOk, c.start, `${c.name}: local management is ${c.start ? "offered" : "not offered"}`);
+    if (c.start) {
+      assert.notEqual(h.click("start-magpie"), undefined, `${c.name} still offers Start`);
+    } else {
+      assert.equal(h.click("start-magpie"), undefined, `${c.name} offers no Start button, so no CLI can be launched from it`);
+    }
+    assert.notEqual(h.click("offline-retry"), undefined, `${c.name} still offers Retry`);
+    const before = { traces: h.calls.traces, gateway: h.calls.gateway, cli: h.calls.cli };
+    h.click("offline-retry")({}, h.m.cx);
+    await runQueued(h.m);
+    assert.ok(h.calls.traces > before.traces,
+      `${c.name}: Retry really re-issued a trace (${before.traces} -> ${h.calls.traces})`);
+    assert.equal(h.calls.cli, before.cli, `${c.name}: the Retry ran no magpie CLI command`);
+    if (c.discovery) {
+      assert.ok(h.calls.gateway > before.gateway, `${c.name}: Retry re-read gateway.json as its tooltip promises`);
+    } else {
+      assert.equal(h.calls.gateway, before.gateway, `${c.name}: Retry skips re-discovery, as its tooltip says`);
+    }
+  }
 });
 
 test("a just-recovered target never earns a duplicate tray, a Start switch, or a stuck Connecting Retry", async () => {
@@ -3766,4 +4086,871 @@ test("a hidden repaint of the demo stage keeps demo.json's finished flights", as
   assert.ok(o.flights.has(finishedId), "the finished flight survives a hidden repaint");
   assert.equal(o.flights.get(finishedId).state, finishedState, "and keeps its completed animation state");
   assert.equal(o.flights.get(finishedId).seat, finishedSeat, "and keeps the seat it landed on");
+});
+
+// ---------------------------------------------------------------------------
+// Stream theme: which wires the travelling beam belongs to, and how a focus
+// changes it. Every (width, color) a frame painted, in draw order: a beam
+// slice's alpha rides in the colour's last two hex digits, so a dimmed layer
+// shows up as a smaller alpha channel, and a beam's presence shows up as a set
+// of narrow slices along the curve that a plain line never produces.
+// ---------------------------------------------------------------------------
+
+// Everything a frame painted, in draw order. A stroked path keeps its width,
+// colour and geometry; a filled dot keeps its bg colour and the opacity its
+// ancestors left it. A dot's total alpha is its own colour channel times that
+// inherited opacity — the two are separate multipliers, so a dot painted under
+// a dimmed parent is dimmer than its colour alone says.
+function frameItems(tree) {
+  const seen = new Set();
+  const out = [];
+  const walk = (v, inherited) => {
+    if (v == null) return;
+    if (Array.isArray(v)) { v.forEach((x) => walk(x, inherited)); return; }
+    const n = v.__node;
+    if (!n || seen.has(n)) return;
+    seen.add(n);
+    const op = typeof n.args?.opacity === "number" ? inherited * n.args.opacity : inherited;
+    if (n.paintPath) {
+      out.push({ kind: "path", width: n.paintPath.__path.width, color: n.paintColor, ops: n.paintPath.__path.ops, opacity: op, node: n });
+    } else if (typeof n.args?.bg === "string") {
+      out.push({ kind: "dot", bg: n.args.bg, opacity: op, methods: [...n.methods], id: n.id, node: n });
+    }
+    n.kids.forEach((k) => walk(k, op));
+  };
+  walk(tree, 1);
+  return out;
+}
+
+// Every stroked path a frame painted, in draw order — the paths only. The dots
+// a wire paints (its specular head, its ports) are read through frameItems.
+function paintedWires(tree) {
+  return frameItems(tree).filter((it) => it.kind === "path");
+}
+
+// The alpha channel of a `#rrggbbaa` colour the mod painted, as 0..1.
+const paintAlpha = (c) => parseInt(String(c).slice(7, 9), 16) / 255;
+
+// Every paint_path op set a subtree painted, in draw order. One walk serves
+// both wireDrawing and wireFrame: a node is visited once even when it is
+// reachable by two routes, and a node that paints nothing contributes nothing.
+function paintOpsOf(el) {
+  const seen = new Set();
+  const out = [];
+  const walk = (v) => {
+    if (v == null) return;
+    if (Array.isArray(v)) { v.forEach(walk); return; }
+    const n = v.__node;
+    if (!n || seen.has(n)) return;
+    seen.add(n);
+    if (n.paintPath) out.push(n.paintPath.__path.ops);
+    n.kids.forEach(walk);
+  };
+  walk(el);
+  return out;
+}
+
+// What one wire drew. The glow and core nodes carry the wire's id, and a beam's
+// slices are pushed into the stage's children right after them, so a wire's
+// own drawing is everything painted from its glow node up to the next wire's
+// glow node. A plain line paints exactly one core path and no slices at all.
+function wireDrawing(paint, tree, agent, key) {
+  const core = find(tree, `wire-core-${agent}-${key}`);
+  const glow = find(tree, `wire-glow-${agent}-${key}`);
+  if (!core) return { drawn: false, glow: false, slices: [], core: null, all: [] };
+  const own = new Set([...paintOpsOf(glow), ...paintOpsOf(core)]);
+  const start = paint.findIndex((p) => own.has(p.ops));
+  const nextGlow = paint.findIndex((p, i) => i > start && p.width === 3.5);
+  const scope = nextGlow < 0 ? paint.slice(start) : paint.slice(start, nextGlow);
+  return {
+    drawn: true,
+    glow: glow !== null,
+    slices: scope.filter((p) => p.width !== 3.5 && p.width !== 1.25),
+    core: scope.find((p) => p.width === 1.25),
+    all: scope,
+  };
+}
+
+// The whole of what one wire painted, paths and dots together, in draw order —
+// so a dot can be matched to the wire whose pulse painted it.
+function wireFrame(tree, agent, key) {
+  const items = frameItems(tree);
+  const own = new Set(paintOpsOf(find(tree, `wire-glow-${agent}-${key}`)));
+  const start = items.findIndex((p) => p.kind === "path" && own.has(p.ops));
+  const nextGlow = items.findIndex((p, i) => i > start && p.kind === "path" && p.width === 3.5);
+  return nextGlow < 0 ? items.slice(start) : items.slice(start, nextGlow);
+}
+
+// A dot's total alpha: its own colour channel times the opacity its ancestors
+// left it. A rounded div under a dimmed parent is dimmer than its colour says.
+const dotAlpha = (it) => paintAlpha(it.bg) * it.opacity;
+
+// A wire's specular head: the 2.2px rounded div the frame paints at the pulse's
+// position. It is identified by the shape and size the product draws — a rounded,
+// absolutely-placed div of exactly that size — never by an id the test would have
+// to add to the product. At the pinned instant one primary pulse is in flight, so
+// a wire draws exactly one such dot.
+const headDots = (items) => items.filter((it) => it.kind === "dot"
+  && it.methods.includes("rounded")
+  && it.methods.includes("absolute")
+  && Number(it.node.args?.size) === 2.2);
+
+// A wire's arrival ring, the moment its pulse lands. The product draws it as an
+// absolutely-placed rounded div with a 1px border and a border colour, sized and
+// centred on the wire's own end point — no id, so it is matched on the shape the
+// frame asked for and then located by that centre. frameItems keeps dots with a
+// bg colour; a border-only ring has none, so it is collected from the node's own
+// arguments. Its effective alpha is the border colour's channel times the
+// opacity its ancestors left it, the same two multipliers a dot uses.
+function ringItems(tree) {
+  const out = [];
+  const walk = (v, inherited) => {
+    if (v == null) return;
+    if (Array.isArray(v)) { v.forEach((x) => walk(x, inherited)); return; }
+    const n = v.__node;
+    if (!n) return;
+    const op = typeof n.args?.opacity === "number" ? inherited * n.args.opacity : inherited;
+    if (n.args?.border_color != null && n.methods?.has("absolute") && typeof n.args?.size === "number") {
+      out.push({ color: n.args.border_color, size: n.args.size, left: n.args.left, top: n.args.top, opacity: op });
+    }
+    (n.kids || []).forEach((k) => walk(k, op));
+  };
+  walk(tree, 1);
+  return out;
+}
+// A ring's total alpha: the border colour's channel times the inherited opacity.
+const ringAlpha = (it) => paintAlpha(it.color) * it.opacity;
+// A ring's centre, from where the frame placed it and how big it drew it.
+const ringCentre = (it) => [it.left + it.size / 2, it.top + it.size / 2];
+
+// Every point a painted path passes through, in order — a stroked path's own
+// geometry is what ties a slice to the wire it belongs to.
+function pathPoints(p) {
+  const pts = [];
+  for (const op of p.ops) for (let i = 1; i < op.length; i += 2) pts.push([op[i], op[i + 1]]);
+  return pts;
+}
+
+// A wire's own curve, as the frame would build it: the S from the agent's port
+// to the account's dot. A full-length paint path is the core line or the glow,
+// both of which span it exactly — a beam slice only ever spans part of it.
+function wireCurve(o, agent, key) {
+  return o.curveBetween(o.agentIndex(agent), o.acctIndex(key), o.geometry());
+}
+
+// Every stroked path a frame painted that spans this wire's whole curve, end to
+// end. A wire that is on the stage paints at least one such path — its core line
+// under stream, its glow above it. A wire that is not on stage paints none, and
+// the only honest proof of that is the absence of the geometry: an absent node id
+// says nothing about a path the frame could still have drawn.
+function fullLengthPaths(paint, curve) {
+  if (!curve) return [];
+  const same = (a, b) => Math.abs(a - b) < 0.05;
+  return paint.filter((p) => {
+    const pts = pathPoints(p);
+    return pts.length > 0
+      && same(pts[0][0], curve.x0) && same(pts[0][1], curve.y0)
+      && same(pts.at(-1)[0], curve.x3) && same(pts.at(-1)[1], curve.y3);
+  });
+}
+
+// Assert a wire drew no full-length piece at all: not the id-carrying core, not
+// an id-less plain line, not a glow. Absence is proven on the geometry.
+function assertNoWirePainted(paint, o, agent, key, why) {
+  const curve = wireCurve(o, agent, key);
+  assert.ok(curve, `${agent} -> ${key} has a curve to look for`);
+  const spans = fullLengthPaths(paint, curve);
+  assert.equal(spans.length, 0,
+    `${why}: no full-length path spans ${agent} -> ${key} (found ${spans.map((s) => `w=${s.width}`).join(", ") || "none"})`);
+}
+
+// Three agents / three accounts: enough rows that two live wires and a focus
+// lifted historical wire can all coexist without sharing a row.
+function streamStage() {
+  return {
+    agents: [
+      { id: "claude", color: "#d97757" },
+      { id: "codex", color: "#5e95d7" },
+      { id: "pi", color: "#849e4a" },
+    ],
+    accounts: [
+      { key: "anthropic", name: "Anthropic", model: "claude-sonnet-4" },
+      { key: "openai", name: "OpenAI", model: "gpt-6.2-sol" },
+      { key: "anyrouter", name: "AnyRouter", model: "claude-fable-5-2" },
+    ],
+  };
+}
+
+test("stream draws every visible live wire as a beam, and a focus only dims the rest", async () => {
+  const m = await loadMod();
+  const o = m.make({ loaded: true, offline: "", size: { width: 500, height: 600 } });
+  o.stageStyle = "stream";
+  const s = streamStage();
+  o.agents = s.agents;
+  o.accounts = s.accounts;
+  // Two distinct live wires, plus a third agent whose only route is finished:
+  // that wire reaches the stage only while its own agent or seat is focused.
+  o.routes.set(1, { id: 1, agent: "claude", model: "m", done: false, tries: [{ id: "anthropic", name: "a", done: false }] });
+  o.routes.set(2, { id: 2, agent: "pi", model: "m", done: false, tries: [{ id: "anyrouter", name: "b", done: false }] });
+  o.routes.set(3, { id: 3, agent: "codex", model: "m", done: true, status: 200, tries: [{ id: "openai", name: "c", done: true, status: 200 }] });
+
+  // A beam's slice set depends on where along the wire its pulse sits, so the
+  // clock is pinned to an instant mid-pulse: what is compared below is which
+  // layers exist and how bright they are, not where the pulse happens to be.
+  const realNow = Date.now;
+  const FIXED = 1_700_000_000_000 + 200;
+  Date.now = () => FIXED;
+  try {
+    // No focus: both live wires are full-brightness beams, and the finished one
+    // is not on the stage at all — a focus must never invent a visible wire.
+    const noFocus = o.render(m.cx);
+    const noFocusPaint = paintedWires(noFocus);
+    for (const [a, k] of [["claude", "anthropic"], ["pi", "anyrouter"]]) {
+      const w = wireDrawing(noFocusPaint, noFocus, a, k);
+      assert.ok(w.drawn, `${a} -> ${k} is drawn with no focus`);
+      assert.ok(w.glow, `${a} -> ${k} has a glow node with no focus`);
+      assert.ok(w.slices.length > 0, `${a} -> ${k} draws beam slices with no focus`);
+    }
+    // Not on the stage means no geometry of its own at all: not the id-carrying
+    // core, not an id-less plain line, not a glow. An absent node id says
+    // nothing about a path the frame could still have drawn.
+    assertNoWirePainted(noFocusPaint, o, "codex", "openai",
+      "unfocused history draws no path");
+
+    // Focus claude: the matched wire keeps its brightness while the other live
+    // wire is dimmed but still a beam — the defect that hid it entirely.
+    o.hoveredAgent = "claude";
+    const focused = o.render(m.cx);
+    const focusedPaint = paintedWires(focused);
+    const matched = wireDrawing(focusedPaint, focused, "claude", "anthropic");
+    const other = wireDrawing(focusedPaint, focused, "pi", "anyrouter");
+    assert.ok(matched.glow, "the focused wire keeps its glow node");
+    assert.ok(matched.slices.length > 0, "the focused wire keeps its beam");
+    assert.ok(other.glow, "the other live wire still has a glow node under stream");
+    assert.ok(other.slices.length > 0, "the other live wire still draws a beam while another agent is focused");
+
+    // dimFactor is a fixed colour factor: every layer of the unfocused beam is
+    // dimmer than the focused one, its core line and specular head included.
+    assert.ok(paintAlpha(other.core.color) < paintAlpha(matched.core.color),
+      `unfocused core alpha ${paintAlpha(other.core.color)} is below focused ${paintAlpha(matched.core.color)}`);
+    // The specular head is the 2.2px rounded div, not the 1.2-wide slice a
+    // taper draws. A wire on a stage of three draws a primary pulse and its
+    // half-phase second one, so the primary head is the first of them; both are
+    // real heads, and the unfocused wire's is dimmer.
+    const headA = headDots(wireFrame(focused, "claude", "anthropic"));
+    const headB = headDots(wireFrame(focused, "pi", "anyrouter"));
+    assert.ok(headA.length > 0, "the focused wire drew its specular head");
+    assert.ok(headB.length > 0, "the unfocused wire drew its specular head");
+    assert.equal(headA[0].node.args.size, 2.2, "the head is the frame's 2.2px rounded dot");
+    assert.equal(headB[0].node.args.size, 2.2, "the head is the frame's 2.2px rounded dot");
+    // The head sits on the wire's own curve: its centre lies on the line between
+    // the agent's port and the account's dot, which is what ties it to this wire
+    // rather than to the one drawn beside it.
+    const centre = (it) => [it.node.args.left + it.node.args.size / 2, it.node.args.top + it.node.args.size / 2];
+    const curve = wireCurve(o, "claude", "anthropic");
+    const [hx, hy] = centre(headA[0]);
+    assert.ok(hx >= curve.x0 && hx <= curve.x3 && Math.abs(hy - curve.y0) < 0.5,
+      `the focused head sits on its own wire at (${hx.toFixed(1)}, ${hy.toFixed(1)})`);
+    assert.ok(dotAlpha(headB[0]) < dotAlpha(headA[0]),
+      `unfocused head alpha ${dotAlpha(headB[0]).toFixed(4)} is below focused ${dotAlpha(headA[0]).toFixed(4)}`);
+    // The beam's tapered core is the layer a dimmed wire keeps most visible, so
+    // it is the one that proves the dimming rides on every slice. The last
+    // taper of the primary pulse is drawn for both wires at this instant.
+    const coreA = matched.slices.find((p) => p.width === 1.8);
+    const coreB = other.slices.find((p) => p.width === 1.8);
+    assert.ok(coreA && coreB, "both wires drew a tapered beam core");
+    assert.ok(paintAlpha(coreB.color) < paintAlpha(coreA.color),
+      `unfocused beam core alpha ${paintAlpha(coreB.color)} is below focused ${paintAlpha(coreA.color)}`);
+
+    // Move the focus off (select the third agent): the finished wire it lifts is
+    // a beam of its own, distinguishable from the live ones by its emphasis.
+    o.hoveredAgent = null;
+    o.selectedAgent = "codex";
+    const selected = o.render(m.cx);
+    const selectedPaint = paintedWires(selected);
+    const lifted = wireDrawing(selectedPaint, selected, "codex", "openai");
+    assert.ok(lifted.glow, "the selected agent's finished wire is lifted onto the stage with a glow node");
+    assert.ok(lifted.slices.length > 0, "the selected agent's finished wire is drawn as a beam, not a plain line");
+    // Its emphasis is its own: the historical wire is matched by the selection,
+    // so it is at full brightness, not the dimmed unfocused one.
+    const dimmedLive = wireDrawing(selectedPaint, selected, "claude", "anthropic");
+    assert.ok(paintAlpha(lifted.core.color) > paintAlpha(dimmedLive.core.color),
+      "the selected historical wire outshines the live wire the selection did not match");
+
+    // Ports keep their original predicate: a port breathes for a live wire that
+    // reaches it, and a live wire the focus did not match stops breathing — the
+    // same rule v0.8.0 applied, which the beam change must not touch.
+    assert.notEqual(find(focused, "port-live-a:claude"), null, "the focused live wire's port still breathes");
+    assert.equal(find(focused, "port-live-a:pi"), null,
+      "the unfocused live wire's port does not start breathing just because stream dims a beam onto it");
+  } finally {
+    Date.now = realNow;
+  }
+});
+
+test("stream's breathing glow is the frame's own loop bounds, and a landing ring is painted once and read at its own alpha", async () => {
+  // The two layers this pins are drawn without an id and without a colour a test
+  // could reuse: the glow breathes through a loop spec on its node, and the
+  // arrival ring is a bordered div sized and centred on the wire's end. Both are
+  // read back from the node the frame built, so what is asserted is what was
+  // asked for rather than what a later change left behind.
+  const m = await loadMod();
+  const o = m.make({ loaded: true, offline: "", size: { width: 500, height: 600 } });
+  o.stageStyle = "stream";
+  const s = streamStage();
+  o.agents = s.agents;
+  o.accounts = s.accounts;
+  o.routes.set(1, { id: 1, agent: "claude", model: "m", done: false, tries: [{ id: "anthropic", name: "a", done: false }] });
+  o.routes.set(2, { id: 2, agent: "pi", model: "m", done: false, tries: [{ id: "anyrouter", name: "b", done: false }] });
+
+  const realNow = Date.now;
+  // One instant inside a pulse's landing bloom, pinned so the pulse's position —
+  // and so whether the arrival ring is in bloom at all — is not left to chance.
+  // 600ms into the 1600ms period, with ±140 either side, lands three
+  // samples inside the bloom's window rather than on its edges.
+  const FIXED = 1_700_000_000_000 + 600;
+  const STEP = 140;
+  Date.now = () => FIXED;
+  try {
+    const tree = o.render(m.cx);
+
+    // --- the glow's breathing bounds, read off the node that asked for them ---
+    // stream dims the whole beam by one colour factor, so the bounds the frame
+    // writes are the raw ones scaled by it. With no focus held the factor is 1
+    // and the bounds are exactly the product's own.
+    for (const [a, k] of [["claude", "anthropic"], ["pi", "anyrouter"]]) {
+      const glow = find(tree, `wire-glow-${a}-${k}`);
+      assert.notEqual(glow, null, `${a} -> ${k} has a glow node`);
+      const spec = glow.__node.args?.loop;
+      assert.ok(spec && typeof spec === "object", `${a} -> ${k} asks the frame to breathe its opacity`);
+      assert.ok(Number.isFinite(spec.from) && spec.from > 0,
+        `${a} -> ${k}'s glow has a non-zero lower bound (${spec.from})`);
+      assert.ok(Number.isFinite(spec.to) && spec.to > spec.from,
+        `${a} -> ${k}'s glow rises above its lower bound (${spec.from} -> ${spec.to})`);
+      assert.ok(Math.abs(spec.from - 0.04) < 1e-9 && Math.abs(spec.to - 0.10) < 1e-9,
+        `${a} -> ${k}'s glow breathes 0.04 -> 0.10, the stream bounds (got ${spec.from} -> ${spec.to})`);
+    }
+    // The bounds are a breathing range, not a single value: a test that only saw
+    // "the glow has a loop" could not tell a range from a constant.
+
+    // --- the arrival ring, at the instant this wire's pulse is landing ---
+    const rings = ringItems(tree);
+    assert.ok(rings.length > 0, "a landing pulse paints an arrival ring");
+    // Which wire it belongs to: the ring is centred on the wire's own end point,
+    // so it is matched by position rather than by an id the product has no
+    // reason to carry.
+    const curve = wireCurve(o, "claude", "anthropic");
+    const [cx3, cy3] = [curve.x3, curve.y3];
+    const ring = rings.find((it) => {
+      const [rx, ry] = ringCentre(it);
+      return Math.abs(rx - cx3) < 0.75 && Math.abs(ry - cy3) < 0.75;
+    });
+    assert.ok(ring, `a ring is centred on claude -> anthropic's end point (${cx3.toFixed(1)}, ${cy3.toFixed(1)});`
+      + ` got ${rings.map((it) => ringCentre(it).map((v) => v.toFixed(1)).join(",")).join(" | ")}`);
+    // It is really drawn: a 1px border, the width the product asks for.
+    assert.ok(ring.size > 0, `the ring is the bordered div the frame built (size ${ring.size.toFixed(2)})`);
+    // Its alpha is not just "something": it is the border colour's channel
+    // times the inherited opacity, and the border colour is the product's own
+    // 0.55 base scaled by the bloom's fade. Recomputing that from the frame's
+    // own numbers is what catches a double multiply or a dropped one — a range
+    // check would pass both.
+    const a = ringAlpha(ring);
+    const BORDER_BASE = 0.55;
+    // The ring's own size is how the frame reports the bloom it is drawing:
+    // rSize = 5 + arrivalBloom * 7, so the bloom is read back off the geometry
+    // rather than re-derived by the test from the clock.
+    const bloom = (ring.size - 5) / 7;
+    const expected = BORDER_BASE * (1 - bloom * 0.72);
+    // The colour is written as a two-digit hex channel, so the comparison
+    // allows that one quantum (1/255) plus the size's own rounding; a dropped
+    // or doubled multiply is orders of magnitude outside it.
+    assert.ok(Math.abs(a - expected) < 1.5 / 255,
+      `the ring's alpha is 0.55 * (1 - 0.72*bloom) * dimFactor, the product's own fade`
+      + ` (got ${a.toFixed(6)}, expected ${expected.toFixed(6)})`);
+    // The clock is restored after each sample: the samples below are taken
+    // at FIXED, and a helper that left the clock moved would silently compare
+    // three different instants.
+    const sizeAt = (t) => {
+      Date.now = () => t;
+      const found = ringItems(o.render(m.cx)).find((it) => {
+        const [rx, ry] = ringCentre(it);
+        return Math.abs(rx - cx3) < 0.75 && Math.abs(ry - cy3) < 0.75;
+      });
+      Date.now = () => FIXED;
+      return found;
+    };
+    const earlier = sizeAt(FIXED - STEP);
+    const later = sizeAt(FIXED + STEP);
+    assert.ok(earlier && later, "the ring exists across the bloom, not at one instant only");
+    assert.ok(earlier.size < ring.size && ring.size < later.size,
+      `the ring grows through the bloom (${earlier.size.toFixed(2)} < ${ring.size.toFixed(2)} < ${later.size.toFixed(2)})`);
+    // The same bloom fades the ring out: alpha falls as the size grows, so the
+    // two are the one animation rather than two independent ones.
+    assert.ok(ringAlpha(earlier) > a && a > ringAlpha(later),
+      `the ring fades as it grows (${ringAlpha(earlier).toFixed(4)} > ${a.toFixed(4)} > ${ringAlpha(later).toFixed(4)})`);
+
+    // A focus dims the ring with the rest of the beam, by the same colour factor:
+    // the ring's alpha is the unfocused one scaled down.
+    o.hoveredAgent = "pi";
+    const dimmedTree = o.render(m.cx);
+    const dimmedRings = ringItems(dimmedTree);
+    const dimmedRing = dimmedRings.find((it) => {
+      const [rx, ry] = ringCentre(it);
+      return Math.abs(rx - cx3) < 0.75 && Math.abs(ry - cy3) < 0.75;
+    });
+    assert.ok(dimmedRing, "the unfocused wire's ring is still drawn");
+    assert.ok(Math.abs(dimmedRing.size - ring.size) < 1e-9,
+      "dimming changes the ring's colour, never its geometry");
+    // The dim is the same colour factor the rest of the beam uses — 0.16 for a
+    // wire the focus did not match — so the ring's alpha is the unfocused one
+    // times exactly that, not merely "smaller".
+    assert.ok(Math.abs(ringAlpha(dimmedRing) - a * 0.16) < 1.5 / 255,
+      `the unfocused ring is the focused one scaled by the beam's own dim factor`
+      + ` (${ringAlpha(dimmedRing).toFixed(6)} vs ${(a * 0.16).toFixed(6)})`);
+
+    // --- the same dim, read off the glow's own breathing bounds ---
+    // The ring's alpha is one product of that factor, and it would still be
+    // right if the glow's bounds were left undimmed, or dimmed twice. The
+    // bounds of the wire the focus did not match — claude -> anthropic, while
+    // pi is focused — are compared against the unfocused frame's own values,
+    // so what is asserted is the ratio the product applies, and a glow left
+    // bright while the rest of the beam dims fails here.
+    const normalGlow = find(tree, "wire-glow-claude-anthropic").__node.args.loop;
+    const quietGlow = find(dimmedTree, "wire-glow-claude-anthropic").__node.args.loop;
+    assert.ok(normalGlow && typeof normalGlow === "object"
+      && quietGlow && typeof quietGlow === "object",
+      "claude -> anthropic asks the frame to breathe its opacity on both frames");
+    const normalBounds = {}, quietBounds = {};
+    for (const bound of ["from", "to"]) {
+      normalBounds[bound] = normalGlow[bound];
+      quietBounds[bound] = quietGlow[bound];
+      assert.ok(Number.isFinite(normalBounds[bound]) && normalBounds[bound] > 0,
+        `claude -> anthropic's unfocused ${bound} bound is a real one (${normalBounds[bound]})`);
+      assert.ok(Number.isFinite(quietBounds[bound]) && quietBounds[bound] > 0,
+        `claude -> anthropic's dimmed ${bound} bound is a real one (${quietBounds[bound]})`);
+      assert.ok(Math.abs(quietBounds[bound] - normalBounds[bound] * 0.16) < 1e-9,
+        `claude -> anthropic's dimmed ${bound} bound is the unfocused one times the beam's own`
+        + ` dim factor (${quietBounds[bound]} vs ${normalBounds[bound]} * 0.16 = ${normalBounds[bound] * 0.16})`);
+    }
+  } finally {
+    Date.now = realNow;
+  }
+});
+
+test("stream hues a legal-but-special agent id from the palette's own keys, not an inherited one", async () => {
+  const m = await loadMod();
+  const o = m.make({ loaded: true, offline: "", size: { width: 500, height: 600 } });
+  o.stageStyle = "stream";
+  const s = streamStage();
+  // The special-named agent holds a row of its own on the stage.
+  o.agents = [...s.agents, { id: "constructor", color: s.agents[0].color }];
+  o.accounts = s.accounts;
+  // `constructor` is a key Object.prototype owns. An agent may be called that:
+  // agent ids are free-form strings from the gateway. hueOf() must still give
+  // the wire a real palette colour and a real beam.
+  o.routes.set(1, {
+    id: 1, agent: "constructor", model: "m", done: false,
+    tries: [{ id: "anthropic", name: "a", done: false }],
+  });
+
+  const realNow = Date.now;
+  const FIXED = 1_700_000_000_000 + 200;
+  Date.now = () => FIXED;
+  try {
+    const tree = o.render(m.cx);
+
+    const w = wireDrawing(paintedWires(tree), tree, "constructor", "anthropic");
+    assert.ok(w.glow, "the special-named agent's wire has a glow node");
+    // The wire's own colour is a palette entry — not the undefined one HUES[<inherited key>]
+    // would yield (the glow node paints the bare hex, so it is checked by hue).
+    for (const p of w.all) {
+      if (p.width === 3.5) continue; // the glow paints the hue itself
+      assert.ok(/^#[0-9a-f]{8}$/i.test(String(p.color)),
+        `layer width ${p.width} painted a full rgba colour, got ${p.color}`);
+    }
+    const hue = w.all[0].color;
+    assert.ok(/^#[0-9a-f]{6}$/i.test(hue), `the wire's hue is a palette hex, got ${hue}`);
+    assert.notEqual(hue, "#ffffee", "the hue is not the all-channel fallback");
+    // The port dot for that wire is painted in the same colour.
+    const port = find(tree, "port-live-a:constructor");
+    assert.notEqual(port, null, "the special-named agent's port is painted");
+    assert.equal(port.__node.args.bg, hue,
+      "the port dot carries the wire's own palette colour");
+  } finally {
+    Date.now = realNow;
+  }
+});
+
+test("stream lifts a focused historical wire into the beam and leaves the other history alone", async () => {
+  const m = await loadMod();
+  const o = m.make({ loaded: true, offline: "", size: { width: 500, height: 600 } });
+  o.stageStyle = "stream";
+  const s = streamStage();
+  o.agents = s.agents;
+  o.accounts = s.accounts;
+  // Only finished routes: claude -> anthropic and pi -> anyrouter. Nothing is
+  // in flight, so a wire is on stage only where a focus lifts it out of history.
+  o.routes.set(1, { id: 1, agent: "claude", model: "m", done: true, status: 200, tries: [{ id: "anthropic", name: "a", done: true, status: 200 }] });
+  o.routes.set(2, { id: 2, agent: "pi", model: "m", done: true, status: 200, tries: [{ id: "anyrouter", name: "b", done: true, status: 200 }] });
+
+  o.hoveredAgent = "claude";
+  const byAgent = o.render(m.cx);
+  const matched = wireDrawing(paintedWires(byAgent), byAgent, "claude", "anthropic");
+  assert.ok(matched.glow, "the focused historical wire has a glow node");
+  assert.ok(matched.slices.length > 0, "the focused historical wire is drawn as a beam, not a plain line");
+  // The other pair is not on the stage at all: nothing spans its curve, not the
+  // id-carrying core and not an id-less plain line either.
+  const byAgentPaint = paintedWires(byAgent);
+  assertNoWirePainted(byAgentPaint, o, "pi", "anyrouter",
+    "a historical wire of an unfocused agent is not lifted onto the stage");
+  assert.equal(find(byAgent, "wire-core-pi-anyrouter"), null,
+    "the unfocused historical wire has no id-carrying core either");
+
+  // The same lift through the account side of the focus.
+  o.hoveredAgent = null;
+  o.hoveredAcct = "anyrouter";
+  const byAcct = o.render(m.cx);
+  const acctMatched = wireDrawing(paintedWires(byAcct), byAcct, "pi", "anyrouter");
+  assert.ok(acctMatched.glow, "focusing the account seat gives its historical wire a glow node");
+  assert.ok(acctMatched.slices.length > 0, "focusing the account seat lifts its historical wire into the beam");
+  const byAcctPaint = paintedWires(byAcct);
+  assertNoWirePainted(byAcctPaint, o, "claude", "anthropic",
+    "the other agent's historical wire is not lifted by an account focus");
+  assert.equal(find(byAcct, "wire-core-claude-anthropic"), null,
+    "the other agent's historical wire has no id-carrying core either");
+});
+
+test("stream dims a returning wire's beam exactly once, and invents no history", async () => {
+  const m = await loadMod();
+  const o = m.make({ loaded: true, offline: "", size: { width: 500, height: 600 } });
+  o.stageStyle = "stream";
+  const s = streamStage();
+  o.agents = s.agents;
+  o.accounts = s.accounts;
+  // claude -> anthropic is a packet flying home: the route is finished, so the
+  // wire reaches the stage as live:false — the only reason it is drawn at all
+  // is that Stream draws every wire it can see.
+  o.routes.set(1, { id: 1, agent: "claude", model: "m", done: true, status: 200, tries: [{ id: "anthropic", name: "a", done: true, status: 200 }] });
+  const home = o.curveBetween(o.agentIndex("claude"), o.acctIndex("anthropic"));
+  assert.ok(home, "the returning wire has a curve");
+  o.flights.set(1, {
+    id: 1, agent: "claude", color: "#d97757", seat: "anthropic",
+    state: "fly", phase: "back", tryIndex: 0,
+    segs: [[home.x3, home.y3, home.mx, home.y3, home.mx, home.y0, home.x0, home.y0]],
+    ms: 5000, t0: 0, bird: "res", birdT0: 0, awayT0: null,
+    back: true, err: false, held: false, swapped: false,
+  });
+  // pi -> anyrouter is history with no packet in the air: nothing lifts it.
+  o.routes.set(2, { id: 2, agent: "pi", model: "m", done: true, status: 200, tries: [{ id: "anyrouter", name: "b", done: true, status: 200 }] });
+
+  const realNow = Date.now;
+  const FIXED = 1_700_000_000_000 + 200;
+  Date.now = () => FIXED;
+  try {
+    // Focused: the returning wire is matched, so it is at full brightness.
+    o.hoveredAgent = "claude";
+    const focusedTree = o.render(m.cx);
+    const focused = wireDrawing(paintedWires(focusedTree), focusedTree, "claude", "anthropic");
+    assert.ok(focused.glow, "the returning wire has a glow node while its own agent is focused");
+    assert.ok(focused.slices.length > 0, "the returning wire is drawn as a beam, not a plain line");
+    // The history with no packet in the air is not on the stage: nothing spans
+    // its curve, neither an id-carrying core nor an id-less plain line.
+    const focusedPaint = paintedWires(focusedTree);
+    assertNoWirePainted(focusedPaint, o, "pi", "anyrouter",
+      "a historical wire with no packet in the air is not on the stage");
+    assert.equal(find(focusedTree, "wire-core-pi-anyrouter"), null,
+      "it has no id-carrying core either");
+
+    // Another agent hovered: the same wire, at the same instant, unfocused.
+    o.hoveredAgent = "codex";
+    const dimmedTree = o.render(m.cx);
+    const dimmed = wireDrawing(paintedWires(dimmedTree), dimmedTree, "claude", "anthropic");
+    assert.ok(dimmed.glow, "the returning wire keeps its glow while another agent is hovered");
+    assert.ok(dimmed.slices.length > 0, "the returning wire keeps its beam while another agent is hovered");
+    const dimmedPaint = paintedWires(dimmedTree);
+    assertNoWirePainted(dimmedPaint, o, "pi", "anyrouter",
+      "hovering another agent does not lift a wire that has no packet in the air");
+    assert.equal(find(dimmedTree, "wire-core-pi-anyrouter"), null,
+      "it has no id-carrying core either");
+
+    // The dim factor rides on every final colour once, so each layer's alpha is
+    // the focused one times that factor — not that factor twice.
+    const STEP = 1 / 255; // rgba() quantises to one 8-bit channel
+    const near = (a, b) => Math.abs(a - b) <= 1.5 * STEP;
+    // The specular head is the one layer that is a dot rather than a path: its
+    // alpha is its own colour channel times the opacity its ancestors left it,
+    // so dotAlpha is the total the frame painted. The head is found by the shape
+    // and size the product draws — the 2.2px rounded div — and [0] is the first
+    // one along the wire, the primary pulse's. Both frames are the same wire at
+    // the same instant, so the primary head sits at the same point in both: the
+    // only thing that may differ is how bright it is.
+    const focusedHeads = headDots(wireFrame(focusedTree, "claude", "anthropic"));
+    const dimmedHeads = headDots(wireFrame(dimmedTree, "claude", "anthropic"));
+    assert.ok(focusedHeads.length > 0, "the focused returning wire drew its specular head");
+    assert.ok(dimmedHeads.length > 0, "the dimmed returning wire drew its specular head");
+    assert.equal(focusedHeads[0].node.args.size, 2.2, "the head is the frame's 2.2px rounded dot");
+    assert.equal(dimmedHeads[0].node.args.size, 2.2, "the head is the frame's 2.2px rounded dot");
+    assert.equal(dimmedHeads[0].node.args.left, focusedHeads[0].node.args.left,
+      "the same primary head sits at the same x in both frames");
+    assert.equal(dimmedHeads[0].node.args.top, focusedHeads[0].node.args.top,
+      "the same primary head sits at the same y in both frames");
+    const normal = dotAlpha(focusedHeads[0]);
+    const quiet = dotAlpha(dimmedHeads[0]);
+    assert.ok(normal > 0.08,
+      `the focused head is bright enough to tell one dim from two: ${normal.toFixed(4)}`);
+    assert.ok(near(quiet, normal * 0.16),
+      `the same primary head dims once including ancestor opacity: ${quiet.toFixed(4)} `
+      + `is about ${(normal * 0.16).toFixed(4)}, not its square`);
+    // A path's total alpha is its colour channel times the opacity its
+    // ancestors left it — the same product the head's dotAlpha reads, never a
+    // bare constant standing in for an opacity the frame did record.
+    const effAlpha = (it) => paintAlpha(it.color) * it.opacity;
+    const layers = (w) => w.all.filter((p) => p.width !== 3.5);
+    const focusedLayers = layers(focused), dimmedLayers = layers(dimmed);
+    assert.equal(dimmedLayers.length, focusedLayers.length, "the same layers are drawn, only dimmer");
+    for (const [i, p] of focusedLayers.entries()) {
+      const q = dimmedLayers[i];
+      assert.equal(q.width, p.width, `layer ${i} keeps its stroke width`);
+      assert.ok(near(effAlpha(q), effAlpha(p) * 0.16),
+        `layer ${i} (width ${p.width}) is dimmed once: ${effAlpha(q).toFixed(4)} `
+        + `is about ${(effAlpha(p) * 0.16).toFixed(4)}, not its square`);
+    }
+  } finally {
+    Date.now = realNow;
+  }
+});
+
+test("stream pulse phase is a stable per-wire identity, so a focus never re-phases a live beam", async () => {
+  const m = await loadMod();
+  const o = m.make({ loaded: true, offline: "", size: { width: 500, height: 600 } });
+  o.stageStyle = "stream";
+  const s = streamStage();
+  o.agents = s.agents;
+  o.accounts = s.accounts;
+  o.routes.set(1, { id: 1, agent: "claude", model: "m", done: false, tries: [{ id: "anthropic", name: "a", done: false }] });
+  o.routes.set(2, { id: 2, agent: "pi", model: "m", done: false, tries: [{ id: "anyrouter", name: "b", done: false }] });
+
+  const realNow = Date.now;
+  const FIXED = 1_700_000_000_000 + 200;
+  Date.now = () => FIXED;
+  try {
+    const beforeTree = o.render(m.cx);
+    const beforePaint = paintedWires(beforeTree);
+    assert.ok(beforePaint.length > 0, "the stage drew a beam before the focus");
+    // A focus on another agent lifts its historical wire to the front of
+    // orderedWires, which is exactly the reorder that used to re-phase every
+    // live pulse on the stage.
+    o.routes.set(3, { id: 3, agent: "codex", model: "m", done: true, status: 200, tries: [{ id: "openai", name: "c", done: true, status: 200 }] });
+    o.hoveredAgent = "codex";
+    const afterTree = o.render(m.cx);
+    const afterPaint = paintedWires(afterTree);
+    assert.ok(find(afterTree, "wire-glow-codex-openai") !== null,
+      "the focus lifted one more wire onto the stage");
+    // A wire's main line is its glow, its core line, and the slices of the
+    // pulse the frame drew before the next core line: everything from the wire's
+    // own start to its next pulse's core. The comparison is on this wire's own
+    // main line — never on a stage-level list — so an empty set on either side
+    // is an error rather than a match. The secondary pulse is brightness-gated
+    // (a dimmed wire can drop it under the opacity floor), so only the main line
+    // is compared.
+    const mainSlices = (w) => {
+      const out = [];
+      let cores = 0;
+      for (const p of w.all) {
+        out.push(p);
+        if (p.width === 1.25 && ++cores === 2) break; // the next pulse's core line
+      }
+      return out;
+    };
+    const geometry = (p) => p.map((x) => [x.width, x.ops]);
+    for (const [a, k] of [["claude", "anthropic"], ["pi", "anyrouter"]]) {
+      const beforeW = wireDrawing(beforePaint, beforeTree, a, k);
+      const afterW = wireDrawing(afterPaint, afterTree, a, k);
+      // Both sides must be the same non-empty main line before anything is
+      // compared: two empty arrays would agree for the wrong reason.
+      const beforeMain = mainSlices(beforeW), afterMain = mainSlices(afterW);
+      assert.ok(beforeMain.length > 0,
+        `${a} -> ${k} drew its main pulse's slices before the focus`);
+      assert.ok(afterMain.length > 0,
+        `${a} -> ${k} still drew its main pulse's slices after the focus`);
+      assert.equal(afterMain.length, beforeMain.length,
+        `${a} -> ${k} drew the same number of main-pulse slices before and after`);
+      // The 1.8-wide taper is where along the wire the pulse sits, so it must be
+      // present on both sides: a re-phased pulse would draw it somewhere else.
+      const taper = (list) => list.filter((p) => p.width === 1.8);
+      assert.ok(taper(beforeMain).length > 0 && taper(afterMain).length > 0,
+        `${a} -> ${k} drew its main pulse's 1.8 taper on both sides`);
+      assert.deepEqual(geometry(afterMain), geometry(beforeMain),
+        `${a} -> ${k} keeps its pulse phase across the focus that reordered the stage`);
+      assert.ok(paintAlpha(afterW.core.color) < paintAlpha(beforeW.core.color),
+        `${a} -> ${k} is dimmed while another agent is focused, as the beam rule says`);
+    }
+  } finally {
+    Date.now = realNow;
+  }
+});
+
+test("stream stops repainting a focus that has nothing to draw; minimal and magpie keep in-flight pacing", async () => {
+  const m = await loadMod({ home: ROOT });
+  const timers = [];
+  m.cx.timer.every = (ms, fn) => timers.push({ ms, fn });
+  const o = m.make({ loaded: true, offline: "", size: { width: 336, height: 600 } });
+  const frameTimer = timers.find((t) => t.ms === 33);
+  assert.ok(frameTimer, "registers the 33ms frame timer");
+
+  const s = streamStage();
+  o.agents = s.agents;
+  o.accounts = s.accounts;
+  // A finished route only: nothing is in flight, so nothing travels.
+  o.routes.set(1, { id: 1, agent: "claude", model: "m", done: true, status: 200, tries: [{ id: "anthropic", name: "a", done: true, status: 200 }] });
+  o.lastSecTick = Date.now() + 5000;
+
+  // Stream: focusing the seat that owns that history keeps frames coming,
+  // because the wire it lifted is drawn as a beam. The frame runs for real
+  // first — that is what publishes which wires Stream has on stage — and the
+  // tick then reads that answer instead of rebuilding the wire list itself.
+  o.stageStyle = "stream";
+  o.hoveredAcct = "anthropic";
+  o.render(m.cx);
+  const streamBefore = m.cx.redraws;
+  frameTimer.fn(m.cx);
+  assert.equal(m.cx.redraws, streamBefore + 1, "stream repaints while a focused historical wire is drawn as a beam");
+
+  // Focusing an agent with no route on stage at all: nothing to draw, so the
+  // idle stage stays still instead of repainting an empty sky forever.
+  o.hoveredAcct = null;
+  o.hoveredAgent = "codex";
+  o.render(m.cx);
+  const idleBefore = m.cx.redraws;
+  frameTimer.fn(m.cx);
+  assert.equal(m.cx.redraws, idleBefore, "stream stays still when the focus owns no drawable wire");
+
+  // The same focus while the gateway is offline: the stage card is not even
+  // mounted, so nothing a focus could draw exists and the tick stays still.
+  // The focus is a real one — claude owns a finished route on this stage — so
+  // what stops the repaint is the unmounted stage, not an empty focus.
+  o.hoveredAgent = "claude";
+  o.offline = "Connecting to Magpie…";
+  const offlineTree = o.render(m.cx);
+  assert.equal(find(offlineTree, "stage-card"), null,
+    "the offline stage does not mount the stage card, so no wire can be drawn");
+  assert.equal(find(offlineTree, "wire-glow-claude-anthropic"), null,
+    "no wire is painted while the stage is unmounted");
+  const offlineBefore = m.cx.redraws;
+  frameTimer.fn(m.cx);
+  assert.equal(m.cx.redraws, offlineBefore,
+    "stream does not repaint for a focus while the stage is unmounted");
+  o.offline = "";
+
+  // Minimal and Magpie never animate a focus: their pacing is in-flight only.
+  for (const style of ["minimal", "magpie"]) {
+    o.stageStyle = style;
+    o.hoveredAgent = "claude";
+    o.render(m.cx);
+    const before = m.cx.redraws;
+    frameTimer.fn(m.cx);
+    assert.equal(m.cx.redraws, before, `${style} does not repaint for a focus with nothing in flight`);
+  }
+});
+
+test("an offline stage with a live unfinished route paints nothing for three frames and still holds the route", async () => {
+  // An active request is exactly the case a repaint would be tempting for: it is
+  // the state that makes a live stage animate. The stage card is not mounted
+  // while the gateway is offline, so the frame must build no wire geometry for
+  // it and must not invent fast frames — and the route itself must survive the
+  // whole outage untouched, ready for the reconnect that draws it again.
+  const m = await loadMod();
+  const o = m.make({ loaded: true, offline: "", size: { width: 500, height: 600 } });
+  const s = streamStage();
+  o.agents = s.agents;
+  o.accounts = s.accounts;
+  // A route that is *not* done — the shape of traffic a healthy stage animates.
+  // No flight is built for it here: what the outage has to preserve is the
+  // unfinished route itself, which is what the next connected frame redraws.
+  o.routes.set(1, { id: 1, agent: "claude", model: "m", done: false, tries: [{ id: "anthropic", name: "a", done: false }] });
+  const routeBefore = o.routes.get(1);
+  o.lastSecTick = Date.now() + 5000;
+
+  // The stage card being unmounted is the visible half; the frame must not even
+  // build the wire list for it. That is counted on the instance's own
+  // stageWires — the proxy calls the original and returns its answer unchanged,
+  // so what is measured is how many times a frame asked for the wires at all.
+  // A guard that only skipped mounting would still spend every frame here.
+  const realStageWires = o.stageWires.bind(o);
+  let wireBuilds = 0;
+  o.stageWires = (...args) => { wireBuilds += 1; return realStageWires(...args); };
+
+  // The clock is pinned so the three frames below are three real frame ticks at
+  // the same instant, not three different animation phases that could each
+  // decide something new.
+  const realNow = Date.now;
+  const FIXED = 1_700_000_000_000;
+  Date.now = () => FIXED;
+  try {
+    // Online first: the frame is running and the live wire is on stage, which is
+    // the state the outage is compared against.
+    o.stageStyle = "stream";
+    const onlineTree = o.render(m.cx);
+    assert.notEqual(find(onlineTree, "stage-card"), null, "the online stage mounts the stage card");
+    const onlineWire = wireDrawing(paintedWires(onlineTree), onlineTree, "claude", "anthropic");
+    assert.ok(onlineWire.drawn, "the live unfinished route is drawn while the gateway answers");
+    assert.ok(onlineWire.slices.length > 0, "and it is drawn as a beam, not a plain line");
+    assert.ok(wireBuilds > 0, "the connected frame really builds the wire list it draws");
+    const buildsOnline = wireBuilds;
+
+    // Now the gateway drops. The route and its flight are still there.
+    o.offline = "Remote trace error: refused";
+    const offlineTree = o.render(m.cx);
+    assert.equal(find(offlineTree, "stage-card"), null,
+      "the offline stage does not mount the stage card");
+    assert.equal(wireBuilds, buildsOnline,
+      "the offline frame builds no wire list for the stage it does not mount");
+    assert.equal(o.routes.has(1), true, "the unfinished route survives the outage");
+    assert.equal(o.routes.get(1).done, false, "and stays unfinished");
+    // No geometry is invented for the wire that is not on stage: not the
+    // id-carrying core, not an id-less plain line, not a glow node. Absence of
+    // an id proves nothing, so the proof is that no path spans the curve.
+    const curve = wireCurve(o, "claude", "anthropic");
+    assert.ok(curve, "the wire's curve is still computable, so the test is checking a real one");
+    assertNoWirePainted(paintedWires(offlineTree), o, "claude", "anthropic",
+      "an offline stage paints no path for the live wire");
+    assert.equal(find(offlineTree, "wire-glow-claude-anthropic"), null,
+      "no glow node is built for the live wire while the stage is unmounted");
+    assert.equal(find(offlineTree, "wire-core-claude-anthropic"), null,
+      "no core node is built for the live wire while the stage is unmounted");
+
+    // Three frame ticks at the pinned instant: no extra fast frames are asked
+    // for, because there is nothing on stage to animate.
+    const redrawsBefore = m.cx.redraws;
+    const timer = m.cx.timers.find((t) => t.ms === 33);
+    assert.ok(timer, "registers the 33ms frame timer");
+    const buildsOffline = wireBuilds;
+    for (let i = 0; i < 3; i += 1) {
+      Date.now = () => FIXED + i;
+      o.render(m.cx);
+      timer.fn(m.cx);
+    }
+    assert.equal(wireBuilds, buildsOffline,
+      "three offline frames build no wire list for the wire that is not on stage");
+    assert.equal(m.cx.redraws, redrawsBefore,
+      "three offline frames ask for no repaint while the stage is unmounted");
+    assert.equal(o.routes.get(1), routeBefore, "the route object itself is never replaced by the outage");
+
+    // The reconnect draws it again: the same wire, as a beam, on a mounted stage.
+    // The same instance rebuilds the wire list it refused to build offline, and
+    // its frame timer keeps the frames coming — the tick repaints for real.
+    o.offline = "";
+    const backTree = o.render(m.cx);
+    assert.notEqual(find(backTree, "stage-card"), null, "the reconnect mounts the stage card again");
+    assert.ok(wireBuilds > buildsOffline, "the reconnected frame builds the wire list again");
+    const backWire = wireDrawing(paintedWires(backTree), backTree, "claude", "anthropic");
+    assert.ok(backWire.drawn, "the live unfinished route is drawn again after the reconnect");
+    assert.ok(backWire.slices.length > 0, "and it is a beam again, not a plain line");
+    const redrawsBack = m.cx.redraws;
+    timer.fn(m.cx);
+    assert.equal(m.cx.redraws, redrawsBack + 1,
+      "the reconnected stage's frame timer still drives a repaint");
+  } finally {
+    Date.now = realNow;
+  }
 });
