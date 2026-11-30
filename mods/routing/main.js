@@ -685,7 +685,10 @@ export default class Routing extends View {
     if (this._pauseWaiters.size && wantsPolling) {
       this.wakePausedLoops();
     }
-    if (prevVisible !== true && panelVisible === true && this._quotaSleepIsBg) {
+    // _quotaSleepIsBg is only true while a real background 300s quota
+    // sleep is parked; a panel that becomes visible inside that window
+    // shortens it, however long the previous state was reported.
+    if (panelVisible === true && this._quotaSleepIsBg) {
       this._quotaSleepShortened = true;
       this.wakeQuotaSleep();
     }
@@ -2521,13 +2524,17 @@ export default class Routing extends View {
       return Boolean(this.loaded && !this.offline);
     }
     const activeEpoch = this.targetEpoch;
+    // A Retry that moved the target reads the ok-seq after the move, so a
+    // recovery of the *old* target during discovery does not count as the
+    // new one answering.
+    const activeOkSeq = moved ? this.traceOkSeq : startOkSeq;
     if (this.wantsBackgroundPolling()) this.wakePausedLoops();
     this.wakeBackoff();
     await this.refreshAll(cx);
     if (this.targetEpoch !== activeEpoch) {
       return Boolean(this.loaded && !this.offline);
     }
-    if (!this.loaded && this.offline === "Connecting to Magpie…" && this.traceOkSeq === startOkSeq) {
+    if (!this.loaded && this.offline === "Connecting to Magpie…" && this.traceOkSeq === activeOkSeq) {
       this.failCount = moved ? 1 : Math.max(prevFails, 1);
       this.offline = (!moved && prevOffline && prevOffline !== "Connecting to Magpie…")
         ? prevOffline
@@ -2554,7 +2561,10 @@ export default class Routing extends View {
       } else {
         r = await this.runMagpieCli(["daemon", "start"], 8000);
         if (r?.code !== 0) {
-          if (this.targetEpoch !== startEpoch || !this.cliControlState().targetOk) return false;
+          // The default gateway can bring itself back on its own during
+          // `daemon start`; a trace that just succeeded says so, and the
+          // fallback tray would only be a second copy of it.
+          if (this.targetEpoch !== startEpoch || this.traceOkSeq !== startOkSeq || !this.cliControlState().targetOk) return false;
           const sh = 'PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH";'
             + ' command -v magpie >/dev/null 2>&1 || { echo "magpie not found on PATH" >&2; exit 127; };'
             + ' nohup magpie tray </dev/null >/dev/null 2>&1 &';
@@ -2579,15 +2589,21 @@ export default class Routing extends View {
       if (this.targetEpoch !== startEpoch || this.traceOkSeq !== startOkSeq) {
         return Boolean(this.loaded && !this.offline);
       }
-      const moved = await this.discoverGateway({ allowReset: true, cx, expectedEpoch: startEpoch }).catch(() => false);
-      if (!moved && this.targetEpoch !== startEpoch) {
+      const moved = await this.discoverGateway({ allowReset: true, cx, expectedEpoch: startEpoch, expectedOkSeq: startOkSeq }).catch(() => false);
+      // An ok-seq that moved during discovery means the target answered
+      // after this Start sampled it: the default target recovered, then
+      // dropped again, and the pre-discovery ok-seq no longer describes
+      // anything. Bail out instead of sampling post-discovery state and
+      // writing a "pending" error onto a target that already answered.
+      if (!moved && (this.targetEpoch !== startEpoch || this.traceOkSeq !== startOkSeq)) {
         return Boolean(this.loaded && !this.offline);
       }
       const postDiscoveryEpoch = this.targetEpoch;
+      const postDiscoveryOkSeq = this.traceOkSeq;
       if (this.wantsBackgroundPolling()) this.wakePausedLoops();
       this.wakeBackoff();
       await this.refreshAll(cx);
-      if (this.targetEpoch !== postDiscoveryEpoch) {
+      if (this.targetEpoch !== postDiscoveryEpoch || this.traceOkSeq !== postDiscoveryOkSeq) {
         return Boolean(this.loaded && !this.offline);
       }
       if (this.loaded && !this.offline) {
@@ -3830,7 +3846,9 @@ export default class Routing extends View {
 
   render(cx) {
     const { winVisible, panelVisible } = this.readVisibility();
-    this.syncVisibility(winVisible, panelVisible);
+    // A hidden repaint of a demo stage would retire its finished flights:
+    // demo.json's completed connection animations are the picture.
+    if (!this.demo) this.syncVisibility(winVisible, panelVisible);
     const t = theme();
     const pal = statusPalette(t);
     const now = Date.now();
