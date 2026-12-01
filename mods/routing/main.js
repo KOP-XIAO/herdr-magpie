@@ -5289,7 +5289,7 @@ export default class Routing extends View {
           .child(list)
           .child(h_flex().px(12).py(6).gap(6).items_center().border_t(1).border_color(t.border)
             .child(div().text_size(10).text_color(t.dim).truncate().flex_1().min_w(0)
-              .child(`pid ${this.pid || "—"} · ${this.totals.requests} calls`
+              .child(`${this.totals.requests} calls`
                 + (this.totals.rerouted > 0 ? ` · ${this.totals.rerouted} retried` : "")))
             .child(h_flex().id("toggle-alerts").px(5).py(1).gap(3.5).rounded(4).items_center().flex_none()
               .cursor_pointer()

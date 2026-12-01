@@ -21,7 +21,7 @@ async function demo() {
 test("the demo stage draws, top to bottom", async () => {
   const { line } = await demo();
   const s = line();
-  for (const part of ["Magpie", "Agent Quota", "Requests", "Masked", "pid 48210"]) assert.ok(s.includes(part), `draws ${part}`);
+  for (const part of ["Magpie", "Agent Quota", "Requests", "Masked"]) assert.ok(s.includes(part), `draws ${part}`);
   const order = ["Magpie", "Agent Quota", "Requests"].map((p) => s.indexOf(p));
   assert.deepEqual(order, [...order].sort((a, b) => a - b), "title, then quota, then requests");
 });
@@ -55,14 +55,16 @@ test("filtering by an agent puts its chip after the title and counts only its re
   assert.deepEqual(header(draw()), ["Requests", "Claude", "×", "1 active", "1 recent"]);
 });
 
-test("the footer shows retries only when the retry count is positive", async () => {
+test("the footer hides the gateway PID and shows retries only when positive", async () => {
   const { o, draw } = await demo();
-  const footer = () => draw().find((text) => text.startsWith("pid "));
+  const footer = () => draw().find((text) => /\b142 calls\b/.test(text));
   o.totals = { ...o.totals, requests: 142, rerouted: 0 };
-  assert.equal(footer(), "pid 48210 · 142 calls");
+  assert.equal(o.pid, 48210, "the demo supplies a gateway PID");
+  assert.doesNotMatch(draw().join(" | "), /\bpid (?:\d+|—)/);
+  assert.equal(footer(), "142 calls");
 
   o.totals.rerouted = 2;
-  assert.equal(footer(), "pid 48210 · 142 calls · 2 retried");
+  assert.equal(footer(), "142 calls · 2 retried");
 });
 
 test("the old labels are gone", async () => {

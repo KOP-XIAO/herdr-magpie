@@ -9,6 +9,12 @@ together at one version.
 
 ## [Unreleased]
 
+## [0.10.1] - 2026-12-02
+
+### Changed
+
+- Removed the gateway process ID from the Routing footer.
+
 ## [0.10.0] - 2026-11-30
 
 ### Added
