@@ -9,6 +9,12 @@ together at one version.
 
 ## [Unreleased]
 
+## [0.10.2] - 2026-12-02
+
+### Fixed
+
+- Stabilized the **Agent Quota** horizontal toggle bar and hover card: added stable `quota-panel`, `quota-header`, and `quota-summary` element IDs with rounded hover feedback, stopped `quota-refresh` mouse-down propagation from toggling the panel, deferred root capture/bubble cleanup of residual drag state so only actual reorders trigger cooldown, and shifted `quota-hover-card` down to eliminate bottom-edge overlap.
+
 ## [0.10.1] - 2026-12-02
 
 ### Changed
