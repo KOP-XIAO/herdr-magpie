@@ -64,10 +64,14 @@ function recorder(label, seed) {
         // loop()'s from/to is kept too, so a beam's breathing bounds are the
         // ones the frame actually asked for, and border_color the ring's.
         if (["opacity", "cursor_pointer", "text_color", "bg", "tooltip", "on_hover", "on_click",
+          "on_mouse_down", "on_mouse_up", "on_window_mouse_up",
           "size", "left", "right", "top", "h", "w", "min_w", "max_w", "border_color", "loop", "transition"].includes(k)) {
           // loop("opacity", {from,to}) keeps the whole spec, so a breathing
           // bound is the one the frame asked for rather than a test's guess.
-          node.args[String(k)] = k === "loop" ? a[1] : k === "transition" ? a : a[0];
+          node.args[String(k)] = k === "loop" ? a[1]
+            : k === "transition" ? a
+            : (k === "on_mouse_down" || k === "on_mouse_up" || k === "on_window_mouse_up") ? (a[1] ?? a[0])
+            : a[0];
         }
         return p;
       };

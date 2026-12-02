@@ -253,3 +253,182 @@ test("the summary strip gives one number per provider", async () => {
   assert.ok(strip().includes("Antigravity ×2 24%"), strip());
   assert.ok(!strip().includes(GEM) && !strip().includes(CLA), "no family icons in the strip");
 });
+
+test("quota-panel, quota-header, and quota-summary expose stable ids and reliable toggle clicks", async () => {
+  const { p, calls, cx } = await panel({ quotaOpen: false });
+  const treeClosed = p.render(cx);
+  const panelEl = find(treeClosed, "quota-panel");
+  const headerClosed = find(treeClosed, "quota-header");
+  const summaryEl = find(treeClosed, "quota-summary");
+  assert.ok(panelEl, "quota-panel has stable id");
+  assert.ok(headerClosed, "quota-header has stable id");
+  assert.ok(summaryEl, "quota-summary has stable id");
+  assert.ok(panelEl.__node.methods.has("overflow_hidden"), "quota-panel clips children to rounded corners");
+  assert.ok(headerClosed.__node.methods.has("hover"), "quota-header has hover feedback");
+  assert.ok(headerClosed.__node.methods.has("rounded_t"), "quota-header has rounded top corners");
+  assert.ok(summaryEl.__node.methods.has("hover"), "quota-summary has hover feedback");
+  assert.ok(summaryEl.__node.methods.has("rounded_b"), "quota-summary has rounded bottom corners");
+
+  // Click quota-summary to open
+  summaryEl.__node.args.on_click({}, cx);
+  assert.equal(p.quotaOpen, true, "clicking quota-summary opens quota panel");
+
+  // Mouse down + click quota-refresh: stop_propagation() prevents bubbling & toggling quotaOpen
+  let downStopped = false;
+  const refreshDownCx = { ...cx, stop_propagation: () => { downStopped = true; } };
+  const refreshEl = find(p.render(cx), "quota-refresh");
+  assert.equal(typeof refreshEl.__node.args.on_mouse_down, "function", "quota-refresh handles on_mouse_down");
+  assert.equal(refreshEl.__node.args.on_mouse_up, undefined, "quota-refresh does not intercept on_mouse_up");
+  refreshEl.__node.args.on_mouse_down({}, refreshDownCx);
+  assert.equal(downStopped, true, "quota-refresh on_mouse_down stops propagation");
+
+  let stopped = false;
+  const refreshCx = { ...cx, stop_propagation: () => { stopped = true; } };
+  const callsBefore = calls.length;
+  const spawnsBefore = cx.spawns.length;
+  refreshEl.__node.args.on_click({}, refreshCx);
+  assert.equal(stopped, true, "quota-refresh stops propagation");
+  assert.equal(p.quotaOpen, true, "quota-refresh does not flip quotaOpen");
+  assert.equal(cx.spawns.length, spawnsBefore + 1, "quota-refresh queues one fetch spawn");
+  await cx.spawns.at(-1)(cx);
+  assert.equal(calls.length, callsBefore + 1, "quota-refresh triggers exactly one fetch");
+
+  // Click quota-header to close, then click again to open, then close
+  find(p.render(cx), "quota-header").__node.args.on_click({}, cx);
+  assert.equal(p.quotaOpen, false, "clicking quota-header closes quota panel");
+  find(p.render(cx), "quota-header").__node.args.on_click({}, cx);
+  assert.equal(p.quotaOpen, true, "clicking quota-header opens quota panel");
+  find(p.render(cx), "quota-header").__node.args.on_click({}, cx);
+  assert.equal(p.quotaOpen, false, "clicking quota-header closes quota panel again");
+});
+
+test("window mouse-up clears residual drag state without swallowing the next quota-header click", async () => {
+  const { p, cx } = await panel({ quotaOpen: true });
+  p.expandedProviders.add("agy-cli");
+  const stopCx = { ...cx, stop_propagation: () => {} };
+
+  // 1. Provider drag started, released outside quotaPanel via root on_window_mouse_up + cx.advance(0)
+  const root1 = p.render(cx);
+  assert.equal(typeof root1.__node.args.on_window_mouse_up, "function", "root has on_window_mouse_up");
+  assert.equal(typeof root1.__node.args.on_mouse_up, "function", "root has bubbling on_mouse_up");
+  find(root1, "quota-prov-hdr-agy-cli").__node.args.on_mouse_down({}, stopCx);
+  assert.equal(p.dragProvider, "agy-cli");
+  root1.__node.args.on_window_mouse_up({}, cx);
+  cx.advance(0);
+  assert.equal(p.dragProvider, null, "dragProvider cleared after window mouse up timer");
+  assert.equal(p.overProvider, null, "overProvider cleared after window mouse up timer");
+  assert.equal(p.lastDragEndAt || 0, 0, "non-reorder release must not arm lastDragEndAt");
+  find(p.render(cx), "quota-header").__node.args.on_click({}, cx);
+  assert.equal(p.quotaOpen, false, "quota-header closes immediately after external release");
+
+  // 2. Account drag started, released outside via on_window_mouse_up + cx.advance(0)
+  p.quotaOpen = true;
+  const root2 = p.render(cx);
+  find(root2, "quota-acct-hdr-agy-cli-u:ada@example.com").__node.args.on_mouse_down({}, stopCx);
+  assert.deepEqual(p.dragAcct, { prov: "agy-cli", key: "u:ada@example.com" });
+  root2.__node.args.on_window_mouse_up({}, cx);
+  cx.advance(0);
+  assert.equal(p.dragAcct, null, "dragAcct cleared after window mouse up timer");
+  assert.equal(p.overAcct, null, "overAcct cleared after window mouse up timer");
+  find(p.render(cx), "quota-header").__node.args.on_click({}, cx);
+  assert.equal(p.quotaOpen, false, "quota-header closes immediately after account drag external release");
+
+  // 3. Pressing down on first provider and releasing on quota-header (no cross-row reorder) must not swallow click
+  p.quotaOpen = true;
+  const provIds = p.orderedProviders().map(([id]) => id);
+  const firstId = provIds[0];
+  const secondId = provIds[1];
+  find(p.render(cx), `quota-prov-hdr-${firstId}`).__node.args.on_mouse_down({}, stopCx);
+  const hdr = find(p.render(cx), "quota-header");
+  hdr.__node.args.on_mouse_up({}, stopCx);
+  hdr.__node.args.on_click({}, cx);
+  assert.equal(p.quotaOpen, false, "same-row release on quota-header does not swallow toggle click");
+
+  // 4. Real cross-row drag released on quota-header DOES reorder and suppresses the immediate click
+  p.quotaOpen = true;
+  find(p.render(cx), `quota-prov-hdr-${secondId}`).__node.args.on_mouse_down({}, stopCx);
+  p.overProvider = firstId;
+  const hdrAfterDrag = find(p.render(cx), "quota-header");
+  let dragStopped = false;
+  hdrAfterDrag.__node.args.on_mouse_up({}, { ...cx, stop_propagation: () => { dragStopped = true; } });
+  assert.equal(dragStopped, true, "real reorder drag stops propagation on mouse up");
+  assert.equal(p.providerOrder[0], secondId, "provider order updated");
+  hdrAfterDrag.__node.args.on_click({}, cx);
+  assert.equal(p.quotaOpen, true, "immediate click after real drag reorder is suppressed");
+});
+
+test("GPUI window mouse-up capture ordering preserves row fold, drag reorder, and clears external release", async () => {
+  const { p, cx } = await panel({ quotaOpen: true });
+  const stopCx = { ...cx, stop_propagation: () => {} };
+  const provIds = p.orderedProviders().map(([id]) => id);
+  const firstId = provIds[0];
+  const secondId = provIds[1];
+
+  // a) Single click on provider row: root.on_window_mouse_up fires BEFORE local quota-prov on_mouse_up
+  const wasExpanded = p.expandedProviders.has(firstId);
+  const t1 = p.render(cx);
+  find(t1, `quota-prov-hdr-${firstId}`).__node.args.on_mouse_down({}, stopCx);
+  t1.__node.args.on_window_mouse_up({}, cx);
+  find(t1, `quota-prov-${firstId}`).__node.args.on_mouse_up({}, stopCx);
+  cx.advance(0);
+  assert.equal(p.expandedProviders.has(firstId), !wasExpanded, "provider fold toggles despite capture-phase window mouse up");
+  assert.equal(p.lastDragEndAt || 0, 0, "provider fold click does not set lastDragEndAt");
+
+  // b) Cross-row provider drag to quota-header: root.on_window_mouse_up -> quota-header.on_mouse_up -> cx.advance(0)
+  const t2 = p.render(cx);
+  find(t2, `quota-prov-hdr-${secondId}`).__node.args.on_mouse_down({}, stopCx);
+  p.overProvider = firstId;
+  t2.__node.args.on_window_mouse_up({}, cx);
+  find(t2, "quota-header").__node.args.on_mouse_up({}, stopCx);
+  cx.advance(0);
+  assert.equal(p.providerOrder[0], secondId, "provider drag reorder to quota-header succeeds after window mouse up");
+  assert.ok((p.lastDragEndAt || 0) > 0, "real drag reorder records lastDragEndAt");
+
+  // Account drag reorder under GPUI ordering
+  p.expandedProviders.add("agy-cli");
+  p.lastDragEndAt = 0;
+  const t3 = p.render(cx);
+  find(t3, "quota-acct-hdr-agy-cli-u:ada@example.com").__node.args.on_mouse_down({}, stopCx);
+  p.overAcct = "u:grace@example.com";
+  t3.__node.args.on_window_mouse_up({}, cx);
+  find(t3, "quota-acct-agy-cli-u:grace@example.com").__node.args.on_mouse_up({}, stopCx);
+  cx.advance(0);
+  assert.equal(p.accountOrder["agy-cli"][0], "u:grace@example.com", "account drag reorder succeeds after window mouse up");
+  assert.equal(p.dragAcct, null, "account drag state cleared after reorder");
+
+  // c) External release (local does not consume): cx.advance(0) clears drag without lastDragEndAt, then quota-header toggles
+  p.lastDragEndAt = 0;
+  p.quotaOpen = true;
+  const t4 = p.render(cx);
+  find(t4, `quota-prov-hdr-${firstId}`).__node.args.on_mouse_down({}, stopCx);
+  t4.__node.args.on_window_mouse_up({}, cx);
+  assert.equal(p.dragProvider, firstId, "drag state remains until synchronous MouseUp dispatch finishes");
+  cx.advance(0);
+  assert.equal(p.dragProvider, null, "cx.advance(0) clears unconsumed dragProvider");
+  assert.equal(p.lastDragEndAt || 0, 0, "external release does not set lastDragEndAt");
+  const hdr4 = find(p.render(cx), "quota-header");
+  hdr4.__node.args.on_mouse_down({}, cx);
+  hdr4.__node.args.on_click({}, cx);
+  assert.equal(p.quotaOpen, false, "quota-header toggles cleanly after external release");
+
+  // Residual drag from lost window focus: quota-header on_mouse_down clears it without lastDragEndAt
+  p.quotaOpen = true;
+  p.dragProvider = firstId;
+  p.overProvider = secondId;
+  const hdr5 = find(p.render(cx), "quota-header");
+  hdr5.__node.args.on_mouse_down({}, cx);
+  assert.equal(p.dragProvider, null, "quota-header on_mouse_down clears stale dragProvider");
+  assert.equal(p.lastDragEndAt || 0, 0, "stale drag clear on quota-header does not set lastDragEndAt");
+  hdr5.__node.args.on_click({}, cx);
+  assert.equal(p.quotaOpen, false, "quota-header click toggles after stale drag cleanup");
+});
+
+test("quota-hover-card is positioned below summaryRow without vertical overlap", async () => {
+  const { p, cx } = await panel({ quotaOpen: false });
+  p.hoveredQuotaProv = "agy-cli";
+  const tree = p.render(cx);
+  const stageH = find(tree, "stage").__node.args.h;
+  const card = find(tree, "quota-hover-card");
+  assert.ok(card, "quota-hover-card is rendered when hoveredQuotaProv is set");
+  assert.ok(card.__node.args.top >= stageH + 114, `expected top >= ${stageH + 114}, got ${card.__node.args.top}`);
+});

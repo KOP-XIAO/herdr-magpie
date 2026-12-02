@@ -586,6 +586,7 @@ export default class Routing extends View {
     this.overProvider = null;
     this.dragAcct = null;
     this.overAcct = null;
+    this.dragSeq = 0;
     this.loadQuotaPrefs();
     this.traceBusy = false;
     this.lastSecTick = 0;
@@ -1063,6 +1064,7 @@ export default class Routing extends View {
     this.overProvider = null;
     this.dragAcct = null;
     this.overAcct = null;
+    this.dragSeq = (this.dragSeq || 0) + 1;
     this.resetBrandZone();
     this.routes.clear();
     this.flights.clear();
@@ -1540,12 +1542,22 @@ export default class Routing extends View {
     });
   }
 
+  clearDragState(cx) {
+    if (this.dragProvider === null && this.dragAcct === null) return false;
+    this.dragProvider = null;
+    this.overProvider = null;
+    this.dragAcct = null;
+    this.overAcct = null;
+    cx?.notify?.();
+    return true;
+  }
+
   finishProviderDrag(clickedId, provIds) {
     const from = this.dragProvider;
     const over = this.overProvider;
     this.dragProvider = null;
     this.overProvider = null;
-    if (!from) return;
+    if (!from) return false;
     if (over && from !== over) {
       const list = [...provIds];
       const fromIdx = list.indexOf(from);
@@ -1555,21 +1567,23 @@ export default class Routing extends View {
         list.splice(toIdx, 0, from);
         this.providerOrder = list;
         this.saveQuotaPrefs();
+        return true;
       }
     } else if (clickedId === from) {
       if (this.expandedProviders.has(from)) this.expandedProviders.delete(from);
       else this.expandedProviders.add(from);
       this.saveQuotaPrefs();
     }
+    return false;
   }
 
   finishAcctDrag(provId, clickedKey, acctKeys) {
-    if (!this.dragAcct || this.dragAcct.prov !== provId) return;
+    if (!this.dragAcct || this.dragAcct.prov !== provId) return false;
     const from = this.dragAcct.key;
     const over = this.overAcct;
     this.dragAcct = null;
     this.overAcct = null;
-    if (!from) return;
+    if (!from) return false;
     if (over && from !== over) {
       const list = [...acctKeys];
       const fromIdx = list.indexOf(from);
@@ -1579,6 +1593,7 @@ export default class Routing extends View {
         list.splice(toIdx, 0, from);
         this.accountOrder = { ...this.accountOrder, [provId]: list };
         this.saveQuotaPrefs();
+        return true;
       }
     } else if (clickedKey === from) {
       const foldKey = `${provId}::${from}`;
@@ -1586,6 +1601,7 @@ export default class Routing extends View {
       else this.expandedAccounts.add(foldKey);
       this.saveQuotaPrefs();
     }
+    return false;
   }
 
   groupQuotaEntries(items, now = Date.now()) {
@@ -3869,6 +3885,7 @@ export default class Routing extends View {
               .cursor_pointer().hover((s) => s.bg(t.hover))
               .on_mouse_down("left", (_e, cx2) => {
                 cx2.stop_propagation();
+                this.dragSeq = (this.dragSeq || 0) + 1;
                 this.dragProvider = id;
                 this.overProvider = id;
                 this.dragAcct = null;
@@ -3940,6 +3957,7 @@ export default class Routing extends View {
               .cursor_pointer().hover((s) => s.bg(t.hover))
               .on_mouse_down("left", (_e, cx2) => {
                 cx2.stop_propagation();
+                this.dragSeq = (this.dragSeq || 0) + 1;
                 this.dragAcct = { prov: id, key: q.key };
                 this.overAcct = q.key;
                 this.dragProvider = null;
@@ -3995,6 +4013,7 @@ export default class Routing extends View {
             })
             .on_mouse_down("left", (_e, cx2) => {
               cx2.stop_propagation();
+              this.dragSeq = (this.dragSeq || 0) + 1;
               this.dragProvider = id;
               this.overProvider = id;
               this.dragAcct = null;
@@ -4017,21 +4036,20 @@ export default class Routing extends View {
       }
       if (!rows.length) rows.push(div().text_size(10).text_color(t.dim).child("No quota reported yet."));
       const commitAnyDrag = (cx2) => {
-        let changed = false;
+        let hadDrag = false;
+        let reordered = false;
         if (this.dragAcct) {
+          hadDrag = true;
           const pId = this.dragAcct.prov;
-          this.finishAcctDrag(pId, null, acctKeysByProv.get(pId) || []);
-          changed = true;
+          reordered = this.finishAcctDrag(pId, null, acctKeysByProv.get(pId) || []) || reordered;
         }
         if (this.dragProvider) {
-          this.finishProviderDrag(null, provIds);
-          changed = true;
+          hadDrag = true;
+          reordered = this.finishProviderDrag(null, provIds) || reordered;
         }
-        if (changed) {
-          this.lastDragEndAt = Date.now();
-          cx2.notify();
-        }
-        return changed;
+        if (reordered) this.lastDragEndAt = Date.now();
+        if (hadDrag) cx2?.notify?.();
+        return reordered;
       };
       const body = div().relative().max_h(360).min_h(0).flex_shrink(1)
         .child(v_flex().id("quota-body").max_h(360).min_h(0).flex_shrink(1)
@@ -4066,14 +4084,17 @@ export default class Routing extends View {
           .when(s.count > 1, (el) => el.child(div().text_size(8).text_color(t.dim).child(`×${s.count}`)))
           .child(statusEl(s.allow, s.bestBalance, s.allErr, 9, true));
       });
-      const summaryRow = h_flex().px(10).pb(8).items_center().cursor_pointer()
+      const summaryRow = h_flex().id("quota-summary").px(10).pb(8).rounded_b(9).items_center().cursor_pointer()
+        .hover(s => s.bg(t.hover))
         .on_click((_, cx2) => { this.quotaOpen = true; this.hoveredQuotaProv = null; this.saveQuotaPrefs(); cx2.notify(); })
         .child(h_flex().id("quota-summary-clip").flex_1().min_w(0).gap(8).items_center().overflow_hidden()
           .when(summaryChips.length > 0, el => el.children(summaryChips))
           .when(!summaryChips.length, el => el.child(div().text_size(9).text_color(t.dim).child("Loading provider quotas…"))));
-      return v_flex().mx(10).mb(8).rounded(10).bg(t.canvas).border(1).border_color(t.border)
+      return v_flex().id("quota-panel").mx(10).mb(8).rounded(10).bg(t.canvas).border(1).border_color(t.border).overflow_hidden()
         .on_mouse_up("left", (_e, cx2) => { commitAnyDrag(cx2); })
-        .child(h_flex().px(10).pt(8).pb(6).items_center().cursor_pointer()
+        .child(h_flex().id("quota-header").px(10).pt(8).pb(6).rounded_t(9).items_center().cursor_pointer()
+          .hover(s => s.bg(t.hover))
+          .on_mouse_down("left", (_e, cx2) => { this.clearDragState(cx2); })
           .on_mouse_move((_e, cx2) => {
             if (this.dragProvider !== null && provIds.length && this.overProvider !== provIds[0]) {
               this.overProvider = provIds[0];
@@ -4099,6 +4120,7 @@ export default class Routing extends View {
             .cursor_pointer()
             .hover(s => s.bg(t.hover).text_color(t.foreground))
             .tooltip(this.quotaBusy ? "Refreshing quotas…" : "Refresh quotas")
+            .on_mouse_down("left", (_e, cx2) => cx2.stop_propagation())
             .on_click((_, cx2) => {
               cx2.stop_propagation();
               this.spawnAction(cx2, (cx3) => this.fetchQuotas(cx3).catch(() => {}));
@@ -5156,6 +5178,14 @@ export default class Routing extends View {
           .when(refreshBusy, ic => ic.loop("opacity", { from: 0.4, to: 1.0, period: 800 })))
       : null;
     return div().relative().size_full().bg(t.surface).text_color(t.foreground)
+      .on_mouse_up("left", (_e, cx2) => { this.clearDragState(cx2); })
+      .on_window_mouse_up("left", (_e, cx2) => {
+        if (this.dragProvider === null && this.dragAcct === null) return;
+        const seq = this.dragSeq || 0;
+        cx2?.timer?.after?.(0, (cx3) => {
+          if ((this.dragSeq || 0) === seq) this.clearDragState(cx3);
+        });
+      })
       .child(v_flex().size_full()
         .child(h_flex().px(HEADER_GUTTER).pt(HEADER_TOP).pb(6).gap(8).items_center()
           .child(brandZone)
@@ -5445,7 +5475,7 @@ export default class Routing extends View {
           })
           .when(!wins.length && !q.error && !q.balance && !(typeof q.left === "number" && Number.isFinite(q.left)), (el) => el.child(div().text_size(8.5).text_color(pal.ok).child("Ready")));
       });
-      out.push(v_flex().id("quota-hover-card").absolute().left(10).right(10).max_w(312).top(g.H + 106).overflow_hidden()
+      out.push(v_flex().id("quota-hover-card").absolute().left(10).right(10).max_w(312).top(g.H + 120).overflow_hidden()
         .p(8).gap(6).rounded(8).bg(t.surface).border(1).border_color(t.border)
         .child(h_flex().items_center().gap(6)
           .child(iconEl(provId, 13, t.muted, this.providerIcons))
