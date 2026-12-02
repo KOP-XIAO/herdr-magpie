@@ -5261,3 +5261,67 @@ test("an offline stage with a live unfinished route paints nothing for three fra
     Date.now = realNow;
   }
 });
+
+test("stage-card on_hover(false) clears hoveredAgent and hoveredAcct and unmounts hover cards", async () => {
+  const m = await loadMod();
+  const o = m.make({ loaded: true, offline: "", size: { width: 320, height: 600 }, masked: true });
+  o.agents = [{ id: "codex", color: "#5e95d7" }];
+  o.accounts = [
+    { key: "codex", provider: "codex", icon: "codex-color", name: "ChatGPT", who: "user@example.invalid", plan: "plus", kind: "oauth", model: "codex/gpt-6.1-sol" },
+  ];
+  o.stageHovered = true;
+  o.hoveredAgent = "codex";
+  const agentTree = o.render(m.cx);
+  assert.ok(find(agentTree, "agent-hover-card"), "agent-hover-card renders while hoveredAgent is set");
+
+  const stageCard = find(agentTree, "stage-card");
+  stageCard.__node.args.on_hover(true, m.cx);
+  assert.equal(o.hoveredAgent, "codex", "stage-card on_hover(true) keeps hoveredAgent");
+  stageCard.__node.args.on_hover(false, m.cx);
+  assert.equal(o.stageHovered, false, "stage-card on_hover(false) clears stageHovered");
+  assert.equal(o.hoveredAgent, null, "stage-card on_hover(false) clears hoveredAgent");
+  assert.equal(find(o.render(m.cx), "agent-hover-card"), null, "agent-hover-card disappears after stage-card hover leave");
+
+  o.stageHovered = true;
+  o.hoveredAcct = "codex";
+  const acctTree = o.render(m.cx);
+  assert.ok(find(acctTree, "acct-hover-card"), "acct-hover-card renders while hoveredAcct is set");
+  find(acctTree, "stage-card").__node.args.on_hover(false, m.cx);
+  assert.equal(o.hoveredAcct, null, "stage-card on_hover(false) clears hoveredAcct");
+  assert.equal(find(o.render(m.cx), "acct-hover-card"), null, "acct-hover-card disappears after stage-card hover leave");
+});
+
+test("root view on_hover(false) clears stageHovered, hoveredAgent, hoveredAcct, and hoveredQuotaProv", async () => {
+  const m = await loadMod();
+  const o = m.make({ loaded: true, offline: "", quotaOpen: false, size: { width: 320, height: 600 }, masked: true });
+  o.agents = [{ id: "codex", color: "#5e95d7" }];
+  o.accounts = [
+    { key: "codex", provider: "codex", icon: "codex-color", name: "ChatGPT", who: "user@example.invalid", plan: "plus", kind: "oauth", model: "codex/gpt-6.1-sol" },
+  ];
+  o.quotas = {
+    codex: { provider: "codex", name: "ChatGPT", accounts: [{ key: "user@example.invalid", user: "user@example.invalid", left: 82, windows: [] }] },
+  };
+  o.stageHovered = true;
+  o.hoveredAgent = "codex";
+  o.hoveredAcct = "codex";
+  o.hoveredQuotaProv = "codex";
+
+  const root = o.render(m.cx);
+  assert.equal(typeof root.__node.args.on_hover, "function", "root view has on_hover handler");
+  root.__node.args.on_hover(true, m.cx);
+  assert.equal(o.stageHovered, true, "root on_hover(true) preserves stageHovered");
+  assert.equal(o.hoveredAgent, "codex", "root on_hover(true) preserves hoveredAgent");
+  assert.equal(o.hoveredAcct, "codex", "root on_hover(true) preserves hoveredAcct");
+  assert.equal(o.hoveredQuotaProv, "codex", "root on_hover(true) preserves hoveredQuotaProv");
+
+  root.__node.args.on_hover(false, m.cx);
+  assert.equal(o.stageHovered, false, "root on_hover(false) clears stageHovered");
+  assert.equal(o.hoveredAgent, null, "root on_hover(false) clears hoveredAgent");
+  assert.equal(o.hoveredAcct, null, "root on_hover(false) clears hoveredAcct");
+  assert.equal(o.hoveredQuotaProv, null, "root on_hover(false) clears hoveredQuotaProv");
+
+  const afterRoot = o.render(m.cx);
+  assert.equal(find(afterRoot, "agent-hover-card"), null);
+  assert.equal(find(afterRoot, "acct-hover-card"), null);
+  assert.equal(find(afterRoot, "quota-hover-card"), null);
+});
