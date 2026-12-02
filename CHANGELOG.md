@@ -9,6 +9,13 @@ together at one version.
 
 ## [Unreleased]
 
+## [0.10.3] - 2026-12-02
+
+### Fixed
+
+- Balanced the vertical padding between the collapsed **Agent Quota** header (`pt(6).pb(4)`) and summary strip (`pt(4).pb(6)`) so the hover highlight no longer crowds the top of the provider labels below.
+- Cleared `hoveredAgent`, `hoveredAcct`, and `hoveredQuotaProv` in `on_hover(false)` across `stage-card`, `quota-panel`, and the root view so hover popovers do not linger after the pointer leaves an Agent/Account pill or panel.
+
 ## [0.10.2] - 2026-12-02
 
 ### Fixed

@@ -4084,15 +4084,21 @@ export default class Routing extends View {
           .when(s.count > 1, (el) => el.child(div().text_size(8).text_color(t.dim).child(`×${s.count}`)))
           .child(statusEl(s.allow, s.bestBalance, s.allErr, 9, true));
       });
-      const summaryRow = h_flex().id("quota-summary").px(10).pb(8).rounded_b(9).items_center().cursor_pointer()
+      const summaryRow = h_flex().id("quota-summary").px(10).pt(4).pb(6).rounded_b(9).items_center().cursor_pointer()
         .hover(s => s.bg(t.hover))
         .on_click((_, cx2) => { this.quotaOpen = true; this.hoveredQuotaProv = null; this.saveQuotaPrefs(); cx2.notify(); })
         .child(h_flex().id("quota-summary-clip").flex_1().min_w(0).gap(8).items_center().overflow_hidden()
           .when(summaryChips.length > 0, el => el.children(summaryChips))
           .when(!summaryChips.length, el => el.child(div().text_size(9).text_color(t.dim).child("Loading provider quotas…"))));
       return v_flex().id("quota-panel").mx(10).mb(8).rounded(10).bg(t.canvas).border(1).border_color(t.border).overflow_hidden()
+        .on_hover((isOn, cx2) => {
+          if (!isOn && this.hoveredQuotaProv !== null) {
+            this.hoveredQuotaProv = null;
+            cx2.notify();
+          }
+        })
         .on_mouse_up("left", (_e, cx2) => { commitAnyDrag(cx2); })
-        .child(h_flex().id("quota-header").px(10).pt(8).pb(6).rounded_t(9).items_center().cursor_pointer()
+        .child(h_flex().id("quota-header").px(10).pt(6).pb(4).rounded_t(9).items_center().cursor_pointer()
           .hover(s => s.bg(t.hover))
           .on_mouse_down("left", (_e, cx2) => { this.clearDragState(cx2); })
           .on_mouse_move((_e, cx2) => {
@@ -5178,6 +5184,16 @@ export default class Routing extends View {
           .when(refreshBusy, ic => ic.loop("opacity", { from: 0.4, to: 1.0, period: 800 })))
       : null;
     return div().relative().size_full().bg(t.surface).text_color(t.foreground)
+      .on_hover((isOn, cx2) => {
+        if (!isOn) {
+          let changed = false;
+          if (this.stageHovered) { this.stageHovered = false; changed = true; }
+          if (this.hoveredAgent !== null) { this.hoveredAgent = null; changed = true; }
+          if (this.hoveredAcct !== null) { this.hoveredAcct = null; changed = true; }
+          if (this.hoveredQuotaProv !== null) { this.hoveredQuotaProv = null; changed = true; }
+          if (changed) cx2.notify();
+        }
+      })
       .on_mouse_up("left", (_e, cx2) => { this.clearDragState(cx2); })
       .on_window_mouse_up("left", (_e, cx2) => {
         if (this.dragProvider === null && this.dragAcct === null) return;
@@ -5255,7 +5271,15 @@ export default class Routing extends View {
         })
         .when(!this.offline, el => el
           .child(div().id("stage-card").relative().mx(10).mb(8).p(6).rounded(10).bg(t.canvas).border(1).border_color(t.border)
-            .on_hover((isOn, cx2) => { if (this.stageHovered !== isOn) { this.stageHovered = isOn; cx2.notify(); } })
+            .on_hover((isOn, cx2) => {
+              let changed = false;
+              if (this.stageHovered !== isOn) { this.stageHovered = isOn; changed = true; }
+              if (!isOn) {
+                if (this.hoveredAgent !== null) { this.hoveredAgent = null; changed = true; }
+                if (this.hoveredAcct !== null) { this.hoveredAcct = null; changed = true; }
+              }
+              if (changed) cx2.notify();
+            })
             .child(div().relative().w_full().h(g.H)
               .id("stage").on_size_change((size, cx) => {
                 const zoom = settings().zoom || 1;

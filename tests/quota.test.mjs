@@ -432,3 +432,24 @@ test("quota-hover-card is positioned below summaryRow without vertical overlap",
   assert.ok(card, "quota-hover-card is rendered when hoveredQuotaProv is set");
   assert.ok(card.__node.args.top >= stageH + 114, `expected top >= ${stageH + 114}, got ${card.__node.args.top}`);
 });
+
+test("collapsed quota-header and quota-summary use symmetric pt/pb padding and quota-panel on_hover(false) clears hoveredQuotaProv", async () => {
+  const { p, cx } = await panel({ quotaOpen: false });
+  const tree = p.render(cx);
+  const header = find(tree, "quota-header");
+  const summary = find(tree, "quota-summary");
+  const qPanel = find(tree, "quota-panel");
+  assert.equal(header.__node.args.pt, 6, "quota-header pt is 6");
+  assert.equal(header.__node.args.pb, 4, "quota-header pb is 4");
+  assert.equal(summary.__node.args.pt, 4, "quota-summary pt is 4");
+  assert.equal(summary.__node.args.pb, 6, "quota-summary pb is 6");
+
+  p.hoveredQuotaProv = "agy-cli";
+  assert.ok(find(p.render(cx), "quota-hover-card"), "quota-hover-card renders while hoveredQuotaProv is set");
+  assert.equal(typeof qPanel.__node.args.on_hover, "function", "quota-panel has on_hover handler");
+  qPanel.__node.args.on_hover(true, cx);
+  assert.equal(p.hoveredQuotaProv, "agy-cli", "quota-panel on_hover(true) keeps hoveredQuotaProv");
+  qPanel.__node.args.on_hover(false, cx);
+  assert.equal(p.hoveredQuotaProv, null, "quota-panel on_hover(false) clears hoveredQuotaProv");
+  assert.equal(find(p.render(cx), "quota-hover-card"), null, "quota-hover-card disappears after quota-panel hover leave");
+});
