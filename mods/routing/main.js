@@ -287,7 +287,115 @@ const MONO_SVGS = new Set([
   "pi", "poe", "replicate", "roocode", "trae", "vercel", "windsurf", "xai", "yi", "zeroone",
 ]);
 
+// A memo table that sheds its oldest entry once it is full, instead of being
+// thrown away whole: clearing at a size cap made every later lookup cold at
+// once, and the frame that crossed the cap paid for the whole table again.
+// Insertion order is Map order, so the first key is the eldest entry.
+class LruMap extends Map {
+  constructor(max = 1024) {
+    super();
+    this.max = max;
+  }
+
+  set(key, val) {
+    if (this.size >= this.max && !this.has(key)) {
+      const eldest = this.keys().next();
+      if (!eldest.done) super.delete(eldest.value);
+    }
+    return super.set(key, val);
+  }
+
+  put(key, val) {
+    this.set(key, val);
+    return val;
+  }
+}
+
+// A Map that counts every write, so a memo keyed on the table itself can tell
+// "same table" from "a row was added, replaced or dropped". Tests write
+// `o.routes.set(...)` straight through, so the counter cannot live in the
+// panel's own helpers: it rides on the mutators, which also keeps full Map
+// semantics and `instanceof Map`.
+class VersionedMap extends Map {
+  get _ver() { return this.__v; }
+
+  set(key, val) {
+    this.__v = (this.__v || 0) + 1;
+    return super.set(key, val);
+  }
+
+  delete(key) {
+    const had = super.delete(key);
+    if (had) this.__v = (this.__v || 0) + 1;
+    return had;
+  }
+
+  clear() {
+    this.__v = (this.__v || 0) + (this.size ? 1 : 0);
+    return super.clear();
+  }
+}
+
+// The icon table is handed to every icon lookup and is written to as traces
+// and quota answers arrive; its version is what invalidates the icon memo.
+class VersionedIconMap extends Map {
+  constructor(entries) {
+    super(entries);
+    // Built with entries the panel already knew: the memo cannot assume an
+    // un-bumped version means an empty table, so a primed map starts dirty.
+    this.__v = this.size ? 1 : 0;
+  }
+
+  get _hmVer() { return this.__v; }
+
+  set(key, val) {
+    this.__v = (this.__v || 0) + 1;
+    return super.set(key, val);
+  }
+
+  delete(key) {
+    const had = super.delete(key);
+    if (had) this.__v = (this.__v || 0) + 1;
+    return had;
+  }
+
+  clear() {
+    this.__v = (this.__v || 0) + (this.size ? 1 : 0);
+    return super.clear();
+  }
+}
+
+// Memoized resolveIconName. The table belongs to the icon Map it was read
+// through and is dropped when that Map's write counter moves, so a mapping
+// that arrives with a later trace can never be served from a stale answer. A
+// caller that hands in something other than the panel's own versioned table
+// (or nothing) is answered uncached rather than cached under a key the panel
+// cannot invalidate.
+const ICON_MEMO_MAX = 512;
+let iconMemoPlain = null;
+
 const resolveIconName = (rawId, customMap) => {
+  if (customMap === undefined || customMap === null) {
+    iconMemoPlain ??= new LruMap(ICON_MEMO_MAX);
+    const hit = iconMemoPlain.get(rawId ?? "");
+    if (hit !== undefined) return hit;
+    return iconMemoPlain.put(rawId ?? "", resolveIconNameRaw(rawId, customMap));
+  }
+  const ver = customMap._hmVer;
+  if (typeof ver !== "number") return resolveIconNameRaw(rawId, customMap);
+  let memo = customMap.__memo;
+  if (!memo || customMap.__memoVer !== ver) {
+    memo = new LruMap(ICON_MEMO_MAX);
+    customMap.__memo = memo;
+    customMap.__memoVer = ver;
+  }
+  const mkey = `${String(rawId ?? "")}`;
+  const hit = memo.get(mkey);
+  if (hit !== undefined) return hit;
+  return memo.put(mkey, resolveIconNameRaw(rawId, customMap));
+};
+
+const resolveIconNameRaw = (rawId, customMap) => {
   const s = String(rawId || "").toLowerCase().replace(/^remote-magpie\//, "");
   const mapped = customMap?.get(s) || customMap?.get(rawId);
   if (mapped && (PNG_ICONS.has(mapped) || MONO_SVGS.has(mapped))) return mapped;
@@ -310,6 +418,18 @@ const iconEl = (id, size, color, customMap) => iconNamed(resolveIconName(id, cus
 // that note only pushes the name into an ellipsis. A parenthesis that tells two
 // providers apart ("StepFun (China)") is left alone.
 const provLabel = (name) => String(name ?? "").replace(/\s*\(local\b[^)]*\)\s*$/i, "") || String(name ?? "");
+
+// Plain-title-case of an account plan: the same regex as the original, kept at
+// module scope so both the quota model and the expanded-row pass can use it.
+const TITLE_MEMO = new LruMap(512);
+const titleCase = (s) => {
+  const raw = String(s || "");
+  const hit = TITLE_MEMO.get(raw);
+  if (hit !== undefined) return hit;
+  const out = raw.replace(/\b([a-z])([a-z]*)\b/g, (_, a, b) => a.toUpperCase() + b);
+  TITLE_MEMO.put(raw, out);
+  return out;
+};
 
 const AGENT_LABELS = Object.assign(Object.create(null), {
   claude: "Claude", "claude-code": "Claude",
@@ -489,8 +609,15 @@ const computeTimingPhases = (r, isLight = false) => {
   return raw;
 };
 
+const HUE_MEMO = new LruMap(1024);
 const hueOf = (id) => {
   const s = String(id || "");
+  const memo = HUE_MEMO.get(s);
+  if (memo !== undefined) return memo;
+  HUE_MEMO.put(s, hueRaw(s));
+  return HUE_MEMO.get(s);
+};
+const hueRaw = (s) => {
   // An own key only: `HUES[s]` alone reads Object.prototype's inherited members
   // for a legal agent id, so `constructor` answers a function, the palette is
   // indexed with a non-number, and the wire loses its hue entirely.
@@ -503,9 +630,21 @@ const hueOf = (id) => {
 };
 // eased in and out, as a bird glides to land — client.js frame()
 const easeIO = (k) => (1 - Math.cos(Math.PI * k)) / 2;
+// A frame builds hundreds of "#rrggbbaa" strings from a handful of hues and
+// alphas, so the answer is kept. The table hangs off the function itself (a
+// test exercises rgba() through the exact source slice below, so it must not
+// depend on anything outside it) and stops growing at 1024 keys. Only a plain
+// 6-digit hex is remembered: anything else answers from the original
+// expression, byte for byte, and is not worth a slot.
 const rgba = (hex, a) => {
+  const memo = rgba.__memo ??= new Map();
+  const key = `${hex}\u0000${a}`;
+  const hit = memo.get(key);
+  if (hit !== undefined) return hit;
   const clamped = Math.max(0, Math.min(1, Number.isFinite(a) ? a : 0));
-  return `#${hex.slice(1)}${Math.round(clamped * 255).toString(16).padStart(2, "0")}`;
+  const out = `#${hex.slice(1)}${Math.round(clamped * 255).toString(16).padStart(2, "0")}`;
+  if (typeof hex === "string" && hex.length === 7 && hex[0] === "#" && memo.size < 1024) memo.set(key, out);
+  return out;
 };
 const parseLightHex = (hex) => {
   const m = /^#([0-9a-f]{3}|[0-9a-f]{4}|[0-9a-f]{6}|[0-9a-f]{8})$/i.exec(String(hex || "").trim());
@@ -526,7 +665,19 @@ const isLightTheme = (t, keys = ["surface", "canvas", "raised", "background"]) =
   }
   return false;
 };
-const statusPalette = (t) => (isLightTheme(t)
+// One palette per theme table: the palette is decided by four of the theme's
+// colours and is fixed for a whole frame, so the ten-plus calls a frame makes
+// share the answer (and the isLightTheme() hex scans behind it).
+let paletteMemoT = null;
+let paletteMemoVal = null;
+const statusPalette = (t) => {
+  if (t === paletteMemoT && paletteMemoVal !== null) return paletteMemoVal;
+  const out = statusPaletteRaw(t);
+  paletteMemoT = t;
+  paletteMemoVal = out;
+  return out;
+};
+const statusPaletteRaw = (t) => (isLightTheme(t)
   ? { ok: "#15803d", warn: "#b45309", pulse: "#d97706", err: "#dc2626", light: true }
   : { ok: "#34d399", warn: "#d4b06a", pulse: "#facc15", err: "#e26a6a", light: false });
 
@@ -593,7 +744,7 @@ function routeSourceInfo(r) {
 
 export default class Routing extends View {
   init(_props, cx) {
-    this.routes = new Map();
+    this.routes = new VersionedMap();
     this.seq = 0;
     this.loaded = false;
     this.offline = "Connecting to Magpie…";
@@ -615,7 +766,7 @@ export default class Routing extends View {
     this.targetDiscovering = false;
     this.configError = false; // config.json exists but does not parse: never fall back to default-local CLI control
     this.localProviderIcons = new Map();
-    this.providerIcons = new Map();
+    this.providerIcons = new VersionedIconMap();
     this.totals = { requests: 0, rerouted: 0, errors: 0 };
     this.agents = [];   // [{id, color}]
     this.accounts = []; // [{key, name, model}]
@@ -701,10 +852,27 @@ export default class Routing extends View {
     this.notifiedErrors = new Set();
     this.loadAlertPrefs();
     this.demo = false; // config.json's "demo": renders mods/routing/demo.json, asks no gateway
-    this._estWCache = new Map();
-    this._fitCache = new Map();
+    this._estWCache = new LruMap(1024);
+    this._fitCache = new LruMap(1024);
     this._flatCache = new Map();
     this._curveCache = new Map();
+    // Stage geometry is a pure function of the panel width, the two pill
+    // columns and masked mode; a frame asks for it several times (render,
+    // stageWires, agentBox/acctBox), so the last answer is kept. The key
+    // carries each column's identity AND length, because seatOf() appends a
+    // seat to the very array recompute() installed.
+    this._geoCache = null;
+    // Derived views of `routes` (sorted order, in-flight/recent splits, the
+    // distinct-source set) rebuilt only when the table or a row's shape moved.
+    this._derived = null;
+    // Per-route display model of a finished row: nothing a done row shows
+    // changes after it is written, so its text is measured once.
+    this._rowModelCache = new WeakMap();
+    // Last seat lookup per route object, so a frame that asks again for the same
+    // (route, try) pair does not rescan `r.order` and rebuild the record.
+    this._seatMemo = new WeakMap();
+    // Immutable pieces of a quota reading, keyed by the data behind them.
+    this._quotaModelCache = null;
     this._wirePhase = new Map(); // Stream's per-wire pulse phase slot
     this._wirePhaseCursor = 0;
     this._streamFocusFlow = false; // does the focus own a wire the last frame drew?
@@ -743,7 +911,10 @@ export default class Routing extends View {
       }
       for (const [k, t0] of this.shakes) if (now - t0 > 450) { this.shakes.delete(k); changed = true; }
       for (const [k, t0] of this.ticks) if (now - t0 > 400) { this.ticks.delete(k); changed = true; }
-      const inFlightAny = [...this.routes.values()].some((r) => !r.done);
+      // Zero-allocation short-circuit walks: a spread + .some() allocates a
+      // whole array every 33ms even when the first entry already answers.
+      let inFlightAny = false;
+      for (const r of this.routes.values()) { if (!r.done) { inFlightAny = true; break; } }
       // Only Stream animates a focus. Minimal and Magpie keep v0.8.0's
       // in-flight-only pacing, so hovering a finished route there stays still
       // instead of repainting an unchanged frame. Stream keeps its frames
@@ -762,7 +933,10 @@ export default class Routing extends View {
       const needsFlow = this.stageStyle === "stream"
         ? (inFlightAny || this._streamFocusFlow)
         : (inFlightAny && this.stageStyle !== "minimal");
-      const needsFly = this.stageStyle !== "minimal" && [...this.flights.values()].some((f) => f.state === "fly");
+      let needsFly = false;
+      if (this.stageStyle !== "minimal") {
+        for (const f of this.flights.values()) { if (f.state === "fly") { needsFly = true; break; } }
+      }
       const animating = stageMounted && (needsFlow || needsFly || this.shakes.size > 0 || this.ticks.size > 0);
       const secTick = inFlightAny && (now - this.lastSecTick >= 1000);
       if (secTick) this.lastSecTick = now;
@@ -1122,7 +1296,7 @@ export default class Routing extends View {
     this.failCount = 0;
     this.offline = "Connecting to Magpie…";
     this.startGatewayError = null;
-    this.providerIcons = new Map(this.localProviderIcons);
+    this.providerIcons = new VersionedIconMap(this.localProviderIcons);
     this.dragProvider = null;
     this.overProvider = null;
     this.dragAcct = null;
@@ -1224,6 +1398,15 @@ export default class Routing extends View {
   // starts a new generation exactly once, however many in-flight requests
   // of the old generation report it.
   applyTraceSnapshot(d, cx, { sentAfter = this.seq, sentGen = this.traceGen, fromPoll = false } = {}) {
+    // A background poll of a hidden panel asks for a redraw even when the
+    // snapshot changed nothing the stage draws. A repeated seq with the same
+    // route and flight counts is that no-op case; toasts/alerts use their own
+    // channel, so suppressing only this redraw request cannot hide an alert
+    // or a reconnection. A hidden panel picks the new state up when it is
+    // revealed (render() wakes the paused loops and draws the fresh table).
+    const seqBefore = this.seq;
+    const routesBefore = this.routes.size;
+    const flightsBefore = this.flights.size;
     // The generation check rides ahead of even the payload validation: the
     // answer belongs to the dead or superseded generation — the same pid
     // restarted or a lingering reply of the old process — and whatever it
@@ -1279,7 +1462,12 @@ export default class Routing extends View {
     if ((reconnected || !this.profilesLoaded) && this.cliControlState().targetOk) {
       this.loadProfiles(cx).catch(() => {});
     }
-    cx?.notify();
+    const snapshotMoved = this.seq !== seqBefore
+      || this.routes.size !== routesBefore || this.flights.size !== flightsBefore
+      || toStart.length > 0;
+    if (panelVisible || reconnected || snapshotMoved || !this.profilesLoaded) {
+      cx?.notify();
+    }
     return true;
   }
 
@@ -1594,6 +1782,190 @@ export default class Routing extends View {
     });
   }
 
+  // Pure data behind the quota panel's folded summary: provider order, account
+  // order, allowances, burn rate and the text/numbers the chips need. gpui-kit
+  // builders are one-shot objects, so nothing here holds a node — every frame
+  // still builds its own elements from these plain strings and coordinates.
+  //
+  // The cache key covers the quota snapshot's identity and time, the ordering
+  // the person chose, privacy, and the panel width (which changes the icon
+  // widths and which columns collapse). Tests write these fields directly, so
+  // none of them is left out; a changed key recomputes from scratch.
+  quotaPanelModel(t, W, now = Date.now()) {
+    const pal = statusPalette(t);
+    // Plan names and window labels are plain values owned by the quota snapshot;
+    // checking a few of them detects a test harness or caller that replaced a
+    // quota object in place rather than assigning a new snapshot.
+    const quotaStamp = Object.entries(this.quotas || {}).map(([id, g]) =>
+      `${id}:${(g.accounts || []).map((a) => `${a.key}:${a.left}:${a.plan}:${(a.windows || []).length}`).join("|")}`).join(",");
+    // burnRateOf() reads both ends of every history series, not just its
+    // length; stamp the whole series so an in-place edit of an older sample is
+    // never read back from the memo.
+    const historyStamp = [...this.quotaHistory].map(([id, pts]) =>
+      `${id}:${(pts || []).map((p) => `${p.ts}:${p.left}`).join("|")}`).join(",");
+    // dragProvider / dragAcct are the real names of the drag state the panel
+    // reads; their identity is part of the key because the expanded strip is
+    // rebuilt for a drag. quotaBusy / quotaInFlight are the refresh/error
+    // indicators shown in the header.
+    const dragStamp = `${this.dragProvider || ""}:${this.dragAcct?.prov || ""}:${this.dragAcct?.key || ""}`;
+    const key = [this.quotas, this.quotasAt, this.quotaOpen, this.masked,
+      pal.light, W, this.providerOrder, this.accountOrder,
+      this.quotaOrder, quotaStamp, historyStamp, this.hoveredQuotaProv,
+      this.quotaBusy, this.quotaInFlight, dragStamp,
+      Math.floor(now / 1000)].join("\u0000");
+    const memo = this._quotaModelCache;
+    if (memo && memo.key === key) return memo.model;
+    const providers = this.orderedProviders();
+    const provIds = providers.map(([id]) => id);
+    const nameW = Math.max(68, Math.min(118, W - 196));
+    const barW = Math.max(40, Math.min(84, W - 220));
+    const tightFams = W < 300;
+    // titleCase / poolOf / creditRank: the regexes that used to run once per
+    // window on every frame. Window names are fixed for a snapshot, so their
+    // derived label and sort key are computed once here.
+    const poolOf = (w) => {
+      if (w.pool) return w.pool;
+      const n = w.name.toLowerCase();
+      if (/claude|gpt/.test(n)) return "claude & gpt";
+      const m = n.match(/^([a-z0-9 .&-]+?)(?:\s*·|$)/);
+      return m ? m[1].trim() : n;
+    };
+    const creditRank = (name) => /^credits$/i.test(name) ? 0
+      : /^extra\s+credits$/i.test(name) ? 1
+      : /^total\s+credits$/i.test(name) ? 2 : -1;
+    const summarizeGroup = (group) => {
+      const accts = group.accounts || [];
+      const best = new Map();
+      const oneEach = accts.every((a) => (a.allow || []).length <= 1);
+      for (const a of accts) for (const h of a.allow || []) {
+        const label = oneEach ? "" : h.label;
+        const cur = best.get(label);
+        const better = !cur || h.left > cur.left
+          || (h.left === cur.left && (h.long?.left ?? 0) > (cur.long?.left ?? 0));
+        if (better) best.set(label, h);
+      }
+      const allow = [...best.values()];
+      const bestBalance = allow.length ? "" : (accts.find((a) => a.balance)?.balance || "");
+      const allErr = !allow.length && !bestBalance && accts.length > 0 && accts.every((a) => Boolean(a.error));
+      return { allow, bestBalance, allErr, count: accts.length };
+    };
+    const shortName = (id, name) => {
+      const clean = provLabel(name || id)
+        .replace(/\s*·\s*Remote magpie$/i, "")
+        .replace(/\s*\((China|International)\)$/i, "")
+        .replace(/^Google\s+/i, "");
+      return clean || String(id);
+    };
+    // The bar label, colour and fill are all pure data; only the builder calls
+    // that draw them stay in the frame.
+    const accountBarsModel = (q) => {
+      const wins = (q.windows || []).filter((w) => !w.text)
+        .map((w) => ({ w, pool: poolOf(w), cr: creditRank(w.name) }))
+        .sort((a, b) => {
+          if (a.cr >= 0 && b.cr >= 0) return a.cr - b.cr;
+          if (a.pool !== b.pool) {
+            const rank = /gemini/i.test(a.pool) ? 0 : /claude|gpt/.test(a.pool) ? 1 : 2;
+            const rankB = /gemini/i.test(b.pool) ? 0 : /claude|gpt/.test(b.pool) ? 1 : 2;
+            if (rank !== rankB) return rank - rankB;
+            return a.pool.localeCompare(b.pool);
+          }
+          return Date.parse(a.w.resetsAt || "9999") - Date.parse(b.w.resetsAt || "9999");
+        })
+        .slice(0, 10);
+      const nextReset = q.leftResetsAt || wins.map((x) => x.w.resetsAt).filter(Boolean).sort()[0];
+      const bars = wins.map(({ w }) => {
+        const label = titleCase(w.name);
+        const left = this.winLeft(w);
+        const frac = w.unlimited ? 1 : Math.max(0, Math.min(1, left / 100));
+        const exhausted = !w.unlimited && Math.round(left) <= 0;
+        const color = w.unlimited ? pal.ok : left < 10 ? pal.err : left < 30 ? pal.warn : pal.ok;
+        const valText = w.unlimited ? "Unlimited" : exhausted ? "Exhausted" : `${Math.round(left)}%`;
+        return { label, frac, color, valText };
+      });
+      let foot = null;
+      if (wins.length && q.balance) foot = { text: `Balance: ${q.balance}`, color: t.muted, size: 8.5 };
+      else if (wins.length && q.balanceError) foot = { text: `Balance: ${shortQuotaError(q.balanceError, this.masked)}`, color: t.dim, size: 8.5 };
+      else if (!wins.length && q.balance) foot = { text: `${q.balance} left`, color: pal.ok, size: 9.5 };
+      else if (!wins.length && q.error) foot = { text: `Balance: ${shortQuotaError(q.error, this.masked)}`, color: t.dim, size: 8.5 };
+      else if (!wins.length && typeof q.left === "number" && Number.isFinite(q.left) && Math.round(q.left) <= 0) foot = { text: "Exhausted", color: pal.err, size: 9, dot: true };
+      else if (!wins.length) foot = { text: "Plenty Of Juice — Build On.", color: pal.ok, size: 9, dot: true };
+      return { bars, foot, nextReset };
+    };
+    const provModels = providers.map(([id, group]) => {
+      const rawAccounts = group.accounts || [];
+      const accounts = this.orderedAccounts(id, rawAccounts);
+      const summary = summarizeGroup(group);
+      // Account badges and the provider header repeat a plan name. Keep the
+      // title-cased form and the derived label/eligibility beside each account
+      // so the frame doesn't recompute them on every paint.
+      const plans = accounts.map((a) => a.plan ? titleCase(a.plan) : "").filter(Boolean);
+      const sharedPlan = plans.length === accounts.length && new Set(plans).size === 1 ? plans[0] : "";
+      const baseLabels = accounts.map((q, idx) => this.safeAcctAlias(q)
+        ? (!this.masked && q.user ? `${q.alias} · ${q.user}` : q.alias)
+        : (!this.masked && q.user ? q.user : `Account ${q.num || idx + 1}`));
+      const labelCounts = new Map();
+      for (const lbl of baseLabels) labelCounts.set(lbl, (labelCounts.get(lbl) || 0) + 1);
+      const labelSeen = new Map();
+      const acctPlans = accounts.map((q, idx) => {
+        const acctPlanRaw = q.plan ? titleCase(q.plan) : "";
+        const acctPlan = acctPlanRaw && acctPlanRaw !== sharedPlan && acctPlanRaw.toLowerCase() !== String(q.alias || "").toLowerCase()
+          ? acctPlanRaw : "";
+        const baseLbl = baseLabels[idx];
+        const seenIdx = (labelSeen.get(baseLbl) || 0) + 1;
+        labelSeen.set(baseLbl, seenIdx);
+        return {
+          acctPlan,
+          acctLabel: (labelCounts.get(baseLbl) || 0) > 1 ? `${baseLbl} #${seenIdx}` : baseLbl,
+          dotColor: q.left != null
+            ? (q.left < 10 ? pal.err : q.left < 30 ? pal.warn : pal.ok)
+            : (q.error && !q.balance ? pal.err : pal.ok),
+          safeAlias: this.safeAcctAlias(q),
+          badge: (() => {
+            const parts = [];
+            const safe = this.safeAcctAlias(q);
+            if (safe) parts.push(safe);
+            if (q.plan && q.plan.toLowerCase() !== safe.toLowerCase()) parts.push(titleCase(q.plan));
+            return parts.join(" · ");
+          })(),
+          who: !this.masked && q.user ? q.user : "",
+          subNameW: Math.max(64, nameW - 6),
+        };
+      });
+      return {
+        id, group, rawAccounts, accounts,
+        acctKeys: accounts.map((a) => a.key),
+        name: provLabel(group.name || id),
+        shortName: shortName(id, group.name),
+        count: accounts.length,
+        summary,
+        rate: this.burnRateOf(id),
+        bars: accounts.map((q) => accountBarsModel(q)),
+        sharedPlan, acctPlans,
+        badge: (() => {
+          const safe = this.safeAcctAlias(accounts[0] || null);
+          const parts = [];
+          if (safe) parts.push(safe);
+          const plan = accounts[0]?.plan;
+          if (plan && plan.toLowerCase() !== safe.toLowerCase()) parts.push(titleCase(plan));
+          return parts.join(" · ");
+        })(),
+        who: !this.masked && accounts[0]?.user ? accounts[0].user : "",
+      };
+    });
+    const withMetrics = provModels.map((p) => [p.id, p.group, p.summary]);
+    const chipIds = withMetrics
+      .filter(([, , s]) => s.allow.length || s.bestBalance)
+      .concat(withMetrics.filter(([, , s]) => !s.allow.length && !s.bestBalance && !s.allErr))
+      .concat(withMetrics.filter(([, , s]) => s.allErr))
+      .slice(0, 6)
+      .map(([id]) => id);
+    const chipNames = new Map(provModels.map((p) => [p.id, this.fitText(p.shortName, 9, p.summary.count > 1 ? 62 : 76, false)]));
+    const model = { key, providers, provIds, provModels, provById: new Map(provModels.map((p) => [p.id, p])),
+      nameW, barW, tightFams, chipIds, chipNames };
+    this._quotaModelCache = { key, model };
+    return model;
+  }
+
   orderedAccounts(provId, accounts) {
     const list = accounts || [];
     const order = this.accountOrder?.[provId];
@@ -1607,6 +1979,7 @@ export default class Routing extends View {
   }
 
   clearDragState(cx) {
+    this._quotaDragTag = false;
     if (this.dragProvider === null && this.dragAcct === null) return false;
     this.dragProvider = null;
     this.overProvider = null;
@@ -1617,6 +1990,7 @@ export default class Routing extends View {
   }
 
   finishProviderDrag(clickedId, provIds) {
+    this._quotaDragTag = false;
     const from = this.dragProvider;
     const over = this.overProvider;
     this.dragProvider = null;
@@ -1642,6 +2016,7 @@ export default class Routing extends View {
   }
 
   finishAcctDrag(provId, clickedKey, acctKeys) {
+    this._quotaDragTag = false;
     if (!this.dragAcct || this.dragAcct.prov !== provId) return false;
     const from = this.dragAcct.key;
     const over = this.overAcct;
@@ -1942,8 +2317,25 @@ export default class Routing extends View {
 
   // Resolve a seat actually tried by `r` into { key, name, who, plan, kind, model }, using
   // `r.order` only as metadata lookup rather than populating untried fallbacks.
+  // The seat a try went to, memoised per route object.
+  //
+  // A frame asks this question for every route it walks (the live seats, the
+  // stage wires, the account filter), and the answer is a fresh object built by
+  // scanning `r.order`. The memo hangs off the route itself, so it is only ever
+  // served back to the very route object it was computed for: a gateway update
+  // installs a new object, and a test that hands `routes.set()` another row gets
+  // a new key with it. The try the answer belongs to is part of the entry, so a
+  // route that gained a try — the one way a row grows in place — is recomputed.
   seatEntry(r, tr) {
     if (!tr) return null;
+    const memo = r && this._seatMemo?.get(r);
+    if (memo && memo.tr === tr) return memo.out;
+    const out = this.seatEntryRaw(r, tr);
+    if (r) this._seatMemo.set(r, { tr, out });
+    return out;
+  }
+
+  seatEntryRaw(r, tr) {
     const meta = (r.order || []).find((o) =>
       (tr.id && (o.id === tr.id || o.who === tr.id)) ||
       (!tr.id && tr.who && o.who === tr.who));
@@ -1963,6 +2355,194 @@ export default class Routing extends View {
       kind: String(tr.kind || meta?.kind || ""),
       model: tr.model || meta?.model || r.served || r.model || "",
     };
+  }
+
+  // The request list's derived views, rebuilt only when the route table or a
+  // row's shape actually moved.
+  //
+  // A frame used to walk the whole table five or six times: once to sort, twice
+  // more to split in-flight from history, once for the source-colour keys, and
+  // once per hover query. `routes._ver` counts every set/delete/clear — tests
+  // write `routes.set()` straight through, so the count cannot be a bookkeeping
+  // detail of the panel's own helpers — and the per-row signature catches the
+  // rows a gateway or a test flips in place (`r.done = true`, a try pushed) to
+  // say something new about the list.
+  derivedViews() {
+    const routes = this.routes;
+    let sig = routes._ver | 0;
+    for (const r of routes.values()) {
+      sig = (sig * 31 + (r.done ? 1 : 2) + (r.status || 0) + ((r.tries?.length || 0) * 7)
+        + normalizeSourceId(r).length) | 0;
+    }
+    const memo = this._derived;
+    if (memo && memo.sig === sig && memo.map === routes) return memo;
+    const sortedRoutes = [...routes.values()].sort((a, b) => b.id - a.id);
+    const distinctSources = new Set();
+    for (const r of sortedRoutes) {
+      const sid = normalizeSourceId(r);
+      if (sid) distinctSources.add(sid);
+    }
+    const out = {
+      sig,
+      map: routes,
+      sortedRoutes,
+      distinctSources,
+      inFlightAll: sortedRoutes.filter((r) => !r.done),
+      recentAll: sortedRoutes.filter((r) => r.done).slice(0, 40),
+    };
+    out.errorRoutes = out.recentAll.filter((r) => r.status && r.status >= 400);
+    this._derived = out;
+    return out;
+  }
+
+  // Everything a finished request row prints, measured once per (row, width,
+  // privacy mode, source filter, expansion) instead of once per frame.
+  //
+  // The text of a row that is done cannot move any more than its own data can,
+  // yet a frame used to rebuild it for all 40 history rows: two `new Date()`
+  // conversions, the token/cache statistics, and every fit-to-width measurement
+  // in both lines. The width, privacy, source-bar and expansion knobs are in the
+  // key because the row's layout — and so its truncation — depends on them, and
+  // every field the text is built from is compared as well, so a row a test or a
+  // late gateway answer edits in place is measured again rather than served old.
+  doneRowModel(r, acctRow, gW, rowInnerW, showRowSourceBar) {
+    const masked = this.masked;
+    const cache = this._rowModelCache;
+    const hit = cache.get(r);
+    if (hit
+      && hit.rowInnerW === rowInnerW
+      && hit.gW === gW
+      && hit.masked === masked
+      && hit.srcBar === showRowSourceBar
+      && hit.selectedSource === this.selectedSource
+      && hit.expanded === (this.expandedRouteId === r.id)
+      && hit.acctRow === acctRow
+      && hit.status === r.status
+      && hit.ms === r.ms
+      && hit.out === r.out
+      && hit.in === r.in
+      && hit.cached === r.cached
+      && hit.tokens === r.tokens
+      && hit.ttft === r.ttft
+      && hit.routeTime === r.time
+      && hit.agent === r.agent
+      && hit.provider === r.provider
+      && hit.routeModel === r.model
+      && hit.served === r.served
+      && hit.routeGroup === r.group
+      && hit.routeTries === r.tries
+      && hit.usage === r.usage) {
+      return hit;
+    }
+
+
+    const agent = r.agent || "?";
+    const agentDisp = agentLabel(agent);
+    const group = r.group?.ref || r.group?.id || "";
+    const seat = acctRow || (masked ? this.seatEntry(r, r.tries?.at(-1)) : null);
+    const acct = seat ? this.seatDisplayName(seat) : this.seatDisplayName(null, r.provider || "?");
+    const rawModel = r.served || r.model || "";
+    const displayModel = (rawModel && rawModel !== group) ? rawModel : (acctRow?.model || "");
+    const model = displayModel || rawModel || "?";
+    const cleanModel = shortModelName(displayModel, r.provider, acctRow?.name || r.provider);
+    const badgeRaw = (group && cleanModel && group !== cleanModel)
+      ? `${group} · ${cleanModel}`
+      : (cleanModel || group || "");
+    const d = r.time ? new Date(r.time) : null;
+    const time = d ? [d.getHours(), d.getMinutes(), d.getSeconds()].map(n => String(n).padStart(2, "0")).join(":") : "";
+    const tries = r.tries?.length || 0;
+    const retry = tries > 1 ? `${tries} try · ` : "";
+    const tps = this.toksPerS(r);
+    const cacheHit = this.cacheHit(r);
+    const src = routeSourceInfo(r);
+    // the state dot and the seat's name share the request's colour:
+    // gold active, green answered, red failed — magpie's row read
+    const failed = r.status && r.status >= 400;
+    const errLabel = failed
+      ? `${r.status}${HTTP_REASONS[r.status] ? ` ${HTTP_REASONS[r.status]}` : ""}`
+      : "";
+    const statOk = `${retry}${this.fmtTok(r.tokens)} tok · ${this.fmtMs(r.ms)}${tps && tps !== "—" ? ` · ${tps}` : ""}${cacheHit != null ? ` · ${cacheHit}% cached` : ""}`;
+    const statFail = failed
+      ? `${retry}${errLabel}${r.tokens ? ` · ${this.fmtTok(r.tokens)} tok` : ""} · ${this.fmtMs(r.ms)}`
+      : statOk;
+    const stat = statFail;
+    const shown = !masked && acctRow?.who && acctRow.who !== acctRow.name
+      ? acctRow.who : null;
+    const expanded = this.expandedRouteId === r.id;
+    const modelDiff = r.model && r.served && r.served !== r.model && !r.model.endsWith(`/${r.served}`);
+    const modelLabel = modelDiff ? `${r.model} → ${r.served}` : model;
+    const metrics = [
+      r.ttft != null ? `TTFT ${this.fmtMs(r.ttft)}` : null,
+      r.in ? `in ${this.fmtTok(r.in)}` : null,
+      r.out ? `out ${this.fmtTok(r.out)}` : null,
+      cacheHit != null ? `cache hit ${cacheHit}%` : null,
+    ].filter(Boolean).join(" · ");
+    const ruleIntent = r.rule?.classified?.intent ? String(r.rule.classified.intent).trim() : "";
+    const ruleNum = (r.rule && r.rule.n != null && r.rule.n !== "" && Number.isFinite(Number(r.rule.n)))
+      ? Number(r.rule.n)
+      : null;
+    const detailRuleText = (!masked && ruleIntent)
+      ? `Rule: ${ruleIntent}`
+      : ((masked && ruleIntent && ruleNum != null) ? `Rule #${ruleNum}` : "");
+    const detailRuleTooltip = (!masked && ruleIntent) ? ruleIntent : "";
+
+    // Line 1: icon, agent, arrow, seat, badge, dot, clock.
+    const timeW = this.estTextW(time, 10, false);
+    const topAvail = Math.max(80, rowInnerW - 48 - timeW);
+    const agentMax = Math.min(84, Math.max(32, Math.floor(topAvail * 0.34)));
+    const agentTxt = this.fitText(agentDisp, 11.5, agentMax, true);
+    const afterAgent = Math.max(24, topAvail - this.estTextW(agentTxt, 11.5, true));
+    const acctNeed = this.estTextW(acct, 11, true);
+    const minBadgeTotal = badgeRaw ? 64 : 0;
+    const acctMax = acctNeed + minBadgeTotal <= afterAgent
+      ? acctNeed
+      : Math.max(28, Math.min(110, afterAgent - minBadgeTotal));
+    const acctTxt = this.fitText(acct, 11, acctMax, true);
+    // Line 1 fixed chrome is 48px without a badge (icon 13 + arrow 10 + spacer 2
+    // + dot 5 + 6×gap(3) 18) and 61px with one (+ 1×gap(3) 3 + badge shell px(4)*2
+    // + border 2 = 10), so the badge adds 13px of chrome beyond topAvail.
+    const badgeRem = afterAgent - this.estTextW(acctTxt, 11, true) - 13;
+    const groupPrefixW = (group && cleanModel && group !== cleanModel) ? this.estTextW(`${group} · `, 9.5, false) : 0;
+    const preferModelOnly = Boolean(group && cleanModel && group !== cleanModel
+      && badgeRem - groupPrefixW < Math.min(this.estTextW(cleanModel, 9.5, false), 26));
+    const badgeChosen = preferModelOnly ? cleanModel : badgeRaw;
+    const badgeTxt = (badgeChosen && badgeRem >= 20) ? this.fitText(badgeChosen, 9.5, badgeRem, false) : "";
+
+    // Line 2: source chip, statistics, and the account behind them.
+    const plW = gW < 270 ? 15 : 17;
+    const srcFilteredRow = Boolean(src.rawId && this.selectedSource === src.rawId);
+    // The bar is a plain colour chip: a 4px hit zone around it plus the row
+    // gap is all the width line 2 has to reserve for it.
+    const showSrcBar = showRowSourceBar && Boolean(src.rawId);
+    const srcTagW = (showSrcBar ? 8 : 0)
+      + (src.kindLabel ? (this.estTextW(src.kindLabel, 8, false) + 12) : 0);
+    const line2AvailW = Math.max(76, Math.max(100, rowInnerW - plW) - srcTagW);
+    const statW = this.estTextW(stat, 10, false);
+    const remShown = (!masked && shown) ? (line2AvailW - statW - 8) : 0;
+    const shownDoneTxt = remShown >= 28 ? this.fitText(shown, 10, Math.min(120, remShown), false) : "";
+    const rowSrcTip = masked
+      ? `${src.isSession ? "Session" : "Conversation"} (${srcFilteredRow ? "click to clear filter" : "click to filter"})`
+      : `${src.isSession ? "Session" : "Conv"}: ${src.rawId} (${srcFilteredRow ? "click to clear filter" : "click to filter"})`;
+
+    const out2 = {
+      // Layout inputs and the route fields the text above was built from, kept
+      // under names the display fields cannot collide with: `group`, `tries`
+      // and `time` below are the derived strings and counts, so the signature
+      // of the row itself needs its own keys.
+      rowInnerW, gW, masked, srcBar: showRowSourceBar, expanded, acctRow,
+      selectedSource: this.selectedSource,
+      status: r.status, ms: r.ms, out: r.out, in: r.in, cached: r.cached,
+      tokens: r.tokens, ttft: r.ttft, routeTime: r.time, agent: r.agent,
+      provider: r.provider, routeModel: r.model, served: r.served,
+      routeGroup: r.group, routeTries: r.tries, usage: r.usage,
+      agentDisp, group, acct, model, cleanModel, badgeRaw, time, tries,
+      retry, src, failed, stat, shown, modelLabel, metrics,
+      detailRuleText, detailRuleTooltip, plW,
+      agentTxt, acctTxt, badgeTxt, shownDoneTxt,
+      rowSrcTip, srcFilteredRow, showSrcBar,
+    };
+    cache.set(r, out2);
+    return out2;
   }
 
   recompute() {
@@ -2003,6 +2583,9 @@ export default class Routing extends View {
     // take free slots; nothing hops around and nothing flickers
     this.agents = this.stable(this.agents, agents, "id", MAX_AGENTS);
     this.accounts = this.stable(this.accounts, accounts, "key", MAX_ACCOUNTS);
+    // recompute() installs fresh column arrays; drop the layout memo so the
+    // next geometry() reads the new columns rather than the prior frame's.
+    this._geoCache = null;
   }
 
   stable(oldRows, freshRows, k, max) {
@@ -2029,8 +2612,7 @@ export default class Routing extends View {
     if (cache) {
       const hit = cache.get(key);
       if (hit !== undefined) return hit;
-    }
-    let w = 0;
+    }    let w = 0;
     for (let i = 0; i < str.length; i++) {
       const c = str.charCodeAt(i);
       // a surrogate pair is one astral code point, counted once as wide
@@ -2057,10 +2639,7 @@ export default class Routing extends View {
     }
     if (bold) w *= 1.04;
     const res = w > 0 ? Math.ceil(w) + 1 : 0;
-    if (cache) {
-      if (cache.size > 512) cache.clear();
-      cache.set(key, res);
-    }
+    if (cache) cache.put(key, res);
     return res;
   }
 
@@ -2072,20 +2651,28 @@ export default class Routing extends View {
     // estTextW always answers an integer, so a fractional budget below X
     // truncates exactly like floor(X): the cache key is the floor, never the
     // round — rounding 26.8 up to 27 would serve a too-long cached answer.
-    const key = cache ? `${px}|${bold ? 1 : 0}|${Math.floor(budget)}|${s}` : "";
+    const cap = Math.floor(budget);
+    const key = cache ? `${px}|${bold ? 1 : 0}|${cap}|${s}` : "";
     if (cache) {
       const hit = cache.get(key);
       if (hit !== undefined) return hit;
     }
     const w = (str) => this.estTextW(str, px, bold);
+    // Longest prefix that fits. Every code unit adds a non-negative width (a
+    // high surrogate counted alone and the same surrogate completing its pair
+    // both cost 1.00em, so a prefix never gets narrower by growing), which
+    // makes the old one-code-unit-at-a-time walk a search over a sorted range:
+    // halving it lands on the same prefix, only in log(n) measurements.
     let out = s;
-    if (w(out) > budget) {
-      while (out.length > 0 && w(out) > budget) out = out.slice(0, -1);
+    if (w(out) > cap) {
+      let lo = 0, hi = s.length; // w(s[:lo]) <= cap < w(s[:hi])
+      while (hi - lo > 1) {
+        const mid = (lo + hi) >> 1;
+        if (w(s.slice(0, mid)) <= cap) lo = mid; else hi = mid;
+      }
+      out = s.slice(0, lo);
     }
-    if (cache) {
-      if (cache.size > 512) cache.clear();
-      cache.set(key, out);
-    }
+    if (cache) cache.put(key, out);
     return out;
   }
 
@@ -2299,27 +2886,41 @@ export default class Routing extends View {
 
   geometry() {
     const W = this.size.width || 336;
+    const agents = this.agents || [];
+    const accounts = this.accounts || [];
+    // Same width, same two columns, same privacy mode → the identical layout.
+    // The identity of each column is in the key because recompute() installs a
+    // new array, and the length is in it too because seatOf() and start() push
+    // onto the array recompute() just handed over.
+    const memo = this._geoCache;
+    if (memo && memo.W === W && memo.agents === agents && memo.accounts === accounts
+      && memo.agentsN === agents.length && memo.accountsN === accounts.length
+      && memo.masked === this.masked) {
+      return memo.g;
+    }
     // Adaptive height: fit active stage rows with symmetric top/bottom padding
     // (at least 1 row so an empty stage still reads cleanly as a card)
-    const n = Math.max(1, (this.agents || []).length, (this.accounts || []).length);
+    const n = Math.max(1, agents.length, accounts.length);
     const H = 2 * PAD + n * ROW_H;
     const cy = (i) => PAD + i * ROW_H + ROW_H / 2;
     const ax = W < 280 ? 2 : 5;
     // Left chip chrome: BORDER(2) + px(5)*2(10) + ICON_BOX(13) + GAP(4) = 29
     const AGENT_CHROME = 29;
-    const agentNeed = (this.agents || []).reduce(
+    const agentNeed = agents.reduce(
       (m, a) => Math.max(m, AGENT_CHROME + this.estTextW(agentLabel(a?.id), 11, true)), 56);
     const agentMax = Math.min(104, Math.max(76, Math.round(W * 0.28)));
     const agentW = Math.max(56, Math.min(agentMax, agentNeed));
     const acctLayout = this.acctPillLayout(W, agentW);
     const { acctW, sx, sky } = acctLayout;
-    return {
+    const g = {
       W, H, agentW, acctW, sky,
       gapX: (ax + agentW + sx) / 2, // the middle of the sky between the columns
       acctLayout,
       agent: (i) => ({ x1: ax, x2: ax + agentW, cy: cy(i) }),
       acct: (i) => ({ x1: sx, x2: sx + acctW, cy: cy(i) }),
     };
+    this._geoCache = { W, agents, accounts, agentsN: agents.length, accountsN: accounts.length, masked: this.masked, g };
+    return g;
   }
 
   agentIndex(id) { return this.agents.findIndex(a => a.id === id); }
@@ -3265,6 +3866,18 @@ export default class Routing extends View {
     }
   }
 
+  // Cooldowns are keyed by provider/seat and grow without bound on a gateway
+  // that keeps inventing ids. Keep the newest 256 and shed entries older than
+  // a day first; both cooldown windows are far shorter than that, so a live
+  // key can never be evicted while it is still suppressing an alert.
+  rememberAlertCooldown(key, now) {
+    if (!this.alertCooldowns.has(key) && this.alertCooldowns.size >= 256) {
+      const oldest = this.alertCooldowns.entries().next();
+      if (!oldest.done) this.alertCooldowns.delete(oldest.value[0]);
+    }
+    this.alertCooldowns.set(key, now);
+  }
+
   maybeAlertQuota(provId, label, left, now = Date.now()) {
     const prev = this.prevQuotaLeft.get(provId);
     const prevTier = this.prevQuotaTier.get(provId)
@@ -3278,7 +3891,7 @@ export default class Routing extends View {
     const key = `q:${provId}`;
     const lastAt = this.alertCooldowns.get(key) || 0;
     if (!escalated && now - lastAt < 15 * 60 * 1000) return;
-    this.alertCooldowns.set(key, now);
+    this.rememberAlertCooldown(key, now);
     const rate = this.burnRateOf(provId, now);
     const tail = rate ? ` · ~${rate.pctPerHr}%/h` : "";
     notify({
@@ -3326,7 +3939,7 @@ export default class Routing extends View {
     const key = `err:${seat?.key || safeProvider || "provider"}`;
     const lastAt = this.alertCooldowns.get(key) || 0;
     if (now - lastAt < 2 * 60 * 1000) return;
-    this.alertCooldowns.set(key, now);
+    this.rememberAlertCooldown(key, now);
     const reason = HTTP_REASONS[r.status] ? ` ${HTTP_REASONS[r.status]}` : "";
     notify({
       title: "Magpie Request Failed",
@@ -3785,44 +4398,18 @@ export default class Routing extends View {
   quotaPanel(t) {
     const W = this.size.width || 336;
     const pal = statusPalette(t);
+    const now = Date.now();
+    const M = this.quotaPanelModel(t, W, now);
+    const providers = M.providers;
+    const provIds = M.provIds;
+    const nameW = M.nameW, barW = M.barW, tightFams = M.tightFams;
+    const fromProvIdx = (id) => this.dragProvider ? provIds.indexOf(id) : -1;
+    // A drag that began on an expanded row stays on the expanded layout until
+    // the pointer is released, even if the panel's open flag was toggled in
+    // between; the drop targets must still be there to finish the drag.
     try {
-      const providers = this.orderedProviders();
-      const provIds = providers.map(([id]) => id);
       const acctKeysByProv = new Map();
       const rows = [];
-      const nameW = Math.max(68, Math.min(118, W - 196));
-      const barW = Math.max(40, Math.min(84, W - 220));
-      const titleCase = (s) => String(s || "").replace(/\b([a-z])([a-z]*)\b/g, (_, a, b) => a.toUpperCase() + b);
-      const poolOf = (w) => {
-        if (w.pool) return w.pool;
-        const n = w.name.toLowerCase();
-        if (/claude|gpt/.test(n)) return "claude & gpt";
-        const m = n.match(/^([a-z0-9 .&-]+?)(?:\s*·|$)/);
-        return m ? m[1].trim() : n;
-      };
-      const creditRank = (name) => /^credits$/i.test(name) ? 0
-        : /^extra\s+credits$/i.test(name) ? 1
-        : /^total\s+credits$/i.test(name) ? 2 : -1;
-      // A provider's accounts are alternative seats on the same allowances, so
-      // the provider holds, per allowance, whatever its best-off account holds.
-      const summarizeGroup = (group) => {
-        const accts = group.accounts || [];
-        const best = new Map();
-        // accounts that each hold one allowance hold the same one, whatever
-        // the gateway called its window on each of them
-        const oneEach = accts.every((a) => (a.allow || []).length <= 1);
-        for (const a of accts) for (const h of a.allow || []) {
-          const label = oneEach ? "" : h.label;
-          const cur = best.get(label);
-          const better = !cur || h.left > cur.left
-            || (h.left === cur.left && (h.long?.left ?? 0) > (cur.long?.left ?? 0));
-          if (better) best.set(label, h);
-        }
-        const allow = [...best.values()];
-        const bestBalance = allow.length ? "" : (accts.find((a) => a.balance)?.balance || "");
-        const allErr = !allow.length && !bestBalance && accts.length > 0 && accts.every((a) => Boolean(a.error));
-        return { allow, bestBalance, allErr, count: accts.length };
-      };
       // the pieces of a quotaRead, set side by side
       const readEl = (read, size) => h_flex().items_center().flex_none()
         .children(read.segs.map((g) => div().text_size(size).flex_none()
@@ -3831,8 +4418,6 @@ export default class Routing extends View {
           .when(Boolean(g.strong), (el) => el.font_semibold())
           .child(g.text)));
       const plainEl = (text, color, size) => div().text_size(size).font_semibold().text_color(color).flex_none().child(text);
-      // a row too narrow for a pair per family gives each family its one number
-      const tightFams = W < 300;
       const statusEl = (allow, balance, error, size, compact = false) => {
         const fams = compact ? null : this.quotaFamilies(allow);
         if (fams) {
@@ -3852,83 +4437,55 @@ export default class Routing extends View {
         return plainEl("Ready", pal.ok, size);
       };
       const acctStatusBadge = (q) => statusEl(q.allow, q.balance, q.error, 8.5);
-      const buildAccountBars = (q, wName) => {
-        const wins = (q.windows || []).filter((w) => !w.text)
-          .sort((a, b) => {
-            const ca = creditRank(a.name), cb = creditRank(b.name);
-            if (ca >= 0 && cb >= 0) return ca - cb;
-            const pa = poolOf(a), pb = poolOf(b);
-            if (pa !== pb) {
-              const rank = /gemini/i.test(pa) ? 0 : /claude|gpt/.test(pa) ? 1 : 2;
-              const rankB = /gemini/i.test(pb) ? 0 : /claude|gpt/.test(pb) ? 1 : 2;
-              if (rank !== rankB) return rank - rankB;
-              return pa.localeCompare(pb);
-            }
-            return Date.parse(a.resetsAt || "9999") - Date.parse(b.resetsAt || "9999");
-          })
-          .slice(0, 10);
-        const nextReset = q.leftResetsAt || wins.map((w) => w.resetsAt).filter(Boolean).sort()[0];
-        const barRows = wins.map((w) => {
-          const label = titleCase(w.name);
-          const left = this.winLeft(w);
-          const frac = w.unlimited ? 1 : Math.max(0, Math.min(1, left / 100));
-          const exhausted = !w.unlimited && Math.round(left) <= 0;
-          const color = w.unlimited ? pal.ok : left < 10 ? pal.err : left < 30 ? pal.warn : pal.ok;
-          const valText = w.unlimited ? "Unlimited" : exhausted ? "Exhausted" : `${Math.round(left)}%`;
-          return h_flex().items_center().gap(5)
-            .child(div().w(wName).text_size(8.5).text_color(t.muted).flex_none().truncate().child(label))
-            .child(div().w(barW).h(3).rounded(2).bg(t.border).flex_none()
-              .when(frac > 0, (el) => el.child(div().h_full().rounded(2).w(Math.max(2, Math.round(barW * frac))).bg(color))))
-            .child(div().text_size(8.5).text_color(color).flex_none().child(valText));
-        });
-        if (wins.length && q.balance) {
-          barRows.push(div().text_size(8.5).text_color(t.muted).child(`Balance: ${q.balance}`));
-        } else if (wins.length && q.balanceError) {
-          barRows.push(div().text_size(8.5).text_color(t.dim).child(`Balance: ${shortQuotaError(q.balanceError, this.masked)}`));
-        } else if (!wins.length && q.balance) {
-          barRows.push(div().text_size(9.5).text_color(pal.ok).child(`${q.balance} left`));
-        } else if (!wins.length && q.error) {
-          barRows.push(div().text_size(8.5).text_color(t.dim).child(`Balance: ${shortQuotaError(q.error, this.masked)}`));
-        } else if (!wins.length && typeof q.left === "number" && Number.isFinite(q.left) && Math.round(q.left) <= 0) {
-          // an account that reports nothing but an empty share reads as
-          // exhausted in the hover card; the expanded bars read the same,
-          // never the green plenty-of-juice line of an untouched account
-          barRows.push(h_flex().items_center().gap(6)
-            .child(div().size(5).rounded(2.5).bg(pal.err).flex_none())
-            .child(div().text_size(9).font_semibold().text_color(pal.err).child("Exhausted")));
-        } else if (!wins.length) {
-          barRows.push(h_flex().items_center().gap(6)
-            .child(div().size(5).rounded(2.5).bg(pal.ok).flex_none())
-            .child(div().text_size(9).text_color(pal.ok).child("Plenty Of Juice — Build On.")));
+      // Build the rows from pure model data. The label, colour, fill, sort and
+      // footer text were computed once in quotaPanelModel(); this pass only
+      // makes fresh gpui-kit nodes, never reuses one.
+      const buildAccountBars = (q, idx, wName) => {
+        const pm = M.provModels[idx];
+        const data = pm.bars[pm.accounts.indexOf(q)];
+        const { bars, foot, nextReset } = data;
+        const barRows = bars.map((b) => h_flex().items_center().gap(5)
+          .child(div().w(wName).text_size(8.5).text_color(t.muted).flex_none().truncate().child(b.label))
+          .child(div().w(barW).h(3).rounded(2).bg(t.border).flex_none()
+            .when(b.frac > 0, (el) => el.child(div().h_full().rounded(2).w(Math.max(2, Math.round(barW * b.frac))).bg(b.color))))
+          .child(div().text_size(8.5).text_color(b.color).flex_none().child(b.valText)));
+        if (foot) {
+          if (foot.dot) {
+            barRows.push(h_flex().items_center().gap(6)
+              .child(div().size(5).rounded(2.5).bg(foot.color).flex_none())
+              .child(div().text_size(foot.size).font_semibold().text_color(foot.color).child(foot.text)));
+          } else {
+            barRows.push(div().text_size(foot.size).text_color(foot.color).child(foot.text));
+          }
         }
         return { barRows, nextReset };
       };
-
-      const fromProvIdx = this.dragProvider ? provIds.indexOf(this.dragProvider) : -1;
+      // Folded by default: the expanded rows, their scroll container and the
+      // bar builder are never built while the strip shows only its chips. They
+      // are still built for a drag in progress, which needs the drop targets.
+      if (!this.quotaOpen && !this.dragProvider && !this.dragAcct
+        && !this._quotaDragTag) {
+        return this.renderQuotaSummary(t, pal, M, providers, provIds, statusEl, now);
+      }
 
       for (let provIdx = 0; provIdx < providers.length; provIdx++) {
         const [id, group] = providers[provIdx];
-        const rawAccounts = group.accounts || [];
+        const pm = M.provById.get(id);
+        const rawAccounts = pm.rawAccounts;
         if (!rawAccounts.length) continue;
-        const accounts = this.orderedAccounts(id, rawAccounts);
-        const acctKeys = accounts.map((a) => a.key);
+        const accounts = pm.accounts;
+        const acctKeys = pm.acctKeys;
         acctKeysByProv.set(id, acctKeys);
         const provFolded = !this.expandedProviders.has(id);
         const provDragging = this.dragProvider === id && this.overProvider !== id;
         const provDropTarget = this.dragProvider !== null && this.overProvider === id && this.dragProvider !== id;
-        const provRate = this.burnRateOf(id);
+        const provRate = pm.rate;
 
         if (accounts.length === 1) {
           const q = accounts[0];
-          const { barRows, nextReset } = buildAccountBars(q, nameW);
-          const badgeParts = [];
-          const safeAlias = this.safeAcctAlias(q);
-          if (safeAlias) badgeParts.push(safeAlias);
-          if (q.plan && q.plan.toLowerCase() !== safeAlias.toLowerCase()) {
-            badgeParts.push(titleCase(q.plan));
-          }
-          const badge = badgeParts.join(" · ");
-          const who = !this.masked && q.user ? q.user : "";
+          const { barRows, nextReset } = buildAccountBars(q, provIdx, nameW);
+          const badge = pm.badge;
+          const who = pm.who;
           const foldedStatus = provFolded ? acctStatusBadge(q) : null;
           rows.push(v_flex().relative().id(`quota-prov-${id}`).gap(2)
             .when(provDragging, (el) => el.opacity(0.45))
@@ -3954,6 +4511,7 @@ export default class Routing extends View {
                 this.overProvider = id;
                 this.dragAcct = null;
                 this.overAcct = null;
+                this._quotaDragTag = true;
               })
               .child(div().w(8).text_size(9).text_color(t.dim).flex_none().child(provFolded ? "▸" : "▾"))
               .child(iconEl(id, 14, t.muted, this.providerIcons))
@@ -3974,29 +4532,16 @@ export default class Routing extends View {
           continue;
         }
 
-        const plans = accounts.map((a) => (a.plan ? titleCase(a.plan) : "")).filter(Boolean);
-        const sharedPlan = plans.length === accounts.length && new Set(plans).size === 1 ? plans[0] : "";
-        const subNameW = Math.max(64, nameW - 6);
-        const baseLabels = accounts.map((q, idx) => this.safeAcctAlias(q)
-          ? (!this.masked && q.user ? `${q.alias} · ${q.user}` : q.alias)
-          : (!this.masked && q.user ? q.user : `Account ${q.num || idx + 1}`));
-        const labelCounts = new Map();
-        for (const lbl of baseLabels) labelCounts.set(lbl, (labelCounts.get(lbl) || 0) + 1);
-        const labelSeen = new Map();
+        const sharedPlan = pm.sharedPlan;
         const fromAcctIdx = this.dragAcct?.prov === id ? acctKeys.indexOf(this.dragAcct.key) : -1;
 
         const subBlocks = accounts.map((q, idx) => {
-          const { barRows, nextReset } = buildAccountBars(q, subNameW);
-          const baseLbl = baseLabels[idx];
-          const seenIdx = (labelSeen.get(baseLbl) || 0) + 1;
-          labelSeen.set(baseLbl, seenIdx);
-          const acctLabel = (labelCounts.get(baseLbl) || 0) > 1 ? `${baseLbl} #${seenIdx}` : baseLbl;
-          const acctPlanRaw = q.plan ? titleCase(q.plan) : "";
-          const acctPlan = acctPlanRaw && acctPlanRaw !== sharedPlan && acctPlanRaw.toLowerCase() !== String(q.alias || "").toLowerCase()
-            ? acctPlanRaw : "";
-          const dotColor = q.left != null
-            ? (q.left < 10 ? pal.err : q.left < 30 ? pal.warn : pal.ok)
-            : (q.error && !q.balance ? pal.err : pal.ok);
+          const info = pm.acctPlans[idx];
+          const subNameW = info.subNameW;
+          const { barRows, nextReset } = buildAccountBars(q, provIdx, subNameW);
+          const acctLabel = info.acctLabel;
+          const acctPlan = info.acctPlan;
+          const dotColor = info.dotColor;
           const acctFolded = !this.expandedAccounts.has(`${id}::${q.key}`);
           const acctStatus = acctFolded ? acctStatusBadge(q) : null;
           const acctDragging = this.dragAcct?.prov === id && this.dragAcct.key === q.key && this.overAcct !== q.key;
@@ -4026,6 +4571,7 @@ export default class Routing extends View {
                 this.overAcct = q.key;
                 this.dragProvider = null;
                 this.overProvider = null;
+                this._quotaDragTag = true;
               })
               .child(div().w(7).text_size(8.5).text_color(t.dim).flex_none().child(acctFolded ? "▸" : "▾"))
               .child(div().size(5).rounded(2.5).bg(dotColor).flex_none())
@@ -4042,7 +4588,7 @@ export default class Routing extends View {
             ));
         });
 
-        const grpSummary = provFolded ? summarizeGroup(group) : null;
+        const grpSummary = provFolded ? pm.summary : null;
         const grpEl = grpSummary
           ? statusEl(grpSummary.allow, grpSummary.bestBalance, grpSummary.allErr, 8.5) : null;
 
@@ -4094,12 +4640,13 @@ export default class Routing extends View {
           .when(!provFolded, (el) => el.child(v_flex().pl(14).gap(5).children(subBlocks)))
           .when(provDropTarget, (el) => el.child(
             div().absolute().left(2).right(2).h(2).rounded(1).bg(t.accent)
-              .when(fromProvIdx < provIdx, (line) => line.bottom(0))
-              .when(fromProvIdx > provIdx, (line) => line.top(0))
+              .when(fromProvIdx(id) < provIdx, (line) => line.bottom(0))
+              .when(fromProvIdx(id) > provIdx, (line) => line.top(0))
           )));
       }
       if (!rows.length) rows.push(div().text_size(10).text_color(t.dim).child("No quota reported yet."));
       const commitAnyDrag = (cx2) => {
+        this._quotaDragTag = false;
         let hadDrag = false;
         let reordered = false;
         if (this.dragAcct) {
@@ -4121,27 +4668,44 @@ export default class Routing extends View {
           .on_mouse_up("left", (_e, cx2) => { commitAnyDrag(cx2); })
           .children(rows))
         .child(Scrollbar.vertical("quota-body").absolute().inset_0());
-      const shortName = (id, name) => {
-        const clean = provLabel(name || id)
-          .replace(/\s*·\s*Remote magpie$/i, "")
-          .replace(/\s*\((China|International)\)$/i, "")
-          .replace(/^Google\s+/i, "");
-        return clean || String(id);
+      return this.renderQuotaSummary(t, pal, M, providers, provIds, statusEl, now, body);
+
+    } catch (e) {
+      return div().mx(10).mb(6).p(8).rounded(10).bg(t.canvas).border(1).border_color(t.border)
+        .text_size(9).text_color(t.blocked)
+        .child(`quotaPanel: ${e.message}`);
+    }
+  }
+
+
+  // The folded strip: the same header and summary chips the open panel shows,
+  // without ever building an expanded row or its scroll container.
+  renderQuotaSummary(t, pal, M, providers, provIds, statusEl, now, body = null) {
+    try {
+      const commitAnyDrag = (cx2) => {
+        this._quotaDragTag = false;
+        let reordered = false;
+        if (this.dragAcct) {
+          reordered = this.finishAcctDrag(this.dragAcct.prov, null, []) || reordered;
+        }
+        if (this.dragProvider) {
+          reordered = this.finishProviderDrag(null, provIds) || reordered;
+        }
+        if (reordered) this.lastDragEndAt = Date.now();
+        if (this.dragProvider || this.dragAcct) cx2?.notify?.();
+        return reordered;
       };
-      const withMetrics = providers.map(([id, g]) => [id, g, summarizeGroup(g)]);
-      const chipProviders = withMetrics
-        .filter(([, , s]) => s.allow.length || s.bestBalance)
-        .concat(withMetrics.filter(([, , s]) => !s.allow.length && !s.bestBalance && !s.allErr))
-        .concat(withMetrics.filter(([, , s]) => s.allErr))
-        .slice(0, 6);
-      const summaryChips = chipProviders.map(([id, group, s]) => {
-        const nameMax = s.count > 1 ? 62 : 76;
-        const nameTxt = this.fitText(shortName(id, group.name), 9, nameMax, false);
+      const summaryChips = M.chipIds.map((id) => {
+        const pm = M.provById.get(id);
+        const group = pm.group;
+        const s = pm.summary;
+        const nameTxt = M.chipNames.get(id);
         return h_flex().id(`quota-chip-${id}`).items_center().gap(4).flex_none()
           .on_hover((isOn, cx2) => {
+            const prev = this.hoveredQuotaProv;
             if (isOn) this.hoveredQuotaProv = id;
-            else if (this.hoveredQuotaProv === id) this.hoveredQuotaProv = null;
-            cx2.notify();
+            else if (prev === id) this.hoveredQuotaProv = null;
+            if (prev !== this.hoveredQuotaProv) cx2.notify();
           })
           .child(iconEl(id, 11, t.muted, this.providerIcons))
           .child(div().text_size(9).text_color(t.muted).overflow_hidden().whitespace_nowrap().child(nameTxt))
@@ -4198,7 +4762,7 @@ export default class Routing extends View {
             .child(svg("mods/routing/icons/refresh.svg").size(10.5).flex_none()
               .text_color(this.quotaBusy ? t.accent : t.dim)
               .when(this.quotaBusy, ic => ic.loop("opacity", { from: 0.4, to: 1.0, period: 800 })))))
-        .child(this.quotaOpen ? body : summaryRow);
+        .child(body || summaryRow);
     } catch (e) {
       return div().mx(10).mb(6).p(8).rounded(10).bg(t.canvas).border(1).border_color(t.border)
         .text_size(9).text_color(t.blocked)
@@ -4602,14 +5166,27 @@ export default class Routing extends View {
       return poly;
     };
 
+    // A pulse walks its polyline from low s to high s, and the segments are
+    // drawn low-to-high too. pointAt() answers with a binary search over the
+    // cumulative lengths, so keeping one cursor that only moves forward makes
+    // every sample amortized O(1) instead of restarting the search each time.
+    // The sampled coordinates are pointAt()'s own values at the same s, byte
+    // for byte — the cursor only remembers which segment those values came
+    // from, it never changes the interpolation.
     const sliceCurvePath = (poly, s0, s1, width) => {
       if (!poly || s1 - s0 < 0.6) return null;
       const p0 = this.pointAt(poly, s0);
       let pb = PathBuilder.stroke(width).move_to(p0.x, p0.y);
       const steps = Math.max(1, Math.ceil((s1 - s0) / 4.5));
+      const { len } = poly;
+      let cursor = 0;
       for (let step = 1; step <= steps; step++) {
-        const p = this.pointAt(poly, s0 + ((s1 - s0) * step) / steps);
-        pb = pb.line_to(p.x, p.y);
+        const s = Math.max(0, Math.min(poly.L, s0 + ((s1 - s0) * step) / steps));
+        while (cursor < len.length - 2 && len[cursor + 1] <= s) cursor++;
+        const lo = cursor, hi = cursor + 1;
+        const f = len[hi] > len[lo] ? (s - len[lo]) / (len[hi] - len[lo]) : 0;
+        pb = pb.line_to(poly.xs[lo] + (poly.xs[hi] - poly.xs[lo]) * f,
+          poly.ys[lo] + (poly.ys[hi] - poly.ys[lo]) * f);
       }
       return pb.build();
     };
@@ -4828,9 +5405,10 @@ export default class Routing extends View {
         .border(1).border_color(selected ? t.accent : on ? rgba(a.color, 0.85) : hovered ? t.selected : t.border)
         .when(!on && hasLive && !hovered && !selected, el => el.opacity(0.48))
         .on_hover((isOn, cx2) => {
+          const prev = this.hoveredAgent;
           if (isOn) this.hoveredAgent = a.id;
-          else if (this.hoveredAgent === a.id) this.hoveredAgent = null;
-          cx2.notify();
+          else if (prev === a.id) this.hoveredAgent = null;
+          if (prev !== this.hoveredAgent) cx2.notify();
         })
         .when(canCli, el => el.on_mouse_down("right", (_e, cx2) => {
           cx2.stop_propagation();
@@ -4892,9 +5470,10 @@ export default class Routing extends View {
         .border_color(errShake ? pal.err : selected ? t.accent : hot ? rgba(hot, 0.75) : hovered ? t.selected : t.border)
         .when(!hot && hasLive && !hovered && !selected, el => el.opacity(0.48))
         .on_hover((isOn, cx2) => {
+          const prev = this.hoveredAcct;
           if (isOn) this.hoveredAcct = a.key;
-          else if (this.hoveredAcct === a.key) this.hoveredAcct = null;
-          cx2.notify();
+          else if (prev === a.key) this.hoveredAcct = null;
+          if (prev !== this.hoveredAcct) cx2.notify();
         })
         .on_click((_, cx2) => {
           this.selectedAcct = selected ? null : a.key;
@@ -4932,16 +5511,21 @@ export default class Routing extends View {
     };
     // One conversation needs no per-row colour key: the bar appears only once
     // more than one conversation shares the list, or while a filter is active.
-    const distinctSources = new Set();
-    for (const r of this.routes.values()) {
-      const sid = normalizeSourceId(r);
-      if (sid) distinctSources.add(sid);
-    }
+    // The sorted list, its splits and the source keys are the frame's cached
+    // derived views of the route table.
+    const views = this.derivedViews();
+    const distinctSources = views.distinctSources;
     const showRowSourceBar = distinctSources.size > 1 || Boolean(this.selectedSource);
-    const routes = [...this.routes.values()].sort((a, b) => b.id - a.id).filter(matchesFilter);
-    const inFlightAll = routes.filter(r => !r.done);
-    const recentAll = routes.filter(r => r.done).slice(0, 40);
-    const errorRoutes = recentAll.filter(r => r.status && r.status >= 400);
+    // With no filter on, the list is exactly the cached views. A filter is
+    // applied to the whole sorted table before the history cap is cut — the
+    // way it always was — so 40 *matching* rows survive, not whatever the
+    // unfiltered 40 happened to contain.
+    const filtering = Boolean(this.selectedAgent || this.selectedAcct || this.selectedSource);
+    const routes = filtering ? views.sortedRoutes.filter(matchesFilter) : views.sortedRoutes;
+    const inFlightAll = filtering ? routes.filter((r) => !r.done) : views.inFlightAll;
+    const recentAll = (filtering ? routes.filter((r) => r.done) : views.recentAll).slice(0, 40);
+    const errorRoutes = (recentAll === views.recentAll ? views.errorRoutes : recentAll)
+      .filter((r) => r.status && r.status >= 400);
     if ((this.statusFilter === "active" && !inFlightAll.length) || (this.statusFilter === "error" && !errorRoutes.length)) {
       this.statusFilter = null;
     }
@@ -4949,62 +5533,76 @@ export default class Routing extends View {
     const inFlight = activeFilter === "error" ? [] : inFlightAll;
     const recent = activeFilter === "active" ? [] : (activeFilter === "error" ? errorRoutes : recentAll);
 
+    // A source filter has no readable name to print, so its chip shows the
+    // conversation's colour instead of a short code.
     const rowFor = (r) => {
-      const agent = r.agent || "?";
-      const agentDisp = agentLabel(agent);
-      const group = r.group?.ref || r.group?.id || "";
       const seatKey = r.tries?.length ? this.seatOf(r, r.tries.length - 1) : null;
       const acctRow = seatKey ? this.acctOf(seatKey) : null;
-      const seat = acctRow || (this.masked ? this.seatEntry(r, r.tries?.at(-1)) : null);
-      const acct = seat ? this.seatDisplayName(seat) : this.seatDisplayName(null, r.provider || "?");
-      const rawModel = r.served || r.model || "";
-      const displayModel = (rawModel && rawModel !== group) ? rawModel : (acctRow?.model || "");
-      const model = displayModel || rawModel || "?";
-      const cleanModel = shortModelName(displayModel, r.provider, acctRow?.name || r.provider);
-      const badgeRaw = (group && cleanModel && group !== cleanModel)
-        ? `${group} · ${cleanModel}`
-        : (cleanModel || group || "");
-      const d = r.time ? new Date(r.time) : null;
-      const time = d ? [d.getHours(), d.getMinutes(), d.getSeconds()].map(n => String(n).padStart(2, "0")).join(":") : "";
+      const expanded = this.expandedRouteId === r.id;
+      const rowInnerW = Math.max(160, (g.W + 14) - 4);
+      // A finished row has stopped moving, so everything the row prints for it
+      // comes out of its display model; an in-flight row still changes every
+      // frame and is measured below exactly as it always was.
+      const doneModel = r.done ? this.doneRowModel(r, acctRow, g.W, rowInnerW, showRowSourceBar) : null;
+      const agent = doneModel ? doneModel.agent : (r.agent || "?");
+      const group = doneModel ? doneModel.group : (r.group?.ref || r.group?.id || "");
+      const acct = doneModel ? doneModel.acct
+        : (() => {
+          const seat = acctRow || (this.masked ? this.seatEntry(r, r.tries?.at(-1)) : null);
+          return seat ? this.seatDisplayName(seat) : this.seatDisplayName(null, r.provider || "?");
+        })();
+      const rawModel = (!doneModel && (r.served || r.model)) ? (r.served || r.model) : "";
+      const displayModel = (rawModel && rawModel !== group) ? rawModel : (!doneModel ? (acctRow?.model || "") : "");
+      const model = doneModel ? doneModel.model : (displayModel || rawModel || "?");
+      const cleanModel = doneModel ? doneModel.cleanModel : shortModelName(displayModel, r.provider, acctRow?.name || r.provider);
+      const badgeRaw = doneModel ? doneModel.badgeRaw
+        : ((group && cleanModel && group !== cleanModel) ? `${group} · ${cleanModel}` : (cleanModel || group || ""));
+      const time = doneModel ? doneModel.time
+        : (() => {
+          const d = r.time ? new Date(r.time) : null;
+          return d ? [d.getHours(), d.getMinutes(), d.getSeconds()].map(n => String(n).padStart(2, "0")).join(":") : "";
+        })();
       const tries = r.tries?.length || 0;
       const retry = tries > 1 ? `${tries} try · ` : "";
-      const tps = r.done ? this.toksPerS(r) : "";
-      const cache = r.done ? this.cacheHit(r) : null;
-      const src = routeSourceInfo(r);
+      // Only the pieces an in-flight row still needs are computed here; a
+      // finished row took all of them from its display model above.
+      const tps = (r.done && !doneModel) ? this.toksPerS(r) : "";
+      const cache = (r.done && !doneModel) ? this.cacheHit(r) : null;
+      const src = doneModel ? doneModel.src : routeSourceInfo(r);
       // the state dot and the seat's name share the request's colour:
       // gold active, green answered, red failed — magpie's row read
-      const failed = r.done && r.status && r.status >= 400;
-      const errLabel = failed
+      const failed = doneModel ? doneModel.failed : (r.done && r.status && r.status >= 400);
+      const errLabel = (!doneModel && failed)
         ? `${r.status}${HTTP_REASONS[r.status] ? ` ${HTTP_REASONS[r.status]}` : ""}`
         : "";
-      const stat = r.done
-        ? (failed
-          ? `${retry}${errLabel}${r.tokens ? ` · ${this.fmtTok(r.tokens)} tok` : ""} · ${this.fmtMs(r.ms)}`
-          : `${retry}${this.fmtTok(r.tokens)} tok · ${this.fmtMs(r.ms)}${tps && tps !== "—" ? ` · ${tps}` : ""}${cache != null ? ` · ${cache}% cached` : ""}`)
-        : `${retry}${this.fmtElapsed(now - new Date(r.time).getTime())}`;
+      const stat = doneModel ? doneModel.stat
+        : (r.done
+          ? (failed
+            ? `${retry}${errLabel}${r.tokens ? ` · ${this.fmtTok(r.tokens)} tok` : ""} · ${this.fmtMs(r.ms)}`
+            : `${retry}${this.fmtTok(r.tokens)} tok · ${this.fmtMs(r.ms)}${tps && tps !== "—" ? ` · ${tps}` : ""}${cache != null ? ` · ${cache}% cached` : ""}`)
+          : `${retry}${this.fmtElapsed(now - new Date(r.time).getTime())}`);
       const whoColor = !r.done ? pal.warn : failed ? pal.err : pal.ok;
       const dotColor = !r.done ? pal.pulse : failed ? pal.err : pal.ok;
-      const shown = !this.masked && acctRow?.who && acctRow.who !== acctRow.name
-        ? acctRow.who : null;
-      const expanded = this.expandedRouteId === r.id;
-      const modelDiff = r.model && r.served && r.served !== r.model && !r.model.endsWith(`/${r.served}`);
-      const modelLabel = modelDiff ? `${r.model} → ${r.served}` : model;
-      const metrics = [
+      const shown = doneModel ? doneModel.shown
+        : (!this.masked && acctRow?.who && acctRow.who !== acctRow.name ? acctRow.who : null);
+      const modelDiff = (!doneModel && r.model && r.served && r.served !== r.model && !r.model.endsWith(`/${r.served}`));
+      const modelLabel = doneModel ? doneModel.modelLabel : (modelDiff ? `${r.model} → ${r.served}` : model);
+      const metrics = doneModel ? doneModel.metrics : [
         r.ttft != null ? `TTFT ${this.fmtMs(r.ttft)}` : null,
         r.in ? `in ${this.fmtTok(r.in)}` : null,
         r.out ? `out ${this.fmtTok(r.out)}` : null,
         cache != null ? `cache hit ${cache}%` : null,
       ].filter(Boolean).join(" · ");
-      const ruleIntent = r.rule?.classified?.intent ? String(r.rule.classified.intent).trim() : "";
+      const ruleIntent = (!doneModel && r.rule?.classified?.intent) ? String(r.rule.classified.intent).trim() : "";
       const ruleNum = (r.rule && r.rule.n != null && r.rule.n !== "" && Number.isFinite(Number(r.rule.n)))
         ? Number(r.rule.n)
         : null;
-      const detailRuleText = (!this.masked && ruleIntent)
-        ? `Rule: ${ruleIntent}`
-        : ((this.masked && ruleIntent && ruleNum != null) ? `Rule #${ruleNum}` : "");
-      const detailRuleTooltip = (!this.masked && ruleIntent) ? ruleIntent : "";
+      const detailRuleText = doneModel ? doneModel.detailRuleText
+        : ((!this.masked && ruleIntent)
+          ? `Rule: ${ruleIntent}`
+          : ((this.masked && ruleIntent && ruleNum != null) ? `Rule #${ruleNum}` : ""));
+      const detailRuleTooltip = doneModel ? doneModel.detailRuleTooltip : ((!this.masked && ruleIntent) ? ruleIntent : "");
 
-      const rowInnerW = Math.max(160, (g.W + 14) - 4);
       const detailBarW = Math.max(120, Math.round(rowInnerW - 22));
       const buildSegBar = (segs, totalVal, hPx) => {
         if (!segs.length || totalVal <= 0) return null;
@@ -5035,8 +5633,7 @@ export default class Routing extends View {
       let diagBadges = null;
       let diagFooter = null;
       if (expanded) {
-        if (r.prompt?.tokens > 0) {
-          const pTok = r.prompt.tokens;
+        if (r.prompt?.tokens > 0) {          const pTok = r.prompt.tokens;
           const pWin = r.prompt.window || 0;
           const pPct = pWin > 0 ? Math.min(100, Math.round((pTok / pWin) * 100)) : null;
           const pCol = pPct == null ? t.muted : pPct >= 85 ? pal.err : pPct >= 60 ? pal.warn : pal.ok;
@@ -5181,17 +5778,33 @@ export default class Routing extends View {
         .when(Boolean(ctxBlock), el => el.child(ctxBlock))
         .when(Boolean(timingBlock), el => el.child(timingBlock))
         .when(Boolean(diagFooter), el => el.child(diagFooter)) : null;
+
+      // Both lines' text: a finished row reads what its display model measured
+      // the one time it was drawn; an in-flight row is laid out here because its
+      // statistics, timer and phase change between frames.
+      let agentTxt, acctTxt, badgeTxt, shownDoneTxt, plW, rowSrcTip, srcFilteredRow, showSrcBar;
+      let fallbackBadge = "", showPhase = false, activePhase = "", activeMetaTxt = "";
+      if (doneModel) {
+        agentTxt = doneModel.agentTxt;
+        acctTxt = doneModel.acctTxt;
+        badgeTxt = doneModel.badgeTxt;
+        shownDoneTxt = doneModel.shownDoneTxt;
+        plW = doneModel.plW;
+        rowSrcTip = doneModel.rowSrcTip;
+        srcFilteredRow = doneModel.srcFilteredRow;
+        showSrcBar = doneModel.showSrcBar;
+      } else {
       const timeW = this.estTextW(time, 10, false);
       const topAvail = Math.max(80, rowInnerW - 48 - timeW);
       const agentMax = Math.min(84, Math.max(32, Math.floor(topAvail * 0.34)));
-      const agentTxt = this.fitText(agentDisp, 11.5, agentMax, true);
+      agentTxt = this.fitText(agentLabel(agent), 11.5, agentMax, true);
       const afterAgent = Math.max(24, topAvail - this.estTextW(agentTxt, 11.5, true));
       const acctNeed = this.estTextW(acct, 11, true);
       const minBadgeTotal = badgeRaw ? 64 : 0;
       const acctMax = acctNeed + minBadgeTotal <= afterAgent
         ? acctNeed
         : Math.max(28, Math.min(110, afterAgent - minBadgeTotal));
-      const acctTxt = this.fitText(acct, 11, acctMax, true);
+      acctTxt = this.fitText(acct, 11, acctMax, true);
       // Line 1 fixed chrome is 48px without a badge (icon 13 + arrow 10 + spacer 2
       // + dot 5 + 6×gap(3) 18) and 61px with one (+ 1×gap(3) 3 + badge shell px(4)*2
       // + border 2 = 10), so the badge adds 13px of chrome beyond topAvail.
@@ -5200,34 +5813,30 @@ export default class Routing extends View {
       const preferModelOnly = Boolean(group && cleanModel && group !== cleanModel
         && badgeRem - groupPrefixW < Math.min(this.estTextW(cleanModel, 9.5, false), 26));
       const badgeChosen = preferModelOnly ? cleanModel : badgeRaw;
-      const badgeTxt = (badgeChosen && badgeRem >= 20) ? this.fitText(badgeChosen, 9.5, badgeRem, false) : "";
+      badgeTxt = (badgeChosen && badgeRem >= 20) ? this.fitText(badgeChosen, 9.5, badgeRem, false) : "";
 
-      const plW = g.W < 270 ? 15 : 17;
+      plW = g.W < 270 ? 15 : 17;
       const line2W = Math.max(100, rowInnerW - plW);
-      const srcFilteredRow = Boolean(src.rawId && this.selectedSource === src.rawId);
+      srcFilteredRow = Boolean(src.rawId && this.selectedSource === src.rawId);
       // The bar is a plain colour chip: a 4px hit zone around it plus the row
       // gap is all the width line 2 has to reserve for it.
-      const showSrcBar = showRowSourceBar && Boolean(src.rawId);
+      showSrcBar = showRowSourceBar && Boolean(src.rawId);
       const srcTagW = (showSrcBar ? 8 : 0)
         + (src.kindLabel ? (this.estTextW(src.kindLabel, 8, false) + 12) : 0);
       const line2AvailW = Math.max(76, line2W - srcTagW);
       const statW = this.estTextW(stat, 10, false);
-      const remShown = (r.done && !this.masked && shown) ? (line2AvailW - statW - 8) : 0;
-      const shownDoneTxt = remShown >= 28 ? this.fitText(shown, 10, Math.min(120, remShown), false) : "";
       const fbRem = line2AvailW - statW - 14;
       const fbPreferModelOnly = Boolean(group && cleanModel && group !== cleanModel
         && fbRem - groupPrefixW < Math.min(this.estTextW(cleanModel, 9.5, false), 26));
       const fbChosen = fbPreferModelOnly ? cleanModel : badgeRaw;
-      const fallbackBadge = (!r.done && !badgeTxt && fbChosen && fbRem >= 20)
+      fallbackBadge = (!badgeTxt && fbChosen && fbRem >= 20)
         ? this.fitText(fbChosen, 9.5, Math.max(20, fbRem), false) : "";
 
-      const activePhase = !r.done
-        ? ((r.firstReasoning && !r.firstText)
-          ? "Thinking"
-          : ((r.estTok > 0 || r.firstText || r.bytes > 0) ? "Streaming" : "Waiting"))
-        : "";
-      const promptTok = !r.done ? (r.prompt?.tokens || r.in || 0) : 0;
-      const estOut = !r.done ? (r.estTok || r.out || 0) : 0;
+      activePhase = (r.firstReasoning && !r.firstText)
+        ? "Thinking"
+        : ((r.estTok > 0 || r.firstText || r.bytes > 0) ? "Streaming" : "Waiting");
+      const promptTok = r.prompt?.tokens || r.in || 0;
+      const estOut = r.estTok || r.out || 0;
       const fmtEstOut = (n) => n >= 10000 ? `${Math.round(n / 1000)}k` : n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n);
       const activeMetaParts = [];
       if (promptTok > 0) activeMetaParts.push(`${this.fmtTok(promptTok)} in`);
@@ -5237,14 +5846,15 @@ export default class Routing extends View {
 
       const activeLeftW = Math.max(0, line2AvailW - statW - 10);
       const phaseW = activePhase ? this.estTextW(activePhase, 10, true) : 0;
-      const showPhase = !r.done && !fallbackBadge && activeLeftW >= phaseW;
+      showPhase = !fallbackBadge && activeLeftW >= phaseW;
       const activeMetaBudget = showPhase ? (activeLeftW - phaseW - 4) : 0;
-      const activeMetaTxt = (activeMetaRaw && activeMetaBudget >= 24)
+      activeMetaTxt = (activeMetaRaw && activeMetaBudget >= 24)
         ? this.fitText(activeMetaRaw, 10, activeMetaBudget, false) : "";
 
-      const rowSrcTip = this.masked
+      rowSrcTip = this.masked
         ? `${src.isSession ? "Session" : "Conversation"} (${srcFilteredRow ? "click to clear filter" : "click to filter"})`
         : `${src.isSession ? "Session" : "Conv"}: ${src.rawId} (${srcFilteredRow ? "click to clear filter" : "click to filter"})`;
+      }
 
       const rowSrcBadges = (showSrcBar || src.kindLabel)
         ? h_flex().gap(3).items_center().flex_none()

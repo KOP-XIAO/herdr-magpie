@@ -9,6 +9,18 @@ together at one version.
 
 ## [Unreleased]
 
+## [0.11.2] - 2026-12-03
+
+### Changed
+
+- **Render hot paths memoized, with no visual or behavioural change**: the quota panel's folded state now short-circuits before building expanded rows, and its provider grouping, account ordering, window labels and burn-rate data are cached as plain data and rebuilt from the same elements every frame. `geometry()` / `acctPillLayout()`, `statusPalette()`, `isLightTheme()`, `resolveIconName()`, `rgba()` and `hueOf()` are memoized on their real inputs; finished request rows cache their formatted time, statistics and width-dependent text. All caches hold only JS data — no `gpui-kit` builder elements are ever reused across frames, and every cache key covers direct in-place writes from the tests.
+- **Derivable route views and zero-allocation frame loop**: `this.routes` is a versioned `Map` that invalidates the sorted/in-flight/recent/source views on any write; the 33ms animation tick now scans with short-circuit `for..of` hover handlers only repaint when the hovered state actually changes, and a hidden panel skips the redraw for a repeated no-op trace snapshot. `_estWCache` / `_fitCache` shed their oldest entry at a 1024-entry cap, `fitText` truncates by binary search, and the stream pulse walks each polyline with a monotonic segment cursor. `tabs-routing` indexes `panes()` once per render instead of scanning per tab.
+- **Bounded memory**: alert cooldowns are capped at the newest 256 keys so a long-running gateway that invents ids cannot grow the map without limit.
+
+### Fixed
+
+- **Verified byte-for-byte identical render trees**: the folded summary, expanded rows, masked mode, narrow layout, source filter and a 90-second time jump all produce the same text and node counts as before; all 178 existing tests pass unchanged.
+
 ## [0.11.1] - 2026-12-03
 
 ### Changed
