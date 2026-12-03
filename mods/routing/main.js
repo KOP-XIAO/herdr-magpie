@@ -4223,6 +4223,11 @@ export default class Routing extends View {
 
   enterBrandZone(zone, cx) {
     if (this.brandHovered.has(zone)) return;
+    if (zone !== "slot" && this.brandHovered.has("slot")) {
+      this.brandCardSeq += 1;
+      this.cancelBrandTransition("_brandCardTimer");
+    }
+    this.brandHovered.clear();
     this.brandHovered.add(zone);
     this.brandLeaveSeq += 1;
     this.cancelBrandTransition("_brandLeaveTimer");
@@ -4287,6 +4292,7 @@ export default class Routing extends View {
     const hasUpdate = this.brandHasUpdate();
     const showVersion = Boolean(this.brandStage && this.modVersion);
     return h_flex().id("brand-zone").items_center().flex_none().relative().h(BRAND_HEIGHT)
+      .on_mouse_down("left", (_e, cx2) => cx2.stop_propagation())
       .child(this.renderBrandTitle(t, cliCtrl, rawRemote))
       .when(hasUpdate && !showVersion, el => el.child(
         div().id("brand-dot").absolute().right(-1).top(-1).size(5).rounded_full()
@@ -4323,6 +4329,7 @@ export default class Routing extends View {
     // while the label gives way to the capsule under the pointer.
     return h_flex().id("brand-version-slot").absolute().left("100%").top(0).h(BRAND_HEIGHT)
       .pl(2).items_center()
+      .on_mouse_down("left", (_e, cx2) => cx2.stop_propagation())
       .on_hover((isOn, cx2) => this.hoverBrand("slot", isOn, cx2))
       .child(version);
   }
@@ -4414,6 +4421,7 @@ export default class Routing extends View {
     // One hover region covers both through the entire crossing.
     return v_flex().id("brand-notes-zone").absolute().left(HEADER_GUTTER).top(HEADER_TOP + BRAND_HEIGHT)
       .w(cardW).gap(0)
+      .on_mouse_down("left", (_e, cx2) => cx2.stop_propagation())
       .on_hover((isOn, cx2) => this.hoverBrand("card", isOn, cx2))
       .child(div().id("brand-notes-bridge").w(cardW).h(8).flex_none())
       .child(card);
@@ -5191,7 +5199,14 @@ export default class Routing extends View {
           if (this.hoveredAgent !== null) { this.hoveredAgent = null; changed = true; }
           if (this.hoveredAcct !== null) { this.hoveredAcct = null; changed = true; }
           if (this.hoveredQuotaProv !== null) { this.hoveredQuotaProv = null; changed = true; }
+          if (this.brandStage || this.brandHovered.size) { this.resetBrandZone(); changed = true; }
           if (changed) cx2.notify();
+        }
+      })
+      .on_mouse_down("left", (_e, cx2) => {
+        if (this.brandStage || this.brandHovered.size) {
+          this.resetBrandZone();
+          cx2.notify();
         }
       })
       .on_mouse_up("left", (_e, cx2) => { this.clearDragState(cx2); })

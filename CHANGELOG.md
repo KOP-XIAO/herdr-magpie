@@ -9,6 +9,12 @@ together at one version.
 
 ## [Unreleased]
 
+## [0.10.4] - 2026-12-03
+
+### Fixed
+
+- Fixed the `Magpie` brand area and release-notes hover card (`brand-notes-zone`) occasionally failing to dismiss: `enterBrandZone` cancels any pending `_brandCardTimer` and mutually replaces the active hover zone to eliminate stale state, `#brand-zone`, `#brand-version-slot`, and `#brand-notes-zone` intercept `on_mouse_down` propagation to protect the one-click update pill, and the root view's `on_hover(false)` and `on_mouse_down("left")` call `resetBrandZone()` as a fallback cleanup.
+
 ## [0.10.3] - 2026-12-02
 
 ### Fixed

@@ -1204,3 +1204,65 @@ test("releaseNotesDue enforces multi-tier backoff, clock skew, missingNewer cap,
   rAt({ triedAt: now - 60 * M, fails: 9 }); assert.ok(oMiss.releaseNotesDue(now), "fails=9 retries at 60m");
   rAt({ fetchedAt: now + 5 * H, triedAt: now + 5 * H }); assert.ok(oMiss.releaseNotesDue(now), "clock set back forces due");
 });
+
+test("brand hover dismisses even when prior brand zones missed on_hover(false)", async () => {
+  const m = await loadMod();
+  const o = m.make({ loaded: true, offline: "", configReady: true, modVersion: "1.2.3" });
+  const cx = m.cx;
+
+  hover(o, cx, "open-magpie");
+  hover(o, cx, "brand-version-slot");
+  cx.advance(100);
+  hover(o, cx, "open-magpie");
+  cx.advance(250);
+  assert.notEqual(o.brandStage, "card");
+  assert.equal(find(o.render(cx), "brand-notes-zone"), null);
+
+  hover(o, cx, "brand-version-slot");
+  cx.advance(250);
+  assert.equal(o.brandStage, "card");
+  assert.ok(find(o.render(cx), "brand-notes-zone"));
+
+  hover(o, cx, "brand-notes-zone");
+  hover(o, cx, "brand-notes-zone", false);
+  cx.advance(180);
+
+  assert.equal(o.brandStage, "");
+  assert.equal(o.brandHovered.size, 0);
+  assert.equal(find(o.render(cx), "brand-notes-zone"), null);
+});
+
+test("root view on_hover(false) and on_mouse_down clear brandStage and brandHovered", async () => {
+  const m = await loadMod();
+  const o = m.make({ loaded: true, offline: "", configReady: true, modVersion: "1.2.3" });
+  const cx = m.cx;
+
+  hover(o, cx, "open-magpie");
+  hover(o, cx, "brand-version-slot");
+  cx.advance(250);
+  assert.equal(o.brandStage, "card");
+  const root = o.render(cx);
+  assert.ok(find(root, "brand-notes-zone"));
+
+  const stopsBefore = cx.stops;
+  find(root, "brand-zone").__node.args.on_mouse_down({}, cx);
+  find(root, "brand-version-slot").__node.args.on_mouse_down({}, cx);
+  find(root, "brand-notes-zone").__node.args.on_mouse_down({}, cx);
+  assert.equal(cx.stops, stopsBefore + 3);
+  assert.equal(o.brandStage, "card");
+
+  root.__node.args.on_mouse_down({}, cx);
+  assert.equal(o.brandStage, "");
+  assert.equal(o.brandHovered.size, 0);
+  assert.equal(find(o.render(cx), "brand-notes-zone"), null);
+
+  hover(o, cx, "open-magpie");
+  hover(o, cx, "brand-version-slot");
+  cx.advance(250);
+  assert.equal(o.brandStage, "card");
+  o.render(cx).__node.args.on_hover(false, cx);
+
+  assert.equal(o.brandStage, "");
+  assert.equal(o.brandHovered.size, 0);
+  assert.equal(find(o.render(cx), "brand-notes-zone"), null);
+});
