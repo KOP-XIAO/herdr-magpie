@@ -1798,9 +1798,10 @@ export default class Routing extends View {
     // mutates an account/window) is never served from the memo. The old stamp
     // only covered key/left/plan/window-count and missed g.name, the whole
     // allow list, alias/user/num/balance/error/leftResetsAt and each window's
-    // name/left/used/unlimited/resetsAt/text/pool.
+    // name/left/remaining/used/unlimited/resetsAt/text/pool. remaining is
+    // read first by winLeft(), so it must take part in the stamp too.
     const stampVal = (v) => (v == null ? "" : String(v));
-    const windowStamp = (w) => [w.name, w.left, w.used, w.unlimited,
+    const windowStamp = (w) => [w.name, w.left, w.remaining, w.used, w.unlimited,
       w.resetsAt, w.text, w.pool].map(stampVal).join("~");
     const allowStamp = (a) => (a.allow || []).map((h) =>
       [h.label, h.left, h.long?.left].map(stampVal).join("~")).join("|");
@@ -4763,32 +4764,35 @@ export default class Routing extends View {
           return reordered;
         };
       }
-      const summaryChips = M.chipIds.map((id) => {
-        const pm = M.provById.get(id);
-        const group = pm.group;
-        const s = pm.summary;
-        const nameTxt = M.chipNames.get(id);
-        return h_flex().id(`quota-chip-${id}`).items_center().gap(4).flex_none()
-          .on_hover((isOn, cx2) => {
-            const prev = this.hoveredQuotaProv;
-            if (isOn) this.hoveredQuotaProv = id;
-            else if (prev === id) this.hoveredQuotaProv = null;
-            if (prev !== this.hoveredQuotaProv) cx2.notify();
-          })
-          .child(iconEl(id, 11, t.muted, this.providerIcons))
-          .child(div().text_size(9).text_color(t.muted).overflow_hidden().whitespace_nowrap().child(nameTxt))
-          .when(s.count > 1, (el) => el.child(div().text_size(8).text_color(t.dim).child(`×${s.count}`)))
-          .child(statusEl(s.allow, s.bestBalance, s.allErr, 9, true));
-      });
       // In the expanded state `body` replaces the summary row, so building
-      // the row's chips would be thrown away; only build it for the folded
-      // strip. The header above and the panel chrome stay identical.
-      const summaryRow = body ? null : h_flex().id("quota-summary").px(10).pt(4).pb(6).rounded_b(9).items_center().cursor_pointer()
+      // the row's chips would be thrown away; only build them and the strip
+      // itself for the folded state. The header above and the panel chrome
+      // stay identical.
+      const summaryRow = body ? null : (() => {
+        const summaryChips = M.chipIds.map((id) => {
+          const pm = M.provById.get(id);
+          const group = pm.group;
+          const s = pm.summary;
+          const nameTxt = M.chipNames.get(id);
+          return h_flex().id(`quota-chip-${id}`).items_center().gap(4).flex_none()
+            .on_hover((isOn, cx2) => {
+              const prev = this.hoveredQuotaProv;
+              if (isOn) this.hoveredQuotaProv = id;
+              else if (prev === id) this.hoveredQuotaProv = null;
+              if (prev !== this.hoveredQuotaProv) cx2.notify();
+            })
+            .child(iconEl(id, 11, t.muted, this.providerIcons))
+            .child(div().text_size(9).text_color(t.muted).overflow_hidden().whitespace_nowrap().child(nameTxt))
+            .when(s.count > 1, (el) => el.child(div().text_size(8).text_color(t.dim).child(`×${s.count}`)))
+            .child(statusEl(s.allow, s.bestBalance, s.allErr, 9, true));
+        });
+        return h_flex().id("quota-summary").px(10).pt(4).pb(6).rounded_b(9).items_center().cursor_pointer()
         .hover(s => s.bg(t.hover))
         .on_click((_, cx2) => { this.quotaOpen = true; this.hoveredQuotaProv = null; this.saveQuotaPrefs(); cx2.notify(); })
         .child(h_flex().id("quota-summary-clip").flex_1().min_w(0).gap(8).items_center().overflow_hidden()
           .when(summaryChips.length > 0, el => el.children(summaryChips))
           .when(!summaryChips.length, el => el.child(div().text_size(9).text_color(t.dim).child("Loading provider quotas…"))));
+      })();
       return v_flex().id("quota-panel").mx(10).mb(8).rounded(10).bg(t.canvas).border(1).border_color(t.border).overflow_hidden()
         .on_hover((isOn, cx2) => {
           if (!isOn && this.hoveredQuotaProv !== null) {

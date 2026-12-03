@@ -483,6 +483,7 @@ test("provider drag indicator line follows drag direction on both single- and mu
   line = lineAt("agy-cli");
   assert.ok(line, "drop line drawn on a multi-account provider target");
   assert.equal(line.args.top, undefined, "from-prov before target does not draw on top (bottom edge)");
+  assert.equal(line.args.bottom, 0, "from-prov before target draws the line on the bottom edge");
 
   // The reverse on the same multi-account target draws on top.
   p.dragProvider = "ai-studio";
@@ -536,6 +537,20 @@ test("updating accountOrder in place invalidates quotaPanelModel and refreshes t
   const third = p.quotaPanelModel(t, 380, 0);
   assert.notEqual(third, first, "changing accountOrder invalidates the model memo");
   assert.deepEqual(third.provById.get(prov).acctKeys, reversed, "new model reflects the new account order");
+
+  // A late gateway answer that mutates a window in place must also invalidate
+  // the memo: winLeft() reads w.remaining before w.used, so the drawn
+  // percentage has to follow the new remaining, not the stale used value.
+  const model = p.quotaPanelModel(t, 380, 0);
+  const pm = model.provById.get("cursor");
+  const before = pm.bars[0].bars.find((b) => b.label === "Grok Bot");
+  assert.equal(before.valText, "48%", "Grok Bot starts at its fixture remaining");
+  const win = p.quotas.cursor.accounts[0].windows.find((w) => w.name === "Grok Bot");
+  win.remaining = 12;
+  const afterModel = p.quotaPanelModel(t, 380, 0);
+  assert.notEqual(afterModel, model, "in-place w.remaining edit invalidates the model memo");
+  const after = afterModel.provById.get("cursor").bars[0].bars.find((b) => b.label === "Grok Bot");
+  assert.equal(after.valText, "12%", "drawn remaining percentage follows the mutated w.remaining");
 });
 
 test("Plenty Of Juice foot is not bold while Exhausted is bold", async () => {
