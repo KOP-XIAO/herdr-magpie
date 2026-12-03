@@ -183,6 +183,10 @@ function hostModules(env, paths, shared, themeOverride) {
   return {
     "gpui-kit": ui({ View, PathBuilder: pathBuilderFactory(paths) }),
     "gpui-base": ui({
+      Scrollbar: {
+        vertical: (scrollId) => fresh("Scrollbar", [], { methods: new Set(["vertical"]), args: { vertical: scrollId } }),
+        horizontal: (scrollId) => fresh("Scrollbar", [], { methods: new Set(["horizontal"]), args: { horizontal: scrollId } }),
+      },
       ScrollHandle: {
         new: () => ({
           __scrollHandle: true,
