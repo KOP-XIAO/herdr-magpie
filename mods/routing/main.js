@@ -577,25 +577,18 @@ function normalizeSourceId(r) {
   return String(r?.conv ?? "").trim();
 }
 
-function formatSourceTag(rawId) {
-  const norm = String(rawId ?? "").trim();
-  if (!norm) return "";
-  const cleaned = norm.replace(/^magpie-/i, "");
-  const base = cleaned || norm;
-  return `#${base.slice(0, 4)}`;
-}
-
 function routeSourceInfo(r) {
   const rawId = normalizeSourceId(r);
   const isSession = Boolean(String(r?.session ?? "").trim());
-  const shortTag = formatSourceTag(rawId);
   const color = rawId ? hueOf(rawId) : "#64748B";
   const kind = String(r?.kind || "").trim().toLowerCase();
-  const kindLabel = kind === "routing" ? "route" : kind === "system" ? "sys" : kind;
+  // A plain routed request is what every row already is, so line 2 stamps only
+  // the kinds a reader cannot infer from the row itself.
+  const kindLabel = kind === "system" ? "sys" : (kind && kind !== "routing" ? kind : "");
   const tierRaw = String(r?.tier || "").trim().toLowerCase();
   const isFast = tierRaw === "priority" || tierRaw === "fast";
   const turn = Number(r?.affinity?.turn || 0);
-  return { rawId, isSession, shortTag, color, kind, kindLabel, isFast, turn };
+  return { rawId, isSession, color, kind, kindLabel, isFast, turn };
 }
 
 export default class Routing extends View {
@@ -4937,6 +4930,14 @@ export default class Routing extends View {
       if (this.selectedSource && normalizeSourceId(r) !== this.selectedSource) return false;
       return true;
     };
+    // One conversation needs no per-row colour key: the bar appears only once
+    // more than one conversation shares the list, or while a filter is active.
+    const distinctSources = new Set();
+    for (const r of this.routes.values()) {
+      const sid = normalizeSourceId(r);
+      if (sid) distinctSources.add(sid);
+    }
+    const showRowSourceBar = distinctSources.size > 1 || Boolean(this.selectedSource);
     const routes = [...this.routes.values()].sort((a, b) => b.id - a.id).filter(matchesFilter);
     const inFlightAll = routes.filter(r => !r.done);
     const recentAll = routes.filter(r => r.done).slice(0, 40);
@@ -5128,11 +5129,11 @@ export default class Routing extends View {
         }
         if (src.rawId) {
           const srcFiltered = this.selectedSource === src.rawId;
-          const srcTxt = `${src.isSession ? "session" : "conv"} ${src.shortTag}${src.turn > 1 ? ` · T${src.turn}` : ""}`;
+          const srcTxt = `${src.isSession ? "session" : "conv"}${src.turn > 1 ? ` · T${src.turn}` : ""}`;
           const detailSrcTip = this.masked
-            ? `${src.isSession ? "Session" : "Conv"} ${src.shortTag} (${srcFiltered ? "click to clear filter" : "click to filter"})`
+            ? `${src.isSession ? "Session" : "Conv"} (${srcFiltered ? "click to clear filter" : "click to filter"})`
             : `${src.rawId} (${srcFiltered ? "click to clear filter" : "click to filter"})`;
-          bList.push(div().id(`detail-src-${r.id}`).px(5).py(1).rounded(4).text_size(8.5).cursor_pointer()
+          bList.push(h_flex().id(`detail-src-${r.id}`).gap(4).items_center().px(5).py(1).rounded(4).text_size(8.5).cursor_pointer()
             .bg(rgba(src.color, srcFiltered ? 0.20 : 0.08))
             .border(1).border_color(rgba(src.color, srcFiltered ? 0.85 : 0.35))
             .text_color(src.color)
@@ -5146,6 +5147,7 @@ export default class Routing extends View {
               this.selectedAcct = null;
               cx2.notify();
             })
+            .child(div().w(3).h(9).rounded(2).bg(src.color).flex_none())
             .child(srcTxt));
         }
         if (bList.length) diagBadges = h_flex().gap(4).items_center().flex_wrap().pt(1).children(bList);
@@ -5203,7 +5205,10 @@ export default class Routing extends View {
       const plW = g.W < 270 ? 15 : 17;
       const line2W = Math.max(100, rowInnerW - plW);
       const srcFilteredRow = Boolean(src.rawId && this.selectedSource === src.rawId);
-      const srcTagW = (src.shortTag ? (this.estTextW(src.shortTag, 8.5, srcFilteredRow) + 12) : 0)
+      // The bar is a plain colour chip: a 4px hit zone around it plus the row
+      // gap is all the width line 2 has to reserve for it.
+      const showSrcBar = showRowSourceBar && Boolean(src.rawId);
+      const srcTagW = (showSrcBar ? 8 : 0)
         + (src.kindLabel ? (this.estTextW(src.kindLabel, 8, false) + 12) : 0);
       const line2AvailW = Math.max(76, line2W - srcTagW);
       const statW = this.estTextW(stat, 10, false);
@@ -5238,18 +5243,14 @@ export default class Routing extends View {
         ? this.fitText(activeMetaRaw, 10, activeMetaBudget, false) : "";
 
       const rowSrcTip = this.masked
-        ? `${src.isSession ? "Session" : "Conv"} ${src.shortTag} (${srcFilteredRow ? "click to clear filter" : "click to filter"})`
+        ? `${src.isSession ? "Session" : "Conversation"} (${srcFilteredRow ? "click to clear filter" : "click to filter"})`
         : `${src.isSession ? "Session" : "Conv"}: ${src.rawId} (${srcFilteredRow ? "click to clear filter" : "click to filter"})`;
 
-      const rowSrcBadges = (src.shortTag || src.kindLabel)
+      const rowSrcBadges = (showSrcBar || src.kindLabel)
         ? h_flex().gap(3).items_center().flex_none()
-          .when(Boolean(src.shortTag), el => el.child(
-            div().id(`req-src-${r.id}`).px(4).py(0.5).rounded(3).text_size(8.5).cursor_pointer()
-              .bg(rgba(src.color, srcFilteredRow ? 0.22 : 0.08))
-              .border(1).border_color(rgba(src.color, srcFilteredRow ? 0.85 : 0.32))
-              .text_color(src.color)
-              .when(srcFilteredRow, d2 => d2.font_semibold())
-              .hover(s => s.opacity(0.85))
+          .when(showSrcBar, el => el.child(
+            div().id(`req-src-${r.id}`).px(2).py(1).cursor_pointer().flex_none()
+              .hover(s => s.opacity(0.8))
               .tooltip(rowSrcTip)
               .on_click((_e, cx2) => {
                 cx2.stop_propagation();
@@ -5258,7 +5259,7 @@ export default class Routing extends View {
                 this.selectedAcct = null;
                 cx2.notify();
               })
-              .child(src.shortTag)))
+              .child(div().w(srcFilteredRow ? 4 : 3).h(10).rounded(2).bg(src.color).flex_none())))
           .when(Boolean(src.kindLabel), el => el.child(
             div().px(4).py(0.5).rounded(3).text_size(8).flex_none()
               .bg(t.canvas).border(1).border_color(t.border)
@@ -5313,15 +5314,18 @@ export default class Routing extends View {
         .when(Boolean(detailBlock), el => el.child(detailBlock));
     };
 
-    const sourceFilterLabel = this.selectedSource ? formatSourceTag(this.selectedSource) : null;
     const filterLabel = this.selectedAgent ? agentLabel(this.selectedAgent) : (this.selectedAcct
       ? this.seatDisplayName(this.acctOf(this.selectedAcct) || { key: this.selectedAcct })
-      : sourceFilterLabel);
+      : "");
+    // A source filter has no readable name to print, so its chip shows the
+    // conversation's colour instead of a short code.
+    const sourceOnlyFilter = !this.selectedAgent && !this.selectedAcct && Boolean(this.selectedSource);
+    const hasFilter = Boolean(filterLabel) || sourceOnlyFilter;
     const listRows = [];
     for (const r of inFlight) listRows.push(rowFor(r));
     for (const r of recent) listRows.push(rowFor(r));
     if (!inFlight.length && !recent.length) {
-      listRows.push(div().flex_none().px(2).py(12).text_size(11).text_color(t.dim).child((filterLabel || activeFilter) ? "No matching requests." : "No request yet."));
+      listRows.push(div().flex_none().px(2).py(12).text_size(11).text_color(t.dim).child((hasFilter || activeFilter) ? "No matching requests." : "No request yet."));
     }
     // Retained ScrollHandle + Scrollbar.vertical stops active polling ticks from resetting scroll back to top.
     const list = div().id("requests-wrap").relative().flex_1().min_h(0)
@@ -5490,11 +5494,17 @@ export default class Routing extends View {
           .child(this.quotaPanel(t))
           .child(h_flex().id("requests-header").px(12).pt(2).pb(2).gap(5).items_center().min_w(0).overflow_hidden()
             .child(div().text_size(11).font_semibold().flex_none().child("Requests"))
-            .when(Boolean(filterLabel), el => el.child(h_flex().id("clear-filter").px(5).py(1).gap(4).rounded(4).min_w(0)
+            .when(hasFilter, el => el.child(h_flex().id("clear-filter").px(5).py(1).gap(4).rounded(4).min_w(0)
               .bg(t.canvas).border(1).border_color(t.border).items_center().cursor_pointer()
               .hover(s => s.bg(t.hover))
               .on_click((_, cx2) => { this.selectedAgent = null; this.selectedAcct = null; this.selectedSource = null; this.statusFilter = null; cx2.notify(); })
-              .child(div().text_size(9.5).text_color(t.accent).max_w(g.W < 300 ? 64 : 88).min_w(0).truncate().child(filterLabel))
+              .when(!sourceOnlyFilter, chip => chip.child(
+                div().text_size(9.5).text_color(t.accent).max_w(g.W < 300 ? 64 : 88).min_w(0).truncate().child(filterLabel)))
+              .when(sourceOnlyFilter, chip => chip.child(
+                div().id("clear-filter-source-swatch").w(3.5).h(10).rounded(2).bg(hueOf(this.selectedSource)).flex_none()
+                  .tooltip(this.masked
+                    ? "Conversation (click to clear filter)"
+                    : `${this.selectedSource} (click to clear filter)`)))
               .child(div().text_size(9.5).text_color(t.dim).flex_none().child("×"))))
             .when(inFlightAll.length > 0, el => el
               .child(div().id("filter-active").px(4).py(0.5).rounded(4).text_size(9.5).flex_none().cursor_pointer()
@@ -5504,7 +5514,7 @@ export default class Routing extends View {
                 .hover(s => s.opacity(0.85))
                 .on_click((_, cx2) => { this.statusFilter = activeFilter === "active" ? null : "active"; cx2.notify(); })
                 .child(`${inFlightAll.length} active`)))
-            .when(recentAll.length > 0 && ((g.W >= 300 && !(Boolean(filterLabel) && ((inFlightAll.length > 0 && errorRoutes.length > 0 && g.W < 360) || ((inFlightAll.length > 0 || errorRoutes.length > 0) && g.W < 325)))) || (inFlightAll.length === 0 && errorRoutes.length === 0)), el => el
+            .when(recentAll.length > 0 && ((g.W >= 300 && !(hasFilter && ((inFlightAll.length > 0 && errorRoutes.length > 0 && g.W < 360) || ((inFlightAll.length > 0 || errorRoutes.length > 0) && g.W < 325)))) || (inFlightAll.length === 0 && errorRoutes.length === 0)), el => el
               .child(div().text_size(9.5).text_color(t.dim).flex_none().child(`${recentAll.length} recent`)))
             .when(errorRoutes.length > 0, el => el
               .child(div().id("filter-errors").px(4).py(0.5).rounded(4).text_size(9.5).flex_none().cursor_pointer()
