@@ -626,3 +626,239 @@ test("fmtAgo formats seconds, minutes, hours, and days cleanly without premature
   assert.equal(o.fmtAgo(2 * 3600 * 1000), "2h ago");
   assert.equal(o.fmtAgo(25 * 3600 * 1000), "1d ago");
 });
+
+test("requests list preserves scroll handle, flex_none rows, and loop-free active pulse", async () => {
+  const { o, cx } = await demo();
+  const initialHandle = o.requestsScroll;
+  assert.ok(initialHandle && initialHandle.__scrollHandle, "init() allocates a retained ScrollHandle");
+
+  const tree = o.render(cx);
+  const wrap = find(tree, "requests-wrap");
+  const list = find(tree, "requests-list");
+  assert.ok(wrap && list, "requests-wrap and requests-list exist with stable ids");
+  assert.equal(list.__node.args.overflow_y_scroll, true);
+  assert.equal(list.__node.args.track_scroll, initialHandle, "requests-list tracks the retained ScrollHandle");
+  assert.ok(wrap.__node.kids.some((k) => k?.__node?.label === "Scrollbar"), "paired Scrollbar lives inside requests-wrap");
+
+  for (const r of o.routes.values()) {
+    const row = find(tree, `req-row-${r.id}`);
+    assert.ok(row, `row ${r.id} renders`);
+    assert.equal(row.__node.args.flex_none, true, `row ${r.id} sets flex_none so overflow_y_scroll never shrinks rows`);
+  }
+
+  const active = [...o.routes.values()].find((r) => !r.done);
+  assert.ok(active, "demo has an active route");
+  const dot = find(tree, `req-dot-${active.id}`);
+  assert.ok(dot);
+  assert.ok(!dot.__node.methods.has("loop"), "active dot does not attach a native .loop() inside scroll container");
+  assert.equal(typeof dot.__node.args.opacity, "number");
+  assert.ok(dot.__node.args.opacity >= 0.44 && dot.__node.args.opacity <= 1.01);
+
+  o.selectedSource = "conv-123";
+  o.switchTarget("http://127.0.0.1:4425", cx);
+  assert.equal(o.selectedSource, null);
+  assert.equal(o.requestsScroll, initialHandle, "switchTarget keeps the same retained ScrollHandle instance");
+
+  o.offline = "";
+  o.routes.clear();
+  const emptyTree = o.render(cx);
+  const emptyList = find(emptyTree, "requests-list");
+  assert.equal(emptyList.__node.kids[0].__node.args.flex_none, true, "empty-state row also keeps flex_none");
+});
+
+test("expanded detail card removes ml(20) offset and applies theme-aware tiered effort colors", async () => {
+  const cases = [
+    {
+      name: "light",
+      theme: { surface: "#ffffff", canvas: "#f8fafc", foreground: "#111827" },
+      expect: {
+        low: { color: "#0284C7", bold: false },
+        med: { color: "#2563EB", bold: false },
+        high: { color: "#B45309", bold: true },
+        "extra-high": { color: "#D94E08", bold: true },
+        max: { color: "#DC2E18", bold: true },
+      },
+    },
+    {
+      name: "dark",
+      theme: { surface: "#111827", canvas: "#1f2937", foreground: "#f9fafb" },
+      expect: {
+        low: { color: "#56B4F9", bold: false },
+        med: { color: "#6088FF", bold: false },
+        high: { color: "#FBBF24", bold: true },
+        "extra-high": { color: "#FB923C", bold: true },
+        max: { color: "#F96444", bold: true },
+      },
+    },
+  ];
+
+  for (const tc of cases) {
+    const m = await loadMod({ theme: tc.theme });
+    const o = m.make({ loaded: true, offline: "", configReady: true });
+    const entries = Object.entries(tc.expect);
+    o.applyTraceSnapshot({
+      object: "trace",
+      seq: 1,
+      totals: { requests: entries.length, rerouted: 0, errors: 0 },
+      routes: entries.map(([effort], idx) => ({
+        id: 500 + idx,
+        agent: "codex",
+        model: "gpt-6.2-sol",
+        served: "gpt-6.2-sol",
+        provider: "openai",
+        done: true,
+        status: 200,
+        ms: 1200,
+        effort,
+        time: new Date().toISOString(),
+        tries: [{ id: "openai", name: "OpenAI", done: true, status: 200, ms: 1200 }],
+      })),
+    }, m.cx);
+
+    for (const [idx, [effort, want]] of entries.entries()) {
+      const id = 500 + idx;
+      o.expandedRouteId = id;
+      const tree = o.render(m.cx);
+      const detail = find(tree, `req-detail-${id}`);
+      assert.ok(detail, `${tc.name}: req-detail-${id} renders`);
+      assert.ok(!detail.__node.methods.has("ml") && detail.__node.args.ml === undefined, `${tc.name}: detail card has no left shift ml()`);
+      const badge = find(tree, `detail-effort-${id}`);
+      assert.ok(badge, `${tc.name}: effort badge renders for ${effort}`);
+      assert.equal(badge.__node.args.text_color, want.color, `${tc.name}: color for effort ${effort}`);
+      assert.equal(Boolean(badge.__node.args.font_semibold), want.bold, `${tc.name}: bold state for effort ${effort}`);
+    }
+
+    o.expandedRouteId = null;
+    o.agentMenu = {
+      agent: "codex",
+      cliAgent: "codex",
+      rowIndex: 0,
+      loading: false,
+      busy: false,
+      error: null,
+      currentModel: "gpt-6.2-sol",
+      currentEffort: "low",
+      models: [{ id: "codex/gpt-6.2-sol", efforts: ["low", "high", "xhigh", "max"] }],
+    };
+    const popTree = o.render(m.cx);
+    assert.equal(find(popTree, "effort-low").__node.args.text_color, tc.expect.low.color);
+    assert.equal(find(popTree, "effort-high").__node.args.text_color, tc.expect.high.color);
+    assert.equal(find(popTree, "effort-high").__node.args.font_semibold, true);
+    assert.equal(find(popTree, "effort-xhigh").__node.args.text_color, tc.expect["extra-high"].color);
+    assert.equal(find(popTree, "effort-max").__node.args.text_color, tc.expect.max.color);
+  }
+});
+
+test("requests list and detail card surface Magpie source tags and interactive source filtering", async () => {
+  const m = await loadMod({ theme: { surface: "#ffffff", canvas: "#f8fafc", foreground: "#111827" } });
+  const o = m.make({ loaded: true, offline: "", configReady: true });
+  o.applyTraceSnapshot({
+    object: "trace",
+    seq: 1,
+    totals: { requests: 3, rerouted: 0, errors: 0 },
+    routes: [
+      {
+        id: 201,
+        agent: "codex",
+        model: "gpt-6.2-sol",
+        served: "gpt-6.2-sol",
+        provider: "openai",
+        done: true,
+        status: 200,
+        ms: 1500,
+        tokens: 900,
+        effort: "high",
+        tier: "priority",
+        session: "01a1f767-7243-4999-ac6b-0097a87f4daa",
+        affinity: { kept: true, turn: 3 },
+        time: new Date().toISOString(),
+        tries: [{ id: "openai", name: "OpenAI", done: true, status: 200, ms: 1500 }],
+      },
+      {
+        id: 202,
+        agent: "magpie",
+        model: "gpt-6.2-astra",
+        served: "gpt-6.2-astra",
+        provider: "openai",
+        done: true,
+        status: 200,
+        ms: 800,
+        tokens: 400,
+        effort: "low",
+        kind: "routing",
+        conv: "magpie-f7439abc1234",
+        rule: { classified: { intent: "split fast query" } },
+        time: new Date().toISOString(),
+        tries: [{ id: "openai", name: "OpenAI", done: true, status: 200, ms: 800 }],
+      },
+      {
+        id: 203,
+        agent: "claude",
+        model: "claude-sonnet-4",
+        served: "claude-sonnet-4",
+        provider: "anthropic",
+        done: true,
+        status: 200,
+        ms: 600,
+        tokens: 300,
+        kind: "system",
+        conv: "magpie-67b48xyz",
+        time: new Date().toISOString(),
+        tries: [{ id: "anthropic", name: "Anthropic", done: true, status: 200, ms: 600 }],
+      },
+    ],
+  }, m.cx);
+
+  let tree = o.render(m.cx);
+  assert.deepEqual(texts(find(tree, "req-src-201")), ["#01a1"]);
+  assert.deepEqual(texts(find(tree, "req-src-202")), ["#f743"]);
+  assert.deepEqual(texts(find(tree, "req-src-203")), ["#67b4"]);
+  assert.ok(texts(find(tree, "req-row-202")).includes("route"));
+  assert.ok(texts(find(tree, "req-row-203")).includes("sys"));
+
+  o.expandedRouteId = 201;
+  tree = o.render(m.cx);
+  assert.deepEqual(texts(find(tree, "detail-src-201")), ["session #01a1 · T3"]);
+  assert.ok(texts(find(tree, "req-detail-201")).includes("Fast"));
+
+  o.expandedRouteId = 202;
+  tree = o.render(m.cx);
+  assert.deepEqual(texts(find(tree, "detail-src-202")), ["conv #f743"]);
+  assert.ok(texts(find(tree, "req-detail-202")).includes("routing"));
+  const ruleEl = find(tree, "detail-rule-202");
+  assert.deepEqual(texts(ruleEl), ["Rule: split fast query"]);
+  assert.equal(ruleEl.__node.args.tooltip, "split fast query");
+
+  // Click line-2 source badge to filter down to session #01a1
+  o.selectedAgent = "codex";
+  find(tree, "req-src-201").__node.args.on_click({}, m.cx);
+  assert.equal(o.selectedSource, "01a1f767-7243-4999-ac6b-0097a87f4daa");
+  assert.equal(o.selectedAgent, null, "filtering by source clears agent filter");
+  tree = o.render(m.cx);
+  assert.deepEqual(texts(find(tree, "clear-filter")), ["#01a1", "×"]);
+  assert.notEqual(find(tree, "req-row-201"), null);
+  assert.equal(find(tree, "req-row-202"), null);
+  assert.equal(find(tree, "req-row-203"), null);
+
+  // Clicking matching detail badge clears the active source filter
+  o.expandedRouteId = 201;
+  tree = o.render(m.cx);
+  find(tree, "detail-src-201").__node.args.on_click({}, m.cx);
+  assert.equal(o.selectedSource, null);
+  tree = o.render(m.cx);
+  assert.equal(find(tree, "clear-filter"), null);
+  assert.notEqual(find(tree, "req-row-202"), null);
+  assert.notEqual(find(tree, "req-row-203"), null);
+
+  // Filtering by conv badge and clearing via #clear-filter restores all rows
+  find(tree, "req-src-202").__node.args.on_click({}, m.cx);
+  tree = o.render(m.cx);
+  assert.deepEqual(texts(find(tree, "clear-filter")), ["#f743", "×"]);
+  assert.notEqual(find(tree, "req-row-202"), null);
+  assert.equal(find(tree, "req-row-201"), null);
+  find(tree, "clear-filter").__node.args.on_click({}, m.cx);
+  assert.equal(o.selectedSource, null);
+  tree = o.render(m.cx);
+  assert.notEqual(find(tree, "req-row-201"), null);
+  assert.notEqual(find(tree, "req-row-203"), null);
+});

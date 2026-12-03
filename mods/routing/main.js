@@ -6,7 +6,7 @@
 // out for a narrow stage: no hub node, the bird flies the whole way.
 
 import { View, div, svg, image, PathBuilder } from "gpui-kit";
-import { h_flex, v_flex, Scrollbar } from "gpui-base";
+import { h_flex, v_flex, Scrollbar, ScrollHandle } from "gpui-base";
 import { theme, exec, settings, appHome, readTextFile, notify, window as herdrWindow, checking, layout } from "herdr";
 // `window` here is gpui-shell's global window object (its paint_path is an
 // element constructor), not herdr's window() — a function that only reports
@@ -530,6 +530,61 @@ const statusPalette = (t) => (isLightTheme(t)
   ? { ok: "#15803d", warn: "#b45309", pulse: "#d97706", err: "#dc2626", light: true }
   : { ok: "#34d399", warn: "#d4b06a", pulse: "#facc15", err: "#e26a6a", light: false });
 
+const EFFORT_ALIASES = {
+  none: "off",
+  min: "minimal",
+  med: "medium",
+  normal: "medium",
+  default: "medium",
+  "x-high": "xhigh",
+  "extra-high": "xhigh",
+  extra_high: "xhigh",
+  extrahigh: "xhigh",
+};
+
+const EFFORT_STYLES_LIGHT = {
+  off: { color: "#64748B", bold: false },
+  minimal: { color: "#566B87", bold: false },
+  low: { color: "#0284C7", bold: false },
+  medium: { color: "#2563EB", bold: false },
+  high: { color: "#B45309", bold: true },
+  xhigh: { color: "#D94E08", bold: true },
+  max: { color: "#DC2E18", bold: true },
+  ultra: { color: "#B91C1C", bold: true },
+};
+
+const EFFORT_STYLES_DARK = {
+  off: { color: "#7C8496", bold: false },
+  minimal: { color: "#93A8C4", bold: false },
+  low: { color: "#56B4F9", bold: false },
+  medium: { color: "#6088FF", bold: false },
+  high: { color: "#FBBF24", bold: true },
+  xhigh: { color: "#FB923C", bold: true },
+  max: { color: "#F96444", bold: true },
+  ultra: { color: "#F4434A", bold: true },
+};
+
+function effortTone(effort, light) {
+  const raw = String(effort || "").trim().toLowerCase();
+  const norm = raw ? (EFFORT_ALIASES[raw] || raw) : "";
+  const table = light ? EFFORT_STYLES_LIGHT : EFFORT_STYLES_DARK;
+  return table[norm] || { color: light ? "#64748B" : "#8B949E", bold: false };
+}
+
+function routeSourceInfo(r) {
+  const rawId = String(r?.session || r?.conv || "").trim();
+  const isSession = Boolean(r?.session);
+  const cleaned = rawId.replace(/^magpie-/i, "");
+  const shortTag = cleaned ? `#${cleaned.slice(0, 4)}` : "";
+  const color = rawId ? hueOf(rawId) : "#64748B";
+  const kind = String(r?.kind || "").trim().toLowerCase();
+  const kindLabel = kind === "routing" ? "route" : kind === "system" ? "sys" : kind;
+  const tierRaw = String(r?.tier || "").trim().toLowerCase();
+  const isFast = tierRaw === "priority" || tierRaw === "fast";
+  const turn = Number(r?.affinity?.turn || 0);
+  return { rawId, isSession, shortTag, color, kind, kindLabel, isFast, turn };
+}
+
 export default class Routing extends View {
   init(_props, cx) {
     this.routes = new Map();
@@ -566,7 +621,9 @@ export default class Routing extends View {
     this.hoveredAcct = null;
     this.selectedAgent = null;
     this.selectedAcct = null;
+    this.selectedSource = null;
     this.expandedRouteId = null;
+    this.requestsScroll = ScrollHandle.new();
     this.masked = true; // magpie's Hide-accounts switch: every page hides them
     this.quotas = {};
     this.quotasAt = 0;
@@ -1077,6 +1134,7 @@ export default class Routing extends View {
     this.hoveredAcct = null;
     this.selectedAgent = null;
     this.selectedAcct = null;
+    this.selectedSource = null;
     this.expandedRouteId = null;
     this.quotas = {};
     this.quotasAt = 0;
@@ -4775,6 +4833,7 @@ export default class Routing extends View {
         .on_click((_, cx2) => {
           this.selectedAgent = selected ? null : a.id;
           this.selectedAcct = null;
+          this.selectedSource = null;
           cx2.notify();
         })
         .child(leading)
@@ -4834,6 +4893,7 @@ export default class Routing extends View {
         .on_click((_, cx2) => {
           this.selectedAcct = selected ? null : a.key;
           this.selectedAgent = null;
+          this.selectedSource = null;
           cx2.notify();
         })
         .when(Boolean(nameTxt), el => el
@@ -4855,11 +4915,13 @@ export default class Routing extends View {
     // Active stage flows render according to stageStyle (magpie / stream / minimal).
 
     const matchesFilter = (r) => {
-      if (this.selectedAgent) return r.agent === this.selectedAgent;
+      if (this.selectedAgent && r.agent !== this.selectedAgent) return false;
       if (this.selectedAcct) {
-        return (r.tries || []).some(tr =>
+        const hit = (r.tries || []).some(tr =>
           tr.id === this.selectedAcct || this.seatEntry(r, tr)?.key === this.selectedAcct);
+        if (!hit) return false;
       }
+      if (this.selectedSource && (r.session || r.conv || "") !== this.selectedSource) return false;
       return true;
     };
     const routes = [...this.routes.values()].sort((a, b) => b.id - a.id).filter(matchesFilter);
@@ -4894,6 +4956,7 @@ export default class Routing extends View {
       const retry = tries > 1 ? `${tries} try · ` : "";
       const tps = r.done ? this.toksPerS(r) : "";
       const cache = r.done ? this.cacheHit(r) : null;
+      const src = routeSourceInfo(r);
       // the state dot and the seat's name share the request's colour:
       // gold active, green answered, red failed — magpie's row read
       const failed = r.done && r.status && r.status >= 400;
@@ -4907,6 +4970,7 @@ export default class Routing extends View {
         : `${retry}${this.fmtElapsed(now - new Date(r.time).getTime())}`;
       const whoColor = !r.done ? pal.warn : failed ? pal.err : pal.ok;
       const dotColor = !r.done ? pal.pulse : failed ? pal.err : pal.ok;
+      const dotOp = r.done ? 1 : (0.45 + 0.55 * (0.5 + 0.5 * Math.cos(((now % 1100) / 1100) * Math.PI * 2)));
       const shown = !this.masked && acctRow?.who && acctRow.who !== acctRow.name
         ? acctRow.who : null;
       const expanded = this.expandedRouteId === r.id;
@@ -4918,9 +4982,10 @@ export default class Routing extends View {
         r.out ? `out ${this.fmtTok(r.out)}` : null,
         cache != null ? `cache hit ${cache}%` : null,
       ].filter(Boolean).join(" · ");
+      const ruleIntent = r.rule?.classified?.intent ? String(r.rule.classified.intent) : "";
 
       const rowInnerW = Math.max(160, (g.W + 14) - 4);
-      const detailBarW = Math.max(110, Math.round(rowInnerW - 42));
+      const detailBarW = Math.max(120, Math.round(rowInnerW - 22));
       const buildSegBar = (segs, totalVal, hPx) => {
         if (!segs.length || totalVal <= 0) return null;
         const segSum = segs.reduce((s, x) => s + x.val, 0);
@@ -5020,10 +5085,46 @@ export default class Routing extends View {
             .child(`${r.masked.n} masked${kinds ? ` (${kinds})` : ""}`));
         }
         if (r.effort) {
+          const eff = effortTone(r.effort, pal.light);
+          bList.push(div().id(`detail-effort-${r.id}`).px(5).py(1).rounded(4).text_size(8.5)
+            .bg(rgba(eff.color, pal.light ? 0.08 : 0.14))
+            .border(1).border_color(rgba(eff.color, pal.light ? 0.34 : 0.44))
+            .text_color(eff.color)
+            .when(eff.bold, el => el.font_semibold())
+            .child(`effort ${r.effort}`));
+        }
+        if (src.isFast) {
+          const fastCol = pal.light ? "#0891B2" : "#22D3EE";
+          bList.push(div().px(5).py(1).rounded(4).text_size(8.5).font_semibold()
+            .bg(rgba(fastCol, pal.light ? 0.08 : 0.14))
+            .border(1).border_color(rgba(fastCol, pal.light ? 0.34 : 0.44))
+            .text_color(fastCol)
+            .child("Fast"));
+        }
+        if (src.kind) {
           bList.push(div().px(5).py(1).rounded(4).text_size(8.5)
             .bg(t.surface).border(1).border_color(t.border)
             .text_color(t.muted)
-            .child(`effort ${r.effort}`));
+            .child(src.kind));
+        }
+        if (src.rawId) {
+          const srcFiltered = this.selectedSource === src.rawId;
+          const srcTxt = `${src.isSession ? "session" : "conv"} ${src.shortTag}${src.turn > 1 ? ` · T${src.turn}` : ""}`;
+          bList.push(div().id(`detail-src-${r.id}`).px(5).py(1).rounded(4).text_size(8.5).cursor_pointer()
+            .bg(rgba(src.color, srcFiltered ? 0.20 : 0.08))
+            .border(1).border_color(rgba(src.color, srcFiltered ? 0.85 : 0.35))
+            .text_color(src.color)
+            .when(srcFiltered, el => el.font_semibold())
+            .hover(s => s.opacity(0.85))
+            .tooltip(srcFiltered ? `${src.rawId} (click to clear filter)` : `${src.rawId} (click to filter)`)
+            .on_click((_e, cx2) => {
+              cx2.stop_propagation();
+              this.selectedSource = srcFiltered ? null : src.rawId;
+              this.selectedAgent = null;
+              this.selectedAcct = null;
+              cx2.notify();
+            })
+            .child(srcTxt));
         }
         if (bList.length) diagBadges = h_flex().gap(4).items_center().flex_wrap().pt(1).children(bList);
         const tryRows = (r.tries || []).map((tr, idx) => {
@@ -5046,10 +5147,11 @@ export default class Routing extends View {
         }
       }
 
-      const detailBlock = expanded ? v_flex().mt(4).ml(20).px(8).py(6).gap(3).rounded(6).min_w(0).overflow_hidden()
+      const detailBlock = expanded ? v_flex().id(`req-detail-${r.id}`).mt(5).px(8).py(6).gap(3).rounded(6).min_w(0).overflow_hidden()
         .bg(t.canvas).border(1).border_color(t.border)
         .child(div().text_size(9.5).text_color(t.muted).min_w(0).truncate().child(modelLabel))
         .when(Boolean(metrics), el => el.child(div().text_size(9.5).text_color(t.dim).min_w(0).truncate().child(metrics)))
+        .when(Boolean(ruleIntent), el => el.child(div().id(`detail-rule-${r.id}`).text_size(8.5).text_color(t.dim).min_w(0).truncate().tooltip(ruleIntent).child(`Rule: ${ruleIntent}`)))
         .when(Boolean(ctxBlock), el => el.child(ctxBlock))
         .when(Boolean(timingBlock), el => el.child(timingBlock))
         .when(Boolean(diagFooter), el => el.child(diagFooter)) : null;
@@ -5076,10 +5178,14 @@ export default class Routing extends View {
 
       const plW = g.W < 270 ? 15 : 17;
       const line2W = Math.max(100, rowInnerW - plW);
+      const srcFilteredRow = Boolean(src.rawId && this.selectedSource === src.rawId);
+      const srcTagW = (src.shortTag ? (this.estTextW(src.shortTag, 8.5, srcFilteredRow) + 12) : 0)
+        + (src.kindLabel ? (this.estTextW(src.kindLabel, 8, false) + 12) : 0);
+      const line2AvailW = Math.max(76, line2W - srcTagW);
       const statW = this.estTextW(stat, 10, false);
-      const remShown = (r.done && !this.masked && shown) ? (line2W - statW - 8) : 0;
+      const remShown = (r.done && !this.masked && shown) ? (line2AvailW - statW - 8) : 0;
       const shownDoneTxt = remShown >= 28 ? this.fitText(shown, 10, Math.min(120, remShown), false) : "";
-      const fbRem = line2W - statW - 14;
+      const fbRem = line2AvailW - statW - 14;
       const fbPreferModelOnly = Boolean(group && cleanModel && group !== cleanModel
         && fbRem - groupPrefixW < Math.min(this.estTextW(cleanModel, 9.5, false), 26));
       const fbChosen = fbPreferModelOnly ? cleanModel : badgeRaw;
@@ -5100,14 +5206,41 @@ export default class Routing extends View {
       if (!this.masked && shown) activeMetaParts.push(shown);
       const activeMetaRaw = activeMetaParts.length ? `· ${activeMetaParts.join(" · ")}` : "";
 
-      const activeLeftW = Math.max(0, line2W - statW - 10);
+      const activeLeftW = Math.max(0, line2AvailW - statW - 10);
       const phaseW = activePhase ? this.estTextW(activePhase, 10, true) : 0;
       const showPhase = !r.done && !fallbackBadge && activeLeftW >= phaseW;
       const activeMetaBudget = showPhase ? (activeLeftW - phaseW - 4) : 0;
       const activeMetaTxt = (activeMetaRaw && activeMetaBudget >= 24)
         ? this.fitText(activeMetaRaw, 10, activeMetaBudget, false) : "";
 
-      return v_flex().id(`req-row-${r.id}`).gap(3).px(2).py(7).min_w(0).overflow_hidden().border_b(1).border_color(t.border)
+      const rowSrcBadges = (src.shortTag || src.kindLabel)
+        ? h_flex().gap(3).items_center().flex_none()
+          .when(Boolean(src.shortTag), el => el.child(
+            div().id(`req-src-${r.id}`).px(4).py(0.5).rounded(3).text_size(8.5).cursor_pointer()
+              .bg(rgba(src.color, srcFilteredRow ? 0.22 : 0.08))
+              .border(1).border_color(rgba(src.color, srcFilteredRow ? 0.85 : 0.32))
+              .text_color(src.color)
+              .when(srcFilteredRow, d2 => d2.font_semibold())
+              .hover(s => s.opacity(0.85))
+              .tooltip(srcFilteredRow
+                ? `${src.isSession ? "Session" : "Conv"}: ${src.rawId} (click to clear filter)`
+                : `${src.isSession ? "Session" : "Conv"}: ${src.rawId} (click to filter)`)
+              .on_click((_e, cx2) => {
+                cx2.stop_propagation();
+                this.selectedSource = srcFilteredRow ? null : src.rawId;
+                this.selectedAgent = null;
+                this.selectedAcct = null;
+                cx2.notify();
+              })
+              .child(src.shortTag)))
+          .when(Boolean(src.kindLabel), el => el.child(
+            div().px(4).py(0.5).rounded(3).text_size(8).flex_none()
+              .bg(t.canvas).border(1).border_color(t.border)
+              .text_color(t.muted)
+              .child(src.kindLabel)))
+        : null;
+
+      return v_flex().id(`req-row-${r.id}`).flex_none().w_full().gap(3).px(2).py(7).min_w(0).overflow_hidden().border_b(1).border_color(t.border)
         .cursor_pointer().hover(s => s.bg(t.hover))
         .on_click((_, cx2) => {
           this.expandedRouteId = expanded ? null : r.id;
@@ -5127,15 +5260,16 @@ export default class Routing extends View {
               .when(badgeTxt !== badgeRaw, el => el.tooltip(badgeRaw))
               .child(badgeTxt)))
           .child(div().flex_1().min_w(2))
-          .child(div().id(`req-dot-${r.id}`).size(5).rounded(3).bg(dotColor).flex_none()
-            .when(!r.done, el => el.loop("opacity", { from: 1, to: .35, period: 1100 })))
+          .child(div().id(`req-dot-${r.id}`).size(5).rounded(3).bg(dotColor).opacity(dotOp).flex_none())
           .child(div().text_size(10).text_color(t.dim).flex_none().whitespace_nowrap().child(time)))
-        .when(r.done, el => el.child(h_flex().items_center().gap(6).pl(plW).min_w(0).overflow_hidden()
+        .when(r.done, el => el.child(h_flex().items_center().gap(5).pl(plW).min_w(0).overflow_hidden()
+          .when(Boolean(rowSrcBadges), row => row.child(rowSrcBadges))
           .child(div().text_size(10).text_color(failed ? pal.err : t.dim).min_w(0).overflow_hidden().whitespace_nowrap().child(stat))
           .when(Boolean(shownDoneTxt), row => row
             .child(div().flex_1().min_w(4))
             .child(div().text_size(10).text_color(t.dim).flex_none().whitespace_nowrap().child(shownDoneTxt)))))
-        .when(!r.done, el => el.child(h_flex().items_center().pl(plW).min_w(0).overflow_hidden()
+        .when(!r.done, el => el.child(h_flex().items_center().gap(5).pl(plW).min_w(0).overflow_hidden()
+          .when(Boolean(rowSrcBadges), row => row.child(rowSrcBadges))
           .when(Boolean(fallbackBadge), row => row.child(
             div().px(4).py(1).rounded(5).flex_none()
               .bg(t.canvas).border(1).border_color(t.border)
@@ -5152,17 +5286,27 @@ export default class Routing extends View {
         .when(Boolean(detailBlock), el => el.child(detailBlock));
     };
 
+    const sourceFilterLabel = this.selectedSource
+      ? `#${String(this.selectedSource).replace(/^magpie-/i, "").slice(0, 4)}`
+      : null;
     const filterLabel = this.selectedAgent ? agentLabel(this.selectedAgent) : (this.selectedAcct
-      ? this.seatDisplayName(this.acctOf(this.selectedAcct) || { key: this.selectedAcct }) : null);
-    const list = v_flex().id("requests-list").flex_1().min_h(0)
-      .overflow_y_scrollbar().px(10).pb(4).gap(0);
-    // No sub-headers: a section label that comes and goes with every request
-    // made the list jump. The header row carries both counts instead.
-    for (const r of inFlight) list.child(rowFor(r));
-    for (const r of recent) list.child(rowFor(r));
+      ? this.seatDisplayName(this.acctOf(this.selectedAcct) || { key: this.selectedAcct })
+      : sourceFilterLabel);
+    const listRows = [];
+    for (const r of inFlight) listRows.push(rowFor(r));
+    for (const r of recent) listRows.push(rowFor(r));
     if (!inFlight.length && !recent.length) {
-      list.child(div().px(2).py(12).text_size(11).text_color(t.dim).child((filterLabel || activeFilter) ? "No matching requests." : "No request yet."));
+      listRows.push(div().flex_none().px(2).py(12).text_size(11).text_color(t.dim).child((filterLabel || activeFilter) ? "No matching requests." : "No request yet."));
     }
+    // Retained ScrollHandle + Scrollbar.vertical stops active polling ticks from resetting scroll back to top.
+    const list = div().id("requests-wrap").relative().flex_1().min_h(0)
+      .child(
+        v_flex().id("requests-list").absolute().inset_0()
+          .overflow_y_scroll().track_scroll(this.requestsScroll)
+          .px(10).pb(4).gap(0)
+          .children(listRows),
+      )
+      .child(Scrollbar.vertical("requests-list").absolute().inset_0());
 
     const cliCtrl = this.cliControlState();
     const hasProfiles = cliCtrl.writable && this.profiles.length > 0;
@@ -5217,7 +5361,7 @@ export default class Routing extends View {
           if ((this.dragSeq || 0) === seq) this.clearDragState(cx3);
         });
       })
-      .child(v_flex().size_full()
+      .child(v_flex().id("routing-main").size_full()
         .child(h_flex().px(HEADER_GUTTER).pt(HEADER_TOP).pb(6).gap(8).items_center()
           .child(brandZone)
           .child(div().flex_1().min_w(6))
@@ -5319,12 +5463,12 @@ export default class Routing extends View {
                 .child(div().text_size(9).font_medium().text_color(t.muted)
                   .child(STAGE_STYLE_LABELS[this.stageStyle])))))
           .child(this.quotaPanel(t))
-          .child(h_flex().px(12).pt(2).pb(2).gap(5).items_center().min_w(0).overflow_hidden()
+          .child(h_flex().id("requests-header").px(12).pt(2).pb(2).gap(5).items_center().min_w(0).overflow_hidden()
             .child(div().text_size(11).font_semibold().flex_none().child("Requests"))
             .when(Boolean(filterLabel), el => el.child(h_flex().id("clear-filter").px(5).py(1).gap(4).rounded(4).min_w(0)
               .bg(t.canvas).border(1).border_color(t.border).items_center().cursor_pointer()
               .hover(s => s.bg(t.hover))
-              .on_click((_, cx2) => { this.selectedAgent = null; this.selectedAcct = null; this.statusFilter = null; cx2.notify(); })
+              .on_click((_, cx2) => { this.selectedAgent = null; this.selectedAcct = null; this.selectedSource = null; this.statusFilter = null; cx2.notify(); })
               .child(div().text_size(9.5).text_color(t.accent).max_w(g.W < 300 ? 64 : 88).min_w(0).truncate().child(filterLabel))
               .child(div().text_size(9.5).text_color(t.dim).flex_none().child("×"))))
             .when(inFlightAll.length > 0, el => el
@@ -5415,13 +5559,14 @@ export default class Routing extends View {
             .child(h_flex().gap(4).items_center().flex_wrap()
               .children(efforts.map((eff) => {
                 const cur = m.currentEffort === eff;
+                const tone = effortTone(eff, pal.light);
                 return div().id(`effort-${eff}`).px(6).py(2).rounded(4).text_size(9.5)
-                  .bg(cur ? t.selected : t.canvas)
-                  .border(1).border_color(cur ? t.accent : t.border)
-                  .text_color(cur ? t.foreground : t.muted)
-                  .when(cur, e => e.font_semibold())
+                  .bg(cur ? rgba(tone.color, pal.light ? 0.14 : 0.22) : rgba(tone.color, pal.light ? 0.05 : 0.09))
+                  .border(1).border_color(cur ? tone.color : rgba(tone.color, pal.light ? 0.28 : 0.35))
+                  .text_color(tone.color)
+                  .when(cur || tone.bold, e => e.font_semibold())
                   .when(isBusy, e => e.opacity(0.55))
-                  .when(!isBusy, e => e.cursor_pointer().hover(s => s.bg(t.hover))
+                  .when(!isBusy, e => e.cursor_pointer().hover(s => s.bg(rgba(tone.color, 0.18)))
                     .on_click((_, cx2) => { cx2.stop_propagation(); this.spawnAction(cx2, (cx3) => this.setAgentEffort(m.agent, eff, cx3)); }))
                   .child(eff);
               })))))
