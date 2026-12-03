@@ -65,13 +65,14 @@ function recorder(label, seed) {
         // ones the frame actually asked for, and border_color the ring's.
         if (["opacity", "cursor_pointer", "text_color", "bg", "tooltip", "on_hover", "on_click",
           "on_mouse_down", "on_mouse_up", "on_window_mouse_up",
-          "pt", "pb",
+          "pt", "pb", "ml", "track_scroll", "flex_none", "overflow_y_scroll", "font_semibold",
           "size", "left", "right", "top", "h", "w", "min_w", "max_w", "border_color", "loop", "transition"].includes(k)) {
           // loop("opacity", {from,to}) keeps the whole spec, so a breathing
           // bound is the one the frame asked for rather than a test's guess.
           node.args[String(k)] = k === "loop" ? a[1]
             : k === "transition" ? a
             : (k === "on_mouse_down" || k === "on_mouse_up" || k === "on_window_mouse_up") ? (a[1] ?? a[0])
+            : (k === "flex_none" || k === "overflow_y_scroll" || k === "font_semibold") ? (a.length ? a[0] : true)
             : a[0];
         }
         return p;
@@ -181,7 +182,18 @@ function hostModules(env, paths, shared, themeOverride) {
   });
   return {
     "gpui-kit": ui({ View, PathBuilder: pathBuilderFactory(paths) }),
-    "gpui-base": ui({}),
+    "gpui-base": ui({
+      ScrollHandle: {
+        new: () => ({
+          __scrollHandle: true,
+          offset: () => ({ x: 0, y: 0 }),
+          content_size: () => ({ width: 0, height: 0 }),
+          viewport_size: () => ({ width: 0, height: 0 }),
+          scroll_to_item: () => {},
+          release: () => true,
+        }),
+      },
+    }),
     herdr: {
       theme: () => activePalette,
       settings: {},

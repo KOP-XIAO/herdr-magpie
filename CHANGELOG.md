@@ -9,6 +9,14 @@ together at one version.
 
 ## [Unreleased]
 
+## [0.10.5] - 2026-12-03
+
+### Fixed
+
+- **Requests list scroll stability**: Replaced the keyless scrolling container with a retained `ScrollHandle` (`requestsScroll`), `track_scroll(this.requestsScroll)`, paired `Scrollbar.vertical("requests-list")`, `.flex_none()` row wrappers, and stable IDs (`routing-main`, `requests-wrap`, `requests-header`, `req-detail-*`), preventing active polling frames from resetting scroll back to the top while preserving the native GPUI `.loop("opacity")` active dot pulse.
+- **Expanded detail card alignment & effort readability**: Removed the `ml(20)` left shift on `#req-detail-*` (widening `detailBarW` cleanly inside the row) and applied theme-aware tiered colors + bold weights via `effortTone(effort, pal.light)` across both detail badges and the agent-control effort popover.
+- **Source & routing tags with `masked` privacy**: Normalized `session`/`conv` source identifiers via `normalizeSourceId()` / `formatSourceTag()`, surfaced compact source tags (`#xxxx`) and kind tags (`route` / `sys` / `Fast`) with interactive click-to-filter support, and enforced `this.masked` redaction so source tooltips and `Rule` details never leak raw IDs or classified intents when masked.
+
 ## [0.10.4] - 2026-12-03
 
 ### Fixed
