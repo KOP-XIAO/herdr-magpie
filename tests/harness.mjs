@@ -66,7 +66,7 @@ function recorder(label, seed) {
         if (["opacity", "cursor_pointer", "text_color", "bg", "tooltip", "on_hover", "on_click",
           "on_mouse_down", "on_mouse_up", "on_window_mouse_up",
           "pt", "pb", "ml", "track_scroll", "flex_none", "overflow_y_scroll", "font_semibold",
-          "size", "left", "right", "top", "h", "w", "min_w", "max_w", "border_color", "loop", "transition"].includes(k)) {
+          "size", "left", "right", "top", "bottom", "h", "w", "min_w", "max_w", "border_color", "loop", "transition"].includes(k)) {
           // loop("opacity", {from,to}) keeps the whole spec, so a breathing
           // bound is the one the frame asked for rather than a test's guess.
           node.args[String(k)] = k === "loop" ? a[1]

@@ -453,3 +453,142 @@ test("collapsed quota-header and quota-summary use symmetric pt/pb padding and q
   assert.equal(p.hoveredQuotaProv, null, "quota-panel on_hover(false) clears hoveredQuotaProv");
   assert.equal(find(p.render(cx), "quota-hover-card"), null, "quota-hover-card disappears after quota-panel hover leave");
 });
+
+// --- perf-cache-invalidation & quota-drag regressions (perf-routing-render-hotpaths) ---
+// These guard the B-gate findings on the memoized quota/done-row models. Each
+// assertion reads back the real rendered tree or the real model object so a
+// stale memo that would draw old text fails.
+
+test("provider drag indicator line follows drag direction on both single- and multi-account targets", async () => {
+  const { p, cx } = await panel({ quotaOpen: true });
+  const stopCx = { ...cx, stop_propagation: () => {} };
+  const ids = p.orderedProviders().map(([id]) => id);
+  const lineAt = (toId) => {
+    const node = find(p.render(cx), `quota-prov-${toId}`).__node;
+    return node.kids.map((k) => k && k.__node).find((n) => n && n.methods.has("absolute"));
+  };
+
+  // A single-account target (cursor) with a drag coming from a later provider
+  // must draw the line on its TOP edge (from > to).
+  find(p.render(cx), "quota-prov-hdr-agy-cli").__node.args.on_mouse_down({}, stopCx);
+  p.overProvider = "cursor";
+  let line = lineAt("cursor");
+  assert.ok(line, "drop line drawn on a single-account provider target");
+  assert.equal(line.args.top, 0, "from-prov after target puts the line on top");
+
+  // A multi-account target (agy-cli) with a drag coming from an earlier
+  // provider must draw on the BOTTOM edge (from < to), never on top.
+  p.dragProvider = "cursor";
+  p.overProvider = "agy-cli";
+  line = lineAt("agy-cli");
+  assert.ok(line, "drop line drawn on a multi-account provider target");
+  assert.equal(line.args.top, undefined, "from-prov before target does not draw on top (bottom edge)");
+  assert.equal(line.args.bottom, 0, "from-prov before target draws the line on the bottom edge");
+
+  // The reverse on the same multi-account target draws on top.
+  p.dragProvider = "ai-studio";
+  p.overProvider = "agy-cli";
+  line = lineAt("agy-cli");
+  assert.equal(line.args.top, 0, "multi-account target with from-prov after draws on top");
+});
+
+test("ending a provider or account drag on quota-header/quota-panel reorders and notifies", async () => {
+  const { p, cx } = await panel({ quotaOpen: true });
+  const stopCx = { ...cx, stop_propagation: () => {} };
+  const ids = p.orderedProviders().map(([id]) => id);
+  const second = ids[1];
+
+  // Provider drag ended on quota-header reorders and stops the toggle click.
+  find(p.render(cx), `quota-prov-hdr-${second}`).__node.args.on_mouse_down({}, stopCx);
+  p.overProvider = ids[0];
+  const header = find(p.render(cx), "quota-header");
+  let stopped = false;
+  header.__node.args.on_mouse_up({}, { ...cx, stop_propagation: () => { stopped = true; } });
+  assert.equal(stopped, true, "real provider reorder stops propagation on quota-header");
+  assert.equal(p.providerOrder[0], second, "provider order updated after drop on quota-header");
+
+  // Account drag ended on the folded quota-panel body reorders with the real
+  // account keys, proving commitAnyDrag carried acctKeysByProv through.
+  p.expandedProviders.add("agy-cli");
+  const beforeKeys = [...p.accountOrder["agy-cli"] || p.quotas["agy-cli"].accounts.map((a) => a.key)];
+  const tree = p.render(cx);
+  find(tree, "quota-acct-hdr-agy-cli-u:ada@example.com").__node.args.on_mouse_down({}, stopCx);
+  p.overAcct = "u:grace@example.com";
+  const panelEl = find(p.render(cx), "quota-panel");
+  panelEl.__node.args.on_mouse_up({}, stopCx);
+  assert.equal(p.accountOrder["agy-cli"][0], "u:grace@example.com", "account reorder via quota-panel commit uses real account keys");
+});
+
+test("updating accountOrder in place invalidates quotaPanelModel and refreshes the drawn order", async () => {
+  const { p, cx } = await panel({ quotaOpen: false });
+  const chipIds = () => texts(find(p.render(cx), "quota-summary")).join(" ");
+  // Warm the memo twice: a second identical call must return the same object.
+  const t = {};
+  const first = p.quotaPanelModel(t, 380, 0);
+  const second = p.quotaPanelModel(t, 380, 0);
+  assert.equal(first, second, "quotaPanelModel memo hits for an unchanged key");
+
+  // Change only accountOrder for a provider whose accounts appear in a chip.
+  const acctIds = Object.keys(p.quotas).filter((id) => (p.quotas[id].accounts || []).length > 1);
+  const prov = acctIds[0];
+  const beforeOrder = p.orderedAccounts(prov, p.quotas[prov].accounts).map((a) => a.key);
+  const reversed = [...beforeOrder].reverse();
+  p.accountOrder = { ...p.accountOrder, [prov]: reversed };
+  const third = p.quotaPanelModel(t, 380, 0);
+  assert.notEqual(third, first, "changing accountOrder invalidates the model memo");
+  assert.deepEqual(third.provById.get(prov).acctKeys, reversed, "new model reflects the new account order");
+
+  // A late gateway answer that mutates a window in place must also invalidate
+  // the memo: winLeft() reads w.remaining before w.used, so the drawn
+  // percentage has to follow the new remaining, not the stale used value.
+  const model = p.quotaPanelModel(t, 380, 0);
+  const pm = model.provById.get("cursor");
+  const before = pm.bars[0].bars.find((b) => b.label === "Grok Bot");
+  assert.equal(before.valText, "48%", "Grok Bot starts at its fixture remaining");
+  const win = p.quotas.cursor.accounts[0].windows.find((w) => w.name === "Grok Bot");
+  win.remaining = 12;
+  const afterModel = p.quotaPanelModel(t, 380, 0);
+  assert.notEqual(afterModel, model, "in-place w.remaining edit invalidates the model memo");
+  const after = afterModel.provById.get("cursor").bars[0].bars.find((b) => b.label === "Grok Bot");
+  assert.equal(after.valText, "12%", "drawn remaining percentage follows the mutated w.remaining");
+});
+
+test("Plenty Of Juice foot is not bold while Exhausted is bold", async () => {
+  const m = await loadMod();
+  const p = m.make({ loaded: true, offline: "", configReady: true, quotaOpen: true, size: { width: 380, height: 700 } });
+  // An account with no windows/balance/error: positive left -> Plenty, zero
+  // left -> Exhausted. Feed the real model, then read the foot flags it emits.
+  p.quotas = {
+    plenty: { provider: "plenty", name: "Plenty", accounts: [{ key: "p:a", alias: "A", left: 55, allow: [] }] },
+    spent: { provider: "spent", name: "Spent", accounts: [{ key: "s:a", alias: "S", left: 0, allow: [] }] },
+  };
+  p.expandedProviders.add("plenty");
+  p.expandedProviders.add("spent");
+  const M = p.quotaPanelModel({}, 380, 0);
+  const plentyFoot = M.provById.get("plenty").bars[0].foot;
+  const spentFoot = M.provById.get("spent").bars[0].foot;
+  assert.equal(plentyFoot.text, "Plenty Of Juice — Build On.");
+  assert.ok(!plentyFoot.bold, "plenty foot is not bold");
+  assert.equal(spentFoot.text, "Exhausted");
+  assert.equal(spentFoot.bold, true, "exhausted foot is bold");
+
+  // And the builder only calls font_semibold for the bold foot.
+  const tree = p.quotaPanel({ surface: "#101010", canvas: "#101010", muted: "#888", dim: "#666", foreground: "#fff", accent: "#39f", border: "#333", hover: "#222" });
+  const walk = (v, out) => {
+    if (v == null || (typeof v !== "object" && typeof v !== "function")) return;
+    if (Array.isArray(v)) { v.forEach((x) => walk(x, out)); return; }
+    const n = v.__node;
+    if (!n || out.seen.has(n)) return;
+    out.seen.add(n);
+    for (const label of ["Plenty Of Juice — Build On.", "Exhausted"]) {
+      if (n.kids.includes(label)) out.get(label).push(n);
+    }
+    n.kids.forEach((k) => walk(k, out));
+  };
+  const got = { seen: new Set(), plenty: [], exhausted: [] };
+  got.get = (label) => (label.startsWith("Plenty") ? got.plenty : got.exhausted);
+  walk(tree, got);
+  assert.ok(got.plenty.length > 0 && got.exhausted.length > 0, "both feet rendered");
+  for (const n of got.plenty) assert.equal(n.methods.has("font_semibold"), false, "plenty text not semibold");
+  for (const n of got.exhausted) assert.equal(n.methods.has("font_semibold"), true, "exhausted text semibold");
+});
