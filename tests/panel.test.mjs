@@ -1036,3 +1036,49 @@ test("source privacy and normalization handle masked rules, whitespace/numeric I
   assert.ok(find(tree, "req-row-303"));
   assert.ok(find(tree, "clear-filter-source-swatch"));
 });
+
+// --- doneRowModel cache-invalidation regression (perf-routing-render-hotpaths) ---
+test("doneRowModel invalidates on in-place rule/session/tries edits and keeps ? for an absent agent", async () => {
+  const m = await loadMod();
+  const o = m.make({ loaded: true, offline: "", configReady: true, size: { width: 380, height: 700 } });
+  o.agents = [{ id: "claude", color: "#888" }];
+  const r = {
+    id: 1, agent: "claude", model: "m", served: "m", provider: "p0",
+    time: new Date(0).toISOString(), done: true, status: 200, tokens: 100,
+    in: 80, out: 20, ms: 500, ttft: 100,
+    tries: [{ id: "s0", name: "Seat 0", provider: "p0", who: "w@x", status: 200, done: true }],
+  };
+  o.routes.set(1, r);
+  o.recompute();
+  const gW = o.geometry().W;
+  const rowInnerW = Math.max(160, gW + 14 - 4);
+  const model = () => o.doneRowModel(r, null, gW, rowInnerW, false);
+
+  // Warm twice: unchanged route returns the same memo object.
+  const first = model();
+  assert.equal(model(), first, "unchanged route hits the memo");
+
+  // In-place rule edit with the same route identity must miss.
+  r.rule = { n: 12, classified: { intent: "summarize" } };
+  const afterRule = model();
+  assert.notEqual(afterRule, first, "editing r.rule invalidates the memo");
+  assert.match(afterRule.detailRuleText, /summarize|#12/, "new rule text is computed");
+
+  // In-place session/source edit must miss and refresh the source bar text.
+  r.session = "sess-abc";
+  const afterSession = model();
+  assert.notEqual(afterSession, afterRule, "editing r.session invalidates the memo");
+  assert.equal(afterSession.src.rawId, "sess-abc", "new source id reflected");
+
+  // In-place tries edit must miss and refresh the retry count.
+  r.tries = [...r.tries, { id: "s1", name: "Seat 1", provider: "p0", who: "w2@x", status: 200, done: true }];
+  const afterTries = model();
+  assert.notEqual(afterTries, afterSession, "editing r.tries invalidates the memo");
+  assert.match(afterTries.retry, /^2 try/, "new try count reflected");
+
+  // An absent agent still displays "?" and never gets overwritten by undefined.
+  r.agent = undefined;
+  const noAgent = model();
+  assert.equal(noAgent.agent, "?", "undefined agent displays ?");
+  assert.equal(noAgent.agentDisp, "?", "undefined agent label displays ?");
+});

@@ -1793,11 +1793,26 @@ export default class Routing extends View {
   // none of them is left out; a changed key recomputes from scratch.
   quotaPanelModel(t, W, now = Date.now()) {
     const pal = statusPalette(t);
-    // Plan names and window labels are plain values owned by the quota snapshot;
-    // checking a few of them detects a test harness or caller that replaced a
-    // quota object in place rather than assigning a new snapshot.
-    const quotaStamp = Object.entries(this.quotas || {}).map(([id, g]) =>
-      `${id}:${(g.accounts || []).map((a) => `${a.key}:${a.left}:${a.plan}:${(a.windows || []).length}`).join("|")}`).join(",");
+    // quotaPanelModel reads every field below off the quota snapshot. Stamp
+    // all of them so an in-place edit (a test, or a late gateway answer that
+    // mutates an account/window) is never served from the memo. The old stamp
+    // only covered key/left/plan/window-count and missed g.name, the whole
+    // allow list, alias/user/num/balance/error/leftResetsAt and each window's
+    // name/left/used/unlimited/resetsAt/text/pool.
+    const stampVal = (v) => (v == null ? "" : String(v));
+    const windowStamp = (w) => [w.name, w.left, w.used, w.unlimited,
+      w.resetsAt, w.text, w.pool].map(stampVal).join("~");
+    const allowStamp = (a) => (a.allow || []).map((h) =>
+      [h.label, h.left, h.long?.left].map(stampVal).join("~")).join("|");
+    const quotaStamp = Object.entries(this.quotas || {}).map(([id, g]) => {
+      const accts = (g.accounts || []).map((a) => [
+        a.key, a.alias, a.user, a.num, a.left, a.plan, a.balance,
+        a.balanceError, a.error, a.leftResetsAt,
+        allowStamp(a),
+        (a.windows || []).map(windowStamp).join("|"),
+      ].map(stampVal).join("~")).join("|");
+      return `${id}:${stampVal(g.name)}:${accts}`;
+    }).join(",");
     // burnRateOf() reads both ends of every history series, not just its
     // length; stamp the whole series so an in-place edit of an older sample is
     // never read back from the memo.
@@ -1808,8 +1823,15 @@ export default class Routing extends View {
     // rebuilt for a drag. quotaBusy / quotaInFlight are the refresh/error
     // indicators shown in the header.
     const dragStamp = `${this.dragProvider || ""}:${this.dragAcct?.prov || ""}:${this.dragAcct?.key || ""}`;
+    // accountOrder is an object keyed by provider; joining it directly yields
+    // "[object Object]" and never changes when a drag reorders one provider's
+    // accounts. Serialize each provider's order array explicitly.
+    const accountOrderStamp = Object.keys(this.accountOrder || {}).sort().map((prov) =>
+      `${prov}:${(this.accountOrder[prov] || []).join("|")}`).join(",");
+    // t.muted / t.dim colour the balance foot and the "Plenty Of Juice" line;
+    // a caller can change those theme colours without changing pal.light.
     const key = [this.quotas, this.quotasAt, this.quotaOpen, this.masked,
-      pal.light, W, this.providerOrder, this.accountOrder,
+      pal.light, t.muted, t.dim, W, this.providerOrder, accountOrderStamp,
       this.quotaOrder, quotaStamp, historyStamp, this.hoveredQuotaProv,
       this.quotaBusy, this.quotaInFlight, dragStamp,
       Math.floor(now / 1000)].join("\u0000");
@@ -1887,7 +1909,7 @@ export default class Routing extends View {
       else if (wins.length && q.balanceError) foot = { text: `Balance: ${shortQuotaError(q.balanceError, this.masked)}`, color: t.dim, size: 8.5 };
       else if (!wins.length && q.balance) foot = { text: `${q.balance} left`, color: pal.ok, size: 9.5 };
       else if (!wins.length && q.error) foot = { text: `Balance: ${shortQuotaError(q.error, this.masked)}`, color: t.dim, size: 8.5 };
-      else if (!wins.length && typeof q.left === "number" && Number.isFinite(q.left) && Math.round(q.left) <= 0) foot = { text: "Exhausted", color: pal.err, size: 9, dot: true };
+      else if (!wins.length && typeof q.left === "number" && Number.isFinite(q.left) && Math.round(q.left) <= 0) foot = { text: "Exhausted", color: pal.err, size: 9, dot: true, bold: true };
       else if (!wins.length) foot = { text: "Plenty Of Juice — Build On.", color: pal.ok, size: 9, dot: true };
       return { bars, foot, nextReset };
     };
@@ -2425,13 +2447,27 @@ export default class Routing extends View {
       && hit.tokens === r.tokens
       && hit.ttft === r.ttft
       && hit.routeTime === r.time
-      && hit.agent === r.agent
+      && hit.routeAgent === r.agent
       && hit.provider === r.provider
       && hit.routeModel === r.model
       && hit.served === r.served
       && hit.routeGroup === r.group
       && hit.routeTries === r.tries
-      && hit.usage === r.usage) {
+      && hit.usage === r.usage
+      // Fields the text below is built from but the signature used to miss:
+      // an in-place rule/source/order/tries/usage edit must miss the memo.
+      && hit.rule === r.rule
+      && hit.ruleN === r.rule?.n
+      && hit.ruleIntent === r.rule?.classified?.intent
+      && hit.srcSession === r.session
+      && hit.srcConv === r.conv
+      && hit.srcKind === r.kind
+      && hit.srcTier === r.tier
+      && hit.srcTurn === r.affinity?.turn
+      && hit.routeOrder === r.order
+      && hit.routeOrderLen === (r.order ? r.order.length : 0)
+      && hit.triesLen === (r.tries ? r.tries.length : 0)
+      && hit.usageLen === (r.usage ? r.usage.length : 0)) {
       return hit;
     }
 
@@ -2532,9 +2568,18 @@ export default class Routing extends View {
       rowInnerW, gW, masked, srcBar: showRowSourceBar, expanded, acctRow,
       selectedSource: this.selectedSource,
       status: r.status, ms: r.ms, out: r.out, in: r.in, cached: r.cached,
-      tokens: r.tokens, ttft: r.ttft, routeTime: r.time, agent: r.agent,
+      tokens: r.tokens, ttft: r.ttft, routeTime: r.time,
+      // Display `agent` stays `r.agent || "?"`; the raw value is kept under a
+      // distinct key so an undefined agent never overwrites the fallback.
+      agent: r.agent || "?", routeAgent: r.agent,
       provider: r.provider, routeModel: r.model, served: r.served,
       routeGroup: r.group, routeTries: r.tries, usage: r.usage,
+      rule: r.rule, ruleN: r.rule?.n, ruleIntent: r.rule?.classified?.intent,
+      srcSession: r.session, srcConv: r.conv, srcKind: r.kind, srcTier: r.tier,
+      srcTurn: r.affinity?.turn, routeOrder: r.order,
+      routeOrderLen: r.order ? r.order.length : 0,
+      triesLen: r.tries ? r.tries.length : 0,
+      usageLen: r.usage ? r.usage.length : 0,
       agentDisp, group, acct, model, cleanModel, badgeRaw, time, tries,
       retry, src, failed, stat, shown, modelLabel, metrics,
       detailRuleText, detailRuleTooltip, plW,
@@ -3871,7 +3916,17 @@ export default class Routing extends View {
   // a day first; both cooldown windows are far shorter than that, so a live
   // key can never be evicted while it is still suppressing an alert.
   rememberAlertCooldown(key, now) {
-    if (!this.alertCooldowns.has(key) && this.alertCooldowns.size >= 256) {
+    // Refresh LRU order on every touch: delete before set so a key that was
+    // already present moves to the newest end instead of keeping its old slot.
+    this.alertCooldowns.delete(key);
+    if (this.alertCooldowns.size >= 256) {
+      // Shed entries older than a day before evicting the oldest key; both
+      // alert windows are far shorter, so a live key is never shed here.
+      for (const [k, at] of this.alertCooldowns) {
+        if (now - at >= 24 * 60 * 60 * 1000) this.alertCooldowns.delete(k);
+      }
+    }
+    if (this.alertCooldowns.size >= 256) {
       const oldest = this.alertCooldowns.entries().next();
       if (!oldest.done) this.alertCooldowns.delete(oldest.value[0]);
     }
@@ -4403,12 +4458,34 @@ export default class Routing extends View {
     const providers = M.providers;
     const provIds = M.provIds;
     const nameW = M.nameW, barW = M.barW, tightFams = M.tightFams;
-    const fromProvIdx = (id) => this.dragProvider ? provIds.indexOf(id) : -1;
+    const fromProvIdx = this.dragProvider ? provIds.indexOf(this.dragProvider) : -1;
+    const acctKeysByProv = new Map();
+    // One commit path shared by the folded strip and the expanded body. It
+    // carries the real per-provider account keys so a drag released after the
+    // panel folded still reorders the right account list. `hadDrag` remembers
+    // the drag that was in flight before finish* cleared it, so the folded
+    // strip notifies even when no reorder actually happened.
+    const commitAnyDrag = (cx2) => {
+      this._quotaDragTag = false;
+      let hadDrag = false;
+      let reordered = false;
+      if (this.dragAcct) {
+        hadDrag = true;
+        const pId = this.dragAcct.prov;
+        reordered = this.finishAcctDrag(pId, null, acctKeysByProv.get(pId) || []) || reordered;
+      }
+      if (this.dragProvider) {
+        hadDrag = true;
+        reordered = this.finishProviderDrag(null, provIds) || reordered;
+      }
+      if (reordered) this.lastDragEndAt = Date.now();
+      if (hadDrag) cx2?.notify?.();
+      return reordered;
+    };
     // A drag that began on an expanded row stays on the expanded layout until
     // the pointer is released, even if the panel's open flag was toggled in
     // between; the drop targets must still be there to finish the drag.
     try {
-      const acctKeysByProv = new Map();
       const rows = [];
       // the pieces of a quotaRead, set side by side
       const readEl = (read, size) => h_flex().items_center().flex_none()
@@ -4453,7 +4530,7 @@ export default class Routing extends View {
           if (foot.dot) {
             barRows.push(h_flex().items_center().gap(6)
               .child(div().size(5).rounded(2.5).bg(foot.color).flex_none())
-              .child(div().text_size(foot.size).font_semibold().text_color(foot.color).child(foot.text)));
+              .child(div().text_size(foot.size).when(Boolean(foot.bold), (el) => el.font_semibold()).text_color(foot.color).child(foot.text)));
           } else {
             barRows.push(div().text_size(foot.size).text_color(foot.color).child(foot.text));
           }
@@ -4465,7 +4542,7 @@ export default class Routing extends View {
       // are still built for a drag in progress, which needs the drop targets.
       if (!this.quotaOpen && !this.dragProvider && !this.dragAcct
         && !this._quotaDragTag) {
-        return this.renderQuotaSummary(t, pal, M, providers, provIds, statusEl, now);
+        return this.renderQuotaSummary(t, pal, M, providers, provIds, statusEl, now, null, commitAnyDrag);
       }
 
       for (let provIdx = 0; provIdx < providers.length; provIdx++) {
@@ -4628,6 +4705,7 @@ export default class Routing extends View {
               this.overProvider = id;
               this.dragAcct = null;
               this.overAcct = null;
+              this._quotaDragTag = true;
             })
             .child(div().w(8).text_size(9).text_color(t.dim).flex_none().child(provFolded ? "▸" : "▾"))
             .child(iconEl(id, 14, t.muted, this.providerIcons))
@@ -4640,35 +4718,18 @@ export default class Routing extends View {
           .when(!provFolded, (el) => el.child(v_flex().pl(14).gap(5).children(subBlocks)))
           .when(provDropTarget, (el) => el.child(
             div().absolute().left(2).right(2).h(2).rounded(1).bg(t.accent)
-              .when(fromProvIdx(id) < provIdx, (line) => line.bottom(0))
-              .when(fromProvIdx(id) > provIdx, (line) => line.top(0))
+              .when(fromProvIdx < provIdx, (line) => line.bottom(0))
+              .when(fromProvIdx > provIdx, (line) => line.top(0))
           )));
       }
       if (!rows.length) rows.push(div().text_size(10).text_color(t.dim).child("No quota reported yet."));
-      const commitAnyDrag = (cx2) => {
-        this._quotaDragTag = false;
-        let hadDrag = false;
-        let reordered = false;
-        if (this.dragAcct) {
-          hadDrag = true;
-          const pId = this.dragAcct.prov;
-          reordered = this.finishAcctDrag(pId, null, acctKeysByProv.get(pId) || []) || reordered;
-        }
-        if (this.dragProvider) {
-          hadDrag = true;
-          reordered = this.finishProviderDrag(null, provIds) || reordered;
-        }
-        if (reordered) this.lastDragEndAt = Date.now();
-        if (hadDrag) cx2?.notify?.();
-        return reordered;
-      };
       const body = div().relative().max_h(360).min_h(0).flex_shrink(1)
         .child(v_flex().id("quota-body").max_h(360).min_h(0).flex_shrink(1)
           .overflow_y_scroll().px(6).pt(4).pb(10).gap(6)
           .on_mouse_up("left", (_e, cx2) => { commitAnyDrag(cx2); })
           .children(rows))
         .child(Scrollbar.vertical("quota-body").absolute().inset_0());
-      return this.renderQuotaSummary(t, pal, M, providers, provIds, statusEl, now, body);
+      return this.renderQuotaSummary(t, pal, M, providers, provIds, statusEl, now, body, commitAnyDrag);
 
     } catch (e) {
       return div().mx(10).mb(6).p(8).rounded(10).bg(t.canvas).border(1).border_color(t.border)
@@ -4680,21 +4741,28 @@ export default class Routing extends View {
 
   // The folded strip: the same header and summary chips the open panel shows,
   // without ever building an expanded row or its scroll container.
-  renderQuotaSummary(t, pal, M, providers, provIds, statusEl, now, body = null) {
+  renderQuotaSummary(t, pal, M, providers, provIds, statusEl, now, body = null, commitAnyDrag = null) {
     try {
-      const commitAnyDrag = (cx2) => {
-        this._quotaDragTag = false;
-        let reordered = false;
-        if (this.dragAcct) {
-          reordered = this.finishAcctDrag(this.dragAcct.prov, null, []) || reordered;
-        }
-        if (this.dragProvider) {
-          reordered = this.finishProviderDrag(null, provIds) || reordered;
-        }
-        if (reordered) this.lastDragEndAt = Date.now();
-        if (this.dragProvider || this.dragAcct) cx2?.notify?.();
-        return reordered;
-      };
+      // quotaPanel always hands in its commit closure (with real account keys);
+      // a direct caller gets an equivalent fallback so drag release still works.
+      if (typeof commitAnyDrag !== "function") {
+        commitAnyDrag = (cx2) => {
+          this._quotaDragTag = false;
+          let hadDrag = false;
+          let reordered = false;
+          if (this.dragAcct) {
+            hadDrag = true;
+            reordered = this.finishAcctDrag(this.dragAcct.prov, null, []) || reordered;
+          }
+          if (this.dragProvider) {
+            hadDrag = true;
+            reordered = this.finishProviderDrag(null, provIds) || reordered;
+          }
+          if (reordered) this.lastDragEndAt = Date.now();
+          if (hadDrag) cx2?.notify?.();
+          return reordered;
+        };
+      }
       const summaryChips = M.chipIds.map((id) => {
         const pm = M.provById.get(id);
         const group = pm.group;
@@ -4712,7 +4780,10 @@ export default class Routing extends View {
           .when(s.count > 1, (el) => el.child(div().text_size(8).text_color(t.dim).child(`×${s.count}`)))
           .child(statusEl(s.allow, s.bestBalance, s.allErr, 9, true));
       });
-      const summaryRow = h_flex().id("quota-summary").px(10).pt(4).pb(6).rounded_b(9).items_center().cursor_pointer()
+      // In the expanded state `body` replaces the summary row, so building
+      // the row's chips would be thrown away; only build it for the folded
+      // strip. The header above and the panel chrome stay identical.
+      const summaryRow = body ? null : h_flex().id("quota-summary").px(10).pt(4).pb(6).rounded_b(9).items_center().cursor_pointer()
         .hover(s => s.bg(t.hover))
         .on_click((_, cx2) => { this.quotaOpen = true; this.hoveredQuotaProv = null; this.saveQuotaPrefs(); cx2.notify(); })
         .child(h_flex().id("quota-summary-clip").flex_1().min_w(0).gap(8).items_center().overflow_hidden()
@@ -5523,7 +5594,9 @@ export default class Routing extends View {
     const filtering = Boolean(this.selectedAgent || this.selectedAcct || this.selectedSource);
     const routes = filtering ? views.sortedRoutes.filter(matchesFilter) : views.sortedRoutes;
     const inFlightAll = filtering ? routes.filter((r) => !r.done) : views.inFlightAll;
-    const recentAll = (filtering ? routes.filter((r) => r.done) : views.recentAll).slice(0, 40);
+    // Unfiltered, views.recentAll is already capped at 40 by derivedViews();
+    // re-slicing it would make a fresh array and miss the cached errorRoutes.
+    const recentAll = filtering ? routes.filter((r) => r.done).slice(0, 40) : views.recentAll;
     const errorRoutes = (recentAll === views.recentAll ? views.errorRoutes : recentAll)
       .filter((r) => r.status && r.status >= 400);
     if ((this.statusFilter === "active" && !inFlightAll.length) || (this.statusFilter === "error" && !errorRoutes.length)) {

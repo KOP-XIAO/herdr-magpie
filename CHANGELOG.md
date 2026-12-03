@@ -19,7 +19,8 @@ together at one version.
 
 ### Fixed
 
-- **Verified byte-for-byte identical render trees**: the folded summary, expanded rows, masked mode, narrow layout, source filter and a 90-second time jump all produce the same text and node counts as before; all 178 existing tests pass unchanged.
+- **Verified byte-for-byte identical render trees**: the folded summary, expanded rows, masked mode, narrow layout, source filter and a 90-second time jump all produce the same text and node counts as before; all 178 existing tests pass unchanged. A fixed-clock comparison of the baseline and this tree is 100% identical in node count and text sequence for the folded, expanded and minimal stages.
+- **Quota drag and render-cache correctness**: the provider drop indicator line again follows the drag direction on both single- and multi-account rows; a drag that started on an expanded row keeps its layout and commits the real per-provider account order (and notifies) when released on the folded strip or panel header. `quotaPanelModel()` now invalidates on account reorder, same-brightness theme colour changes, and in-place edits to every quota field it reads; `doneRowModel()` now invalidates on in-place rule/source/order/tries/usage edits and keeps `"?"` for an absent agent. The `"Plenty Of Juice — Build On."` foot is no longer bold (only `"Exhausted"` is). Alert cooldowns refresh their LRU order on touch and shed expired entries before evicting. The folded summary row is skipped while the expanded body is drawn, and the unfiltered recent list reuses the cached error routes. Regression tests added in `tests/`.
 
 ## [0.11.1] - 2026-12-03
 
