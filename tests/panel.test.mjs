@@ -756,234 +756,283 @@ test("expanded detail card removes ml(20) offset and applies theme-aware tiered 
   }
 });
 
-test("requests list and detail card surface Magpie source tags and interactive source filtering", async () => {
+// Plan B's row marker is a colour chip: the #req-src-* node is the click hit
+// zone, its only child is the bar that carries the conversation colour.
+function barChip(el) {
+  const kid = el ? el.__node.kids.find((k) => k && k.__node && k.__node.args.bg) : null;
+  return kid ? kid.__node : null;
+}
+const shortCodeTexts = (drawn) => drawn.filter((s) => /^#\w{4,}$/.test(String(s).trim()));
+
+// One panel fed with hand-written trace routes, so a test owns every id.
+async function tracePanel(routes, seq = 1) {
   const m = await loadMod({ theme: { surface: "#ffffff", canvas: "#f8fafc", foreground: "#111827" } });
   const o = m.make({ loaded: true, offline: "", configReady: true });
   o.applyTraceSnapshot({
     object: "trace",
-    seq: 1,
-    totals: { requests: 3, rerouted: 0, errors: 0 },
-    routes: [
-      {
-        id: 201,
-        agent: "codex",
-        model: "gpt-6.2-sol",
-        served: "gpt-6.2-sol",
-        provider: "openai",
-        done: true,
-        status: 200,
-        ms: 1500,
-        tokens: 900,
-        effort: "high",
-        tier: "priority",
-        session: "01a1f767-7243-4999-ac6b-0097a87f4daa",
-        affinity: { kept: true, turn: 3 },
-        time: new Date().toISOString(),
-        tries: [{ id: "openai", name: "OpenAI", done: true, status: 200, ms: 1500 }],
-      },
-      {
-        id: 202,
-        agent: "magpie",
-        model: "gpt-6.2-astra",
-        served: "gpt-6.2-astra",
-        provider: "openai",
-        done: true,
-        status: 200,
-        ms: 800,
-        tokens: 400,
-        effort: "low",
-        kind: "routing",
-        conv: "magpie-f7439abc1234",
-        rule: { classified: { intent: "split fast query" } },
-        time: new Date().toISOString(),
-        tries: [{ id: "openai", name: "OpenAI", done: true, status: 200, ms: 800 }],
-      },
-      {
-        id: 203,
-        agent: "claude",
-        model: "claude-sonnet-4",
-        served: "claude-sonnet-4",
-        provider: "anthropic",
-        done: true,
-        status: 200,
-        ms: 600,
-        tokens: 300,
-        kind: "system",
-        conv: "magpie-67b48xyz",
-        time: new Date().toISOString(),
-        tries: [{ id: "anthropic", name: "Anthropic", done: true, status: 200, ms: 600 }],
-      },
-    ],
+    seq,
+    totals: { requests: routes.length, rerouted: 0, errors: 0 },
+    routes,
   }, m.cx);
+  return { m, o, draw: () => o.render(m.cx) };
+}
 
-  let tree = o.render(m.cx);
+const srcRoute = (id, extra) => ({
+  id,
+  agent: "codex",
+  model: "gpt-6.2-sol",
+  served: "gpt-6.2-sol",
+  provider: "openai",
+  done: true,
+  status: 200,
+  ms: 1500,
+  tokens: 900,
+  time: new Date().toISOString(),
+  tries: [{ id: "openai", name: "OpenAI", done: true, status: 200, ms: 1500 }],
+  ...extra,
+});
+
+test("requests list and detail card draw a textless conversation colour bar and keep source filtering", async () => {
+  const { m, o, draw } = await tracePanel([
+    srcRoute(201, {
+      session: "01a1f767-7243-4999-ac6b-0097a87f4daa",
+      effort: "high",
+      tier: "priority",
+      affinity: { kept: true, turn: 3 },
+    }),
+    srcRoute(202, {
+      agent: "magpie",
+      kind: "routing",
+      conv: "magpie-f7439abc1234",
+      effort: "low",
+      rule: { classified: { intent: "split fast query" } },
+    }),
+    srcRoute(203, { agent: "claude", kind: "system", conv: "magpie-67b48xyz" }),
+  ]);
+
+  let tree = draw();
   assert.equal(o.masked, true, "masked privacy mode is enabled by default");
-  assert.deepEqual(texts(find(tree, "req-src-201")), ["#01a1"]);
-  assert.deepEqual(texts(find(tree, "req-src-202")), ["#f743"]);
-  assert.deepEqual(texts(find(tree, "req-src-203")), ["#67b4"]);
-  assert.equal(find(tree, "req-src-201").__node.args.tooltip, "Session #01a1 (click to filter)");
-  assert.ok(texts(find(tree, "req-row-202")).includes("route"));
-  assert.ok(texts(find(tree, "req-row-203")).includes("sys"));
+  // Line 2's conversation marker is a colour chip inside a click hit zone.
+  const bar = (t, id) => find(t, `req-src-${id}`);
+  const chip = (t, id) => barChip(bar(t, id));
+  for (const id of [201, 202, 203]) {
+    assert.ok(bar(tree, id), `row ${id} draws a conversation colour bar`);
+    assert.deepEqual(texts(bar(tree, id)), [], `row ${id}'s bar carries no text`);
+    assert.equal(bar(tree, id).__node.methods.has("cursor_pointer"), true);
+    assert.equal(typeof bar(tree, id).__node.args.on_click, "function");
+  }
+  assert.deepEqual([chip(tree, 201).args.w, chip(tree, 201).args.h], [3, 10], "the bar is a 3x10 rounded chip");
+  const colors = [201, 202, 203].map((id) => chip(tree, id).args.bg);
+  assert.equal(new Set(colors).size, 3, "three conversations draw three different colours");
+  assert.ok(colors.every((c) => /^#[0-9a-f]{6}$/i.test(c)), `every bar is painted solid: ${colors}`);
 
+  // No short code and no raw id survives anywhere while masked.
+  assert.deepEqual(shortCodeTexts(texts(tree)), [], "no #xxxx short code is drawn");
+  for (const raw of ["01a1f767", "f7439abc", "67b48xyz"]) {
+    assert.ok(!texts(tree).join(" ").includes(raw), `${raw} stays hidden while masked`);
+  }
+  assert.equal(bar(tree, 201).__node.args.tooltip, "Session (click to filter)");
+  assert.equal(bar(tree, 202).__node.args.tooltip, "Conversation (click to filter)");
+  assert.ok(!texts(find(tree, "req-row-202")).includes("route"), "a plain routing row wears no route stamp");
+  assert.ok(texts(find(tree, "req-row-203")).includes("sys"), "a system row still marks itself sys");
+
+  // Expanded detail card: same colour, semantics only, kind pill untouched.
   o.expandedRouteId = 201;
-  tree = o.render(m.cx);
-  assert.deepEqual(texts(find(tree, "detail-src-201")), ["session #01a1 · T3"]);
-  assert.equal(find(tree, "detail-src-201").__node.args.tooltip, "Session #01a1 (click to filter)");
-  assert.ok(texts(find(tree, "req-detail-201")).includes("Fast"));
+  tree = draw();
+  assert.deepEqual(texts(find(tree, "detail-src-201")), ["session · T3"], "turn count stays, short code goes");
+  const detailChip = find(tree, "detail-src-201").__node.kids[0].__node;
+  assert.deepEqual([detailChip.args.w, detailChip.args.h], [3, 9]);
+  assert.equal(detailChip.args.bg, chip(tree, 201).args.bg, "the detail bar reuses the row's colour");
+  assert.equal(find(tree, "detail-src-201").__node.args.tooltip, "Session (click to filter)");
+  assert.ok(texts(find(tree, "req-detail-201")).includes("Fast"), "the tier pill is untouched");
+  assert.deepEqual(shortCodeTexts(texts(find(tree, "req-detail-201"))), [], "the card draws no short code");
 
   // Under default masked=true, unnumbered rule intent is hidden completely
   o.expandedRouteId = 202;
-  tree = o.render(m.cx);
-  assert.deepEqual(texts(find(tree, "detail-src-202")), ["conv #f743"]);
-  assert.equal(find(tree, "detail-src-202").__node.args.tooltip, "Conv #f743 (click to filter)");
-  assert.ok(texts(find(tree, "req-detail-202")).includes("routing"));
+  tree = draw();
+  assert.deepEqual(texts(find(tree, "detail-src-202")), ["conv"]);
+  assert.equal(find(tree, "detail-src-202").__node.args.tooltip, "Conv (click to filter)");
+  assert.ok(texts(find(tree, "req-detail-202")).includes("routing"), "the detail card still names the kind");
   assert.equal(find(tree, "detail-rule-202"), null, "rule intent text is omitted when masked=true");
 
   // Unmasked mode reveals raw source IDs in tooltips and full rule intent
   o.masked = false;
   o.expandedRouteId = 201;
-  tree = o.render(m.cx);
+  tree = draw();
   assert.equal(
-    find(tree, "req-src-201").__node.args.tooltip,
+    bar(tree, 201).__node.args.tooltip,
     "Session: 01a1f767-7243-4999-ac6b-0097a87f4daa (click to filter)",
   );
   assert.equal(
     find(tree, "detail-src-201").__node.args.tooltip,
     "01a1f767-7243-4999-ac6b-0097a87f4daa (click to filter)",
   );
+  assert.deepEqual(shortCodeTexts(texts(tree)), [], "revealing the id does not bring a short code back");
   o.expandedRouteId = 202;
-  tree = o.render(m.cx);
+  tree = draw();
   const ruleEl = find(tree, "detail-rule-202");
   assert.deepEqual(texts(ruleEl), ["Rule: split fast query"]);
   assert.equal(ruleEl.__node.args.tooltip, "split fast query");
   o.masked = true;
 
-  // Click line-2 source badge to filter down to session #01a1 (still masked in tooltip)
+  // Clicking the bar filters (masked tooltip), and its chip shows a colour, not a code
   o.selectedAgent = "codex";
-  find(tree, "req-src-201").__node.args.on_click({}, m.cx);
+  bar(tree, 201).__node.args.on_click({}, m.cx);
   assert.equal(o.selectedSource, "01a1f767-7243-4999-ac6b-0097a87f4daa");
-  assert.equal(o.selectedAgent, null, "filtering by source clears agent filter");
-  tree = o.render(m.cx);
-  assert.equal(find(tree, "req-src-201").__node.args.tooltip, "Session #01a1 (click to clear filter)");
-  assert.deepEqual(texts(find(tree, "clear-filter")), ["#01a1", "×"]);
-  assert.notEqual(find(tree, "req-row-201"), null);
+  assert.equal(o.selectedAgent, null, "filtering by source clears the agent filter");
+  tree = draw();
+  assert.equal(bar(tree, 201).__node.args.tooltip, "Session (click to clear filter)");
+  assert.equal(chip(tree, 201).args.w, 4, "the filtered conversation's bar is drawn one step wider");
+  assert.deepEqual(texts(find(tree, "clear-filter")), ["×"], "the chip holds no short code text");
+  const swatch = find(tree, "clear-filter-source-swatch");
+  assert.ok(swatch, "the chip carries the filtered conversation's colour");
+  assert.deepEqual([swatch.__node.args.w, swatch.__node.args.h], [3.5, 10]);
+  assert.equal(swatch.__node.args.bg, chip(tree, 201).args.bg, "the chip's colour is the conversation's own");
+  assert.equal(swatch.__node.args.tooltip, "Conversation (click to clear filter)");
+  assert.ok(find(tree, "req-row-201"), "the filtered conversation stays listed");
   assert.equal(find(tree, "req-row-202"), null);
   assert.equal(find(tree, "req-row-203"), null);
 
-  // Clicking matching detail badge clears the active source filter
+  o.masked = false;
+  tree = draw();
+  assert.equal(
+    find(tree, "clear-filter-source-swatch").__node.args.tooltip,
+    "01a1f767-7243-4999-ac6b-0097a87f4daa (click to clear filter)",
+  );
+  o.masked = true;
+
+  // Clicking the matching detail bar clears the active source filter
   o.expandedRouteId = 201;
-  tree = o.render(m.cx);
-  assert.equal(find(tree, "detail-src-201").__node.args.tooltip, "Session #01a1 (click to clear filter)");
+  tree = draw();
+  assert.equal(find(tree, "detail-src-201").__node.args.tooltip, "Session (click to clear filter)");
   find(tree, "detail-src-201").__node.args.on_click({}, m.cx);
   assert.equal(o.selectedSource, null);
-  tree = o.render(m.cx);
+  tree = draw();
   assert.equal(find(tree, "clear-filter"), null);
-  assert.notEqual(find(tree, "req-row-202"), null);
-  assert.notEqual(find(tree, "req-row-203"), null);
+  assert.ok(find(tree, "req-row-202"));
+  assert.ok(find(tree, "req-row-203"));
 
-  // Filtering by conv badge and clearing via #clear-filter restores all rows
-  find(tree, "req-src-202").__node.args.on_click({}, m.cx);
-  tree = o.render(m.cx);
-  assert.deepEqual(texts(find(tree, "clear-filter")), ["#f743", "×"]);
-  assert.notEqual(find(tree, "req-row-202"), null);
+  // Filtering by another conversation, then clearing via #clear-filter
+  bar(tree, 202).__node.args.on_click({}, m.cx);
+  tree = draw();
+  assert.equal(chip(tree, 202).args.bg, find(tree, "clear-filter-source-swatch").__node.args.bg);
+  assert.ok(find(tree, "req-row-202"));
   assert.equal(find(tree, "req-row-201"), null);
   find(tree, "clear-filter").__node.args.on_click({}, m.cx);
   assert.equal(o.selectedSource, null);
-  tree = o.render(m.cx);
-  assert.notEqual(find(tree, "req-row-201"), null);
-  assert.notEqual(find(tree, "req-row-203"), null);
+  tree = draw();
+  assert.ok(find(tree, "req-row-201"));
+  assert.ok(find(tree, "req-row-203"));
+
+  // Agent and account pills keep winning: either one drops the source filter
+  bar(tree, 201).__node.args.on_click({}, m.cx);
+  find(tree, "agent-pill-codex").__node.args.on_click({}, m.cx);
+  assert.equal(o.selectedSource, null, "the agent pill clears the source filter");
+  assert.equal(o.selectedAgent, "codex");
+  assert.deepEqual(texts(find(draw(), "clear-filter")), ["Codex", "×"], "an agent chip still shows its name");
+  bar(tree, 201).__node.args.on_click({}, m.cx);
+  find(tree, "acct-pill-openai").__node.args.on_click({}, m.cx);
+  assert.equal(o.selectedSource, null, "the account pill clears the source filter");
+  assert.equal(o.selectedAcct, "openai");
+  assert.deepEqual(texts(find(draw(), "clear-filter")), ["OpenAI", "×"]);
+  assert.equal(find(draw(), "clear-filter-source-swatch"), null, "no colour chip beside a named filter");
+});
+
+test("the conversation colour bar stays hidden while one conversation owns the list", async () => {
+  const { m, o, draw } = await tracePanel([
+    srcRoute(211, { session: "solo-session" }),
+    srcRoute(212, { agent: "claude", session: "solo-session" }),
+  ]);
+  let tree = draw();
+  assert.equal(find(tree, "req-src-211"), null, "one conversation needs no per-row key");
+  assert.equal(find(tree, "req-src-212"), null);
+  assert.ok(find(tree, "req-row-211") && find(tree, "req-row-212"), "both rows are still drawn");
+  assert.equal(find(tree, "clear-filter"), null);
+
+  o.selectedSource = "solo-session";
+  tree = draw();
+  assert.ok(find(tree, "req-src-211"), "the bar appears while its filter is what narrows the list");
+  assert.ok(find(tree, "req-src-212"));
+
+  o.selectedSource = null;
+  o.applyTraceSnapshot({
+    object: "trace",
+    seq: 2,
+    totals: { requests: 3, rerouted: 0, errors: 0 },
+    routes: [
+      srcRoute(213, { session: "solo-session" }),
+      srcRoute(214, { agent: "claude", session: "solo-session" }),
+      srcRoute(215, { agent: "magpie", conv: "magpie-second-conv" }),
+    ],
+  }, m.cx);
+  tree = draw();
+  const chips = [213, 214, 215].map((id) => barChip(find(tree, `req-src-${id}`)));
+  assert.ok(chips.every(Boolean), "two conversations make every row show its bar");
+  assert.equal(chips[0].args.bg, chips[1].args.bg, "the same conversation paints the same colour");
+  assert.notEqual(chips[0].args.bg, chips[2].args.bg, "a second conversation gets its own colour");
+  assert.deepEqual(shortCodeTexts(texts(tree)), [], "and the panel still draws no short code");
+
+  // A conversation with no session/conv at all draws no bar at all.
+  const bare = await tracePanel([srcRoute(216, {})]);
+  assert.equal(find(bare.draw(), "req-src-216"), null, "a request with no source has nothing to key by");
+  assert.ok(find(bare.draw(), "req-row-216"));
 });
 
 test("source privacy and normalization handle masked rules, whitespace/numeric IDs, and bare magpie- edge case", async () => {
-  const m = await loadMod({ theme: { surface: "#ffffff", canvas: "#f8fafc", foreground: "#111827" } });
-  const o = m.make({ loaded: true, offline: "", configReady: true });
-  o.applyTraceSnapshot({
-    object: "trace",
-    seq: 1,
-    totals: { requests: 3, rerouted: 0, errors: 0 },
-    routes: [
-      {
-        id: 301,
-        agent: "codex",
-        model: "gpt-6.2-astra",
-        served: "gpt-6.2-astra",
-        provider: "openai",
-        done: true,
-        status: 200,
-        ms: 900,
-        tokens: 300,
-        conv: "  magpie-abc123  ",
-        rule: { n: 2, classified: { intent: "secret user intent" } },
-        time: new Date().toISOString(),
-        tries: [{ id: "openai", name: "OpenAI", done: true, status: 200, ms: 900 }],
-      },
-      {
-        id: 302,
-        agent: "claude",
-        model: "claude-sonnet-4",
-        served: "claude-sonnet-4",
-        provider: "anthropic",
-        done: true,
-        status: 200,
-        ms: 700,
-        tokens: 200,
-        session: 987654,
-        time: new Date().toISOString(),
-        tries: [{ id: "anthropic", name: "Anthropic", done: true, status: 200, ms: 700 }],
-      },
-      {
-        id: 303,
-        agent: "grok",
-        model: "grok-4.7",
-        served: "grok-4.7",
-        provider: "xai",
-        done: true,
-        status: 200,
-        ms: 500,
-        tokens: 150,
-        conv: "magpie-",
-        time: new Date().toISOString(),
-        tries: [{ id: "xai", name: "xAI", done: true, status: 200, ms: 500 }],
-      },
-    ],
-  }, m.cx);
+  const { m, o, draw } = await tracePanel([
+    srcRoute(301, {
+      conv: "  magpie-abc123  ",
+      rule: { n: 2, classified: { intent: "secret user intent" } },
+    }),
+    srcRoute(302, { agent: "claude", session: 987654 }),
+    srcRoute(303, { agent: "magpie", conv: "magpie-" }),
+  ]);
 
   // Numbered rule under masked=true shows only "Rule #2" with no intent text or tooltip
   o.expandedRouteId = 301;
-  let tree = o.render(m.cx);
+  let tree = draw();
   const maskedRule = find(tree, "detail-rule-301");
   assert.deepEqual(texts(maskedRule), ["Rule #2"]);
   assert.equal(maskedRule.__node.args.tooltip, undefined);
-  assert.deepEqual(texts(find(tree, "req-src-301")), ["#abc1"]);
+  assert.ok(barChip(find(tree, "req-src-301")), "the padded conv still gets its colour bar");
 
-  // Clicking whitespace-padded conv ID stores trimmed key and matches the row itself
+  // Clicking whitespace-padded conv ID stores the trimmed key and matches the row itself
   find(tree, "req-src-301").__node.args.on_click({}, m.cx);
   assert.equal(o.selectedSource, "magpie-abc123");
-  tree = o.render(m.cx);
-  assert.notEqual(find(tree, "req-row-301"), null, "trimmed selectedSource matches whitespace-padded conv");
+  tree = draw();
+  assert.ok(find(tree, "req-row-301"), "trimmed selectedSource matches whitespace-padded conv");
   assert.equal(find(tree, "req-row-302"), null);
-  assert.deepEqual(texts(find(tree, "clear-filter")), ["#abc1", "×"]);
+  assert.deepEqual(texts(find(tree, "clear-filter")), ["×"]);
+  assert.equal(
+    find(tree, "clear-filter-source-swatch").__node.args.bg,
+    barChip(find(tree, "req-src-301")).args.bg,
+    "the trimmed key colours the chip exactly like the row",
+  );
 
   find(tree, "clear-filter").__node.args.on_click({}, m.cx);
-  tree = o.render(m.cx);
+  tree = draw();
 
-  // Numeric session ID normalizes cleanly for tag & filter
-  assert.deepEqual(texts(find(tree, "req-src-302")), ["#9876"]);
+  // Numeric session ID normalizes cleanly for colour and filter
+  const chip302 = barChip(find(tree, "req-src-302"));
+  assert.ok(chip302, "a numeric session id gets a bar too");
   find(tree, "req-src-302").__node.args.on_click({}, m.cx);
   assert.equal(o.selectedSource, "987654");
-  tree = o.render(m.cx);
-  assert.notEqual(find(tree, "req-row-302"), null);
+  tree = draw();
+  assert.ok(find(tree, "req-row-302"));
   assert.equal(find(tree, "req-row-301"), null);
+  assert.equal(find(tree, "clear-filter-source-swatch").__node.args.bg, chip302.args.bg);
 
   find(tree, "clear-filter").__node.args.on_click({}, m.cx);
 
-  // Bare "magpie-" conv falls back to "#magp" instead of empty "conv " or "#"
+  // Bare "magpie-" keeps its raw id as the key and a colour, with nothing to shorten to
   o.expandedRouteId = 303;
-  tree = o.render(m.cx);
-  assert.deepEqual(texts(find(tree, "req-src-303")), ["#magp"]);
-  assert.deepEqual(texts(find(tree, "detail-src-303")), ["conv #magp"]);
+  tree = draw();
+  assert.ok(barChip(find(tree, "req-src-303")), "the bare magpie- conv gets a bar");
+  assert.deepEqual(texts(find(tree, "detail-src-303")), ["conv"]);
+  assert.deepEqual(shortCodeTexts(texts(tree)), [], "the bare id does not fall back to a #xxxx code");
   find(tree, "req-src-303").__node.args.on_click({}, m.cx);
-  tree = o.render(m.cx);
-  assert.deepEqual(texts(find(tree, "clear-filter")), ["#magp", "×"]);
-  assert.notEqual(find(tree, "req-row-303"), null);
+  assert.equal(o.selectedSource, "magpie-");
+  tree = draw();
+  assert.ok(find(tree, "req-row-303"));
+  assert.ok(find(tree, "clear-filter-source-swatch"));
 });

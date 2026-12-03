@@ -9,6 +9,18 @@ together at one version.
 
 ## [Unreleased]
 
+## [0.11.1] - 2026-12-03
+
+### Changed
+
+- **Textless conversation colour bar**: Replaced the truncated `#xxxx` source tags on request line 2, in the expanded detail card, and in the `Requests` header filter chip with a minimal textless colour bar (`#req-src-*`, `#detail-src-*`, `#clear-filter-source-swatch`). The bar is painted from the same conversation hash as before, so requests of one conversation share one colour and different conversations differ; no glyph noise is drawn anywhere and no short code can be mistaken for an ID.
+- **The bar hides itself for a single conversation**: Line 2 only draws it once the trace holds more than one distinct `session`/`conv`, or while a conversation filter is active. A panel serving one conversation keeps its clean two-line rows.
+- **No `route` stamp on plain rows**: Line 2 labels only the kinds a reader cannot infer from the row, so a normal `routing` request no longer wears a `route` badge (`system` still shows `sys`). The expanded detail card keeps the full `kind` pill, and the width the dropped badges used to reserve is returned to the stats line.
+
+### Fixed
+
+- **Conversation filtering and privacy redaction are intact**: Click-to-filter by conversation (`#req-src-*`, `#detail-src-*`), its mutual exclusion with the agent/account filters, the reset on `switchTarget`, the `turn > 1` round marker, and `this.masked` redaction all still work — a masked panel now never shows a raw or shortened ID at all, while an unmasked one reveals the full ID in the tooltip.
+
 ## [0.11.0] - 2026-12-03
 
 ### Added
