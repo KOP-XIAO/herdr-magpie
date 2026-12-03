@@ -638,7 +638,9 @@ test("requests list preserves scroll handle, flex_none rows, and native active d
   assert.ok(wrap && list, "requests-wrap and requests-list exist with stable ids");
   assert.equal(list.__node.args.overflow_y_scroll, true);
   assert.equal(list.__node.args.track_scroll, initialHandle, "requests-list tracks the retained ScrollHandle");
-  assert.ok(wrap.__node.kids.some((k) => k?.__node?.label === "Scrollbar"), "paired Scrollbar lives inside requests-wrap");
+  const scrollbar = wrap.__node.kids.find((k) => k?.__node?.label === "Scrollbar");
+  assert.ok(scrollbar, "paired Scrollbar lives inside requests-wrap");
+  assert.equal(scrollbar.__node.args.vertical, "requests-list", "paired Scrollbar binds to requests-list");
 
   for (const r of o.routes.values()) {
     const row = find(tree, `req-row-${r.id}`);
