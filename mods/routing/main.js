@@ -571,11 +571,24 @@ function effortTone(effort, light) {
   return table[norm] || { color: light ? "#64748B" : "#8B949E", bold: false };
 }
 
+function normalizeSourceId(r) {
+  const sess = String(r?.session ?? "").trim();
+  if (sess) return sess;
+  return String(r?.conv ?? "").trim();
+}
+
+function formatSourceTag(rawId) {
+  const norm = String(rawId ?? "").trim();
+  if (!norm) return "";
+  const cleaned = norm.replace(/^magpie-/i, "");
+  const base = cleaned || norm;
+  return `#${base.slice(0, 4)}`;
+}
+
 function routeSourceInfo(r) {
-  const rawId = String(r?.session || r?.conv || "").trim();
-  const isSession = Boolean(r?.session);
-  const cleaned = rawId.replace(/^magpie-/i, "");
-  const shortTag = cleaned ? `#${cleaned.slice(0, 4)}` : "";
+  const rawId = normalizeSourceId(r);
+  const isSession = Boolean(String(r?.session ?? "").trim());
+  const shortTag = formatSourceTag(rawId);
   const color = rawId ? hueOf(rawId) : "#64748B";
   const kind = String(r?.kind || "").trim().toLowerCase();
   const kindLabel = kind === "routing" ? "route" : kind === "system" ? "sys" : kind;
@@ -4921,7 +4934,7 @@ export default class Routing extends View {
           tr.id === this.selectedAcct || this.seatEntry(r, tr)?.key === this.selectedAcct);
         if (!hit) return false;
       }
-      if (this.selectedSource && (r.session || r.conv || "") !== this.selectedSource) return false;
+      if (this.selectedSource && normalizeSourceId(r) !== this.selectedSource) return false;
       return true;
     };
     const routes = [...this.routes.values()].sort((a, b) => b.id - a.id).filter(matchesFilter);
@@ -4970,7 +4983,6 @@ export default class Routing extends View {
         : `${retry}${this.fmtElapsed(now - new Date(r.time).getTime())}`;
       const whoColor = !r.done ? pal.warn : failed ? pal.err : pal.ok;
       const dotColor = !r.done ? pal.pulse : failed ? pal.err : pal.ok;
-      const dotOp = r.done ? 1 : (0.45 + 0.55 * (0.5 + 0.5 * Math.cos(((now % 1100) / 1100) * Math.PI * 2)));
       const shown = !this.masked && acctRow?.who && acctRow.who !== acctRow.name
         ? acctRow.who : null;
       const expanded = this.expandedRouteId === r.id;
@@ -4982,7 +4994,14 @@ export default class Routing extends View {
         r.out ? `out ${this.fmtTok(r.out)}` : null,
         cache != null ? `cache hit ${cache}%` : null,
       ].filter(Boolean).join(" · ");
-      const ruleIntent = r.rule?.classified?.intent ? String(r.rule.classified.intent) : "";
+      const ruleIntent = r.rule?.classified?.intent ? String(r.rule.classified.intent).trim() : "";
+      const ruleNum = (r.rule && r.rule.n != null && r.rule.n !== "" && Number.isFinite(Number(r.rule.n)))
+        ? Number(r.rule.n)
+        : null;
+      const detailRuleText = (!this.masked && ruleIntent)
+        ? `Rule: ${ruleIntent}`
+        : ((this.masked && ruleIntent && ruleNum != null) ? `Rule #${ruleNum}` : "");
+      const detailRuleTooltip = (!this.masked && ruleIntent) ? ruleIntent : "";
 
       const rowInnerW = Math.max(160, (g.W + 14) - 4);
       const detailBarW = Math.max(120, Math.round(rowInnerW - 22));
@@ -5110,13 +5129,16 @@ export default class Routing extends View {
         if (src.rawId) {
           const srcFiltered = this.selectedSource === src.rawId;
           const srcTxt = `${src.isSession ? "session" : "conv"} ${src.shortTag}${src.turn > 1 ? ` · T${src.turn}` : ""}`;
+          const detailSrcTip = this.masked
+            ? `${src.isSession ? "Session" : "Conv"} ${src.shortTag} (${srcFiltered ? "click to clear filter" : "click to filter"})`
+            : `${src.rawId} (${srcFiltered ? "click to clear filter" : "click to filter"})`;
           bList.push(div().id(`detail-src-${r.id}`).px(5).py(1).rounded(4).text_size(8.5).cursor_pointer()
             .bg(rgba(src.color, srcFiltered ? 0.20 : 0.08))
             .border(1).border_color(rgba(src.color, srcFiltered ? 0.85 : 0.35))
             .text_color(src.color)
             .when(srcFiltered, el => el.font_semibold())
             .hover(s => s.opacity(0.85))
-            .tooltip(srcFiltered ? `${src.rawId} (click to clear filter)` : `${src.rawId} (click to filter)`)
+            .tooltip(detailSrcTip)
             .on_click((_e, cx2) => {
               cx2.stop_propagation();
               this.selectedSource = srcFiltered ? null : src.rawId;
@@ -5151,7 +5173,9 @@ export default class Routing extends View {
         .bg(t.canvas).border(1).border_color(t.border)
         .child(div().text_size(9.5).text_color(t.muted).min_w(0).truncate().child(modelLabel))
         .when(Boolean(metrics), el => el.child(div().text_size(9.5).text_color(t.dim).min_w(0).truncate().child(metrics)))
-        .when(Boolean(ruleIntent), el => el.child(div().id(`detail-rule-${r.id}`).text_size(8.5).text_color(t.dim).min_w(0).truncate().tooltip(ruleIntent).child(`Rule: ${ruleIntent}`)))
+        .when(Boolean(detailRuleText), el => el.child(div().id(`detail-rule-${r.id}`).text_size(8.5).text_color(t.dim).min_w(0).truncate()
+          .when(Boolean(detailRuleTooltip), rEl => rEl.tooltip(detailRuleTooltip))
+          .child(detailRuleText)))
         .when(Boolean(ctxBlock), el => el.child(ctxBlock))
         .when(Boolean(timingBlock), el => el.child(timingBlock))
         .when(Boolean(diagFooter), el => el.child(diagFooter)) : null;
@@ -5213,6 +5237,10 @@ export default class Routing extends View {
       const activeMetaTxt = (activeMetaRaw && activeMetaBudget >= 24)
         ? this.fitText(activeMetaRaw, 10, activeMetaBudget, false) : "";
 
+      const rowSrcTip = this.masked
+        ? `${src.isSession ? "Session" : "Conv"} ${src.shortTag} (${srcFilteredRow ? "click to clear filter" : "click to filter"})`
+        : `${src.isSession ? "Session" : "Conv"}: ${src.rawId} (${srcFilteredRow ? "click to clear filter" : "click to filter"})`;
+
       const rowSrcBadges = (src.shortTag || src.kindLabel)
         ? h_flex().gap(3).items_center().flex_none()
           .when(Boolean(src.shortTag), el => el.child(
@@ -5222,9 +5250,7 @@ export default class Routing extends View {
               .text_color(src.color)
               .when(srcFilteredRow, d2 => d2.font_semibold())
               .hover(s => s.opacity(0.85))
-              .tooltip(srcFilteredRow
-                ? `${src.isSession ? "Session" : "Conv"}: ${src.rawId} (click to clear filter)`
-                : `${src.isSession ? "Session" : "Conv"}: ${src.rawId} (click to filter)`)
+              .tooltip(rowSrcTip)
               .on_click((_e, cx2) => {
                 cx2.stop_propagation();
                 this.selectedSource = srcFilteredRow ? null : src.rawId;
@@ -5260,7 +5286,8 @@ export default class Routing extends View {
               .when(badgeTxt !== badgeRaw, el => el.tooltip(badgeRaw))
               .child(badgeTxt)))
           .child(div().flex_1().min_w(2))
-          .child(div().id(`req-dot-${r.id}`).size(5).rounded(3).bg(dotColor).opacity(dotOp).flex_none())
+          .child(div().id(`req-dot-${r.id}`).size(5).rounded(3).bg(dotColor).flex_none()
+            .when(!r.done, el => el.loop("opacity", { from: 1, to: .35, period: 1100 })))
           .child(div().text_size(10).text_color(t.dim).flex_none().whitespace_nowrap().child(time)))
         .when(r.done, el => el.child(h_flex().items_center().gap(5).pl(plW).min_w(0).overflow_hidden()
           .when(Boolean(rowSrcBadges), row => row.child(rowSrcBadges))
@@ -5286,9 +5313,7 @@ export default class Routing extends View {
         .when(Boolean(detailBlock), el => el.child(detailBlock));
     };
 
-    const sourceFilterLabel = this.selectedSource
-      ? `#${String(this.selectedSource).replace(/^magpie-/i, "").slice(0, 4)}`
-      : null;
+    const sourceFilterLabel = this.selectedSource ? formatSourceTag(this.selectedSource) : null;
     const filterLabel = this.selectedAgent ? agentLabel(this.selectedAgent) : (this.selectedAcct
       ? this.seatDisplayName(this.acctOf(this.selectedAcct) || { key: this.selectedAcct })
       : sourceFilterLabel);

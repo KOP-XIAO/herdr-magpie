@@ -627,7 +627,7 @@ test("fmtAgo formats seconds, minutes, hours, and days cleanly without premature
   assert.equal(o.fmtAgo(25 * 3600 * 1000), "1d ago");
 });
 
-test("requests list preserves scroll handle, flex_none rows, and loop-free active pulse", async () => {
+test("requests list preserves scroll handle, flex_none rows, and native active dot loop", async () => {
   const { o, cx } = await demo();
   const initialHandle = o.requestsScroll;
   assert.ok(initialHandle && initialHandle.__scrollHandle, "init() allocates a retained ScrollHandle");
@@ -650,9 +650,14 @@ test("requests list preserves scroll handle, flex_none rows, and loop-free activ
   assert.ok(active, "demo has an active route");
   const dot = find(tree, `req-dot-${active.id}`);
   assert.ok(dot);
-  assert.ok(!dot.__node.methods.has("loop"), "active dot does not attach a native .loop() inside scroll container");
-  assert.equal(typeof dot.__node.args.opacity, "number");
-  assert.ok(dot.__node.args.opacity >= 0.44 && dot.__node.args.opacity <= 1.01);
+  assert.equal(dot.__node.methods.has("loop"), true, "active dot restores native GPUI .loop() animation");
+  assert.deepEqual(dot.__node.args.loop, { from: 1, to: 0.35, period: 1100 });
+
+  const done = [...o.routes.values()].find((r) => r.done);
+  assert.ok(done, "demo has a completed route");
+  const doneDot = find(tree, `req-dot-${done.id}`);
+  assert.ok(doneDot);
+  assert.equal(doneDot.__node.methods.has("loop"), false, "finished dot does not attach .loop()");
 
   o.selectedSource = "conv-123";
   o.switchTarget("http://127.0.0.1:4425", cx);
@@ -810,31 +815,54 @@ test("requests list and detail card surface Magpie source tags and interactive s
   }, m.cx);
 
   let tree = o.render(m.cx);
+  assert.equal(o.masked, true, "masked privacy mode is enabled by default");
   assert.deepEqual(texts(find(tree, "req-src-201")), ["#01a1"]);
   assert.deepEqual(texts(find(tree, "req-src-202")), ["#f743"]);
   assert.deepEqual(texts(find(tree, "req-src-203")), ["#67b4"]);
+  assert.equal(find(tree, "req-src-201").__node.args.tooltip, "Session #01a1 (click to filter)");
   assert.ok(texts(find(tree, "req-row-202")).includes("route"));
   assert.ok(texts(find(tree, "req-row-203")).includes("sys"));
 
   o.expandedRouteId = 201;
   tree = o.render(m.cx);
   assert.deepEqual(texts(find(tree, "detail-src-201")), ["session #01a1 · T3"]);
+  assert.equal(find(tree, "detail-src-201").__node.args.tooltip, "Session #01a1 (click to filter)");
   assert.ok(texts(find(tree, "req-detail-201")).includes("Fast"));
 
+  // Under default masked=true, unnumbered rule intent is hidden completely
   o.expandedRouteId = 202;
   tree = o.render(m.cx);
   assert.deepEqual(texts(find(tree, "detail-src-202")), ["conv #f743"]);
+  assert.equal(find(tree, "detail-src-202").__node.args.tooltip, "Conv #f743 (click to filter)");
   assert.ok(texts(find(tree, "req-detail-202")).includes("routing"));
+  assert.equal(find(tree, "detail-rule-202"), null, "rule intent text is omitted when masked=true");
+
+  // Unmasked mode reveals raw source IDs in tooltips and full rule intent
+  o.masked = false;
+  o.expandedRouteId = 201;
+  tree = o.render(m.cx);
+  assert.equal(
+    find(tree, "req-src-201").__node.args.tooltip,
+    "Session: 01a1f767-7243-4999-ac6b-0097a87f4daa (click to filter)",
+  );
+  assert.equal(
+    find(tree, "detail-src-201").__node.args.tooltip,
+    "01a1f767-7243-4999-ac6b-0097a87f4daa (click to filter)",
+  );
+  o.expandedRouteId = 202;
+  tree = o.render(m.cx);
   const ruleEl = find(tree, "detail-rule-202");
   assert.deepEqual(texts(ruleEl), ["Rule: split fast query"]);
   assert.equal(ruleEl.__node.args.tooltip, "split fast query");
+  o.masked = true;
 
-  // Click line-2 source badge to filter down to session #01a1
+  // Click line-2 source badge to filter down to session #01a1 (still masked in tooltip)
   o.selectedAgent = "codex";
   find(tree, "req-src-201").__node.args.on_click({}, m.cx);
   assert.equal(o.selectedSource, "01a1f767-7243-4999-ac6b-0097a87f4daa");
   assert.equal(o.selectedAgent, null, "filtering by source clears agent filter");
   tree = o.render(m.cx);
+  assert.equal(find(tree, "req-src-201").__node.args.tooltip, "Session #01a1 (click to clear filter)");
   assert.deepEqual(texts(find(tree, "clear-filter")), ["#01a1", "×"]);
   assert.notEqual(find(tree, "req-row-201"), null);
   assert.equal(find(tree, "req-row-202"), null);
@@ -843,6 +871,7 @@ test("requests list and detail card surface Magpie source tags and interactive s
   // Clicking matching detail badge clears the active source filter
   o.expandedRouteId = 201;
   tree = o.render(m.cx);
+  assert.equal(find(tree, "detail-src-201").__node.args.tooltip, "Session #01a1 (click to clear filter)");
   find(tree, "detail-src-201").__node.args.on_click({}, m.cx);
   assert.equal(o.selectedSource, null);
   tree = o.render(m.cx);
@@ -861,4 +890,98 @@ test("requests list and detail card surface Magpie source tags and interactive s
   tree = o.render(m.cx);
   assert.notEqual(find(tree, "req-row-201"), null);
   assert.notEqual(find(tree, "req-row-203"), null);
+});
+
+test("source privacy and normalization handle masked rules, whitespace/numeric IDs, and bare magpie- edge case", async () => {
+  const m = await loadMod({ theme: { surface: "#ffffff", canvas: "#f8fafc", foreground: "#111827" } });
+  const o = m.make({ loaded: true, offline: "", configReady: true });
+  o.applyTraceSnapshot({
+    object: "trace",
+    seq: 1,
+    totals: { requests: 3, rerouted: 0, errors: 0 },
+    routes: [
+      {
+        id: 301,
+        agent: "codex",
+        model: "gpt-6.2-astra",
+        served: "gpt-6.2-astra",
+        provider: "openai",
+        done: true,
+        status: 200,
+        ms: 900,
+        tokens: 300,
+        conv: "  magpie-abc123  ",
+        rule: { n: 2, classified: { intent: "secret user intent" } },
+        time: new Date().toISOString(),
+        tries: [{ id: "openai", name: "OpenAI", done: true, status: 200, ms: 900 }],
+      },
+      {
+        id: 302,
+        agent: "claude",
+        model: "claude-sonnet-4",
+        served: "claude-sonnet-4",
+        provider: "anthropic",
+        done: true,
+        status: 200,
+        ms: 700,
+        tokens: 200,
+        session: 987654,
+        time: new Date().toISOString(),
+        tries: [{ id: "anthropic", name: "Anthropic", done: true, status: 200, ms: 700 }],
+      },
+      {
+        id: 303,
+        agent: "grok",
+        model: "grok-4.7",
+        served: "grok-4.7",
+        provider: "xai",
+        done: true,
+        status: 200,
+        ms: 500,
+        tokens: 150,
+        conv: "magpie-",
+        time: new Date().toISOString(),
+        tries: [{ id: "xai", name: "xAI", done: true, status: 200, ms: 500 }],
+      },
+    ],
+  }, m.cx);
+
+  // Numbered rule under masked=true shows only "Rule #2" with no intent text or tooltip
+  o.expandedRouteId = 301;
+  let tree = o.render(m.cx);
+  const maskedRule = find(tree, "detail-rule-301");
+  assert.deepEqual(texts(maskedRule), ["Rule #2"]);
+  assert.equal(maskedRule.__node.args.tooltip, undefined);
+  assert.deepEqual(texts(find(tree, "req-src-301")), ["#abc1"]);
+
+  // Clicking whitespace-padded conv ID stores trimmed key and matches the row itself
+  find(tree, "req-src-301").__node.args.on_click({}, m.cx);
+  assert.equal(o.selectedSource, "magpie-abc123");
+  tree = o.render(m.cx);
+  assert.notEqual(find(tree, "req-row-301"), null, "trimmed selectedSource matches whitespace-padded conv");
+  assert.equal(find(tree, "req-row-302"), null);
+  assert.deepEqual(texts(find(tree, "clear-filter")), ["#abc1", "×"]);
+
+  find(tree, "clear-filter").__node.args.on_click({}, m.cx);
+  tree = o.render(m.cx);
+
+  // Numeric session ID normalizes cleanly for tag & filter
+  assert.deepEqual(texts(find(tree, "req-src-302")), ["#9876"]);
+  find(tree, "req-src-302").__node.args.on_click({}, m.cx);
+  assert.equal(o.selectedSource, "987654");
+  tree = o.render(m.cx);
+  assert.notEqual(find(tree, "req-row-302"), null);
+  assert.equal(find(tree, "req-row-301"), null);
+
+  find(tree, "clear-filter").__node.args.on_click({}, m.cx);
+
+  // Bare "magpie-" conv falls back to "#magp" instead of empty "conv " or "#"
+  o.expandedRouteId = 303;
+  tree = o.render(m.cx);
+  assert.deepEqual(texts(find(tree, "req-src-303")), ["#magp"]);
+  assert.deepEqual(texts(find(tree, "detail-src-303")), ["conv #magp"]);
+  find(tree, "req-src-303").__node.args.on_click({}, m.cx);
+  tree = o.render(m.cx);
+  assert.deepEqual(texts(find(tree, "clear-filter")), ["#magp", "×"]);
+  assert.notEqual(find(tree, "req-row-303"), null);
 });
