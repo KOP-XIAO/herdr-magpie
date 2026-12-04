@@ -5356,7 +5356,7 @@ test("tabs-routing honours the four-stage width budget, single panes() walk and 
   };
   const tabsMod = await loadTabsMod({
     spaces: () => [{ id: "s1", active: true, tabs: [{ id: "t1", name: "tb1", active: true }] }],
-    panes, layout: () => layoutTree, theme: () => ({}),
+    panes, layout: () => layoutTree, theme: {},
   });
   const tv = new tabsMod.Tabs();
   tv.init({}, tabsMod.cx);
@@ -5375,10 +5375,7 @@ test("tabs-routing honours the four-stage width budget, single panes() walk and 
     walk(tree); return [...ids];
   };
   const renderAt = (width) => {
-    const row = tv.render(tabsMod.cx);
-    const sizeHandler = row.__node.args.on_size_change;
-    // find the row's on_size_change by walking; the recorder keeps on_* as methods not args,
-    // so simulate width via the instance field the handler writes.
+    // Simulate width via the instance field the row's on_size_change writes.
     tv.rowWidth = width;
     paneCalls = 0;
     const tree = tv.render(tabsMod.cx);
@@ -5412,12 +5409,16 @@ test("tabs-routing honours the four-stage width budget, single panes() walk and 
   // zoom(=1); captions/restore are 0 (no window buttons, sidebar visible).
   const idsAt = (w) => panelIds(renderAt(w).tree).sort();
   assert.deepEqual(idsAt(1000), ["panel-changes", "panel-files", "panel-routing"], "wide: all three labelled");
+  const labelsAt = (w) => texts(renderAt(w).tree);
+  for (const label of ["Routing", "Files", "Changes"]) {
+    assert.ok(labelsAt(1000).includes(label), `wide: panel label ${label} shown`);
+    assert.ok(!labelsAt(300).includes(label), `icons stage: panel label ${label} replaced by icon`);
+  }
   assert.deepEqual(idsAt(300), ["panel-changes", "panel-files", "panel-routing"], "icons stage: all three still present");
   assert.deepEqual(idsAt(210), ["panel-routing"], "routingIcon stage: only Routing remains");
   assert.deepEqual(idsAt(150), [], "smallest stage: no panel buttons");
 
   // checking() must not write the panel choice; a normal space switch must.
-  const store = tabsMod.store;
   const fresh = await loadTabsMod({
     spaces: () => [{ id: "s1", active: true, tabs: [] }], panes: () => [], layout: () => layoutTree,
     checking: () => true,

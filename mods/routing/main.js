@@ -704,10 +704,6 @@ const hexDist = (a, b) => {
   return Math.max(Math.abs(x[0] - y[0]), Math.abs(x[1] - y[1]), Math.abs(x[2] - y[2]));
 };
 const LAYER_STEP = 6;
-const contrast = (candidate, against, fallback) => {
-  const d = hexDist(candidate, against);
-  return d === null || d >= LAYER_STEP ? candidate : fallback;
-};
 let surfaceTokensT = null, surfaceTokensBare = null, surfaceTokensVal = null;
 const surfaceTokens = (t, bare) => {
   if (!bare) return {
@@ -4843,7 +4839,7 @@ export default class Routing extends View {
 
   // The folded strip: the same header and summary chips the open panel shows,
   // without ever building an expanded row or its scroll container.
-  renderQuotaSummary(t, pal, M, providers, provIds, statusEl, now, body = null, commitAnyDrag = null, sf) {
+  renderQuotaSummary(t, pal, M, providers, provIds, statusEl, now, body = null, commitAnyDrag = null, sf = surfaceTokens(t, false)) {
     try {
       // quotaPanel always hands in its commit closure (with real account keys);
       // a direct caller gets an equivalent fallback so drag release still works.
@@ -5101,7 +5097,7 @@ export default class Routing extends View {
       .when(hasUpdate && !showVersion, el => el.child(
         div().id("brand-dot").absolute().right(-1).top(-1).size(5).rounded_full()
           .bg(isLightTheme(t) ? "#2563eb" : "#60a5fa").border(1).border_color(sf.panelBg).flex_none()))
-      .when(showVersion, el => el.child(this.renderBrandVersionSlot(t, hasUpdate)));
+      .when(showVersion, el => el.child(this.renderBrandVersionSlot(t, hasUpdate, sf)));
   }
 
   renderBrandTitle(t, cliCtrl, rawRemote, bare) {
@@ -5127,10 +5123,10 @@ export default class Routing extends View {
         : div().text_size(13).font_semibold().child("Magpie"));
   }
 
-  renderBrandVersionSlot(t, hasUpdate) {
+  renderBrandVersionSlot(t, hasUpdate, sf = surfaceTokens(t, false)) {
     const version = this.brandStage === "ver"
       ? this.renderBrandVersion(t)
-      : this.renderBrandCapsule(t, hasUpdate);
+      : this.renderBrandCapsule(t, hasUpdate, sf);
     // The one in-flow child sizes the overlay. The stable slot owns hover
     // while the label gives way to the capsule under the pointer.
     return h_flex().id("brand-version-slot").absolute().left("100%").top(0).h(BRAND_HEIGHT)
@@ -5169,12 +5165,12 @@ export default class Routing extends View {
     };
   }
 
-  renderBrandCapsule(t, hasUpdate) {
+  renderBrandCapsule(t, hasUpdate, sf = surfaceTokens(t, false)) {
     const { label, tooltip, interactive, opacity } = this.brandCapsuleState(hasUpdate);
     const intent = hasUpdate ? "install" : "check";
     return this.brandVersionNode("brand-pill", opacity).px(6).rounded_full()
       .text_size(10.5).font_semibold()
-      .bg(hasUpdate ? rgba(t.accent, 0.14) : t.canvas)
+      .bg(hasUpdate ? rgba(t.accent, 0.14) : sf.chipBg)
       .border(1).border_color(hasUpdate ? rgba(t.accent, 0.45) : t.border)
       .text_color(hasUpdate ? t.accent : t.muted)
       .when(interactive, el => el
