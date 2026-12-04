@@ -33,7 +33,7 @@ English · [简体中文](README.zh-CN.md)
 | --- | --- |
 | **Adaptive Topology & Flow Themes**<br>Adaptive stage card height, client icons on agent pills, active-route spotlighting, and 3 switchable flow themes (`Minimal` default, `Stream`, `Magpie`). | **Multi-Account Quotas**<br>87 bundled brand icons, green/gold/red remaining-% bars, folded `71% · 96%` short·long readings (or one icon-led pair per model family), every account listed and drag-to-reorder kept. |
 | **Cache Hit & Smart `tok/s`**<br>One `Requests` header counts `active · recent`, `· 99% cached` prompt-cache rate, post-completion `tok/s` excluding TTFT (falling back to end-to-end on short tails), per-try HTTP status cards. | **Interactive Focus & Privacy**<br>Hover to spotlight connections, click to lock and filter the request feed, one-click `Masked` / `Shown` account privacy. |
-| **Space-Aware Herdr Layout**<br>First-class `Magpie` layout card in Settings → Look; `tabs-routing` remembers the sidebar per Space and fits the desktop titlebar. | **Zero-Dep & Self-Updating**<br>Pure ESM, no `node_modules`; in-panel one-click update with `sha256` verify; zero-network offline Demo mode. |
+| **Space-Aware Herdr Sheet Layout**<br>First-class `Magpie` layout card in Settings → Look, built on Herdr's `v0.1.20` Sheet (rounded `sheet`, `sheet-side` / `sheet-pane`, `bare: true` panels). `tabs-routing` remembers the sidebar per Space, folds or hides it, and adapts to narrow windows. | **Zero-Dep & Self-Updating**<br>Pure ESM, no `node_modules`; in-panel one-click update with `sha256` verify; zero-network offline Demo mode. |
 
 ## Switchable Flow Themes
 
@@ -45,7 +45,7 @@ Hover over the routing stage card to reveal the bottom-right theme pill and swit
 
 ## Quick Start
 
-You need [Herdr](https://herdr.dev) and a Magpie gateway on `127.0.0.1:3425` — or point the mod at a remote host through `herdr-core`, or just open the offline Demo below.
+You need [Herdr](https://herdr.dev) **>= 0.1.19** (the `Magpie` layout uses Herdr's `v0.1.20` Sheet architecture) and a Magpie gateway on `127.0.0.1:3425` — or point the mod at a remote host through `herdr-core`, or just open the offline Demo below.
 
 ### 1. Install
 
@@ -172,7 +172,7 @@ herdr-magpie/
 │   ├── logo-dark.svg               # Logo for GitHub dark mode
 │   └── logo-light.svg              # Logo for GitHub light mode
 ├── layouts/
-│   ├── Magpie.json                 # Herdr workspace layout integrating the Routing side panel
+│   ├── Magpie.json                 # Herdr v0.1.20 Sheet layout with a bare Routing side panel
 │   ├── Magpie.svg                  # Vector layout preview thumbnail
 │   └── Magpie.png                  # Raster layout preview thumbnail for Settings -> Look
 ├── mods/
@@ -183,7 +183,11 @@ herdr-magpie/
 │   │   ├── demo.json               # Synthetic fixture for offline previews and screenshots
 │   │   └── icons/                  # 87 bundled agent & provider icons (SVG + 64x64 PNG)
 │   └── tabs-routing/
-│       └── main.js                 # Tab bar with per-space Routing / Files / Changes toggles
+│       ├── main.js                 # Sheet tab bar with per-space panel toggles & narrow-window budget
+│       ├── sidebar.js              # Sidebar rail/hide modes, width memory & left-margin linkage
+│       ├── foot-left.svg           # Active tab's lower-left inverse-corner foot
+│       ├── foot-right.svg          # Active tab's lower-right inverse-corner foot
+│       └── win-*.svg               # Self-contained window control icons
 ├── tests/                          # node --test tests/*.test.mjs (see tests/README.md)
 ├── scripts/release-check.sh        # Release gate
 ├── RECIPE.md                       # Herdr layout & mod build specification

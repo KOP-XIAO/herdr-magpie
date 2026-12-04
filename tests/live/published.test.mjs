@@ -113,7 +113,11 @@ test(`the pill takes the previous release to ${V}, over the network`, { skip }, 
   assert.equal(fs.readFileSync(path.join(r, "VERSION"), "utf8").trim(), V);
   assert.equal(fs.readFileSync(path.join(r, "main.js"), "utf8"), released.stdout, `main.js is the one tagged v${V}`);
   assert.equal(fs.readFileSync(path.join(r, "config.json"), "utf8"), '{"remote":"my-box","mine":true}', "config.json kept");
-  assert.ok(fs.existsSync(path.join(home, "mods/tabs-routing/main.js")) && fs.existsSync(path.join(home, "layouts/Magpie.json")));
+  assert.ok(fs.existsSync(path.join(home, "mods/tabs-routing/main.js"))
+    && fs.existsSync(path.join(home, "mods/tabs-routing/sidebar.js"))
+    && fs.existsSync(path.join(home, "mods/tabs-routing/foot-left.svg"))
+    && fs.existsSync(path.join(home, "mods/tabs-routing/foot-right.svg"))
+    && fs.existsSync(path.join(home, "layouts/Magpie.json")));
   assert.deepEqual(m.notes.map((n) => [n.level, n.body]), [["success", `${prev.version} → ${V}`]]);
 });
 

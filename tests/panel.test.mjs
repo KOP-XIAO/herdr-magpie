@@ -1082,3 +1082,108 @@ test("doneRowModel invalidates on in-place rule/session/tries edits and keeps ? 
   assert.equal(noAgent.agent, "?", "undefined agent displays ?");
   assert.equal(noAgent.agentDisp, "?", "undefined agent label displays ?");
 });
+
+// --- Sheet `bare: true` contract ---------------------------------------------
+// In the Sheet layout the routing panel is mounted with props { bare: true }.
+// The root must reveal the sheet's t.background, the header must match the
+// sheet-pane's 32px height with 12.5px medium type, root overlays must shift
+// up 4px, and every card/pill must still be a visible step from the background
+// even when a theme gives canvas === background or surface === background.
+function sheetTheme(over = {}) {
+  return {
+    surface: "#ffffff", canvas: "#f6f7f9", raised: "#eceef1", background: "#f6f7f9",
+    border: "#dddddd", foreground: "#111111", muted: "#888888", dim: "#aaaaaa",
+    accent: "#3366ff", hover: "#eeeeee", selected: "#e0e0e0", working: "#ff9900",
+    blocked: "#ee3333", done: "#33aa33", popover: "#ffffff", ...over,
+  };
+}
+const channelStep = (a, b) => {
+  const rgb = (h) => [1, 3, 5].map((i) => parseInt(h.slice(i, i + 2), 16));
+  const x = rgb(a), y = rgb(b);
+  return Math.max(...x.map((v, i) => Math.abs(v - y[i])));
+};
+
+test("bare:true reveals the sheet, aligns the 32px header and shifts overlays up 4px", async () => {
+  const theme = sheetTheme();
+  const bare = await loadMod({ home: ROOT, props: () => ({ bare: true }), theme });
+  const plain = await loadMod({ home: ROOT, props: () => ({}), theme });
+  const bareO = bare.make({ demo: true });
+  const plainO = plain.make({ demo: true });
+  await bareO.loadDemo(bare.cx);
+  await plainO.loadDemo(plain.cx);
+
+  assert.equal(bareO.isBare(), true, "props().bare is honoured");
+  assert.equal(plainO.isBare(), false, "no bare prop stays non-bare");
+  const bareRoot = bareO.render(bare.cx).__node;
+  const plainRoot = plainO.render(plain.cx).__node;
+  assert.equal(bareRoot.args.bg, undefined, "bare root paints no background of its own");
+  assert.equal(plainRoot.args.bg, theme.surface, "non-bare root still paints t.surface");
+  assert.ok(bareRoot.methods.has("min_h") && bareRoot.methods.has("overflow_hidden"), "bare root clips its sheet");
+
+  // The 12.5px medium title is the only size/weight change; !bare keeps 13px semibold.
+  const bareTitle = find(bareO.render(bare.cx), "open-magpie").__node.kids.find((k) => texts(k).includes("Magpie"));
+  const plainTitle = find(plainO.render(plain.cx), "open-magpie").__node.kids.find((k) => texts(k).includes("Magpie"));
+  assert.equal(bareTitle.__node.args.text_size, 12.5, "bare title is 12.5px");
+  assert.ok(bareTitle.__node.methods.has("font_medium"), "bare title is medium");
+  assert.equal(plainTitle.__node.args.text_size, 13, "non-bare title stays 13px");
+  assert.ok(plainTitle.__node.methods.has("font_semibold"), "non-bare title stays semibold");
+
+  // Root overlays move up exactly 4px under the shorter header.
+  const cardState = { demo: false, brandStage: "card", modVersion: "0.12.0", offline: "", loaded: true, configReady: true, size: { width: 380, height: 700 } };
+  const bareCard = bare.make(cardState);
+  const plainCard = plain.make(cardState);
+  const bareZone = find(bareCard.render(bare.cx), "brand-notes-zone");
+  const plainZone = find(plainCard.render(plain.cx), "brand-notes-zone");
+  assert.equal(bareZone.__node.args.top, 26, "bare brand-notes-zone top is 26");
+  assert.equal(plainZone.__node.args.top, 30, "non-bare brand-notes-zone top is 30");
+  assert.equal(plainZone.__node.args.top - bareZone.__node.args.top, 4, "overlays shift by exactly 4px");
+
+  // The brand dot and the muted toggle align with the sheet background, not t.surface.
+  const dot = bare.make({ ...cardState, brandStage: null, upd: { latest: "9.9.9" } }).render(bare.cx);
+  assert.equal(find(dot, "brand-dot").__node.args.border_color, theme.background, "brand-dot ring uses panelBg");
+  bareO.alertsEnabled = false;
+  const muted = bareO.render(bare.cx);
+  const alerts = find(muted, "toggle-alerts");
+  assert.equal(alerts.__node.args.bg, theme.background, "muted toggle blends into the sheet");
+  assert.equal(alerts.__node.args.border_color, theme.background, "muted toggle border blends into the sheet");
+});
+
+test("bare:true keeps cards and resting pills layered over t.background in every theme", async () => {
+  // Three real theme shapes: light, dark with a distinct canvas, and dark where
+  // canvas === background (the case that used to make cards vanish into the sheet).
+  const cases = [
+    ["light", sheetTheme()],
+    ["dark-distinct", sheetTheme({ surface: "#202024", canvas: "#181a20", raised: "#26272d", background: "#101216", foreground: "#f0f0f0", accent: "#60a5fa", popover: "#202024" })],
+    ["dark-same", sheetTheme({ surface: "#202024", canvas: "#18181b", raised: "#26262b", background: "#18181b", foreground: "#f0f0f0", accent: "#60a5fa", popover: "#202024" })],
+    ["white-same", sheetTheme({ surface: "#ffffff", canvas: "#ffffff", raised: "#f0f0f0", background: "#ffffff" })],
+  ];
+  for (const [name, theme] of cases) {
+    const m = await loadMod({ home: ROOT, props: () => ({ bare: true }), theme });
+    const o = m.make({ demo: true });
+    await o.loadDemo(m.cx);
+    const tree = o.render(m.cx);
+    const bg = theme.background;
+    for (const id of ["stage-card", "quota-panel", "req-detail-r1"]) {
+      const el = find(tree, id);
+      if (!el) continue; // req-detail only exists for an expanded row
+      assert.ok(channelStep(el.__node.args.bg, bg) >= 6, `${name}: ${id} contrasts with the sheet`);
+    }
+    // A resting agent/acct pill sits on the stage card and must differ from it.
+    const stageBg = find(tree, "stage-card").__node.args.bg;
+    const pills = tree.__node.kids.length ? [] : [];
+    // Walk the whole tree for the pill nodes (they are deep inside #stage).
+    const seen = new Set();
+    const collect = (v) => {
+      if (v == null || typeof v !== "object" && typeof v !== "function") return;
+      if (Array.isArray(v)) { v.forEach(collect); return; }
+      const n = v.__node;
+      if (!n || seen.has(n)) return;
+      seen.add(n);
+      if (typeof n.id === "string" && /^agent-pill-|^acct-pill-/.test(n.id)) pills.push(n);
+      n.kids.forEach(collect);
+    };
+    collect(tree);
+    assert.ok(pills.length > 0, `${name}: resting pills are drawn`);
+    for (const p of pills) assert.ok(channelStep(p.args.bg, stageBg) >= 6, `${name}: ${p.id} contrasts with the stage card`);
+  }
+});

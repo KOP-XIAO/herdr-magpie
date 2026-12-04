@@ -9,6 +9,24 @@ together at one version.
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-04
+
+**Requires Herdr >= 0.1.19.** This release adapts the layout, both mods and the
+panel to Herdr's `v0.1.20` Sheet architecture. On an older Herdr, update Herdr
+first: the new layout uses the built-in `sheet-side` / `sheet-pane` mods and
+`layoutOptions` API that older hosts do not provide.
+
+### Changed
+
+- **Layout `Magpie.json` moved to the Herdr `0.1.20` Sheet layout**: cloned from `main@0.1.20`, it keeps the four layout options (`pane_gaps`, `sidebar_button`, `space_marks`, `helpers`), the `Magpie.png` preview, a `46px` `tabs-routing` tab row, `sheet-side` / `sheet-pane`, a rounded `sheet` with `11px` corners, and `bare: true` for the `files`, `changes` and `routing` side panels. The bottom status row is folded into the `sheet-side` footer.
+- **`tabs-routing` rebuilt from `sheet-tabs@0.1.20`**: added a self-contained `sidebar.js` (rail/hide modes, width memory and `sheet-left-margin` linkage) and `foot-left.svg` / `foot-right.svg`, with all icons now local to `mods/tabs-routing/`. The tab row keeps one `panes()` walk per frame for both live titles and the active sheet colour, adds a four-stage narrow-window width budget (`panelLabels` → `panelIcons` → `routingIcon` → `0`) with `Routing` first, and guards panel-choice storage with `checking()` and `timer.after` debounce (corrupt `localStorage` is now ignored).
+- **`routing` panel supports `bare: true`**: it reads the prop via the host `props()` / `update()`, drops the root background to reveal the sheet, aligns its header to `32px` / `12.5px medium` and shifts root overlays up `4px`. A memoized `surfaceTokens()` keeps every card, pill and popover a visible step away from `t.background` in both light and dark themes, while non-bare rendering is byte-for-byte unchanged. The self-updater now stages both mods' `main.js` files aside and swaps them in last, so an upgrade triggers a single complete hot reload.
+- **Validation**: `scripts/release-check.sh` and the release CI gate now also `node --check` `mods/tabs-routing/sidebar.js`; `tests/` covers the new layout, the `bare` visuals and the responsive tab budget, and confirms all 23 historical updaters land the new files.
+
+### Upgrade
+
+- In-panel one-click update and the one-line install commands (`curl -fsSL https://dorokuma.github.io/hm | bash` / `irm https://dorokuma.github.io/hm.ps1 | iex`) both install `v0.12.0` and its new files. To stay on the previous release, set `HERDR_MAGPIE_VERSION=0.11.2` before the install command (Windows: `$env:HERDR_MAGPIE_VERSION='0.11.2'`).
+
 ## [0.11.2] - 2026-12-03
 
 ### Changed

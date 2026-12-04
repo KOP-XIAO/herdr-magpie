@@ -7,7 +7,7 @@
 
 import { View, div, svg, image, PathBuilder } from "gpui-kit";
 import { h_flex, v_flex, Scrollbar, ScrollHandle } from "gpui-base";
-import { theme, exec, settings, appHome, readTextFile, notify, window as herdrWindow, checking, layout } from "herdr";
+import { theme, exec, settings, appHome, readTextFile, notify, window as herdrWindow, checking, layout, props } from "herdr";
 // `window` here is gpui-shell's global window object (its paint_path is an
 // element constructor), not herdr's window() — a function that only reports
 // metadata. Importing the herdr one shadows the global and breaks render.
@@ -681,6 +681,75 @@ const statusPaletteRaw = (t) => (isLightTheme(t)
   ? { ok: "#15803d", warn: "#b45309", pulse: "#d97706", err: "#dc2626", light: true }
   : { ok: "#34d399", warn: "#d4b06a", pulse: "#facc15", err: "#e26a6a", light: false });
 
+// --- Sheet `bare: true` surface tokens ---------------------------------------
+// In the Sheet layout the routing panel is mounted with `bare: true`: the root
+// drops its own background so the sheet's `t.background` shows through, and
+// every card/pill that used to sit on `t.surface`/`t.canvas` must still read as
+// a distinct layer over that background. These helpers pick, once per
+// (theme, bare) pair, a small set of semantic colours with at least a visible
+// channel difference from the surface they sit on. `!bare` returns the exact
+// original tokens, so every non-Sheet frame is byte-for-byte unchanged.
+const hexRgb = (hex) => {
+  const m = /^#([0-9a-f]{3}|[0-9a-f]{6})$/i.exec(String(hex || "").trim());
+  if (!m) return null;
+  let h = m[1];
+  if (h.length === 3) h = [...h].map((c) => c + c).join("");
+  return [parseInt(h.slice(0, 2), 16), parseInt(h.slice(2, 4), 16), parseInt(h.slice(4, 6), 16)];
+};
+// Largest per-channel delta between two hex colours, or null if either is not
+// a plain hex colour. >= 6 is a visible-but-not-garish layer step.
+const hexDist = (a, b) => {
+  const x = hexRgb(a), y = hexRgb(b);
+  if (!x || !y) return null;
+  return Math.max(Math.abs(x[0] - y[0]), Math.abs(x[1] - y[1]), Math.abs(x[2] - y[2]));
+};
+const LAYER_STEP = 6;
+let surfaceTokensT = null, surfaceTokensBare = null, surfaceTokensVal = null;
+const surfaceTokens = (t, bare) => {
+  if (!bare) return {
+    panelBg: t.surface, cardBg: t.canvas, stagePillBg: t.canvas,
+    chipBg: t.canvas, innerChipBg: t.surface, popBg: t.surface, popWellBg: t.canvas,
+  };
+  if (t === surfaceTokensT && bare === surfaceTokensBare && surfaceTokensVal !== null) return surfaceTokensVal;
+  const bg = t.background;
+  const pick = (wanted, others) => {
+    const d = hexDist(wanted, bg);
+    if (d !== null && d >= LAYER_STEP) return wanted;
+    for (const c of others) if (hexDist(c, bg) !== null && hexDist(c, bg) >= LAYER_STEP) return c;
+    return wanted;
+  };
+  // Prefer `wanted` when it is a visible step from `against`, else the first
+  // alternative that is; null when nothing is distinct (caller falls back).
+  const pick2 = (wanted, against, others) => {
+    const d = hexDist(wanted, against);
+    if (d !== null && d >= LAYER_STEP) return wanted;
+    for (const c of others) {
+      const dc = hexDist(c, against);
+      if (dc !== null && dc >= LAYER_STEP) return c;
+    }
+    return null;
+  };
+  // The card sits directly on the sheet background.
+  const cardBg = pick(t.canvas, [t.surface, t.raised]);
+  // A still agent/account pill sits on the card: prefer a step away from the
+  // card (the sheet background is the natural one), then raised.
+  const stagePillBg = pick2(t.background, cardBg, [t.raised, t.surface]) ?? cardBg;
+  // Chips that land straight on the panel background reuse the card colour.
+  const chipBg = cardBg;
+  // Inner chips sit on a card: a step from the card, defaulting to surface.
+  const innerChipBg = pick2(t.surface, cardBg, [t.background, t.raised]) ?? t.surface;
+  // Popovers: a surface distinct from the sheet, else the card colour.
+  const popBg = pick(t.popover ?? t.surface, [t.surface, cardBg]);
+  const popWellBg = pick2(t.canvas, popBg, [t.background, t.surface]) ?? cardBg;
+  const out = {
+    panelBg: bg, cardBg, stagePillBg, chipBg, innerChipBg, popBg, popWellBg,
+  };
+  surfaceTokensT = t;
+  surfaceTokensBare = bare;
+  surfaceTokensVal = out;
+  return out;
+};
+
 const EFFORT_ALIASES = {
   none: "off",
   min: "minimal",
@@ -744,6 +813,7 @@ function routeSourceInfo(r) {
 
 export default class Routing extends View {
   init(_props, cx) {
+    this.bare = Boolean(_props?.bare);
     this.routes = new VersionedMap();
     this.seq = 0;
     this.loaded = false;
@@ -942,6 +1012,15 @@ export default class Routing extends View {
       if (secTick) this.lastSecTick = now;
       if (animating || changed || secTick) cx.notify();
     });
+  }
+
+  update(_props) {
+    this.bare = Boolean(_props?.bare);
+  }
+
+  isBare() {
+    const p = props?.();
+    return typeof p?.bare === "boolean" ? p.bare : Boolean(this.bare);
   }
 
   isWindowVisible() {
@@ -4317,11 +4396,18 @@ export default class Routing extends View {
       '[ -f "$X/mods/routing/main.js" ] && [ -f "$X/mods/tabs-routing/main.js" ]'
         + ' || { echo "the release is missing its mods" >&2; exit 1; }',
       '[ -f "$X/mods/routing/VERSION" ] || printf "%s\\n" "$V" > "$X/mods/routing/VERSION"',
+      // Both entry points go aside first: their siblings (sidebar.js, the
+      // foot-*.svg, the win-*.svg, layouts) land while the old main.js files
+      // are still live, so Herdr reloads once onto a complete install when the
+      // two mains are renamed in at the end.
       'mv "$X/mods/routing/main.js" "$T/main.js"',
+      'mv "$X/mods/tabs-routing/main.js" "$T/tabs-main.js"',
       'mkdir -p "$H/mods/routing" "$H/mods/tabs-routing" "$H/layouts"',
       'cp -R "$X/mods/tabs-routing/." "$H/mods/tabs-routing/"',
       'if [ -d "$X/layouts" ]; then cp -R "$X/layouts/." "$H/layouts/"; fi',
       'cp -R "$X/mods/routing/." "$H/mods/routing/"',
+      'cp "$T/tabs-main.js" "$H/mods/tabs-routing/.main.js.new"',
+      'mv -f "$H/mods/tabs-routing/.main.js.new" "$H/mods/tabs-routing/main.js"',
       'cp "$T/main.js" "$H/mods/routing/.main.js.new"',
       'mv -f "$H/mods/routing/.main.js.new" "$H/mods/routing/main.js"',
     ].join("\n");
@@ -4384,18 +4470,29 @@ export default class Routing extends View {
       "    [Console]::Error.WriteLine('the release is missing its mods'); exit 1",
       "  }",
       "  if (-not (Test-Path -LiteralPath (Join-Path $X 'mods\\routing\\VERSION'))) { Set-Content -NoNewline -LiteralPath (Join-Path $X 'mods\\routing\\VERSION') -Value (\"$V`n\") }",
-      // the overlay, in the same order as the Unix updater: main.js aside
-      // first, tabs-routing, the layout, routing (config.json in the archive
-      // never lands, but the skip also guards a repacked archive), and the
-      // new main.js last, by atomic replace, so Herdr reloads once onto a
-      // complete install
+      // the overlay, in the same order as the Unix updater: both main.js
+      // files aside first, tabs-routing (sidebar.js, the foot-*.svg, the
+      // win-*.svg), the layout, routing (config.json in the archive never
+      // lands, but the skip also guards a repacked archive), then the two
+      // new main.js files last, by atomic replace, so Herdr reloads once
+      // onto a complete install
       "  Move-Item -Force -LiteralPath (Join-Path $X 'mods\\routing\\main.js') -Destination (Join-Path $T 'main.js')",
+      "  Move-Item -Force -LiteralPath (Join-Path $X 'mods\\tabs-routing\\main.js') -Destination (Join-Path $T 'tabs-main.js')",
       "  foreach ($d in @('mods\\routing', 'mods\\tabs-routing', 'layouts')) {",
       "    New-Item -ItemType Directory -Force -Path (Join-Path $H $d) | Out-Null",
       "  }",
       "  Get-ChildItem -LiteralPath (Join-Path $X 'mods\\tabs-routing') -Force | ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $H 'mods\\tabs-routing') -Recurse -Force }",
       "  if (Test-Path -LiteralPath (Join-Path $X 'layouts')) { Get-ChildItem -LiteralPath (Join-Path $X 'layouts') -Force | ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $H 'layouts') -Recurse -Force } }",
       "  Get-ChildItem -LiteralPath (Join-Path $X 'mods\\routing') -Force | Where-Object { $_.Name -ne 'config.json' } | ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $H 'mods\\routing') -Recurse -Force }",
+      // Both mains swapped in last, by the same atomic ReplaceFileW below.
+      "  Copy-Item -Force -LiteralPath (Join-Path $T 'tabs-main.js') -Destination (Join-Path $H 'mods\\tabs-routing\\.main.js.new')",
+      "  $TmpTabs = Join-Path $H 'mods\\tabs-routing\\.main.js.new'",
+      "  $DstTabs = Join-Path $H 'mods\\tabs-routing\\main.js'",
+      "  if ([IO.File]::Exists($DstTabs)) {",
+      "    [IO.File]::Replace($TmpTabs, $DstTabs, [System.Management.Automation.Language.NullString]::Value)",
+      "  } else {",
+      "    [IO.File]::Move($TmpTabs, $DstTabs)",
+      "  }",
       "  Copy-Item -Force -LiteralPath (Join-Path $T 'main.js') -Destination (Join-Path $H 'mods\\routing\\.main.js.new')",
       // the swap: same volume (same folder), so .NET's Replace is the Win32
       // ReplaceFileW -- the target keeps its old content until the new file
@@ -4451,7 +4548,7 @@ export default class Routing extends View {
   // The one control that is only there when it is needed: a pill in the top
   // bar, after "· n live", that names the release it moves to. While the
   // install is the newest release the bar is exactly as it was.
-  quotaPanel(t) {
+  quotaPanel(t, sf = surfaceTokens(t, false)) {
     const W = this.size.width || 336;
     const pal = statusPalette(t);
     const now = Date.now();
@@ -4543,7 +4640,7 @@ export default class Routing extends View {
       // are still built for a drag in progress, which needs the drop targets.
       if (!this.quotaOpen && !this.dragProvider && !this.dragAcct
         && !this._quotaDragTag) {
-        return this.renderQuotaSummary(t, pal, M, providers, provIds, statusEl, now, null, commitAnyDrag);
+        return this.renderQuotaSummary(t, pal, M, providers, provIds, statusEl, now, null, commitAnyDrag, sf);
       }
 
       for (let provIdx = 0; provIdx < providers.length; provIdx++) {
@@ -4596,7 +4693,7 @@ export default class Routing extends View {
               .child(div().text_size(10.5).font_semibold().truncate().flex_1().min_w(0).child(provLabel(group.name || id)))
               .when(Boolean(badge), (el) => el.child(div().text_size(8.5).text_color(t.dim).flex_none().child(`· ${badge}`)))
               .when(Boolean(who), (el) => el.child(div().text_size(8.5).text_color(t.muted).flex_none().max_w(90).truncate().child(`· ${who}`)))
-              .when(Boolean(provRate), (el) => el.child(div().px(4).py(0.5).rounded(4).bg(t.surface).border(1).border_color(t.border)
+              .when(Boolean(provRate), (el) => el.child(div().px(4).py(0.5).rounded(4).bg(sf.innerChipBg).border(1).border_color(t.border)
                 .text_size(8).text_color(provRate.estHoursLeft < 4 ? pal.warn : t.accent).flex_none().child(`~${provRate.pctPerHr}%/h`)))
               .when(Boolean(foldedStatus), (el) => el.child(foldedStatus))
               .child(div().text_size(9).text_color(t.dim).flex_none()
@@ -4712,7 +4809,7 @@ export default class Routing extends View {
             .child(iconEl(id, 14, t.muted, this.providerIcons))
             .child(div().text_size(10.5).font_semibold().truncate().flex_1().min_w(0).child(provLabel(group.name || id)))
             .when(Boolean(sharedPlan), (el) => el.child(div().text_size(8.5).text_color(t.dim).flex_none().child(`· ${sharedPlan}`)))
-            .when(Boolean(provRate), (el) => el.child(div().px(4).py(0.5).rounded(4).bg(t.surface).border(1).border_color(t.border)
+            .when(Boolean(provRate), (el) => el.child(div().px(4).py(0.5).rounded(4).bg(sf.innerChipBg).border(1).border_color(t.border)
               .text_size(8).text_color(provRate.estHoursLeft < 4 ? pal.warn : t.accent).flex_none().child(`~${provRate.pctPerHr}%/h`)))
             .when(Boolean(grpEl), (el) => el.child(grpEl))
             .child(div().text_size(8.5).text_color(t.dim).flex_none().child(`${accounts.length} Accounts`)))
@@ -4730,10 +4827,10 @@ export default class Routing extends View {
           .on_mouse_up("left", (_e, cx2) => { commitAnyDrag(cx2); })
           .children(rows))
         .child(Scrollbar.vertical("quota-body").absolute().inset_0());
-      return this.renderQuotaSummary(t, pal, M, providers, provIds, statusEl, now, body, commitAnyDrag);
+      return this.renderQuotaSummary(t, pal, M, providers, provIds, statusEl, now, body, commitAnyDrag, sf);
 
     } catch (e) {
-      return div().mx(10).mb(6).p(8).rounded(10).bg(t.canvas).border(1).border_color(t.border)
+      return div().mx(10).mb(6).p(8).rounded(10).bg(sf.cardBg).border(1).border_color(t.border)
         .text_size(9).text_color(t.blocked)
         .child(`quotaPanel: ${e.message}`);
     }
@@ -4742,7 +4839,7 @@ export default class Routing extends View {
 
   // The folded strip: the same header and summary chips the open panel shows,
   // without ever building an expanded row or its scroll container.
-  renderQuotaSummary(t, pal, M, providers, provIds, statusEl, now, body = null, commitAnyDrag = null) {
+  renderQuotaSummary(t, pal, M, providers, provIds, statusEl, now, body = null, commitAnyDrag = null, sf = surfaceTokens(t, false)) {
     try {
       // quotaPanel always hands in its commit closure (with real account keys);
       // a direct caller gets an equivalent fallback so drag release still works.
@@ -4793,7 +4890,7 @@ export default class Routing extends View {
           .when(summaryChips.length > 0, el => el.children(summaryChips))
           .when(!summaryChips.length, el => el.child(div().text_size(9).text_color(t.dim).child("Loading provider quotas…"))));
       })();
-      return v_flex().id("quota-panel").mx(10).mb(8).rounded(10).bg(t.canvas).border(1).border_color(t.border).overflow_hidden()
+      return v_flex().id("quota-panel").mx(10).mb(8).rounded(10).bg(sf.cardBg).border(1).border_color(t.border).overflow_hidden()
         .on_hover((isOn, cx2) => {
           if (!isOn && this.hoveredQuotaProv !== null) {
             this.hoveredQuotaProv = null;
@@ -4839,7 +4936,7 @@ export default class Routing extends View {
               .when(this.quotaBusy, ic => ic.loop("opacity", { from: 0.4, to: 1.0, period: 800 })))))
         .child(body || summaryRow);
     } catch (e) {
-      return div().mx(10).mb(6).p(8).rounded(10).bg(t.canvas).border(1).border_color(t.border)
+      return div().mx(10).mb(6).p(8).rounded(10).bg(sf.cardBg).border(1).border_color(t.border)
         .text_size(9).text_color(t.blocked)
         .child(`quotaPanel: ${e.message}`);
     }
@@ -4991,19 +5088,19 @@ export default class Routing extends View {
     if (intent === "install" && this.brandHasUpdate()) return this.updateMod(cx);
   }
 
-  renderBrandZone(t, cliCtrl, rawRemote) {
+  renderBrandZone(t, cliCtrl, rawRemote, bare, sf) {
     const hasUpdate = this.brandHasUpdate();
     const showVersion = Boolean(this.brandStage && this.modVersion);
     return h_flex().id("brand-zone").items_center().flex_none().relative().h(BRAND_HEIGHT)
       .on_mouse_down("left", (_e, cx2) => cx2.stop_propagation())
-      .child(this.renderBrandTitle(t, cliCtrl, rawRemote))
+      .child(this.renderBrandTitle(t, cliCtrl, rawRemote, bare))
       .when(hasUpdate && !showVersion, el => el.child(
         div().id("brand-dot").absolute().right(-1).top(-1).size(5).rounded_full()
-          .bg(isLightTheme(t) ? "#2563eb" : "#60a5fa").border(1).border_color(t.surface).flex_none()))
-      .when(showVersion, el => el.child(this.renderBrandVersionSlot(t, hasUpdate)));
+          .bg(isLightTheme(t) ? "#2563eb" : "#60a5fa").border(1).border_color(sf.panelBg).flex_none()))
+      .when(showVersion, el => el.child(this.renderBrandVersionSlot(t, hasUpdate, sf)));
   }
 
-  renderBrandTitle(t, cliCtrl, rawRemote) {
+  renderBrandTitle(t, cliCtrl, rawRemote, bare) {
     // The title. Always "Magpie", never an arrow: the ↗ the old header
     // carried is now the hover tip's, and only while the pointer is here.
     // A target that cannot be opened keeps the title as plain text — no
@@ -5021,13 +5118,15 @@ export default class Routing extends View {
         }))
       .when(!cliCtrl.targetOk, el => el
         .tooltip(cliCtrl.reason ? `${rawRemote} · ${cliCtrl.reason}` : rawRemote))
-      .child(div().text_size(13).font_semibold().child("Magpie"));
+      .child(bare
+        ? div().text_size(12.5).font_medium().child("Magpie")
+        : div().text_size(13).font_semibold().child("Magpie"));
   }
 
-  renderBrandVersionSlot(t, hasUpdate) {
+  renderBrandVersionSlot(t, hasUpdate, sf = surfaceTokens(t, false)) {
     const version = this.brandStage === "ver"
       ? this.renderBrandVersion(t)
-      : this.renderBrandCapsule(t, hasUpdate);
+      : this.renderBrandCapsule(t, hasUpdate, sf);
     // The one in-flow child sizes the overlay. The stable slot owns hover
     // while the label gives way to the capsule under the pointer.
     return h_flex().id("brand-version-slot").absolute().left("100%").top(0).h(BRAND_HEIGHT)
@@ -5066,12 +5165,12 @@ export default class Routing extends View {
     };
   }
 
-  renderBrandCapsule(t, hasUpdate) {
+  renderBrandCapsule(t, hasUpdate, sf = surfaceTokens(t, false)) {
     const { label, tooltip, interactive, opacity } = this.brandCapsuleState(hasUpdate);
     const intent = hasUpdate ? "install" : "check";
     return this.brandVersionNode("brand-pill", opacity).px(6).rounded_full()
       .text_size(10.5).font_semibold()
-      .bg(hasUpdate ? rgba(t.accent, 0.14) : t.canvas)
+      .bg(hasUpdate ? rgba(t.accent, 0.14) : sf.chipBg)
       .border(1).border_color(hasUpdate ? rgba(t.accent, 0.45) : t.border)
       .text_color(hasUpdate ? t.accent : t.muted)
       .when(interactive, el => el
@@ -5086,7 +5185,8 @@ export default class Routing extends View {
   }
 
   // Read-only release notes. The capsule above owns the install action.
-  renderBrandNotesCard(t, g, hasUpdate) {
+  renderBrandNotesCard(t, g, hasUpdate, bare, sf) {
+    const headerTop = bare ? 6 : HEADER_TOP;
     const items = (this.relNotes.items || []).slice(0, RELEASE_NOTES_BULLETS);
     const notesRows = items.map((it) => {
       const first = (it.notes || [])[0] || "";
@@ -5097,7 +5197,7 @@ export default class Routing extends View {
     });
     const cardW = Math.min(264, Math.max(1, g.W - 20));
     const card = v_flex().id("brand-notes-card").w(cardW).overflow_hidden()
-      .p(9).gap(5).rounded(9).bg(t.surface).border(1).border_color(t.border)
+      .p(9).gap(5).rounded(9).bg(sf.popBg).border(1).border_color(t.border)
       .child(h_flex().items_center().gap(6)
         .child(div().text_size(10.5).font_semibold().text_color(t.foreground).child(`v${this.modVersion}`))
         .when(hasUpdate, el => el.child(div().px(5).py(0.5).rounded(4).flex_none()
@@ -5122,7 +5222,7 @@ export default class Routing extends View {
         .text_color(statusPalette(t).err).child(`Last try failed: ${this.updateError}`)));
     // The bridge starts at the slot's bottom edge and meets the card in flow.
     // One hover region covers both through the entire crossing.
-    return v_flex().id("brand-notes-zone").absolute().left(HEADER_GUTTER).top(HEADER_TOP + BRAND_HEIGHT)
+    return v_flex().id("brand-notes-zone").absolute().left(HEADER_GUTTER).top(headerTop + BRAND_HEIGHT)
       .w(cardW).gap(0)
       .on_mouse_down("left", (_e, cx2) => cx2.stop_propagation())
       .on_hover((isOn, cx2) => this.hoverBrand("card", isOn, cx2))
@@ -5137,6 +5237,8 @@ export default class Routing extends View {
     if (!this.demo) this.syncVisibility(winVisible, panelVisible);
     const t = theme();
     const pal = statusPalette(t);
+    const bare = this.isBare();
+    const sf = surfaceTokens(t, bare);
     const now = Date.now();
     const g = this.geometry();
     const live = [...this.routes.values()].some(r => !r.done);
@@ -5476,7 +5578,7 @@ export default class Routing extends View {
       const showCliHint = hovered && canCli;
       children.push(h_flex().id(`agent-pill-${a.id}`).absolute().left(b.x1 + shake(a.id)).top(b.cy - 13).w(g.agentW).h(26)
         .items_center().gap(4).px(5).rounded(7).overflow_hidden().cursor_pointer()
-        .bg(selected ? t.selected : on ? rgba(a.color, 0.08) : hovered ? t.raised : t.canvas)
+        .bg(selected ? t.selected : on ? rgba(a.color, 0.08) : hovered ? t.raised : sf.stagePillBg)
         .border(1).border_color(selected ? t.accent : on ? rgba(a.color, 0.85) : hovered ? t.selected : t.border)
         .when(!on && hasLive && !hovered && !selected, el => el.opacity(0.48))
         .on_hover((isOn, cx2) => {
@@ -5540,7 +5642,7 @@ export default class Routing extends View {
       children.push(h_flex().id(`acct-pill-${a.key}`).absolute().left(b.x1 + shake(a.key)).top(b.cy - 13)
         .w(pillW).h(26).overflow_hidden()
         .items_center().px(PAD_X).rounded(7).cursor_pointer()
-        .bg(selected ? t.selected : hot ? rgba(hotColor, 0.07) : hovered ? t.raised : t.canvas)
+        .bg(selected ? t.selected : hot ? rgba(hotColor, 0.07) : hovered ? t.raised : sf.stagePillBg)
         .border(1)
         .border_color(errShake ? pal.err : selected ? t.accent : hot ? rgba(hot, 0.75) : hovered ? t.selected : t.border)
         .when(!hot && hasLive && !hovered && !selected, el => el.opacity(0.48))
@@ -5765,7 +5867,7 @@ export default class Routing extends View {
             ? `Affinity kept${r.affinity.cacheRead > 0 ? ` (${this.fmtTok(r.affinity.cacheRead)})` : ""}`
             : `Affinity: ${r.affinity.why || "rerouted"}`;
           bList.push(div().px(5).py(1).rounded(4).text_size(8.5)
-            .bg(t.surface).border(1).border_color(t.border)
+            .bg(sf.innerChipBg).border(1).border_color(t.border)
             .text_color(r.affinity.kept ? pal.ok : pal.warn)
             .child(affText));
         }
@@ -5774,7 +5876,7 @@ export default class Routing extends View {
             .sort((a, b) => b[1] - a[1]).slice(0, 2)
             .map(([k, v]) => `${v} ${k}`).join(" · ");
           bList.push(div().px(5).py(1).rounded(4).text_size(8.5)
-            .bg(t.surface).border(1).border_color(t.border)
+            .bg(sf.innerChipBg).border(1).border_color(t.border)
             .text_color(t.accent)
             .child(`${r.masked.n} masked${kinds ? ` (${kinds})` : ""}`));
         }
@@ -5797,7 +5899,7 @@ export default class Routing extends View {
         }
         if (src.kind) {
           bList.push(div().px(5).py(1).rounded(4).text_size(8.5)
-            .bg(t.surface).border(1).border_color(t.border)
+            .bg(sf.innerChipBg).border(1).border_color(t.border)
             .text_color(t.muted)
             .child(src.kind));
         }
@@ -5846,7 +5948,7 @@ export default class Routing extends View {
       }
 
       const detailBlock = expanded ? v_flex().id(`req-detail-${r.id}`).mt(5).px(8).py(6).gap(3).rounded(6).min_w(0).overflow_hidden()
-        .bg(t.canvas).border(1).border_color(t.border)
+        .bg(sf.cardBg).border(1).border_color(t.border)
         .child(div().text_size(9.5).text_color(t.muted).min_w(0).truncate().child(modelLabel))
         .when(Boolean(metrics), el => el.child(div().text_size(9.5).text_color(t.dim).min_w(0).truncate().child(metrics)))
         .when(Boolean(detailRuleText), el => el.child(div().id(`detail-rule-${r.id}`).text_size(8.5).text_color(t.dim).min_w(0).truncate()
@@ -5949,7 +6051,7 @@ export default class Routing extends View {
               .child(div().w(srcFilteredRow ? 4 : 3).h(10).rounded(2).bg(src.color).flex_none())))
           .when(Boolean(src.kindLabel), el => el.child(
             div().px(4).py(0.5).rounded(3).text_size(8).flex_none()
-              .bg(t.canvas).border(1).border_color(t.border)
+              .bg(sf.chipBg).border(1).border_color(t.border)
               .text_color(t.muted)
               .child(src.kindLabel)))
         : null;
@@ -5968,7 +6070,7 @@ export default class Routing extends View {
             div().text_size(11).font_semibold().text_color(whoColor).flex_none().whitespace_nowrap().child(acctTxt)))
           .when(Boolean(badgeTxt), row => row.child(
             div().px(4).py(1).rounded(5).flex_none()
-              .bg(t.canvas).border(1).border_color(t.border)
+              .bg(sf.chipBg).border(1).border_color(t.border)
               .text_size(9.5).text_color(t.foreground)
               .overflow_hidden().whitespace_nowrap()
               .when(badgeTxt !== badgeRaw, el => el.tooltip(badgeRaw))
@@ -5987,7 +6089,7 @@ export default class Routing extends View {
           .when(Boolean(rowSrcBadges), row => row.child(rowSrcBadges))
           .when(Boolean(fallbackBadge), row => row.child(
             div().px(4).py(1).rounded(5).flex_none()
-              .bg(t.canvas).border(1).border_color(t.border)
+              .bg(sf.chipBg).border(1).border_color(t.border)
               .text_size(9.5).text_color(t.foreground)
               .overflow_hidden().whitespace_nowrap()
               .when(fallbackBadge !== badgeRaw, el => el.tooltip(badgeRaw))
@@ -6030,8 +6132,8 @@ export default class Routing extends View {
     const showQuotaHover = !this.quotaOpen && Boolean(this.hoveredQuotaProv && this.quotas?.[this.hoveredQuotaProv]) && !this.agentMenu && !this.profileMenuOpen;
     const hoveredSeat = (!this.agentMenu && !this.profileMenuOpen && !showQuotaHover && this.hoveredAcct) ? this.acctOf(this.hoveredAcct) : null;
     const hoveredAgentObj = (!this.agentMenu && !this.profileMenuOpen && !showQuotaHover && !hoveredSeat && this.hoveredAgent) ? (this.agents.find((a) => a.id === this.hoveredAgent) || null) : null;
-    const popoverChildren = (!this.offline && ((cliCtrl.writable && (this.agentMenu || this.profileMenuOpen)) || showQuotaHover || Boolean(hoveredSeat) || Boolean(hoveredAgentObj))) ? this.renderPopovers(t, g) : [];
-    const brandZone = this.renderBrandZone(t, cliCtrl, rawRemote);
+    const popoverChildren = (!this.offline && ((cliCtrl.writable && (this.agentMenu || this.profileMenuOpen)) || showQuotaHover || Boolean(hoveredSeat) || Boolean(hoveredAgentObj))) ? this.renderPopovers(t, g, bare, sf) : [];
+    const brandZone = this.renderBrandZone(t, cliCtrl, rawRemote, bare, sf);
     const showBrandNotes = this.brandStage === "card" && !this.demo && Boolean(this.modVersion);
     const refreshBusy = Boolean(this.traceBusy || this.quotaBusy);
     const showRemote = Boolean(this.remote) && !hasProfiles;
@@ -6051,7 +6153,8 @@ export default class Routing extends View {
           .text_color(refreshBusy ? t.accent : t.dim)
           .when(refreshBusy, ic => ic.loop("opacity", { from: 0.4, to: 1.0, period: 800 })))
       : null;
-    return div().relative().size_full().bg(t.surface).text_color(t.foreground)
+    return div().relative().size_full().min_h(0).overflow_hidden().text_color(t.foreground)
+      .when(!bare, el => el.bg(t.surface))
       .on_hover((isOn, cx2) => {
         if (!isOn) {
           let changed = false;
@@ -6078,7 +6181,9 @@ export default class Routing extends View {
         });
       })
       .child(v_flex().id("routing-main").size_full()
-        .child(h_flex().px(HEADER_GUTTER).pt(HEADER_TOP).pb(6).gap(8).items_center()
+        .child((bare
+          ? h_flex().h(32).flex_none().px(HEADER_GUTTER).gap(8).items_center()
+          : h_flex().px(HEADER_GUTTER).pt(HEADER_TOP).pb(6).gap(8).items_center())
           .child(brandZone)
           .child(div().flex_1().min_w(6))
           .child(h_flex().id("header-actions").items_center().gap(6).min_w(0)
@@ -6089,7 +6194,7 @@ export default class Routing extends View {
                 .min_w(0).max_w(g.W <= 280 ? 96 : 120).truncate().child(this.remote)))
             .when(hasProfiles, el => el
               .child(h_flex().id("profile-toggle").px(5).py(1).gap(3).rounded(4).items_center().flex_none()
-                .cursor_pointer().bg(this.profileMenuOpen ? t.selected : t.canvas)
+                .cursor_pointer().bg(this.profileMenuOpen ? t.selected : sf.chipBg)
                 .border(1).border_color(this.profileMenuOpen ? t.accent : t.border)
                 .hover(s => s.bg(t.hover))
                 .tooltip("Switch Magpie routing profile")
@@ -6118,7 +6223,7 @@ export default class Routing extends View {
             .child(div().text_size(11.5).text_color(t.muted).child(this.offline))
             .when(showRecovery, box => box.child(h_flex().gap(6).items_center().flex_wrap()
               .child(div().id("offline-retry").px(8).py(3).rounded(5).text_size(10.5).font_medium()
-                .bg(t.canvas).border(1).border_color(t.border).text_color(t.foreground)
+                .bg(sf.chipBg).border(1).border_color(t.border).text_color(t.foreground)
                 .cursor_pointer().hover(s => s.bg(t.hover).border_color(t.selected))
                 // The tooltip must only promise what the click can do. Discovery
                 // is skipped for an explicitly configured baseUrl and while
@@ -6145,7 +6250,7 @@ export default class Routing extends View {
               div().id("start-magpie-error").text_size(10).text_color(startErrColor).child(startErrText))));
         })
         .when(!this.offline, el => el
-          .child(div().id("stage-card").relative().mx(10).mb(8).p(6).rounded(10).bg(t.canvas).border(1).border_color(t.border)
+          .child(div().id("stage-card").relative().mx(10).mb(8).p(6).rounded(10).bg(sf.cardBg).border(1).border_color(t.border)
             .on_hover((isOn, cx2) => {
               let changed = false;
               if (this.stageHovered !== isOn) { this.stageHovered = isOn; changed = true; }
@@ -6167,7 +6272,7 @@ export default class Routing extends View {
             .when(this.stageHovered, el2 => el2.child(
               h_flex().id("stage-style-toggle").absolute().right(6).bottom(3)
                 .px(6).py(1).gap(4).rounded(5).items_center().cursor_pointer()
-                .bg(t.surface).border(1).border_color(t.border)
+                .bg(sf.innerChipBg).border(1).border_color(t.border)
                 .hover(s => s.bg(t.hover).border_color(t.selected))
                 .tooltip(`Stage style: ${STAGE_STYLE_LABELS[this.stageStyle]} (click to switch)`)
                 .on_click((_, cx2) => { cx2.stop_propagation(); this.cycleStageStyle(cx2); })
@@ -6178,11 +6283,11 @@ export default class Routing extends View {
                     : div().size(6).rounded(3).bg(t.muted).flex_none())
                 .child(div().text_size(9).font_medium().text_color(t.muted)
                   .child(STAGE_STYLE_LABELS[this.stageStyle])))))
-          .child(this.quotaPanel(t))
+          .child(this.quotaPanel(t, sf))
           .child(h_flex().id("requests-header").px(12).pt(2).pb(2).gap(5).items_center().min_w(0).overflow_hidden()
             .child(div().text_size(11).font_semibold().flex_none().child("Requests"))
             .when(hasFilter, el => el.child(h_flex().id("clear-filter").px(5).py(1).gap(4).rounded(4).min_w(0)
-              .bg(t.canvas).border(1).border_color(t.border).items_center().cursor_pointer()
+              .bg(sf.chipBg).border(1).border_color(t.border).items_center().cursor_pointer()
               .hover(s => s.bg(t.hover))
               .on_click((_, cx2) => { this.selectedAgent = null; this.selectedAcct = null; this.selectedSource = null; this.statusFilter = null; cx2.notify(); })
               .when(!sourceOnlyFilter, chip => chip.child(
@@ -6228,8 +6333,8 @@ export default class Routing extends View {
                 + (this.totals.rerouted > 0 ? ` · ${this.totals.rerouted} retried` : "")))
             .child(h_flex().id("toggle-alerts").px(5).py(1).gap(3.5).rounded(4).items_center().flex_none()
               .cursor_pointer()
-              .bg(this.alertsEnabled ? t.canvas : t.surface)
-              .border(1).border_color(this.alertsEnabled ? t.border : t.surface)
+              .bg(this.alertsEnabled ? sf.chipBg : sf.panelBg)
+              .border(1).border_color(this.alertsEnabled ? t.border : sf.panelBg)
               .text_color(this.alertsEnabled ? t.accent : t.dim)
               .hover(s => s.bg(t.hover).text_color(t.foreground))
               .tooltip(this.alertsEnabled ? "Quota & error notifications ON (click to mute)" : "Notifications muted (click to enable)")
@@ -6237,13 +6342,15 @@ export default class Routing extends View {
               .child(svg(`mods/routing/icons/${this.alertsEnabled ? "bell" : "bell-off"}.svg`).size(10.5).flex_none()
                 .text_color(this.alertsEnabled ? t.accent : t.dim))
               .child(div().text_size(9.5).child(this.alertsEnabled ? "Alerts" : "Muted"))))))
-      .when(showBrandNotes, el => el.child(this.renderBrandNotesCard(t, g, this.brandHasUpdate())))
+      .when(showBrandNotes, el => el.child(this.renderBrandNotesCard(t, g, this.brandHasUpdate(), bare, sf)))
       .children(popoverChildren);
   }
 
-  renderPopovers(t, g) {
+  renderPopovers(t, g, bare, sf) {
     const out = [];
     const pal = statusPalette(t);
+    // The bare header is 32px (was 36px): lift the root-level overlays by 4px.
+    const dy = bare ? -4 : 0;
     const cliCtrl = this.cliControlState();
     const showAgentMenu = Boolean(this.agentMenu && cliCtrl.writable);
     const showProfileMenu = Boolean(this.profileMenuOpen && cliCtrl.writable);
@@ -6260,9 +6367,9 @@ export default class Routing extends View {
       const efforts = activeModel?.efforts?.length
         ? activeModel.efforts
         : (m.currentEffort ? ["low", "medium", "high", "xhigh", "max"] : []);
-      const popTop = Math.min(240, 88 + (m.rowIndex || 0) * 28);
+      const popTop = Math.min(240, 88 + dy + (m.rowIndex || 0) * 28);
       out.push(v_flex().id("agent-menu-popover").absolute().left(10).right(10).max_w(312).top(popTop).overflow_hidden()
-        .p(8).gap(6).rounded(8).bg(t.surface).border(1).border_color(t.accent)
+        .p(8).gap(6).rounded(8).bg(sf.popBg).border(1).border_color(t.accent)
         .on_mouse_down("left", (_e, cx2) => cx2.stop_propagation())
         .child(h_flex().items_center().gap(6)
           .child(iconEl(m.agent, 13, hueOf(m.agent), this.providerIcons))
@@ -6299,7 +6406,7 @@ export default class Routing extends View {
               .children(m.models.map((mod) => {
                 const isCur = Boolean(m.currentModel && (mod.id === m.currentModel || mod.id.endsWith(`/${m.currentModel}`)));
                 return h_flex().id(`pick-model-${mod.id}`).px(6).py(4).gap(6).rounded(5).items_center()
-                  .bg(isCur ? t.selected : t.canvas)
+                  .bg(isCur ? t.selected : sf.popWellBg)
                   .border(1).border_color(isCur ? t.accent : t.border)
                   .when(isBusy, e => e.opacity(0.55))
                   .when(!isBusy, e => e.cursor_pointer().hover(s => s.bg(t.hover))
@@ -6312,8 +6419,8 @@ export default class Routing extends View {
     }
     if (showProfileMenu) {
       const popW = Math.min(264, Math.max(200, g.W - 20));
-      out.push(v_flex().id("profile-menu-popover").absolute().right(10).top(34).w(popW).overflow_hidden()
-        .p(8).gap(4).rounded(8).bg(t.surface).border(1).border_color(t.accent)
+      out.push(v_flex().id("profile-menu-popover").absolute().right(10).top(34 + dy).w(popW).overflow_hidden()
+        .p(8).gap(4).rounded(8).bg(sf.popBg).border(1).border_color(t.accent)
         .on_mouse_down("left", (_e, cx2) => cx2.stop_propagation())
         .child(h_flex().items_center().justify_between()
           .child(div().text_size(10.5).font_semibold().child("Switch Profile"))
@@ -6325,7 +6432,7 @@ export default class Routing extends View {
           // greyed and dead to clicks, mirroring the popover's own models
           const writeInFlight = this.agentWrites.size > 0;
           return v_flex().id(`pick-profile-${p.name}`).px(6).py(4).gap(2).rounded(5)
-            .bg(isCur ? t.selected : t.canvas)
+            .bg(isCur ? t.selected : sf.popWellBg)
             .border(1).border_color(isCur ? t.accent : t.border)
             .when(writeInFlight, el => el.opacity(0.55))
             .when(!writeInFlight, el => el.cursor_pointer().hover(s => s.bg(t.hover))
@@ -6364,7 +6471,7 @@ export default class Routing extends View {
             .child(div().flex_1().min_w(2))
             .when(Boolean(resetTxt), (el) => el.child(div().text_size(8).text_color(t.dim).flex_none().child(resetTxt)));
         });
-        return v_flex().p(6).gap(3).rounded(6).bg(t.canvas).border(1).border_color(t.border)
+        return v_flex().p(6).gap(3).rounded(6).bg(sf.popWellBg).border(1).border_color(t.border)
           .child(h_flex().items_center().gap(5)
             .child(div().size(5).rounded(2.5).bg(dotCol).flex_none())
             .child(div().text_size(9.5).font_semibold().text_color(t.foreground).truncate().child(lbl))
@@ -6381,13 +6488,13 @@ export default class Routing extends View {
           })
           .when(!wins.length && !q.error && !q.balance && !(typeof q.left === "number" && Number.isFinite(q.left)), (el) => el.child(div().text_size(8.5).text_color(pal.ok).child("Ready")));
       });
-      out.push(v_flex().id("quota-hover-card").absolute().left(10).right(10).max_w(312).top(g.H + 120).overflow_hidden()
-        .p(8).gap(6).rounded(8).bg(t.surface).border(1).border_color(t.border)
+      out.push(v_flex().id("quota-hover-card").absolute().left(10).right(10).max_w(312).top(g.H + 120 + dy).overflow_hidden()
+        .p(8).gap(6).rounded(8).bg(sf.popBg).border(1).border_color(t.border)
         .child(h_flex().items_center().gap(6)
           .child(iconEl(provId, 13, t.muted, this.providerIcons))
           .child(div().text_size(11).font_semibold().truncate().flex_1().min_w(0).child(provLabel(group.name || provId)))
           .when(accts.length > 1, (el) => el.child(div().text_size(8.5).text_color(t.dim).flex_none().child(`×${accts.length}`)))
-          .when(Boolean(rate), (el) => el.child(div().px(5).py(1).rounded(4).bg(t.canvas).border(1).border_color(t.border)
+          .when(Boolean(rate), (el) => el.child(div().px(5).py(1).rounded(4).bg(sf.popWellBg).border(1).border_color(t.border)
             .text_size(8.5).text_color(rate.estHoursLeft < 4 ? pal.warn : t.accent).flex_none()
             .child(`~${rate.pctPerHr}%/h · ~${rate.estHoursLeft}h`))))
         .children(acctCards));
@@ -6396,16 +6503,16 @@ export default class Routing extends View {
     const hoveredSeat = (!this.agentMenu && !this.profileMenuOpen && !showQuotaHover && this.hoveredAcct) ? this.acctOf(this.hoveredAcct) : null;
     const hoveredAgentObj = (!this.agentMenu && !this.profileMenuOpen && !showQuotaHover && !hoveredSeat && this.hoveredAgent) ? (this.agents.find((a) => a.id === this.hoveredAgent) || null) : null;
     if (hoveredSeat || hoveredAgentObj) {
-      const tagBadge = (lbl, color = t.muted) => div().px(5).py(1).rounded(4).bg(t.canvas).border(1).border_color(t.border)
+      const tagBadge = (lbl, color = t.muted) => div().px(5).py(1).rounded(4).bg(sf.popWellBg).border(1).border_color(t.border)
         .text_size(8.5).text_color(color).flex_none().child(lbl);
       const infoRow = (label, valEl) => h_flex().items_center().gap(6).min_w(0)
         .child(div().w(44).text_size(8.5).text_color(t.dim).flex_none().child(label))
         .child(valEl);
       const pushStageHoverCard = (id, headerRow, detailRows, hintTxt) => {
-        out.push(v_flex().id(id).absolute().left(10).right(10).max_w(312).top(g.H + 54).overflow_hidden()
-          .p(8).gap(5).rounded(8).bg(t.surface).border(1).border_color(t.border)
+        out.push(v_flex().id(id).absolute().left(10).right(10).max_w(312).top(g.H + 54 + dy).overflow_hidden()
+          .p(8).gap(5).rounded(8).bg(sf.popBg).border(1).border_color(t.border)
           .child(headerRow)
-          .when(detailRows.length > 0, el => el.child(v_flex().p(6).gap(3).rounded(6).bg(t.canvas).border(1).border_color(t.border)
+          .when(detailRows.length > 0, el => el.child(v_flex().p(6).gap(3).rounded(6).bg(sf.popWellBg).border(1).border_color(t.border)
             .children(detailRows)))
           .child(div().text_size(8.5).text_color(t.dim).child(hintTxt)));
       };

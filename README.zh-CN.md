@@ -33,7 +33,7 @@
 | --- | --- |
 | **自适应拓扑与可切换动效**<br>随行数自适应高度、左侧客户端图标、活跃路由聚光高亮，以及三套可切换连线动效（`Minimal` 默认 / `Stream` / `Magpie`）。 | **多账号配额监控**<br>内置 87 个品牌图标、绿/金/红剩余百分比条，折叠时 `71% · 96%` 短·长窗口读数（多模型系订阅按系别图标分列展示）；多账号全量列举，拖拽重排自动持久化。 |
 | **缓存命中与智能 `tok/s`**<br>单行 `Requests` 计数头（`active · recent`）、`· 99% cached` 提示词缓存命中率、完成后按生成时长估算 `tok/s`（短尾自动回退端到端速率）、逐次尝试 HTTP 状态展开卡。 | **交互聚焦与隐私保护**<br>悬停聚光连线、点击锁定并过滤请求流、一键 `Masked` / `Shown` 账号脱敏。 |
-| **感知 Space 的 Herdr 布局**<br>一等公民 `Magpie` 布局卡（Settings → Look）；`tabs-routing` 按 Space 记忆侧栏状态并适配桌面端标题栏。 | **零依赖与自更新**<br>纯 ESM、零 `node_modules`；面板内 `sha256` 校验一键更新；零网络离线演示模式。 |
+| **感知 Space 的 Herdr Sheet 布局**<br>一等公民 `Magpie` 布局卡（Settings → Look），基于 Herdr `v0.1.20` Sheet 构建（圆角 `sheet`、`sheet-side` / `sheet-pane`、`bare: true` 面板）；`tabs-routing` 按 Space 记忆侧栏状态、可折叠/隐藏，并自适应窄窗口。 | **零依赖与自更新**<br>纯 ESM、零 `node_modules`；面板内 `sha256` 校验一键更新；零网络离线演示模式。 |
 
 ## 动效主题切换
 
@@ -45,7 +45,7 @@
 
 ## 快速开始
 
-需要 [Herdr](https://herdr.dev) 与本机 `127.0.0.1:3425` 上的 Magpie 网关——也可以经 `herdr-core` 连接远端主机，或直接打开下方的离线演示。
+需要 [Herdr](https://herdr.dev) **>= 0.1.19**（`Magpie` 布局使用 Herdr `v0.1.20` Sheet 架构）与本机 `127.0.0.1:3425` 上的 Magpie 网关——也可以经 `herdr-core` 连接远端主机，或直接打开下方的离线演示。
 
 ### 1. 安装
 
@@ -166,7 +166,7 @@ herdr-magpie/
 │   ├── logo-dark.svg               # GitHub 深色模式 Logo
 │   └── logo-light.svg              # GitHub 浅色模式 Logo
 ├── layouts/
-│   ├── Magpie.json                 # 集成 Routing 侧栏面板的 Herdr 工作区布局
+│   ├── Magpie.json                 # 基于 Herdr v0.1.20 Sheet、集成 bare Routing 侧栏的布局
 │   ├── Magpie.svg                  # 矢量布局预览缩略图
 │   └── Magpie.png                  # Settings -> Look 的位图预览缩略图
 ├── mods/
@@ -177,7 +177,11 @@ herdr-magpie/
 │   │   ├── demo.json               # 离线预览与截图用的虚构数据
 │   │   └── icons/                  # 87 个内置 Agent 与供应商图标（SVG + 64x64 PNG）
 │   └── tabs-routing/
-│       └── main.js                 # 按 Space 记忆 Routing / Files / Changes 切换的标签栏
+│       ├── main.js                 # Sheet 标签栏：按 Space 记忆面板切换与窄窗口宽度预算
+│       ├── sidebar.js              # 侧栏轨道/隐藏模式、宽度记忆与左边距联动
+│       ├── foot-left.svg           # 激活标签左下角反圆角贴底件
+│       ├── foot-right.svg          # 激活标签右下角反圆角贴底件
+│       └── win-*.svg               # 自包含的窗口控制图标
 ├── tests/                          # node --test tests/*.test.mjs（见 tests/README.md）
 ├── scripts/release-check.sh        # 发布门禁
 ├── RECIPE.md                       # Herdr 布局与 mod 构建规范
