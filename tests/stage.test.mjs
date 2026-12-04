@@ -8,7 +8,7 @@ import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { pathToFileURL } from "node:url";
-import { loadMod, find, texts, hover, storage, tmpdir, ROOT, MAIN } from "./harness.mjs";
+import { loadMod, loadTabsMod, find, texts, hover, storage, tmpdir, ROOT, MAIN } from "./harness.mjs";
 
 function deferred() {
   let resolve, reject;
@@ -1750,67 +1750,23 @@ test("tightestQuotaLeft handles multi-pool accounts, {left:0} hover card, stale 
     assert.equal(m.shared.has("routing.status"), false);
 
     // Verify mods/tabs-routing never renders routing-tab-dot regardless of routing.status
-    const tabsSrc = fs.readFileSync(path.join(ROOT, "mods/tabs-routing/main.js"), "utf8");
-    let sharedStatus = { active: 2, recentErr: true, lowQuota: true, offline: true };
-    const mk = (lbl) => {
-      const n = { tag: lbl, id: null, kids: [] };
-      const p = new Proxy(() => p, {
-        get(_t, k) {
-          if (k === "__node") return n;
-          if (k === "then") return undefined;
-          if (k === Symbol.toPrimitive) return () => `[${lbl}]`;
-          if (k === "id") return (v) => { n.id = String(v); return p; };
-          if (k === "child") return (c) => { n.kids.push(c); return p; };
-          if (k === "children") return (cs) => { for (const c of cs || []) n.kids.push(c); return p; };
-          if (k === "when") return (c, f) => { if (c && typeof f === "function") f(p); return p; };
-          if (k === "when_some") return (v, f) => { if (v != null && typeof f === "function") f(p, v); return p; };
-          return () => p;
-        },
-        apply() { return mk(lbl); },
-      });
-      return p;
-    };
-    const fakeMods = {
-      "gpui-kit": { View: class {}, div: () => mk("div"), svg: () => mk("svg"), image: () => mk("image") },
-      "gpui-base": { h_flex: () => mk("h_flex") },
-      herdr: {
-        spaces: () => [{ id: "sp1", active: true, tabs: [{ id: "t1", name: "Tab 1", active: true }] }],
-        panes: () => [],
-        run: () => {},
-        openOverlay: () => {},
-        theme: () => ({}),
-        window: () => ({ platform: "linux" }),
-        shared: (k) => (k === "routing.status" ? sharedStatus : null),
-        layout: () => ({
-          id: "root",
-          children: [
-            { id: "panel", hidden: false, children: [] },
-            { id: "panel-body", active: "files", children: [] },
-          ],
-        }),
-        settings: () => ({ zoom: 1 }),
-      },
-    };
-    globalThis.__tabsRoutingTestMods = fakeMods;
-    globalThis.__tabsRoutingTestStore = storage();
-    const rewritten = "const localStorage = globalThis.__tabsRoutingTestStore;\n"
-      + tabsSrc.replace(/^import\s+\{([^}]+)\}\s+from\s+["']([^"']+)["'];/gm,
-        (_a, names, from) => `const {${names}} = globalThis.__tabsRoutingTestMods[${JSON.stringify(from)}];`);
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "tabs-routing-test-"));
-    const tmpFile = path.join(tmpDir, "main.mjs");
-    fs.writeFileSync(tmpFile, rewritten);
-    try {
-      const TabsView = (await import(pathToFileURL(tmpFile).href)).default;
-      const tv = new TabsView();
-      tv.init({}, m.cx);
-      assert.equal(find(tv.render(), "routing-tab-dot"), null);
-      sharedStatus = { active: 1, recentErr: true, lowQuota: true };
-      assert.equal(find(tv.render(), "routing-tab-dot"), null);
-    } finally {
-      delete globalThis.__tabsRoutingTestMods;
-      delete globalThis.__tabsRoutingTestStore;
-      fs.rmSync(tmpDir, { recursive: true, force: true });
-    }
+    const tvMod = await loadTabsMod({
+      spaces: () => [{ id: "sp1", active: true, tabs: [{ id: "t1", name: "Tab 1", active: true }] }],
+      panes: () => [],
+      layout: () => ({
+        id: "root",
+        children: [
+          { id: "panel", hidden: false, children: [] },
+          { id: "panel-body", active: "files", children: [] },
+        ],
+      }),
+      shared: { "routing.status": { active: 2, recentErr: true, lowQuota: true, offline: true } },
+    });
+    const tv = new tvMod.Tabs();
+    tv.init({}, m.cx);
+    assert.equal(find(tv.render(m.cx), "routing-tab-dot"), null);
+    tvMod.shared.set("routing.status", { active: 1, recentErr: true, lowQuota: true });
+    assert.equal(find(tv.render(m.cx), "routing-tab-dot"), null);
   } finally {
     Date.now = realNow;
   }
@@ -5324,4 +5280,150 @@ test("root view on_hover(false) clears stageHovered, hoveredAgent, hoveredAcct, 
   assert.equal(find(afterRoot, "agent-hover-card"), null);
   assert.equal(find(afterRoot, "acct-hover-card"), null);
   assert.equal(find(afterRoot, "quota-hover-card"), null);
+});
+
+// --- Herdr v0.1.20 Sheet layout contract -------------------------------------
+// The real layouts/Magpie.json on disk is the single source of truth for the
+// Sheet structure and for the routing panel's visibility states.
+function findNode(node, id) {
+  if (!node || typeof node !== "object") return null;
+  if (node.id === id) return node;
+  for (const c of node?.children ?? []) { const f = findNode(c, id); if (f) return f; }
+  return null;
+}
+
+test("Magpie.json is a v0.1.20 Sheet with bare panels and exact routing visibility", async () => {
+  const layout = JSON.parse(fs.readFileSync(path.join(ROOT, "layouts/Magpie.json"), "utf8"));
+
+  // Structure and metadata.
+  assert.deepEqual(layout.cloned_from, { name: "main", version: "0.1.20" });
+  assert.equal(layout.preview, "layouts/Magpie.png");
+  assert.deepEqual(Object.keys(layout.options), ["pane_gaps", "sidebar_button", "space_marks", "helpers"]);
+  assert.deepEqual(layout.options.pane_gaps.choices.map((c) => c.value), ["off", "4", "8", "12"]);
+  const tabs = findNode(layout, "tabs");
+  assert.equal(tabs.content.mod, "tabs-routing");
+  assert.equal(tabs.size.px, 46);
+  const main = findNode(layout, "main");
+  assert.equal(main.content.pane.header.content.mod, "sheet-pane");
+  assert.equal(main.content.pane.header.height, 32);
+  const sheet = findNode(layout, "sheet");
+  assert.deepEqual(sheet.corners.radii, [11, 11, 11, 11]);
+  assert.ok(findNode(layout, "sheet-left-margin").hidden === true);
+  assert.ok(findNode(layout, "sheet-right-margin"));
+  assert.deepEqual(findNode(layout, "work-bottom").children, []);
+  const panelBody = findNode(layout, "panel-body");
+  assert.equal(panelBody.type, "stack");
+  assert.equal(panelBody.active, "files");
+  for (const id of ["files", "changes", "routing"]) {
+    assert.deepEqual(findNode(layout, id).content.props, { bare: true }, `${id} panel is bare`);
+  }
+
+  // Visibility: default (collapsed), expanded+files, expanded+routing,
+  // routing active but panel hidden, and with a pane_gaps patch merged.
+  const visible = async (tree) => {
+    const m = await loadMod({ layout: () => tree });
+    return m.make({}).readVisibility().panelVisible;
+  };
+  assert.equal(await visible(JSON.parse(JSON.stringify(layout))), false, "collapsed panel hides routing");
+  const expandedFiles = JSON.parse(JSON.stringify(layout));
+  findNode(expandedFiles, "panel").hidden = false;
+  assert.equal(await visible(expandedFiles), false, "expanded but active files hides routing");
+  const expandedRouting = JSON.parse(JSON.stringify(layout));
+  findNode(expandedRouting, "panel").hidden = false;
+  findNode(expandedRouting, "panel-body").active = "routing";
+  assert.equal(await visible(expandedRouting), true, "expanded and active routing shows routing");
+  const hiddenRouting = JSON.parse(JSON.stringify(expandedRouting));
+  findNode(hiddenRouting, "panel").hidden = true;
+  assert.equal(await visible(hiddenRouting), false, "routing active but panel hidden hides routing");
+  const patched = JSON.parse(JSON.stringify(expandedRouting));
+  Object.assign(findNode(patched, "sheet"), layout.options.pane_gaps.set["8"].sheet);
+  assert.equal(await visible(patched), true, "pane_gaps '8' patch keeps routing visible");
+});
+
+test("tabs-routing honours the four-stage width budget, single panes() walk and checking()-safe storage", async () => {
+  const layoutTree = JSON.parse(fs.readFileSync(path.join(ROOT, "layouts/Magpie.json"), "utf8"));
+  findNode(layoutTree, "panel").hidden = false;
+  findNode(layoutTree, "panel-body").active = "routing";
+
+  // One panes() call per frame: an agent-backed lead supplies a live title and
+  // the single zoomed pane on the active tab supplies the sheet colour.
+  let paneCalls = 0;
+  const panes = () => {
+    paneCalls++;
+    return [
+      { tab: "t1", program: { name: "shell", agent: "claude", icon: "x", key: "shell" }, title: "Live Agent Title", terminal: "shell", program_background: "#101010", zoomed: true },
+    ];
+  };
+  const tabsMod = await loadTabsMod({
+    spaces: () => [{ id: "s1", active: true, tabs: [{ id: "t1", name: "tb1", active: true }] }],
+    panes, layout: () => layoutTree, theme: () => ({}),
+  });
+  const tv = new tabsMod.Tabs();
+  tv.init({}, tabsMod.cx);
+
+  // Feed a measured row width through on_size_change, then render and read the
+  // recorder tree: which panel buttons exist and how many panes() calls a frame spends.
+  const panelIds = (tree) => {
+    const ids = new Set(); const seen = new Set();
+    const walk = (v) => {
+      if (v == null || typeof v !== "object" && typeof v !== "function") return;
+      if (Array.isArray(v)) { v.forEach(walk); return; }
+      const n = v.__node; if (!n || seen.has(n)) return; seen.add(n);
+      if (/^panel-(routing|files|changes)$/.test(n.id ?? "")) ids.add(n.id);
+      n.kids.forEach(walk);
+    };
+    walk(tree); return [...ids];
+  };
+  const renderAt = (width) => {
+    const row = tv.render(tabsMod.cx);
+    const sizeHandler = row.__node.args.on_size_change;
+    // find the row's on_size_change by walking; the recorder keeps on_* as methods not args,
+    // so simulate width via the instance field the handler writes.
+    tv.rowWidth = width;
+    paneCalls = 0;
+    const tree = tv.render(tabsMod.cx);
+    return { tree, calls: paneCalls };
+  };
+  // We assert panes() is called exactly once per render directly.
+  tv.rowWidth = 1000;
+  paneCalls = 0;
+  tv.render(tabsMod.cx);
+  assert.equal(paneCalls, 1, "panes() walked exactly once per frame");
+
+  // The single pass fed both label() (the agent's live title, not its program
+  // name) and the active sheet colour (the zoomed pane's program_background).
+  const wide = renderAt(1000);
+  const allText = (() => { const out = []; const seen = new Set(); const walk = (v) => {
+    if (v == null) return; if (typeof v === "string") { out.push(v); return; }
+    if (Array.isArray(v)) { v.forEach(walk); return; }
+    const n = v?.__node; if (!n || seen.has(n)) return; seen.add(n); n.kids.forEach(walk);
+  }; walk(wide.tree); return out; })();
+  assert.ok(allText.includes("Live Agent Title"), "agent live title drives the tab label");
+  assert.ok(!allText.includes("shell"), "program name is replaced by the live title");
+  const activeTab = (() => { let r = null; const seen = new Set(); const walk = (v) => {
+    if (v == null || typeof v !== "object" && typeof v !== "function") return;
+    if (Array.isArray(v)) { v.forEach(walk); return; }
+    const n = v.__node; if (!n || seen.has(n)) return; seen.add(n);
+    if (n.id === "tab-t1") { r = v; return; } walk(n.kids);
+  }; walk(wide.tree); return r; })();
+  assert.equal(activeTab.__node.args.bg, "#101010", "active tab takes the zoomed pane's sheet colour");
+
+  // Four-stage budget: labels -> icons -> routing-only -> none. rowWidth is divided by
+  // zoom(=1); captions/restore are 0 (no window buttons, sidebar visible).
+  const idsAt = (w) => panelIds(renderAt(w).tree).sort();
+  assert.deepEqual(idsAt(1000), ["panel-changes", "panel-files", "panel-routing"], "wide: all three labelled");
+  assert.deepEqual(idsAt(300), ["panel-changes", "panel-files", "panel-routing"], "icons stage: all three still present");
+  assert.deepEqual(idsAt(210), ["panel-routing"], "routingIcon stage: only Routing remains");
+  assert.deepEqual(idsAt(150), [], "smallest stage: no panel buttons");
+
+  // checking() must not write the panel choice; a normal space switch must.
+  const store = tabsMod.store;
+  const fresh = await loadTabsMod({
+    spaces: () => [{ id: "s1", active: true, tabs: [] }], panes: () => [], layout: () => layoutTree,
+    checking: () => true,
+  });
+  const ctv = new fresh.Tabs(); ctv.init({}, fresh.cx);
+  fresh.store.data.set("panels", JSON.stringify({ s1: "files" }));
+  ctv.choosePanel({ id: "s1" }, "routing", fresh.cx);
+  assert.equal(fresh.store.data.get("panels"), JSON.stringify({ s1: "files" }), "checking() writes nothing");
 });

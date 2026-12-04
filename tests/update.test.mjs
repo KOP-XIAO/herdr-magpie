@@ -168,7 +168,7 @@ function assertInstalled({ home, r, m, o }, from, to) {
   assert.equal(sha256(path.join(r, "main.js")), sha256(MAIN), "main.js is the release's, byte for byte");
   assert.equal(fs.readFileSync(path.join(r, "config.json"), "utf8"), '{"remote":"my-box","mine":true}', "the person's config.json is untouched");
   assert.equal(fs.readFileSync(path.join(r, "notes.local"), "utf8"), "mine", "a file the release does not ship is left alone");
-  for (const f of ["mods/routing/icons/update.svg", "mods/routing/demo.json", "mods/tabs-routing/main.js", "mods/tabs-routing/mod.json", "layouts/Magpie.json"]) {
+  for (const f of ["mods/routing/icons/update.svg", "mods/routing/demo.json", "mods/tabs-routing/main.js", "mods/tabs-routing/sidebar.js", "mods/tabs-routing/foot-left.svg", "mods/tabs-routing/foot-right.svg", "mods/tabs-routing/mod.json", "layouts/Magpie.json"]) {
     assert.ok(fs.existsSync(path.join(home, f)), `${f} laid down`);
   }
   assert.ok(!fs.existsSync(path.join(r, ".main.js.new")), "no temporary file left behind");
@@ -394,7 +394,7 @@ test("install.sh, run from an unpacked release, lays the mods and the layout dow
   assert.equal(r.status, 0, r.stderr);
   assert.equal(fs.readFileSync(path.join(home, "mods/routing/VERSION"), "utf8").trim(), V);
   assert.equal(sha256(path.join(home, "mods/routing/main.js")), sha256(MAIN));
-  for (const f of ["mods/tabs-routing/main.js", "layouts/Magpie.json", "layouts/Magpie.png", "mods/routing/icons/magpie.svg"]) {
+  for (const f of ["mods/tabs-routing/main.js", "mods/tabs-routing/sidebar.js", "mods/tabs-routing/foot-left.svg", "mods/tabs-routing/foot-right.svg", "layouts/Magpie.json", "layouts/Magpie.png", "mods/routing/icons/magpie.svg"]) {
     assert.ok(fs.existsSync(path.join(home, f)), `${f} laid down`);
   }
   assert.deepEqual(stub.calls(), [
@@ -558,7 +558,7 @@ test("install.sh, piped into bash, downloads, verifies and installs the release"
   assert.ok(r.stdout.includes("Installed herdr-magpie"), "the install completed");
   assert.equal(fs.readFileSync(path.join(home, "mods/routing/VERSION"), "utf8").trim(), V);
   assert.equal(sha256(path.join(home, "mods/routing/main.js")), sha256(MAIN), "main.js is the release's, byte for byte");
-  for (const f of ["mods/tabs-routing/main.js", "layouts/Magpie.json"]) {
+  for (const f of ["mods/tabs-routing/main.js", "mods/tabs-routing/sidebar.js", "mods/tabs-routing/foot-left.svg", "mods/tabs-routing/foot-right.svg", "layouts/Magpie.json"]) {
     assert.ok(fs.existsSync(path.join(home, f)), `${f} laid down`);
   }
   assert.deepEqual(r.stub.calls(), [

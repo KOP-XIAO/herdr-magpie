@@ -66,6 +66,7 @@ function recorder(label, seed) {
         if (["opacity", "cursor_pointer", "text_color", "bg", "tooltip", "on_hover", "on_click",
           "on_mouse_down", "on_mouse_up", "on_window_mouse_up",
           "pt", "pb", "ml", "track_scroll", "flex_none", "overflow_y_scroll", "font_semibold",
+          "text_size", "font_medium",
           "size", "left", "right", "top", "bottom", "h", "w", "min_w", "max_w", "border_color", "loop", "transition"].includes(k)) {
           // loop("opacity", {from,to}) keeps the whole spec, so a breathing
           // bound is the one the frame asked for rather than a test's guess.
@@ -209,6 +210,8 @@ function hostModules(env, paths, shared, themeOverride) {
       setShared: (k, v) => { shared.set(k, v); return null; },
       checking: env.checking ?? (() => false),
       layout: env.layout ?? (() => null),
+      props: env.props ?? (() => ({})),
+      layoutOptions: env.layoutOptions ?? (() => ({})),
       // herdr's window(): the platform is what the mod branches on. A test
       // hands in its own answer (windows, or null as `herdr-app check` sees);
       // the default is the Linux panel most installs run on.
@@ -235,7 +238,7 @@ export function realExec(cmd, args = [], opts = {}) {
 //   home    what appHome() answers: the folder holding mods/ and layouts/.
 //   window  what herdr's window() answers: a function returning the window's
 //           metadata, or null as it does during `herdr-app check`.
-export async function loadMod({ source, home, exec, store, window: windowFn, theme: themeOverride, checking: checkingFn, layout: layoutFn } = {}) {
+export async function loadMod({ source, home, exec, store, window: windowFn, theme: themeOverride, checking: checkingFn, layout: layoutFn, props: propsFn, layoutOptions: layoutOptionsFn } = {}) {
   const src = source ?? fs.readFileSync(MAIN, "utf8");
   const notes = [];
   const env = {
@@ -247,6 +250,8 @@ export async function loadMod({ source, home, exec, store, window: windowFn, the
     window: windowFn,
     checking: checkingFn,
     layout: layoutFn,
+    props: propsFn,
+    layoutOptions: layoutOptionsFn,
   };
   const st = store ?? storage();
   const shared = new Map();
@@ -334,10 +339,87 @@ export async function loadMod({ source, home, exec, store, window: windowFn, the
   // An instance with the fields init() sets, without init()'s polling.
   const make = (over = {}) => {
     const o = new Routing();
-    o.init({}, cx);
+    o.init(env.props ? env.props() : {}, cx);
     return Object.assign(o, over);
   };
   return { Routing, env, notes, store: st, shared, cx, make, paths: pathBuilds };
+}
+
+// Load mods/tabs-routing (main.js + sidebar.js) outside Herdr, with the same
+// recorder stand-ins loadMod uses. Both files' host imports are rewritten to a
+// shared `__host.mods` bag; `./sidebar.js` in main.js points at the sibling
+// `./sidebar.mjs` copied beside it. Returns { Tabs, sidebar, cx, shared, store,
+// runs } where `runs` records every run("command", payload) the view emits.
+export async function loadTabsMod({ spaces: spacesFn, panes: panesFn, checking: checkingFn,
+  layout: layoutFn, window: windowFn, theme: themeOverride, layoutOptions: layoutOptionsFn,
+  shared: sharedSeed, store } = {}) {
+  const source = {
+    main: fs.readFileSync(path.join(ROOT, "mods/tabs-routing/main.js"), "utf8"),
+    sidebar: fs.readFileSync(path.join(ROOT, "mods/tabs-routing/sidebar.js"), "utf8"),
+  };
+  const runs = [];
+  const shared = new Map(sharedSeed ? Object.entries(sharedSeed) : []);
+  const st = store ?? storage();
+  const id = `tabs${++seq}`;
+  const activePalette = themeOverride
+    ? new Proxy(themeOverride, { get: (t, k) => (k in t ? t[k] : typeof k === "symbol" ? undefined : "#808080") })
+    : palette;
+  const ui = (extra) => new Proxy(extra, {
+    get: (t, k) => (k in t ? t[k] : typeof k === "symbol" ? undefined : recorder(String(k))),
+  });
+  const mods = {
+    "gpui-kit": ui({ View: class {},
+      div: () => recorder("div"), svg: () => recorder("svg"), image: () => recorder("image") }),
+    "gpui-base": ui({
+      Button: new Proxy(function () {}, {
+        get: (_t, k) => (k === "new" ? (() => recorder("Button")) : undefined),
+      }),
+      h_flex: () => recorder("h_flex"),
+      Scrollbar: {
+        horizontal: (s) => fresh("Scrollbar", [], { methods: new Set(["horizontal"]), args: { horizontal: s } }),
+        vertical: (s) => fresh("Scrollbar", [], { methods: new Set(["vertical"]), args: { vertical: s } }),
+      },
+      ScrollHandle: { new: () => ({ __scrollHandle: true, scroll_to_item: () => {} }) },
+    }),
+    herdr: {
+      spaces: spacesFn ?? (() => [{ id: "s", active: true, tabs: [] }]),
+      panes: panesFn ?? (() => []),
+      checking: checkingFn ?? (() => false),
+      run: (cmd, payload) => runs.push([cmd, payload]),
+      openOverlay: () => {},
+      theme: () => activePalette,
+      settings: () => ({ zoom: 1 }),
+      window: windowFn ?? (() => ({ platform: "linux" })),
+      shared: (k) => shared.get(k),
+      setShared: (k, v) => { shared.set(k, v); return null; },
+      layout: layoutFn ?? (() => null),
+      layoutOptions: layoutOptionsFn ?? (() => ({})),
+    },
+  };
+  (globalThis.__herdrMagpie ??= {})[id] = { mods, localStorage: st };
+
+  const rewrite = (src) => {
+    let body = src.replace(IMPORT, (_all, names, from) => {
+      const destructured = names.split(",").map((n) => {
+        const m = /^\s*([A-Za-z_$][\w$]*)\s+as\s+([A-Za-z_$][\w$]*)\s*$/.exec(n);
+        return m ? `${m[1]}: ${m[2]}` : n;
+      }).join(",");
+      if (from === "./sidebar.js") return `const {${destructured}} = await import("./sidebar.mjs");`;
+      if (!["gpui-kit", "gpui-base", "herdr"].includes(from)) throw new Error(`loadTabsMod: unknown import ${from}`);
+      return `const {${destructured}} = __host.mods[${JSON.stringify(from)}];`;
+    });
+    return `const __host = globalThis.__herdrMagpie[${JSON.stringify(id)}];\n`
+      + "const localStorage = __host.localStorage;\n" + body;
+  };
+
+  const dir = tmpdir("tabs");
+  fs.writeFileSync(path.join(dir, "sidebar.mjs"), rewrite(source.sidebar));
+  fs.writeFileSync(path.join(dir, "main.mjs"), rewrite(source.main));
+  const Tabs = (await import(pathToFileURL(path.join(dir, "main.mjs")).href)).default;
+  const sidebar = await import(pathToFileURL(path.join(dir, "sidebar.mjs")).href);
+  const cx = { redraws: 0, stops: 0, notify() { this.redraws++; }, stop_propagation() { this.stops++; } };
+  cx.timer = { after: () => ({ cancel() {} }) };
+  return { Tabs, sidebar, cx, shared, store: st, runs };
 }
 
 // --- a release on disk -------------------------------------------------------

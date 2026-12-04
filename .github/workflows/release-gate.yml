@@ -42,6 +42,7 @@ jobs:
         run: |
           node --check mods/routing/main.js
           node --check mods/tabs-routing/main.js
+          node --check mods/tabs-routing/sidebar.js
           for f in layouts/Magpie.json mods/routing/mod.json mods/tabs-routing/mod.json mods/routing/demo.json mods/routing/config.example.json; do
             node -e 'JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"))' "$f"
           done
