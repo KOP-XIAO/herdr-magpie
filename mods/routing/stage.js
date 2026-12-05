@@ -277,8 +277,8 @@ export const stageMethods = {
 
   geometry() {
     const W = this.size.width || 336;
-    const agents = this.agents || [];
-    const accounts = this.accounts || [];
+    const agents = /** @type {any[]} */ (this.agents || []);
+    const accounts = /** @type {any[]} */ (this.accounts || []);
     const memo = this._geoCache;
     if (memo && memo.W === W && memo.agents === agents && memo.accounts === accounts
       && memo.agentsN === agents.length && memo.accountsN === accounts.length
@@ -986,13 +986,13 @@ export const stageMethods = {
           if (isOn) this.hoveredAgent = a.id;
           else if (prev === a.id) this.hoveredAgent = null;
           if (prev !== this.hoveredAgent) {
-            if (this.stageStyle === "stream" && this.isPanelVisible()) this.ensureFrameTimer(cx2);
-            cx2.notify();
+            if (this.stageStyle === "stream" && this.isPanelVisible()) this.ensureFrameTimer(this._asyncCx);
+            this.notifyAll(cx2, Boolean(this._stageEntity));
           }
         })
         .when(canCli, el => el.on_mouse_down("right", (_e, cx2) => {
           cx2.stop_propagation();
-          this.spawnAction(cx2, (/** @type {any} */ cx3) => this.openAgentMenu(a.id, i, cx3));
+          this.spawnAction(this._asyncCx || cx2, (/** @type {any} */ cx3) => this.openAgentMenu(a.id, i, cx3));
         }))
         .on_click((_, cx2) => {
           const next = selected ? null : a.id;
@@ -1000,8 +1000,8 @@ export const stageMethods = {
           this.selectedAgent = next;
           this.selectedAcct = null;
           this.selectedSource = null;
-          if (changed && this.stageStyle === "stream" && this.isPanelVisible()) this.ensureFrameTimer(cx2);
-          cx2.notify();
+          if (changed && this.stageStyle === "stream" && this.isPanelVisible()) this.ensureFrameTimer(this._asyncCx);
+          this.notifyAll(cx2, Boolean(this._stageEntity));
         })
         .child(leading)
         .child(div().text_size(11).font_semibold().min_w(0).overflow_hidden().whitespace_nowrap()
@@ -1056,8 +1056,8 @@ export const stageMethods = {
           if (isOn) this.hoveredAcct = a.key;
           else if (prev === a.key) this.hoveredAcct = null;
           if (prev !== this.hoveredAcct) {
-            if (this.stageStyle === "stream" && this.isPanelVisible()) this.ensureFrameTimer(cx2);
-            cx2.notify();
+            if (this.stageStyle === "stream" && this.isPanelVisible()) this.ensureFrameTimer(this._asyncCx);
+            this.notifyAll(cx2, Boolean(this._stageEntity));
           }
         })
         .on_click((_, cx2) => {
@@ -1066,8 +1066,8 @@ export const stageMethods = {
           this.selectedAcct = next;
           this.selectedAgent = null;
           this.selectedSource = null;
-          if (changed && this.stageStyle === "stream" && this.isPanelVisible()) this.ensureFrameTimer(cx2);
-          cx2.notify();
+          if (changed && this.stageStyle === "stream" && this.isPanelVisible()) this.ensureFrameTimer(this._asyncCx);
+          this.notifyAll(cx2, Boolean(this._stageEntity));
         })
         .when(Boolean(nameTxt), el => el
           .child(div().text_size(11).font_semibold().flex_none().min_w(0).max_w(rowNameMax)

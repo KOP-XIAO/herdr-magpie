@@ -364,6 +364,7 @@ test("the brand zone's pill is inert until the config is ready and stays inside 
   o.profileMenuOpen = false;
 
   o.remote = "a-very-long-remote-machine-name-that-does-not-fit-in-the-top-bar";
+  o.baseUrl = "http://10.0.0.5:3425";
   const remoteTree = o.render(cx);
   const actions = find(remoteTree, "header-actions").__node;
   const host = find(remoteTree, "remote-host-tag").__node;
@@ -374,6 +375,7 @@ test("the brand zone's pill is inert until the config is ready and stays inside 
   assert.ok(host.args.max_w <= 100 && host.methods.has("truncate"));
   assert.ok(sync.methods.has("flex_none") && sync.args.size === 20);
   o.remote = null;
+  o.baseUrl = "http://127.0.0.1:3425";
 
   o.size = { width: 281, height: 200 };
   assert.equal(profileName(o.render(cx))?.__node.args.max_w, 120);

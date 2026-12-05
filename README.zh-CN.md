@@ -143,6 +143,8 @@ cp ~/.config/herdr-app/mods/routing/config.example.json \
 }
 ```
 
+当 `"remote"` 连接远端主机的 `127.0.0.1:3425`（或 `localhost:3425` / `[::1]:3425`）时，右键客户端胶囊切换模型/推理强度以及顶栏切换 Profile 也会经 `herdr-core` 在该远端主机上执行 `magpie` CLI。此外，`config.json` 还支持 `"backgroundPolling": "all" | "quota" | "off"`（默认 `"all"`），用于控制面板隐藏时的后台轮询策略。
+
 在 Windows 上，配置文件位于 `%USERPROFILE%\.config\herdr-app\mods\routing\config.json`。在 PowerShell 中可用单行无 BOM UTF-8 写入（PowerShell 5.1 的 `Set-Content -Encoding UTF8` 会写入 UTF-8 BOM 导致 JSON 解析失败，多行 Here-String 粘贴易出错）：
 
 ```powershell

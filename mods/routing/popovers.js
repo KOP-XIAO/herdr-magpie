@@ -9,6 +9,72 @@ import {
 import { computeBurnRate } from "./quota.js";
 
 /**
+ * Clamp overlay `top` and vertical budget (`maxH`) against live panel height `panelH`.
+ * Keeps `desiredTop` unchanged whenever the viewport is tall enough or unmeasured (`panelH <= 0`).
+ * @param {number} panelH
+ * @param {number} desiredTop
+ * @param {number} estH
+ * @param {number} minTop
+ * @param {number} [minMaxH]
+ */
+function clampPopoverLayout(panelH, desiredTop, estH, minTop, minMaxH = 120) {
+  if (!(panelH > 0)) return { top: desiredTop, maxH: /** @type {number | null} */ (null) };
+  const availBelow = panelH - desiredTop - 10;
+  if (availBelow >= estH) {
+    return { top: desiredTop, maxH: Math.max(minMaxH, Math.floor(availBelow)) };
+  }
+  const fitEst = Math.min(estH, Math.max(minMaxH, panelH - minTop - 10));
+  const top = Math.max(minTop, Math.min(desiredTop, Math.floor(panelH - fitEst - 10)));
+  const maxH = Math.max(minMaxH, Math.floor(panelH - top - 10));
+  return { top, maxH };
+}
+
+/**
+ * Position a passive hover card strictly outside `[triggerTop - 4, triggerBottom + 4]`
+ * so the overlay never covers its own hover trigger and causes 60Hz oscillation.
+ * @param {number} panelH
+ * @param {number} triggerTop
+ * @param {number} triggerBottom
+ * @param {number} estH
+ * @param {number} minTop
+ * @param {number} [desiredBelow]
+ * @param {number} [minFlipH]
+ * @param {number} [minBelowH]
+ */
+function placeHoverCard(
+  panelH,
+  triggerTop,
+  triggerBottom,
+  estH,
+  minTop,
+  desiredBelow = triggerBottom + 6,
+  minFlipH = 104,
+  minBelowH = 64,
+) {
+  const belowTop = Math.max(desiredBelow, triggerBottom + 6);
+  if (!(panelH > 0)) return { top: belowTop, maxH: /** @type {number | null} */ (null) };
+  if (panelH - belowTop - 10 >= estH) {
+    return { top: belowTop, maxH: Math.floor(panelH - belowTop - 8) };
+  }
+  const availAbove = triggerTop - 6 - minTop;
+  const availBelow = panelH - belowTop - 8;
+  if (availAbove >= Math.min(estH, minFlipH) && availAbove > availBelow) {
+    const fitH = Math.min(estH, availAbove);
+    const top = Math.max(minTop, Math.floor(triggerTop - 6 - fitH));
+    return { top, maxH: Math.floor(triggerTop - 6 - top) };
+  }
+  return { top: belowTop, maxH: Math.max(minBelowH, Math.floor(availBelow)) };
+}
+
+/**
+ * Normalize GPUI key event into a lowercase key name.
+ * @param {any} e
+ */
+function keyNameOf(e) {
+  return String(e?.keystroke || e?.key || "").trim().toLowerCase();
+}
+
+/**
  * Brand version capsule, release notes card, and interactive popover overlays.
  * @type {Record<string, (...args: any[]) => any> & ThisType<import("./main.js").RoutingInstance>}
  */
@@ -119,10 +185,11 @@ export const popoverMethods = {
   },
 
   renderBrandTitle(t, cliCtrl, rawRemote, bare) {
+    const canOpenLocal = !this.remote && cliCtrl.targetOk;
     return div().id("open-magpie").px(2).h(BRAND_HEIGHT).rounded(4).flex_none().flex().items_center()
       .text_color(t.foreground)
       .on_hover((isOn, cx2) => this.hoverBrand("title", isOn, cx2))
-      .when(cliCtrl.targetOk, el => el
+      .when(canOpenLocal, el => el
         .cursor_pointer()
         .hover((s) => s.text_color(t.accent))
         .tooltip("Open Magpie ↗")
@@ -130,7 +197,7 @@ export const popoverMethods = {
           cx2.stop_propagation();
           this.spawnAction(cx2, (/** @type {any} */ cx3) => this.openMagpiePanel(cx3));
         }))
-      .when(!cliCtrl.targetOk, el => el
+      .when(!canOpenLocal, el => el
         .tooltip(cliCtrl.reason ? `${rawRemote} · ${cliCtrl.reason}` : rawRemote))
       .child(bare
         ? div().text_size(12.5).font_medium().child("Magpie")
@@ -245,6 +312,7 @@ export const popoverMethods = {
     const pal = statusPalette(t);
     // The bare header is 32px (was 36px): lift the root-level overlays by 4px.
     const dy = bare ? -4 : 0;
+    const panelH = this.viewportHeight?.() || 0;
     const cliCtrl = this.cliControlState();
     const showAgentMenu = Boolean(this.agentMenu && cliCtrl.writable);
     const showProfileMenu = Boolean(this.profileMenuOpen && cliCtrl.writable);
@@ -256,17 +324,23 @@ export const popoverMethods = {
       const m = this.agentMenu;
       const cliAgent = m.cliAgent || resolveCliAgent(m.agent);
       const isBusy = Boolean(m.busy || this.profileBusy || (cliAgent && this.agentWrites.has(cliAgent)));
-      const activeModel = (m.models || []).find((/** @type {any} */ x) =>
+      const models = m.models || [];
+      const activeModel = models.find((/** @type {any} */ x) =>
         m.currentModel && (x.id === m.currentModel || x.id.endsWith(`/${m.currentModel}`)));
       const efforts = activeModel?.efforts?.length
         ? activeModel.efforts
         : (m.currentEffort ? ["low", "medium", "high", "xhigh", "max"] : []);
-      const popTop = Math.min(240, 88 + dy + (m.rowIndex || 0) * 28);
-      out.push(v_flex().id("agent-menu-popover").absolute().left(10).right(10).max_w(312).top(popTop).overflow_hidden()
+      const desiredTop = Math.min(240, 88 + dy + (m.rowIndex || 0) * 28);
+      const agentPos = clampPopoverLayout(panelH, desiredTop, 260, 34 + dy);
+      const modelsMaxH = agentPos.maxH != null
+        ? Math.min(190, Math.max(48, agentPos.maxH - (efforts.length ? 112 : 64) - (m.error ? 22 : 0)))
+        : 190;
+      out.push(v_flex().id("agent-menu-popover").absolute().left(10).right(10).max_w(312).top(agentPos.top).overflow_hidden()
+        .when(agentPos.maxH != null, el => el.max_h(agentPos.maxH))
         .p(8).gap(6).rounded(8).bg(sf.popBg).border(1).border_color(t.accent)
         .when(Boolean(this._menuFocus), el => el.track_focus(this._menuFocus))
         .on_key_down((e, cx2) => {
-          if (e?.key === "escape" || e?.keystroke === "escape") {
+          if (keyNameOf(e) === "escape") {
             cx2.stop_propagation();
             this.closeMenus(cx2);
           }
@@ -300,13 +374,13 @@ export const popoverMethods = {
                     .on_click((_, cx2) => { cx2.stop_propagation(); this.spawnAction(cx2, (/** @type {any} */ cx3) => this.setAgentEffort(m.agent, eff, cx3)); }))
                   .child(eff);
               })))))
-        .when(!m.loading && m.models?.length > 0, el => el
-          .child(v_flex().gap(3)
+        .when(!m.loading && models.length > 0, el => el
+          .child(v_flex().gap(3).min_h(0).flex_shrink(1)
             .child(div().text_size(9).text_color(t.dim).child("Model"))
-            .child(v_flex().id("agent-models-list").max_h(190).overflow_y_scroll().gap(2)
-              .children(m.models.map((/** @type {any} */ mod) => {
+            .child(v_flex().id("agent-models-list").max_h(modelsMaxH).min_h(0).flex_shrink(1).overflow_y_scroll().gap(2)
+              .children(models.map((/** @type {any} */ mod) => {
                 const isCur = Boolean(m.currentModel && (mod.id === m.currentModel || mod.id.endsWith(`/${m.currentModel}`)));
-                return h_flex().id(`pick-model-${mod.id}`).px(6).py(4).gap(6).rounded(5).items_center()
+                return h_flex().id(`pick-model-${mod.id}`).flex_none().px(6).py(4).gap(6).rounded(5).items_center()
                   .bg(isCur ? t.selected : sf.popWellBg)
                   .border(1).border_color(isCur ? t.accent : t.border)
                   .when(isBusy, e => e.opacity(0.55))
@@ -320,11 +394,16 @@ export const popoverMethods = {
     }
     if (showProfileMenu) {
       const popW = Math.min(264, Math.max(200, g.W - 20));
-      out.push(v_flex().id("profile-menu-popover").absolute().right(10).top(34 + dy).w(popW).overflow_hidden()
+      const profs = this.profiles || [];
+      const writeInFlight = this.agentWrites.size > 0 || Boolean(this.profileBusy);
+      const profEstH = Math.min(280, 44 + profs.length * 42);
+      const profPos = clampPopoverLayout(panelH, 34 + dy, profEstH, 34 + dy);
+      out.push(v_flex().id("profile-menu-popover").absolute().right(10).top(profPos.top).w(popW).overflow_hidden()
+        .when(profPos.maxH != null, el => el.max_h(profPos.maxH))
         .p(8).gap(4).rounded(8).bg(sf.popBg).border(1).border_color(t.accent)
         .when(Boolean(this._menuFocus), el => el.track_focus(this._menuFocus))
         .on_key_down((e, cx2) => {
-          if (e?.key === "escape" || e?.keystroke === "escape") {
+          if (keyNameOf(e) === "escape") {
             cx2.stop_propagation();
             this.closeMenus(cx2);
           }
@@ -333,20 +412,21 @@ export const popoverMethods = {
         .child(h_flex().items_center().justify_between()
           .child(div().text_size(10.5).font_semibold().child("Switch Profile"))
           .when(Boolean(this.profileBusy), el => el.child(div().text_size(9).text_color(t.accent).child(`Switching ${this.profileBusy}…`))))
-        .children(this.profiles.map((p) => {
-          const isCur = p.name === this.activeProfile;
-          const writeInFlight = this.agentWrites.size > 0;
-          return v_flex().id(`pick-profile-${p.name}`).px(6).py(4).gap(2).rounded(5)
-            .bg(isCur ? t.selected : sf.popWellBg)
-            .border(1).border_color(isCur ? t.accent : t.border)
-            .when(writeInFlight, el => el.opacity(0.55))
-            .when(!writeInFlight, el => el.cursor_pointer().hover(s => s.bg(t.hover))
-              .on_click((_, cx2) => { cx2.stop_propagation(); this.spawnAction(cx2, (/** @type {any} */ cx3) => this.applyProfile(p.name, cx3)); }))
-            .child(h_flex().items_center().justify_between()
-              .child(div().text_size(10).font_semibold().text_color(isCur ? t.foreground : t.muted).child(p.name))
-              .when(isCur, el => el.child(div().text_size(9).text_color(t.accent).child("active"))))
-            .when(Boolean(p.summary), el => el.child(div().text_size(8.5).text_color(t.dim).truncate().child(p.summary)));
-        })));
+        .child(v_flex().id("profile-menu-list").gap(4).min_h(0)
+          .when(profPos.maxH != null, el => el.max_h(Math.max(80, profPos.maxH - 36)).overflow_y_scroll())
+          .children(profs.map((p) => {
+            const isCur = p.name === this.activeProfile;
+            return v_flex().id(`pick-profile-${p.name}`).flex_none().px(6).py(4).gap(2).rounded(5)
+              .bg(isCur ? t.selected : sf.popWellBg)
+              .border(1).border_color(isCur ? t.accent : t.border)
+              .when(writeInFlight, el => el.opacity(0.55))
+              .when(!writeInFlight, el => el.cursor_pointer().hover(s => s.bg(t.hover))
+                .on_click((_, cx2) => { cx2.stop_propagation(); this.spawnAction(cx2, (/** @type {any} */ cx3) => this.applyProfile(p.name, cx3)); }))
+              .child(h_flex().items_center().justify_between()
+                .child(div().text_size(10).font_semibold().text_color(isCur ? t.foreground : t.muted).child(p.name))
+                .when(isCur, el => el.child(div().text_size(9).text_color(t.accent).child("active"))))
+              .when(Boolean(p.summary), el => el.child(div().text_size(8.5).text_color(t.dim).truncate().child(p.summary)));
+          }))));
     }
     const quotasMap = /** @type {Record<string, any>} */ (this.quotas);
     const showQuotaHover = !this.quotaOpen && Boolean(this.hoveredQuotaProv && quotasMap?.[this.hoveredQuotaProv]) && !this.agentMenu && !this.profileMenuOpen;
@@ -391,7 +471,12 @@ export const popoverMethods = {
           })
           .when(!wins.length && !q.error && !q.balance && !(typeof q.left === "number" && Number.isFinite(q.left)), (el) => el.child(div().text_size(8.5).text_color(pal.ok).child("Ready")));
       });
-      out.push(v_flex().id("quota-hover-card").absolute().left(10).right(10).max_w(312).top(g.H + 120 + dy).overflow_hidden()
+      const quotaTop = 56 + dy + g.H;
+      const quotaBottom = g.H + 114 + dy;
+      const qEstH = Math.min(320, 52 + acctCards.length * 76);
+      const qPos = placeHoverCard(panelH, quotaTop, quotaBottom, qEstH, 34 + dy, g.H + 120 + dy, 116, 72);
+      out.push(v_flex().id("quota-hover-card").absolute().left(10).right(10).max_w(312).top(qPos.top).overflow_hidden()
+        .when(qPos.maxH != null, el => el.max_h(qPos.maxH))
         .p(8).gap(6).rounded(8).bg(sf.popBg).border(1).border_color(t.border)
         .child(h_flex().items_center().gap(6)
           .child(iconEl(provId, 13, t.muted, this.providerIcons))
@@ -405,6 +490,12 @@ export const popoverMethods = {
     const hoveredSeat = (!this.agentMenu && !this.profileMenuOpen && !showQuotaHover && this.hoveredAcct) ? this.acctOf(this.hoveredAcct) : null;
     const hoveredAgentObj = (!this.agentMenu && !this.profileMenuOpen && !showQuotaHover && !hoveredSeat && this.hoveredAgent) ? (this.agents.find((a) => a.id === this.hoveredAgent) || null) : null;
     if (hoveredSeat || hoveredAgentObj) {
+      const b = hoveredSeat
+        ? g.acct(Math.max(0, this.acctIndex(hoveredSeat.key)))
+        : g.agent(Math.max(0, this.agentIndex(/** @type {any} */ (hoveredAgentObj).id)));
+      const pillTop = 42 + dy + b.cy - 13;
+      const pillBottom = 42 + dy + b.cy + 13;
+      const desiredBelow = Math.max(g.H + 54 + dy, pillBottom + 8);
       /**
        * @param {string} lbl
        * @param {any} [color]
@@ -425,7 +516,9 @@ export const popoverMethods = {
        * @param {string} hintTxt
        */
       const pushStageHoverCard = (id, headerRow, detailRows, hintTxt) => {
-        out.push(v_flex().id(id).absolute().left(10).right(10).max_w(312).top(g.H + 54 + dy).overflow_hidden()
+        const cardPos = placeHoverCard(panelH, pillTop, pillBottom, 128, 34 + dy, desiredBelow, 104, 64);
+        out.push(v_flex().id(id).absolute().left(10).right(10).max_w(312).top(cardPos.top).overflow_hidden()
+          .when(cardPos.maxH != null, el => el.max_h(cardPos.maxH))
           .p(8).gap(5).rounded(8).bg(sf.popBg).border(1).border_color(t.border)
           .child(headerRow)
           .when(detailRows.length > 0, el => el.child(v_flex().p(6).gap(3).rounded(6).bg(sf.popWellBg).border(1).border_color(t.border)

@@ -655,3 +655,19 @@ test("quotaPanelModel never mutates quotaHistory during render and renders +N ov
   assert.equal(find(clipEl, "quota-summary-more"), null, "quota-summary-more sits outside overflow_hidden clip container");
   assert.equal(texts(moreChip).join(""), `+${mDefault.overflowCount}`);
 });
+
+test("expanded quota-body scales max_h dynamically to preserve requests list on short viewports", async () => {
+  const { p, cx } = await panel({ quotaOpen: true });
+  const t = { surface: "#101010", canvas: "#101010", muted: "#888", dim: "#666", border: "#333", hover: "#222", selected: "#444", accent: "#38bdf8", foreground: "#fff" };
+  const sf = { panelBg: "#111", chipBg: "#222", innerChipBg: "#222", pillBg: "#222", cardBg: "#111" };
+
+  p.size = { width: 336, height: 140 };
+  p.panelHeight = 500;
+  const shortBody = find(p.quotaPanel(t, sf, cx), "quota-body");
+  assert.ok(shortBody.__node.args.max_h >= 110 && shortBody.__node.args.max_h < 200,
+    `short panel caps quota-body max_h cleanly (got ${shortBody.__node.args.max_h})`);
+
+  p.panelHeight = 1400;
+  const tallBody = find(p.quotaPanel(t, sf, cx), "quota-body");
+  assert.equal(tallBody.__node.args.max_h, 360, "tall panel keeps 360px cap");
+});

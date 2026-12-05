@@ -67,7 +67,7 @@ function recorder(label, seed) {
           "on_mouse_down", "on_mouse_up", "on_window_mouse_up", "on_size_change", "on_key_down", "track_focus",
           "pt", "pb", "ml", "track_scroll", "flex_none", "overflow_y_scroll", "font_semibold",
           "text_size", "font_medium",
-          "size", "left", "right", "top", "bottom", "h", "w", "min_w", "max_w", "border_color", "loop", "transition"].includes(k)) {
+          "size", "left", "right", "top", "bottom", "h", "w", "min_w", "max_w", "min_h", "max_h", "flex_shrink", "border_color", "loop", "transition"].includes(k)) {
           // loop("opacity", {from,to}) keeps the whole spec, so a breathing
           // bound is the one the frame asked for rather than a test's guess.
           node.args[String(k)] = k === "loop" ? a[1]
@@ -201,7 +201,7 @@ function hostModules(env, paths, shared, themeOverride) {
     }),
     herdr: {
       theme: () => activePalette,
-      settings: {},
+      settings: env.settings ?? {},
       exec: (...a) => env.exec(...a),
       appHome: () => env.appHome(),
       readTextFile: (p) => env.readTextFile(p),
@@ -238,7 +238,7 @@ export function realExec(cmd, args = [], opts = {}) {
 //   home    what appHome() answers: the folder holding mods/ and layouts/.
 //   window  what herdr's window() answers: a function returning the window's
 //           metadata, or null as it does during `herdr-app check`.
-export async function loadMod({ source, files, home, exec, store, window: windowFn, theme: themeOverride, checking: checkingFn, layout: layoutFn, props: propsFn, layoutOptions: layoutOptionsFn } = {}) {
+export async function loadMod({ source, files, home, exec, store, window: windowFn, theme: themeOverride, checking: checkingFn, layout: layoutFn, props: propsFn, layoutOptions: layoutOptionsFn, settings: settingsFn } = {}) {
   const modDir = path.dirname(MAIN);
   const notes = [];
   const env = {
@@ -252,6 +252,7 @@ export async function loadMod({ source, files, home, exec, store, window: window
     layout: layoutFn,
     props: propsFn,
     layoutOptions: layoutOptionsFn,
+    settings: settingsFn,
   };
   const st = store ?? storage();
   const shared = new Map();
@@ -350,6 +351,9 @@ export async function loadMod({ source, files, home, exec, store, window: window
   cx.sleep = async () => {};
   cx.stop_propagation = () => { cx.stops++; };
   cx.open_url = (url) => { cx.openedUrls.push(url); };
+  cx.clipboard = "";
+  cx.write_to_clipboard = (txt) => { cx.clipboard = String(txt); };
+  cx.read_from_clipboard = () => cx.clipboard || undefined;
   cx.focus_handle = () => {
     const h = { calls: 0, focused: false, focus: () => { h.calls++; h.focused = true; }, is_focused: () => h.focused };
     return h;
