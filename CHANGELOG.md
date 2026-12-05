@@ -9,6 +9,28 @@ together at one version.
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-05
+
+### Added
+
+- **Configurable `backgroundPolling` modes with split pause queues**: `mods/routing/config.json` now accepts `"backgroundPolling": "all" | "quota" | "off"` (default `"all"`), backed by independent `_tracePauseWaiters` and `_quotaPauseWaiters` queues so `"quota"` mode keeps background quota alerts active while trace long-polling stays parked with zero 500ms wakeups.
+- **Redacted render error boundary and keyboard-dismissible menus**: `Routing.render()` now catches unexpected render exceptions into `#routing-error-boundary` with redacted diagnostics, full transient/derived cache reset (`#error-boundary-reset`), and online trace + quota refresh recovery (`#error-boundary-retry`); `#agent-menu-popover` and `#profile-menu-popover` support `Escape` dismissal and defer `_menuFocus.focus()` until after mount.
+- **First-install layout gating and `--no-switch` installer controls**: `install.sh` and `install.ps1` switch to the `Magpie` layout automatically only on first install (preserving custom/active layouts on upgrade) and accept `--no-switch` or `HERDR_MAGPIE_NO_SWITCH=1|true` (case-insensitive) across local and piped installs.
+
+### Changed
+
+- **Eight-module `mods/routing` architecture (`requests.js`)**: extracted request row models, live phase formatting, and expanded diagnostic waterfall rendering from `main.js` into `mods/routing/requests.js` with safe ISO timestamp helpers (`fmtRouteTime`, `elapsedSinceIso`), verified across `scripts/release-check.sh` and historical/live updater suites.
+- **On-demand adaptive 33ms frame loop and 500ms visibility heartbeat**: the 30 FPS stage timer now cancels itself automatically when idle, hidden, offline, or in `demo` mode, wakes via interactive callbacks (`cycleStageStyle`, `stream` pill hover/click, visible flight starts) or the 500ms visibility heartbeat, and triggers an immediate repaint on hidden-to-visible transitions without render-time timer mutations.
+- **Dynamic width-budgeted quota summary chips and unclipped `+N` overflow badge**: `quotaPanelModel()` now budgets collapsed `#quota-summary` provider chips from live panel width (`availW`) rather than a fixed count, while `#quota-summary-more` (`+N`) sits outside `#quota-summary-clip` right-aligned so overflow counts are never clipped.
+
+### Fixed
+
+- **Side-effect-free quota hover burn-rate reads, CLI token hardening, stale module pruning, and sidebar debounce**: `#quota-hover-card` now computes burn rates via pure `computeBurnRate()` without mutating `quotaHistory` during `render()`; `isSafeCliToken()` rejects empty, leading-`-`, control-character, whitespace, and shell/`cmd` metacharacter tokens before invoking `magpie`; `install.sh`, `install.ps1`, and `updater.js` prune removed `.js` modules in both `mods/routing` and `mods/tabs-routing`, stage `.main.js.new` atomically, and trim `.sha256` whitespace; and `tabs-routing` deduplicates `syncSidebar()` layout transitions with a 1000ms `pendingSidebar` window.
+
+### Upgrade
+
+- Upgrade in-panel via the one-click version capsule (`↑ v0.13.0`), or run `curl -fsSL https://dorokuma.github.io/hm | bash` (macOS/Linux/WSL) or `irm https://dorokuma.github.io/hm.ps1 | iex` (Windows PowerShell). Existing layouts and `mods/routing/config.json` are preserved automatically; pass `--no-switch` (or set `HERDR_MAGPIE_NO_SWITCH=1`) on fresh installs to skip switching the active layout.
+
 ## [0.12.1] - 2026-12-05
 
 ### Changed
