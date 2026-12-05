@@ -1,9 +1,10 @@
 import { div, svg } from "gpui-kit";
-import { h_flex, v_flex } from "gpui-base";
+import { h_flex, v_flex, Input } from "gpui-base";
 import {
-  UPDATE_REPO, HEADER_GUTTER, HEADER_TOP, BRAND_HEIGHT, RELEASE_NOTES_BULLETS,
+  DEFAULT_BASE_URL, UPDATE_REPO, HEADER_GUTTER, HEADER_TOP, BRAND_HEIGHT, RELEASE_NOTES_BULLETS,
+  isDefaultLocalLoopback, isLoopbackOrigin, urlSchemeOf, createLocalGateway,
   resolveCliAgent, shortQuotaError, shortModelName, agentLabel, quotaWindowBarSpec,
-  provLabel, resolveIconName, iconNamed, iconEl, hueOf, rgba,
+  provLabel, iconNamed, iconEl, hueOf, rgba,
   isLightTheme, statusPalette, surfaceTokens, effortTone,
 } from "./utils.js";
 import { computeBurnRate } from "./quota.js";
@@ -324,6 +325,138 @@ export const popoverMethods = {
       .child(card);
   },
 
+  effectiveGatewayBaseUrl() {
+    return this.explicitBaseUrl
+      ? String(this.baseUrl ?? "")
+      : String(this.discoveredBaseUrl || this.baseUrl || DEFAULT_BASE_URL);
+  },
+
+  safeHeaderTargetLabel() {
+    const eff = this.effectiveGatewayBaseUrl();
+    const activeGw = (this.gateways || []).find((x) => x.id === this.activeGatewayId) || null;
+    if (this.remote) {
+      if (this.masked && eff && !isLoopbackOrigin(eff)) {
+        return `${this.remote} · ${urlSchemeOf(eff)}://•••`;
+      }
+      return String(this.remoteLabel || `${this.remote} · ${(eff || DEFAULT_BASE_URL).replace(/^https?:\/\//i, "")}`);
+    }
+    if (eff && !isLoopbackOrigin(eff)) {
+      const customName = activeGw?.kind === "url" ? String(activeGw.name || "") : "";
+      if (this.masked) {
+        const maskedAddr = `${urlSchemeOf(eff)}://•••`;
+        return customName ? `${customName} · ${maskedAddr}` : maskedAddr;
+      }
+      return customName ? `${customName} · ${eff}` : eff;
+    }
+    return String(this.remoteLabel || "");
+  },
+
+  gatewayToggleSpec(g) {
+    const eff = this.effectiveGatewayBaseUrl();
+    const isDefaultLocal = !this.remote && !this.configError && isDefaultLocalLoopback(eff);
+    const yieldForBrand = g.W <= 280 && Boolean(this.brandStage);
+    const compact = isDefaultLocal || yieldForBrand;
+    if (this.configError) {
+      return { compact, isDefaultLocal: false, shortLabel: "Config error", tooltip: "config.json is invalid · Switch gateway" };
+    }
+    if (isDefaultLocal) {
+      return { compact: true, isDefaultLocal: true, shortLabel: "Localhost", tooltip: "Localhost · 127.0.0.1:3425 · Switch gateway" };
+    }
+    const activeGw = (this.gateways || []).find((x) => x.id === this.activeGatewayId) || null;
+    if (this.remote) {
+      const customName = activeGw?.kind === "remote" ? String(activeGw.name || "") : "";
+      const addrSummary = (this.masked && eff && !isLoopbackOrigin(eff))
+        ? `${urlSchemeOf(eff)}://•••`
+        : (eff || DEFAULT_BASE_URL).replace(/^https?:\/\//i, "");
+      const hostSummary = `${this.remote} · ${addrSummary}`;
+      return {
+        compact,
+        isDefaultLocal: false,
+        shortLabel: customName || String(this.remote),
+        tooltip: `${customName ? `${customName} (${hostSummary})` : hostSummary} · Switch gateway`,
+      };
+    }
+    const customUrlName = activeGw?.kind === "url" ? String(activeGw.name || "") : "";
+    if (eff && !isLoopbackOrigin(eff)) {
+      if (this.masked) {
+        const maskedAddr = `${urlSchemeOf(eff)}://•••`;
+        return {
+          compact,
+          isDefaultLocal: false,
+          shortLabel: customUrlName || "Remote URL",
+          tooltip: `${customUrlName ? `${customUrlName} · ${maskedAddr}` : maskedAddr} · Switch gateway`,
+        };
+      }
+      return {
+        compact,
+        isDefaultLocal: false,
+        shortLabel: customUrlName || eff,
+        tooltip: `${customUrlName ? `${customUrlName} · ${eff}` : eff} · Switch gateway`,
+      };
+    }
+    const loopDisp = eff ? eff.replace(/^https?:\/\//i, "") : "Custom URL";
+    return {
+      compact,
+      isDefaultLocal: false,
+      shortLabel: customUrlName || loopDisp,
+      tooltip: `${customUrlName ? `${customUrlName} · ${eff || loopDisp}` : `Localhost · ${loopDisp}`} · Switch gateway`,
+    };
+  },
+
+  gatewayItemDisplay(gw) {
+    if (!gw || gw.id === "local" || gw.kind === "local") {
+      const disc = (!this.configError && this.activeGatewayId === "local" && this.discoveredBaseUrl)
+        ? String(this.discoveredBaseUrl).replace(/^https?:\/\//i, "")
+        : "127.0.0.1:3425";
+      return { title: "Localhost", subtitle: disc };
+    }
+    if (gw.kind === "remote") {
+      const eff = (!this.configError && this.activeGatewayId === gw.id && this.discoveredBaseUrl)
+        ? String(this.discoveredBaseUrl)
+        : String(gw.baseUrl || DEFAULT_BASE_URL);
+      const addrTxt = (this.masked && !isLoopbackOrigin(eff))
+        ? `${urlSchemeOf(eff)}://•••`
+        : eff.replace(/^https?:\/\//i, "");
+      const title = gw.name || gw.remote;
+      const subtitle = (gw.name && gw.name !== gw.remote)
+        ? `hc · ${gw.remote} · ${addrTxt}`
+        : `hc · ${addrTxt}`;
+      return { title, subtitle };
+    }
+    const url = String(gw.baseUrl || "");
+    if (this.masked && url && !isLoopbackOrigin(url)) {
+      return { title: gw.name || "Remote URL", subtitle: `${urlSchemeOf(url)}://•••` };
+    }
+    return { title: gw.name || url, subtitle: url };
+  },
+
+  renderGatewayToggle(t, g) {
+    const pal = statusPalette(t);
+    const { compact, isDefaultLocal, shortLabel, tooltip } = this.gatewayToggleSpec(g);
+    const open = Boolean(this.gatewayMenuOpen);
+    const iconColor = this.configError ? pal.err : (open || !isDefaultLocal ? t.accent : t.dim);
+    if (compact) {
+      return h_flex().id("gateway-toggle").size(20).rounded(5).items_center().justify_center().flex_none()
+        .cursor_pointer()
+        .when(open, el => el.bg(t.selected).border(1).border_color(t.accent))
+        .hover(s => s.bg(t.hover).text_color(t.foreground))
+        .tooltip(tooltip)
+        .on_click((_, cx2) => { cx2.stop_propagation(); this.toggleGatewayMenu(cx2); })
+        .child(svg("mods/routing/icons/server.svg").size(11.5).flex_none().text_color(iconColor));
+    }
+    return h_flex().id("gateway-toggle").h(20).px(5).gap(4).rounded(5).items_center().min_w(0)
+      .cursor_pointer()
+      .when(open, el => el.bg(t.selected).border(1).border_color(t.accent))
+      .hover(s => s.bg(t.hover).text_color(t.foreground))
+      .tooltip(tooltip)
+      .on_click((_, cx2) => { cx2.stop_propagation(); this.toggleGatewayMenu(cx2); })
+      .child(svg("mods/routing/icons/server.svg").size(11.5).flex_none().text_color(iconColor))
+      .child(div().id("gateway-toggle-label").text_size(9.5).font_medium()
+        .text_color(this.configError ? pal.err : (open ? t.foreground : t.muted))
+        .min_w(0).max_w(g.W <= 280 ? 84 : 120).truncate()
+        .child(shortLabel));
+  },
+
   renderPopovers(t, g, bare, sf) {
     const out = [];
     const pal = statusPalette(t);
@@ -331,16 +464,16 @@ export const popoverMethods = {
     const dy = bare ? -4 : 0;
     const panelH = this.viewportHeight?.() || 0;
     const cliCtrl = this.cliControlState();
-    const showAgentMenu = Boolean(this.agentMenu && cliCtrl.writable);
-    const showProfileMenu = Boolean(this.profileMenuOpen && cliCtrl.writable);
-    if (showAgentMenu || showProfileMenu) {
+    const showAgentMenu = !this.offline && Boolean(this.agentMenu && cliCtrl.writable);
+    const showGatewayMenu = !this.demo && Boolean(this.gatewayMenuOpen);
+    if (showAgentMenu || showGatewayMenu) {
       out.push(div().id("popover-backdrop").absolute().inset_0()
         .on_mouse_down("left", (_e, cx2) => { cx2.stop_propagation(); this.closeMenus(cx2); }));
     }
     if (showAgentMenu) {
       const m = this.agentMenu;
       const cliAgent = m.cliAgent || resolveCliAgent(m.agent);
-      const isBusy = Boolean(m.busy || this.profileBusy || (cliAgent && this.agentWrites.has(cliAgent)));
+      const isBusy = Boolean(m.busy || (cliAgent && this.agentWrites.has(cliAgent)));
       const models = m.models || [];
       const activeModel = models.find((/** @type {any} */ x) =>
         m.currentModel && (x.id === m.currentModel || x.id.endsWith(`/${m.currentModel}`)));
@@ -409,44 +542,154 @@ export const popoverMethods = {
                   .child(div().text_size(8.5).text_color(t.dim).max_w(118).truncate().flex_none().child(mod.id));
               }))))));
     }
-    if (showProfileMenu) {
-      const popW = Math.min(264, Math.max(200, g.W - 20));
-      const profs = this.profiles || [];
-      const writeInFlight = this.agentWrites.size > 0 || Boolean(this.profileBusy);
-      const profEstH = Math.min(280, 44 + profs.length * 42);
-      const profPos = clampPopoverLayout(panelH, 34 + dy, profEstH, 34 + dy);
-      const profListMaxH = profPos.maxH != null ? Math.min(240, Math.max(48, profPos.maxH - 42)) : 240;
-      out.push(v_flex().id("profile-menu-popover").absolute().right(10).top(profPos.top).w(popW).overflow_hidden()
-        .when(profPos.maxH != null, el => el.max_h(profPos.maxH))
-        .p(8).gap(4).rounded(8).bg(sf.popBg).border(1).border_color(t.accent)
+    if (showGatewayMenu) {
+      const popW = Math.min(264, Math.max(1, g.W - 20));
+      const gateways = this.gateways?.length ? this.gateways : [createLocalGateway()];
+      const existingRemoteSet = new Set(
+        gateways.filter((gw) => gw.kind === "remote" && gw.remote).map((gw) => String(gw.remote).toLowerCase()),
+      );
+      const quickMachines = (this.hcMachines || []).filter((mName) => !existingRemoteSet.has(String(mName).toLowerCase()));
+      const showQuickAdd = quickMachines.length > 0 && !this.addGatewayOpen;
+      const formH = this.addGatewayOpen ? (this.addGatewayError ? 172 : 152) : 28;
+      const quickH = showQuickAdd ? 38 : 0;
+      const cfgWarnH = this.configError ? 20 : 0;
+      const tightForm = Boolean(this.addGatewayOpen && panelH > 0 && (panelH - (34 + dy) - 10) < 260);
+      const gwEstH = Math.min(360, 42 + cfgWarnH + (tightForm ? 0 : gateways.length * 40) + quickH + formH);
+      const gwPos = clampPopoverLayout(panelH, 34 + dy, gwEstH, 34 + dy);
+      const hideListForForm = Boolean(this.addGatewayOpen && gwPos.maxH != null && gwPos.maxH < 260);
+      const gwScrollable = gwPos.maxH != null || Boolean(this.addGatewayOpen);
+      const gwListMaxH = gwPos.maxH != null
+        ? Math.min(220, Math.max(48, gwPos.maxH - 40 - cfgWarnH - quickH - formH))
+        : 220;
+      const modeRemote = this.addGatewayMode !== "url";
+      out.push(v_flex().id("gateway-menu-popover").absolute().right(10).top(gwPos.top).w(popW)
+        .when(gwScrollable, el => el.overflow_y_scroll())
+        .when(!gwScrollable, el => el.overflow_hidden())
+        .when(gwPos.maxH != null, el => el.max_h(gwPos.maxH))
+        .p(8).gap(5).rounded(8).bg(sf.popBg).border(1).border_color(t.accent)
         .when(Boolean(this._menuFocus), el => el.track_focus(this._menuFocus))
         .on_key_down((e, cx2) => {
-          if (keyNameOf(e) === "escape") {
-            cx2.stop_propagation();
-            this.closeMenus(cx2);
-          }
+          if (keyNameOf(e) === "escape") this.handleGatewayEscape(cx2);
         })
         .on_mouse_down("left", (_e, cx2) => cx2.stop_propagation())
         .child(h_flex().items_center().justify_between()
-          .child(div().text_size(10.5).font_semibold().child("Switch Profile"))
-          .when(Boolean(this.profileBusy), el => el.child(div().text_size(9).text_color(t.accent).child(`Switching ${this.profileBusy}…`))))
-        .child(v_flex().id("profile-menu-list").max_h(profListMaxH).min_h(0).flex_shrink(1).overflow_y_scroll().gap(4)
-          .children(profs.map((p) => {
-            const isCur = p.name === this.activeProfile;
-            return v_flex().id(`pick-profile-${p.name}`).flex_none().px(6).py(4).gap(2).rounded(5)
+          .child(div().text_size(10.5).font_semibold().child("Switch Gateway"))
+          .child(div().id("gateway-menu-close").px(4).text_size(11).text_color(t.dim).cursor_pointer()
+            .hover(s => s.text_color(t.foreground))
+            .on_click((_, cx2) => { cx2.stop_propagation(); this.closeMenus(cx2); })
+            .child("×")))
+        .when(Boolean(this.configError), el => el.child(
+          div().id("gateway-config-warning").text_size(8.5).text_color(pal.warn)
+            .child("config.json is invalid — pick Localhost or save to repair.")))
+        .when(!hideListForForm, el => el.child(v_flex().id("gateway-menu-list").max_h(gwListMaxH).min_h(0).flex_shrink(1).overflow_y_scroll().gap(4)
+          .children(gateways.map((gw) => {
+            const isCur = !this.configError && gw.id === this.activeGatewayId;
+            const pres = this.gatewayItemDisplay(gw);
+            const canDelete = gw.id !== "local" && gw.kind !== "local";
+            return h_flex().id(`pick-gateway-${gw.id}`).flex_none().px(6).py(4).gap(6).rounded(5).items_center()
               .bg(isCur ? t.selected : sf.popWellBg)
               .border(1).border_color(isCur ? t.accent : t.border)
-              .when(writeInFlight, el => el.opacity(0.55))
-              .when(!writeInFlight, el => el.cursor_pointer().hover(s => s.bg(t.hover))
-                .on_click((_, cx2) => { cx2.stop_propagation(); this.spawnAction(cx2, (/** @type {any} */ cx3) => this.applyProfile(p.name, cx3)); }))
-              .child(h_flex().items_center().justify_between()
-                .child(div().text_size(10).font_semibold().text_color(isCur ? t.foreground : t.muted).child(p.name))
-                .when(isCur, el => el.child(div().text_size(9).text_color(t.accent).child("active"))))
-              .when(Boolean(p.summary), el => el.child(div().text_size(8.5).text_color(t.dim).truncate().child(p.summary)));
-          }))));
+              .cursor_pointer().hover(s => s.bg(t.hover))
+              .on_click((_, cx2) => {
+                cx2.stop_propagation();
+                this.spawnAction(cx2, (/** @type {any} */ cx3) => this.selectGateway(gw.id, cx3));
+              })
+              .child(v_flex().flex_1().min_w(0).gap(1)
+                .child(h_flex().items_center().gap(5).min_w(0)
+                  .child(div().text_size(10).font_semibold().text_color(isCur ? t.foreground : t.muted).truncate().min_w(0).child(pres.title))
+                  .when(isCur, el => el.child(div().text_size(8.5).text_color(t.accent).flex_none().child("active"))))
+                .child(div().text_size(8.5).text_color(t.dim).truncate().child(pres.subtitle)))
+              .when(canDelete, el => el.child(
+                div().id(`del-gateway-${gw.id}`).px(4).py(1).rounded(4).flex_none()
+                  .text_size(10).text_color(t.dim).cursor_pointer()
+                  .hover(s => s.bg(rgba(pal.err, 0.14)).text_color(pal.err))
+                  .tooltip(`Remove ${pres.title}`)
+                  .on_mouse_down("left", (_e, cx2) => cx2.stop_propagation())
+                  .on_click((_, cx2) => {
+                    cx2.stop_propagation();
+                    this.spawnAction(cx2, (/** @type {any} */ cx3) => this.deleteGateway(gw.id, cx3));
+                  })
+                  .child("×")));
+          }))))
+        .when(showQuickAdd, el => el.child(
+          v_flex().flex_none().gap(3).pt(2)
+            .child(div().text_size(8.5).text_color(t.dim).child("Herdr machines"))
+            .child(h_flex().gap(4).items_center().flex_wrap()
+              .children(quickMachines.slice(0, 6).map((mName) =>
+                div().id(`quick-add-machine-${mName}`).px(6).py(2).rounded(4).text_size(9).flex_none()
+                  .max_w(Math.max(80, popW - 20)).truncate()
+                  .bg(sf.popWellBg).border(1).border_color(t.border).text_color(t.muted)
+                  .cursor_pointer().hover(s => s.bg(t.hover).border_color(t.accent).text_color(t.foreground))
+                  .on_click((_, cx2) => {
+                    cx2.stop_propagation();
+                    this.spawnAction(cx2, (/** @type {any} */ cx3) => this.quickAddMachine(mName, cx3));
+                  })
+                  .child(`+ ${mName}`))))))
+        .when(!this.addGatewayOpen, el => el.child(
+          h_flex().id("open-add-gateway").flex_none().px(6).py(4).rounded(5).items_center().justify_center()
+            .bg(sf.popWellBg).border(1).border_color(t.border)
+            .text_size(9.5).font_medium().text_color(t.accent)
+            .cursor_pointer().hover(s => s.bg(t.hover).border_color(t.accent))
+            .on_click((_, cx2) => { cx2.stop_propagation(); this.openAddGatewayForm(cx2); })
+            .child("+ Add remote gateway")))
+        .when(Boolean(this.addGatewayOpen), el => el.child(
+          v_flex().id("add-gateway-form").flex_none().pt(4).gap(5).border_t(1).border_color(t.border)
+            .child(h_flex().gap(4).items_center()
+              .child(div().id("gw-mode-remote").flex_1().py(2.5).rounded(4).text_size(9).font_medium()
+                .flex().items_center().justify_center()
+                .bg(modeRemote ? t.selected : sf.popWellBg)
+                .border(1).border_color(modeRemote ? t.accent : t.border)
+                .text_color(modeRemote ? t.foreground : t.muted)
+                .cursor_pointer().hover(s => s.bg(t.hover))
+                .on_click((_, cx2) => { cx2.stop_propagation(); this.setAddGatewayMode("remote", cx2); })
+                .child("Herdr Host"))
+              .child(div().id("gw-mode-url").flex_1().py(2.5).rounded(4).text_size(9).font_medium()
+                .flex().items_center().justify_center()
+                .bg(!modeRemote ? t.selected : sf.popWellBg)
+                .border(1).border_color(!modeRemote ? t.accent : t.border)
+                .text_color(!modeRemote ? t.foreground : t.muted)
+                .cursor_pointer().hover(s => s.bg(t.hover))
+                .on_click((_, cx2) => { cx2.stop_propagation(); this.setAddGatewayMode("url", cx2); })
+                .child("Direct URL")))
+            .when(modeRemote, f => f.child(
+              div().id("gw-host-input-wrap").w_full()
+                .on_mouse_down("left", (_e, cx2) => cx2.stop_propagation())
+                .on_key_down((e, cx2) => { if (keyNameOf(e) === "escape") this.handleGatewayEscape(cx2); })
+                .child(this._gwHostInput
+                  ? Input.new(this._gwHostInput)
+                  : div().h(24).px(6).rounded(4).bg(sf.popWellBg).border(1).border_color(t.border).text_size(9.5).text_color(t.dim).child("e.g. columbus"))))
+            .when(!modeRemote, f => f.child(
+              div().id("gw-url-input-wrap").w_full()
+                .on_mouse_down("left", (_e, cx2) => cx2.stop_propagation())
+                .on_key_down((e, cx2) => { if (keyNameOf(e) === "escape") this.handleGatewayEscape(cx2); })
+                .child(this._gwUrlInput
+                  ? Input.new(this._gwUrlInput)
+                  : div().h(24).px(6).rounded(4).bg(sf.popWellBg).border(1).border_color(t.border).text_size(9.5).text_color(t.dim).child("http://10.0.0.5:3425"))))
+            .child(div().id("gw-name-input-wrap").w_full()
+              .on_mouse_down("left", (_e, cx2) => cx2.stop_propagation())
+              .on_key_down((e, cx2) => { if (keyNameOf(e) === "escape") this.handleGatewayEscape(cx2); })
+              .child(this._gwNameInput
+                ? Input.new(this._gwNameInput)
+                : div().h(24).px(6).rounded(4).bg(sf.popWellBg).border(1).border_color(t.border).text_size(9.5).text_color(t.dim).child("Optional display name")))
+            .when(Boolean(this.addGatewayError), f => f.child(
+              div().id("add-gateway-error").text_size(8.5).text_color(pal.err).child(this.addGatewayError)))
+            .child(h_flex().gap(5).items_center().justify_end()
+              .child(div().id("cancel-add-gateway").px(7).py(2.5).rounded(4).text_size(9).font_medium()
+                .bg(sf.popWellBg).border(1).border_color(t.border).text_color(t.muted)
+                .cursor_pointer().hover(s => s.bg(t.hover).text_color(t.foreground))
+                .on_click((_, cx2) => { cx2.stop_propagation(); this.cancelAddGateway(cx2); })
+                .child("Cancel"))
+              .child(div().id("submit-add-gateway").px(8).py(2.5).rounded(4).text_size(9).font_semibold()
+                .bg(t.accent).text_color(t.canvas)
+                .cursor_pointer().hover(s => s.opacity(0.88))
+                .on_click((_, cx2) => {
+                  cx2.stop_propagation();
+                  this.spawnAction(cx2, (/** @type {any} */ cx3) => this.submitAddGateway(cx3));
+                })
+                .child("Save & Switch"))))));
     }
     const quotasMap = /** @type {Record<string, any>} */ (this.quotas);
-    const showQuotaHover = !this.quotaOpen && Boolean(this.hoveredQuotaProv && quotasMap?.[this.hoveredQuotaProv]) && !this.agentMenu && !this.profileMenuOpen;
+    const showQuotaHover = !this.offline && !this.quotaOpen && Boolean(this.hoveredQuotaProv && quotasMap?.[this.hoveredQuotaProv]) && !this.agentMenu && !showGatewayMenu;
     if (showQuotaHover) {
       const provId = /** @type {string} */ (this.hoveredQuotaProv);
       const group = quotasMap[provId];
@@ -506,8 +749,8 @@ export const popoverMethods = {
           .children(acctCards));
       }
     }
-    const hoveredSeat = (!this.agentMenu && !this.profileMenuOpen && !showQuotaHover && this.hoveredAcct) ? this.acctOf(this.hoveredAcct) : null;
-    const hoveredAgentObj = (!this.agentMenu && !this.profileMenuOpen && !showQuotaHover && !hoveredSeat && this.hoveredAgent) ? (this.agents.find((a) => a.id === this.hoveredAgent) || null) : null;
+    const hoveredSeat = (!this.offline && !this.agentMenu && !showGatewayMenu && !showQuotaHover && this.hoveredAcct) ? this.acctOf(this.hoveredAcct) : null;
+    const hoveredAgentObj = (!this.offline && !this.agentMenu && !showGatewayMenu && !showQuotaHover && !hoveredSeat && this.hoveredAgent) ? (this.agents.find((a) => a.id === this.hoveredAgent) || null) : null;
     if (hoveredSeat || hoveredAgentObj) {
       const b = hoveredSeat
         ? g.acct(Math.max(0, this.acctIndex(hoveredSeat.key)))

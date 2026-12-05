@@ -276,6 +276,425 @@ export function loopbackBaseAliases(url) {
   return out;
 }
 
+const DEFAULT_LOOPBACK_SET = loopbackBaseAliases(DEFAULT_BASE_URL);
+
+/** @param {unknown} url */
+export function isDefaultLocalLoopback(url) {
+  const norm = String(url ?? "").trim().replace(/\/+$/, "").toLowerCase();
+  return Boolean(norm) && DEFAULT_LOOPBACK_SET.has(norm);
+}
+
+/** @param {unknown} url */
+export function isLoopbackOrigin(url) {
+  const m = /^(https?):\/\/(127\.0\.0\.1|localhost|\[::1\])(?::(\d{1,5}))?\/?$/i.exec(String(url ?? "").trim());
+  if (!m) return false;
+  if (!m[3]) return true;
+  const p = Number(m[3]);
+  return Number.isInteger(p) && p >= 1 && p <= 65535;
+}
+
+/** @param {unknown} url */
+export function urlSchemeOf(url) {
+  const m = /^(https?):\/\//i.exec(String(url ?? "").trim());
+  return m ? m[1].toLowerCase() : "http";
+}
+
+/** @param {string} s */
+function isValidIpv4(s) {
+  const parts = s.split(".");
+  if (parts.length !== 4) return false;
+  for (const part of parts) {
+    if (!/^(?:0|[1-9]\d{0,2})$/.test(part) || Number(part) > 255) return false;
+  }
+  return true;
+}
+
+/** @param {string} s */
+function isValidIpv6(s) {
+  if (!s || !/^[0-9a-fA-F:]+$/.test(s) || !s.includes(":") || s.includes(":::")) return false;
+  const dbl = s.split("::");
+  if (dbl.length > 2) return false;
+  const checkGroups = (/** @type {string} */ seg) => {
+    if (!seg) return 0;
+    const gs = seg.split(":");
+    for (const g of gs) {
+      if (!/^[0-9a-fA-F]{1,4}$/.test(g)) return -1;
+    }
+    return gs.length;
+  };
+  if (dbl.length === 1) return checkGroups(dbl[0]) === 8;
+  const left = checkGroups(dbl[0]);
+  const right = checkGroups(dbl[1]);
+  return left >= 0 && right >= 0 && (left + right) < 8;
+}
+
+/** @param {string} s */
+function isValidHostname(s) {
+  if (!s || s.length > 253 || s.startsWith(".") || s.endsWith(".")) return false;
+  if (/^\d+(?:\.\d+)*$/.test(s)) return false;
+  const labels = s.split(".");
+  for (const lbl of labels) {
+    if (!lbl || lbl.length > 63 || !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i.test(lbl)) return false;
+  }
+  return true;
+}
+
+/**
+ * Validate a `herdr-core` machine name (plain ECMAScript, zero `URL`).
+ * @param {unknown} raw
+ * @returns {{ ok: boolean, host: string, error: string }}
+ */
+export function validateHerdrHost(raw) {
+  const host = String(raw ?? "").trim();
+  if (!host) return { ok: false, host: "", error: "Machine name is required." };
+  if (host.startsWith("-")) return { ok: false, host: "", error: "Machine name cannot start with '-'." };
+  if (host.length > 128 || /\.\./.test(host) || !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(host)) {
+    return { ok: false, host: "", error: "Invalid Herdr machine name." };
+  }
+  if (host === "127.0.0.1") {
+    return { ok: false, host: "", error: "Use Direct URL or Localhost for IP addresses." };
+  }
+  return { ok: true, host, error: "" };
+}
+
+/**
+ * Parse and validate a Direct Gateway URL in pure ECMAScript (QuickJS-safe, no `new URL()`).
+ * Accepts `http(s)://host[:port][/path]` or bare `host:port[/path]` (defaults to `http://`).
+ * @param {unknown} raw
+ * @returns {{ ok: boolean, error: string, scheme: string, host: string, port: number | null, path: string, baseUrl: string, isDefaultLocal: boolean, isLoopback: boolean }}
+ */
+export function parseDirectGatewayUrl(raw) {
+  const fail = (/** @type {string} */ error) => ({
+    ok: false, error, scheme: "", host: "", port: /** @type {number | null} */ (null), path: "", baseUrl: "", isDefaultLocal: false, isLoopback: false,
+  });
+  const s = String(raw ?? "").trim();
+  if (!s) return fail("Gateway URL is required.");
+  if (s.startsWith("-")) return fail("Gateway URL cannot start with '-'.");
+  if (/[\x00-\x20\x7f@?#\\{}"'<>`]/.test(s)) {
+    return fail("Credentials, query strings, fragments, and unsafe characters are not allowed.");
+  }
+  let scheme = "http";
+  let rest = s;
+  if (/^[A-Za-z][A-Za-z0-9+.-]*:\/\//.test(s)) {
+    const sm = /^(https?):\/\/(.+)$/i.exec(s);
+    if (!sm) return fail("Only http:// and https:// URLs are supported.");
+    scheme = sm[1].toLowerCase();
+    rest = sm[2];
+  } else if (/^[A-Za-z][A-Za-z0-9+.-]*:/.test(s) && !/^[^/:]+:\d+(?:\/.*)?$/.test(s)) {
+    return fail("Only http:// and https:// URLs are supported.");
+  } else if (!/^(?:\[[^\]]+\]|[^/:[\]]+):\d+(?:\/.*)?$/.test(s)) {
+    return fail("Enter http(s)://host or host:port.");
+  }
+  const slashIdx = rest.indexOf("/");
+  const authority = slashIdx >= 0 ? rest.slice(0, slashIdx) : rest;
+  const rawPath = slashIdx >= 0 ? rest.slice(slashIdx) : "";
+  if (!authority || /[\[\]]/.test(rawPath) || /(?:^|\/)\.\.(?:\/|$)/.test(rawPath)) {
+    return fail("Invalid URL host or path.");
+  }
+  let host = "";
+  let portStr = "";
+  if (authority.startsWith("[")) {
+    const m6 = /^(\[[^\]]+\])(?::(\d+))?$/.exec(authority);
+    if (!m6 || !isValidIpv6(m6[1].slice(1, -1))) {
+      return fail("Invalid IPv6 address.");
+    }
+    host = m6[1].toLowerCase();
+    portStr = m6[2] || "";
+  } else {
+    if (/[\[\]]/.test(authority)) return fail("Invalid host brackets.");
+    const mh = /^([^:]+)(?::(\d+))?$/.exec(authority);
+    if (!mh) return fail("Invalid host or port.");
+    host = mh[1].toLowerCase();
+    portStr = mh[2] || "";
+    if (!isValidIpv4(host) && !isValidHostname(host)) {
+      return fail("Invalid hostname or IPv4 address.");
+    }
+  }
+  /** @type {number | null} */
+  let port = null;
+  if (portStr !== "") {
+    if (!/^[1-9]\d{0,4}$/.test(portStr)) return fail("Port must be 1..65535.");
+    port = Number(portStr);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      return fail("Port must be 1..65535.");
+    }
+  }
+  const cleanPath = rawPath.replace(/\/+$/, "");
+  const baseUrl = `${scheme}://${host}${port != null ? `:${port}` : ""}${cleanPath}`;
+  return {
+    ok: true,
+    error: "",
+    scheme,
+    host,
+    port,
+    path: cleanPath,
+    baseUrl,
+    isDefaultLocal: isDefaultLocalLoopback(baseUrl),
+    isLoopback: isLoopbackOrigin(baseUrl),
+  };
+}
+
+export function createLocalGateway() {
+  return { id: "local", kind: "local", name: "Localhost", remote: /** @type {string | null} */ (null), baseUrl: DEFAULT_BASE_URL, explicitBaseUrl: false };
+}
+
+/** @param {unknown} baseUrl */
+export function nonLoopbackGatewayHost(baseUrl) {
+  const p = parseDirectGatewayUrl(baseUrl);
+  return (p.ok && !p.isLoopback) ? p.host : "";
+}
+
+/** @param {unknown} v */
+export function isSafeGatewayId(v) {
+  return typeof v === "string" && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,95}$/.test(v);
+}
+
+/** @param {any} raw */
+export function parseHcMachines(raw) {
+  let d = raw;
+  if (typeof raw === "string") {
+    const s = raw.replace(/^\uFEFF/, "").trim();
+    if (!s) return [];
+    try { d = JSON.parse(s); } catch (_) { return []; }
+  }
+  const arr = Array.isArray(d) ? d : (Array.isArray(d?.machines) ? d.machines : []);
+  const out = [];
+  const seen = new Set();
+  for (const item of arr) {
+    if (item && typeof item === "object" && (item.local === true || item.self === true || item.is_local === true)) continue;
+    const cand = typeof item === "string" ? item : String(item?.name ?? item?.machine ?? item?.id ?? "");
+    const v = validateHerdrHost(cand);
+    if (!v.ok) continue;
+    const key = v.host.toLowerCase();
+    if (key === "localhost" || seen.has(key)) continue;
+    seen.add(key);
+    out.push(v.host);
+  }
+  return out;
+}
+
+/**
+ * @param {any} item
+ * @param {Set<string>} seenIds
+ * @param {(prefix: string, seed: string) => string} allocId
+ */
+function normalizeGatewayArrayEntry(item, seenIds, allocId) {
+  if (!item || typeof item !== "object" || Array.isArray(item) || Object.prototype.toString.call(item) !== "[object Object]") {
+    return { skip: true, invalid: true, gw: null };
+  }
+  if (item.kind !== undefined && item.kind !== "local" && item.kind !== "remote" && item.kind !== "url") {
+    return { skip: true, invalid: true, gw: null };
+  }
+  if (item.remote !== undefined && item.remote !== null && typeof item.remote !== "string") {
+    return { skip: true, invalid: true, gw: null };
+  }
+  if (item.baseUrl !== undefined && item.baseUrl !== null && typeof item.baseUrl !== "string") {
+    return { skip: true, invalid: true, gw: null };
+  }
+  if (item.id === "local" || item.kind === "local") {
+    if (item.kind !== undefined && item.kind !== "local") return { skip: true, invalid: true, gw: null };
+    if (item.remote !== undefined && item.remote !== null && item.remote.toLowerCase() !== "localhost") {
+      return { skip: true, invalid: true, gw: null };
+    }
+    if (item.baseUrl !== undefined && item.baseUrl !== null) {
+      const uv = parseDirectGatewayUrl(item.baseUrl);
+      if (!uv.ok || !uv.isDefaultLocal) return { skip: true, invalid: true, gw: null };
+    } else if (item.explicitBaseUrl) {
+      return { skip: true, invalid: true, gw: null };
+    }
+    return { skip: true, invalid: false, gw: null };
+  }
+  const customName = typeof item.name === "string" ? item.name.trim().slice(0, 64) : "";
+  if (item.kind === "remote" || (!item.kind && item.remote !== undefined && item.remote !== null)) {
+    const hv = validateHerdrHost(item.remote);
+    if (!hv.ok) return { skip: true, invalid: true, gw: null };
+    let baseUrl = DEFAULT_BASE_URL;
+    let explicitBaseUrl = false;
+    const hasItemBase = Boolean(item.explicitBaseUrl) || (item.baseUrl !== undefined && item.baseUrl !== null);
+    if (hasItemBase) {
+      const uv = parseDirectGatewayUrl(item.baseUrl);
+      if (!uv.ok) return { skip: true, invalid: true, gw: null };
+      baseUrl = uv.baseUrl;
+      explicitBaseUrl = Boolean(item.explicitBaseUrl) || !uv.isDefaultLocal;
+    }
+    if (hv.host.toLowerCase() === "localhost") {
+      if (explicitBaseUrl && !isDefaultLocalLoopback(baseUrl)) {
+        const uv = parseDirectGatewayUrl(baseUrl);
+        const id = isSafeGatewayId(item.id) && !seenIds.has(item.id) ? item.id : allocId("url", `${uv.host}-${uv.port || uv.scheme}`);
+        seenIds.add(id);
+        return { skip: false, invalid: false, gw: { id, kind: "url", name: customName, remote: null, baseUrl: uv.baseUrl, explicitBaseUrl: true } };
+      }
+      return { skip: true, invalid: false, gw: null };
+    }
+    const id = isSafeGatewayId(item.id) && !seenIds.has(item.id) ? item.id : allocId("remote", hv.host);
+    seenIds.add(id);
+    return { skip: false, invalid: false, gw: { id, kind: "remote", name: customName, remote: hv.host, baseUrl, explicitBaseUrl } };
+  }
+  if (item.kind === "url" || (!item.kind && item.baseUrl !== undefined && item.baseUrl !== null)) {
+    if (item.remote !== undefined && item.remote !== null) return { skip: true, invalid: true, gw: null };
+    const uv = parseDirectGatewayUrl(item.baseUrl);
+    if (!uv.ok) return { skip: true, invalid: true, gw: null };
+    if (uv.isDefaultLocal) return { skip: true, invalid: false, gw: null };
+    const id = isSafeGatewayId(item.id) && !seenIds.has(item.id) ? item.id : allocId("url", `${uv.host}-${uv.port || uv.scheme}`);
+    seenIds.add(id);
+    return { skip: false, invalid: false, gw: { id, kind: "url", name: customName, remote: null, baseUrl: uv.baseUrl, explicitBaseUrl: true } };
+  }
+  return { skip: true, invalid: true, gw: null };
+}
+
+/**
+ * Normalize parsed `config.json` (both modern `gateways` array and legacy single-target fields)
+ * into `{ gateways, activeGatewayId, active, invalidTarget }`.
+ * @param {any} cfg
+ */
+export function normalizeGatewaysConfig(cfg) {
+  const localGw = createLocalGateway();
+  /** @type {any[]} */
+  const gateways = [localGw];
+  const seenIds = new Set(["local"]);
+  /**
+   * @param {string} prefix
+   * @param {string} seed
+   */
+  const allocId = (prefix, seed) => {
+    const slug = String(seed || "").toLowerCase().replace(/[^a-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 48) || "gw";
+    let cand = `${prefix}-${slug}`;
+    let n = 2;
+    while (seenIds.has(cand)) cand = `${prefix}-${slug}-${n++}`;
+    seenIds.add(cand);
+    return cand;
+  };
+  /**
+   * @param {{ remote?: string | null, baseUrl?: string, legacyLabel?: string }} [over]
+   */
+  const failClosed = (over = {}) => ({
+    gateways,
+    activeGatewayId: "",
+    active: {
+      id: "",
+      kind: "invalid",
+      name: "",
+      remote: over.remote ?? null,
+      baseUrl: over.baseUrl ?? "",
+      explicitBaseUrl: true,
+      ...(over.legacyLabel !== undefined ? { legacyLabel: over.legacyLabel } : {}),
+    },
+    invalidTarget: true,
+  });
+  if (cfg === null || cfg === undefined) {
+    return { gateways, activeGatewayId: "local", active: localGw, invalidTarget: false };
+  }
+  if (typeof cfg !== "object" || Array.isArray(cfg) || Object.prototype.toString.call(cfg) !== "[object Object]") {
+    return failClosed();
+  }
+  if (cfg.gateways !== undefined && !Array.isArray(cfg.gateways)) {
+    return failClosed();
+  }
+
+  if (Array.isArray(cfg.gateways)) {
+    let hasInvalidItem = false;
+    for (const item of cfg.gateways) {
+      const res = normalizeGatewayArrayEntry(item, seenIds, allocId);
+      if (res.invalid) hasInvalidItem = true;
+      if (!res.skip && res.gw) gateways.push(res.gw);
+    }
+    if (hasInvalidItem) return failClosed();
+    if (cfg.activeGateway !== undefined && (typeof cfg.activeGateway !== "string" || cfg.activeGateway.trim() === "")) {
+      return failClosed();
+    }
+    if (cfg.remote !== undefined && cfg.remote !== null && typeof cfg.remote !== "string") {
+      return failClosed();
+    }
+    if (cfg.baseUrl !== undefined && cfg.baseUrl !== null && typeof cfg.baseUrl !== "string") {
+      return failClosed();
+    }
+    const hasTopRemote = cfg.remote !== undefined && cfg.remote !== null;
+    const hasTopBase = cfg.baseUrl !== undefined && cfg.baseUrl !== null;
+    if (hasTopRemote && !validateHerdrHost(cfg.remote).ok) return failClosed();
+    if (hasTopBase && !parseDirectGatewayUrl(cfg.baseUrl).ok) return failClosed();
+    const wantId = typeof cfg.activeGateway === "string" ? cfg.activeGateway.trim() : "";
+    if (wantId) {
+      const hit = gateways.find((g) => g.id === wantId) || null;
+      if (!hit) return failClosed();
+      return { gateways, activeGatewayId: hit.id, active: hit, invalidTarget: false };
+    }
+    if (hasTopRemote) {
+      const hv = validateHerdrHost(cfg.remote);
+      if (hv.host.toLowerCase() !== "localhost") {
+        const hit = gateways.find((g) => g.kind === "remote" && g.remote.toLowerCase() === hv.host.toLowerCase()) || null;
+        if (!hit) return failClosed();
+        return { gateways, activeGatewayId: hit.id, active: hit, invalidTarget: false };
+      }
+    }
+    if (hasTopBase) {
+      const uv = parseDirectGatewayUrl(cfg.baseUrl);
+      if (uv.isDefaultLocal) return { gateways, activeGatewayId: "local", active: localGw, invalidTarget: false };
+      const hit = gateways.find((g) => g.kind === "url" && g.baseUrl === uv.baseUrl) || null;
+      if (!hit) return failClosed();
+      return { gateways, activeGatewayId: hit.id, active: hit, invalidTarget: false };
+    }
+    return { gateways, activeGatewayId: "local", active: localGw, invalidTarget: false };
+  }
+
+  // Legacy single-target config migration: keep "local" at index 0 AND materialize valid remote/custom URL!
+  if (cfg.activeGateway !== undefined) {
+    if (typeof cfg.activeGateway !== "string" || cfg.activeGateway.trim() !== "local") {
+      return failClosed();
+    }
+  }
+  if (cfg.remote !== undefined && cfg.remote !== null && typeof cfg.remote !== "string") {
+    return failClosed();
+  }
+  if (cfg.baseUrl !== undefined && cfg.baseUrl !== null && typeof cfg.baseUrl !== "string") {
+    return failClosed();
+  }
+  const hasExplicitBase = cfg.baseUrl !== undefined && cfg.baseUrl !== null;
+  const rawBase = hasExplicitBase ? cfg.baseUrl.trim().replace(/\/+$/, "") : "";
+  const rawLabel = typeof cfg.label === "string" ? cfg.label.trim() : "";
+  const hasRemote = cfg.remote !== undefined && cfg.remote !== null;
+  const forceLocalActive = typeof cfg.activeGateway === "string" && cfg.activeGateway.trim() === "local";
+  if (hasRemote) {
+    const hv = validateHerdrHost(cfg.remote);
+    if (!hv.ok) {
+      return failClosed({ remote: null, baseUrl: rawBase });
+    }
+    if (hv.host.toLowerCase() !== "localhost") {
+      let baseUrl = DEFAULT_BASE_URL;
+      if (hasExplicitBase) {
+        const uv = parseDirectGatewayUrl(rawBase);
+        if (!uv.ok) {
+          return failClosed({ remote: hv.host, baseUrl: rawBase, legacyLabel: rawLabel });
+        }
+        baseUrl = uv.baseUrl;
+      }
+      const defLbl = `${hv.host} · ${baseUrl.replace(/^https?:\/\//i, "")}`;
+      const customName = (rawLabel && rawLabel !== defLbl && rawLabel !== hv.host) ? rawLabel : "";
+      const id = allocId("remote", hv.host);
+      const gw = { id, kind: "remote", name: customName, remote: hv.host, baseUrl, explicitBaseUrl: hasExplicitBase, legacyLabel: rawLabel };
+      gateways.push(gw);
+      if (forceLocalActive) return { gateways, activeGatewayId: "local", active: localGw, invalidTarget: false };
+      return { gateways, activeGatewayId: id, active: gw, invalidTarget: false };
+    }
+  }
+  if (hasExplicitBase) {
+    const uv = parseDirectGatewayUrl(rawBase);
+    if (!uv.ok) {
+      return failClosed({ remote: null, baseUrl: rawBase, legacyLabel: rawLabel });
+    }
+    if (uv.isDefaultLocal) {
+      return { gateways, activeGatewayId: "local", active: { ...localGw, baseUrl: uv.baseUrl, explicitBaseUrl: true, legacyLabel: rawLabel }, invalidTarget: false };
+    }
+    const stripped = uv.baseUrl.replace(/^https?:\/\//i, "");
+    const customName = (rawLabel && rawLabel !== uv.baseUrl && rawLabel !== stripped) ? rawLabel : "";
+    const id = allocId("url", `${uv.host}-${uv.port || uv.scheme}`);
+    const gw = { id, kind: "url", name: customName, remote: /** @type {string | null} */ (null), baseUrl: uv.baseUrl, explicitBaseUrl: true, legacyLabel: rawLabel };
+    gateways.push(gw);
+    if (forceLocalActive) return { gateways, activeGatewayId: "local", active: localGw, invalidTarget: false };
+    return { gateways, activeGatewayId: id, active: gw, invalidTarget: false };
+  }
+  return { gateways, activeGatewayId: "local", active: { ...localGw, legacyLabel: rawLabel }, invalidTarget: false };
+}
+
 /**
  * Validate curl subprocess output, extract trailing HTTP status code when
  * `-w "\n__HM_HTTP_STATUS__:%{http_code}"` is present, and parse JSON body.
@@ -315,16 +734,55 @@ export function parseCurlJsonResponse(r) {
   }
 }
 
-/** @param {unknown} raw */
-export function redactDiagnosticText(raw) {
-  return String(raw ?? "")
+const CERT_NAME_STOP_RE = /^(?:127\.0\.0\.1|localhost|\[?::1\]?|\[redacted|(?:matches|match|does|do|is|was|are|not|no|in|on|at|for|of|from|to|with|and|or|has|had|have|mismatch|verification|verify|check|checked|failed|error|missing|empty|invalid|unknown))$/i;
+
+/**
+ * @param {unknown} raw
+ * @param {unknown} [extraHost]
+ */
+export function redactDiagnosticText(raw, extraHost = "") {
+  let out = String(raw ?? "")
     .replace(/(:\/\/)[^/\s@]+@/g, "$1***@")
     .replace(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g, "[redacted]")
     .replace(/\bBearer\s+\S+/gi, "Bearer [redacted]")
     .replace(/([?&](?:key|token|auth)[A-Za-z0-9_-]*=)[^&\s]+/gi, "$1[redacted]")
     .replace(/\b(?:s[k]-[A-Za-z0-9._-]{4,}|tok_[A-Za-z0-9._-]{4,}|gh[pousr]_[A-Za-z0-9_]{6,}|github_pat_[A-Za-z0-9_]{6,}|xox[baprs]-[A-Za-z0-9-]+|AKIA[0-9A-Z]{8,}|ya29\.[A-Za-z0-9._-]+|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{4,})\b/g, "[redacted]")
+    .replace(/https?:\/\/[^\s"'<>)]+/gi, (url) => {
+      const m = /^https?:\/\/(?:\*\*\*@)?(127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(?:\/[^\s"'<>)]*)?$/i.exec(url);
+      return m ? url : "[redacted-url]";
+    })
+    .replace(/\[(?!(?:::1|::)\])[0-9a-fA-F:]{2,}(?:%[A-Za-z0-9._-]+)?\]/g, "[redacted-host]")
+    .replace(/(?<![A-Za-z0-9:])(?:(?:[0-9a-fA-F]{1,4}:){7}[0-9a-fA-F]{1,4}|(?:[0-9a-fA-F]{1,4}(?::[0-9a-fA-F]{1,4}){0,6})?::(?:(?:ffff:)?(?:\d{1,3}\.){3}\d{1,3}|(?:[0-9a-fA-F]{1,4}(?::[0-9a-fA-F]{1,4}){0,6})?))(?:%[A-Za-z0-9._-]+)?(?![A-Za-z0-9])/gi, (m) => {
+      const addr = m.split("%")[0];
+      if (/^::1?$/i.test(addr)) return m;
+      if (addr.includes(".")) {
+        const v4 = addr.slice(addr.lastIndexOf(":") + 1);
+        return isValidIpv4(v4) ? "[redacted-host]" : m;
+      }
+      return isValidIpv6(addr) ? "[redacted-host]" : m;
+    })
+    .replace(/\b(?!127\.0\.0\.1\b)(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\b/g, "[redacted-host]")
+    .replace(/\b(Could not resolve(?:\s+(?:host|proxy))?:\s+)(['"]?)(?!127\.0\.0\.1\b|localhost\b|(?:\[::1\]|::1)(?![0-9a-fA-F:])|\[redacted)(?:\[[0-9a-fA-F:%._-]+\]|[A-Za-z0-9.*_-]+)\2/gi, "$1[redacted-host]")
+    .replace(/\b((?:subject|common|target|peer|server|proxy)\s+name:?\s+)(['"]?)(\[[0-9a-fA-F:%._-]+\]|[A-Za-z0-9.*_-]+)\2/gi, (full, pfx, q, cand) => {
+      if (!q && CERT_NAME_STOP_RE.test(cand)) return full;
+      if (/^(?:127\.0\.0\.1|localhost|\[?::1\]?)$/i.test(cand) || /^\[redacted/i.test(cand)) return full;
+      return `${pfx}[redacted-host]`;
+    })
+    .replace(/\b(host(?:name|\s+name)?:?\s+)(['"]?)(?!127\.0\.0\.1\b|localhost\b|(?:\[::1\]|::1)(?![0-9a-fA-F:])|\[redacted)(?:\[[0-9a-fA-F:%._-]+\]|[A-Za-z0-9.*_-]+)\2/gi, "$1[redacted-host]")
+    .replace(/\b(Immediate connect fail for\s+)(['"]?)(?!127\.0\.0\.1\b|localhost\b|(?:\[::1\]|::1)(?![0-9a-fA-F:])|\[redacted)(?:\[[0-9a-fA-F:%._-]+\]|[A-Za-z0-9._-]+)\2/gi, "$1[redacted-host]")
+    .replace(/\b(connect to\s+)(?!127\.0\.0\.1\b|localhost\b|(?:\[::1\]|::1)(?=\s+port\b)|\[redacted)(?:\[[0-9a-fA-F:%._-]+\]|[0-9a-fA-F:]+(?:%[A-Za-z0-9._-]+)?|[A-Za-z0-9._-]+)(\s+port\b)/gi, "$1[redacted-host]$2")
     .replace(/(\/(?:Users|home)\/)[^/\s]+/g, "$1[redacted]")
     .replace(/([A-Za-z]:\\Users\\)[^\\\s]+/g, "$1[redacted]");
+
+  const rawExtra = String(extraHost ?? "").trim();
+  const bareExtra = rawExtra.replace(/^\[|\]$/g, "");
+  if (bareExtra && !/^(?:127\.0\.0\.1|localhost|::1?)$/i.test(bareExtra)) {
+    for (const tok of rawExtra !== bareExtra ? [rawExtra, bareExtra] : [bareExtra]) {
+      const esc = tok.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      out = out.replace(new RegExp(`\\[redacted(?:-host|-url)?\\]|(${esc})`, "gi"), (full, hit) => (hit ? "[redacted-host]" : full));
+    }
+  }
+  return out;
 }
 
 /** @type {Array<[RegExp, string]>} */
@@ -768,23 +1226,6 @@ export const parseAgentModels = (stdout) => {
     }
   }
   return models;
-};
-
-/** @param {any} stdout */
-export const parseProfiles = (stdout) => {
-  const out = [];
-  for (const raw of stripAnsi(stdout).split(/\r?\n/)) {
-    if (/^\s*(magpie:|20\d\d\/|\+|!)/.test(raw)) continue;
-    const activeMatch = /^\s*[✓✔*●]\s+([^\s:]+)(?:\s{2,}(.*))?$/.exec(raw);
-    if (activeMatch) {
-      out.push({ name: activeMatch[1].trim(), summary: (activeMatch[2] || "").trim(), active: true });
-      continue;
-    }
-    if (!/^\s{2}[^\s]/.test(raw)) continue;
-    const m = /^\s{2}([^\s:]+)\s{2,}(.+)$/.exec(raw);
-    if (m) out.push({ name: m[1].trim(), summary: m[2].trim(), active: false });
-  }
-  return out;
 };
 
 /**

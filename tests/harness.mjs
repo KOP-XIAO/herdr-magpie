@@ -173,6 +173,99 @@ export function hover(o, cx, id, isOn = true) {
 
 const palette = new Proxy({}, { get: (_t, k) => (typeof k === "symbol" ? undefined : "#808080") });
 
+const FORBIDDEN_INPUT_METHODS = new Set([
+  "on_key_down", "on_key_up", "on_mouse_down", "on_mouse_up",
+  "on_window_mouse_up", "on_window_mouse_move", "track_focus",
+]);
+
+function makeInputElement(state) {
+  if (!state || typeof state.value !== "function") {
+    throw new TypeError("Input.new(state) requires a valid InputState");
+  }
+  const current = state.value();
+  const base = recorder("Input", { state, kids: current ? [current] : [] });
+  const proxy = new Proxy(function () {}, {
+    get(_t, k) {
+      if (typeof k === "string" && FORBIDDEN_INPUT_METHODS.has(k)) {
+        throw new Error(`Input.${k}() is forbidden by GPUI host contract; attach ${k} to a wrapper div/h_flex/v_flex`);
+      }
+      const prop = base[k];
+      if (typeof prop === "function") {
+        return (...a) => {
+          const r = prop(...a);
+          return r === base ? proxy : r;
+        };
+      }
+      return prop;
+    },
+  });
+  return proxy;
+}
+
+function makeInputState(opts = {}) {
+  let text = String(opts?.value ?? "");
+  const placeholder = String(opts?.placeholder ?? "");
+  let focused = false;
+  let released = false;
+  let sel = { start: text.length, end: text.length };
+  const listeners = new Map();
+  const ensureLive = (op) => {
+    if (released) throw new Error(`InputState.${op}() called after release()`);
+  };
+  const fire = (ev, payload = {}, cxArg = undefined) => {
+    for (const fn of listeners.get(ev) || []) fn(payload, cxArg);
+  };
+  return {
+    __inputState: true,
+    placeholder,
+    value() { ensureLive("value"); return text; },
+    content() { ensureLive("content"); return { text, tokens: [] }; },
+    tokens() { ensureLive("tokens"); return []; },
+    selected_range() { ensureLive("selected_range"); return { ...sel }; },
+    set_selected_range(r) { ensureLive("set_selected_range"); sel = { start: Number(r?.start || 0), end: Number(r?.end || 0) }; },
+    set_value(next, cxArg) {
+      ensureLive("set_value");
+      text = typeof next === "string" ? next : String(next?.text ?? "");
+      sel = { start: text.length, end: text.length };
+      if (cxArg !== undefined) fire("change", { value: text }, cxArg);
+    },
+    replace(chunk, cxArg) {
+      ensureLive("replace");
+      text = text.slice(0, sel.start) + String(chunk ?? "") + text.slice(sel.end);
+      sel = { start: text.length, end: text.length };
+      if (cxArg !== undefined) fire("change", { value: text }, cxArg);
+    },
+    on(event, handler) {
+      ensureLive("on");
+      if (!listeners.has(event)) listeners.set(event, []);
+      listeners.get(event).push(handler);
+      return true;
+    },
+    emit(event, payload = {}, cxArg = undefined) {
+      ensureLive("emit");
+      fire(event, payload, cxArg);
+    },
+    focus(cxArg) { ensureLive("focus"); focused = true; fire("focus", {}, cxArg); },
+    blur(cxArg) {
+      ensureLive("blur");
+      if (focused) { focused = false; fire("blur", {}, cxArg); }
+    },
+    is_focused() { ensureLive("is_focused"); return focused; },
+    set_masked() { ensureLive("set_masked"); },
+    set_loading() { ensureLive("set_loading"); },
+    set_step() { ensureLive("set_step"); },
+    set_min() { ensureLive("set_min"); },
+    set_max() { ensureLive("set_max"); },
+    release() {
+      if (released) return false;
+      released = true;
+      focused = false;
+      listeners.clear();
+      return true;
+    },
+  };
+}
+
 function hostModules(env, paths, shared, themeOverride) {
   class View {}
   const activePalette = themeOverride
@@ -184,6 +277,8 @@ function hostModules(env, paths, shared, themeOverride) {
   return {
     "gpui-kit": ui({ View, PathBuilder: pathBuilderFactory(paths) }),
     "gpui-base": ui({
+      Input: { new: (state) => makeInputElement(state) },
+      InputState: { new: (opts) => makeInputState(opts) },
       Scrollbar: {
         vertical: (scrollId) => fresh("Scrollbar", [], { methods: new Set(["vertical"]), args: { vertical: scrollId } }),
         horizontal: (scrollId) => fresh("Scrollbar", [], { methods: new Set(["horizontal"]), args: { horizontal: scrollId } }),
@@ -203,8 +298,10 @@ function hostModules(env, paths, shared, themeOverride) {
       theme: () => activePalette,
       settings: env.settings ?? {},
       exec: (...a) => env.exec(...a),
+      hc: (args) => env.hc(args),
       appHome: () => env.appHome(),
       readTextFile: (p) => env.readTextFile(p),
+      writeTextFile: (p, text, expected) => env.writeTextFile(p, text, expected),
       notify: (n) => env.notify(n),
       shared: (k) => shared.get(k),
       setShared: (k, v) => { shared.set(k, v); return null; },
@@ -238,14 +335,37 @@ export function realExec(cmd, args = [], opts = {}) {
 //   home    what appHome() answers: the folder holding mods/ and layouts/.
 //   window  what herdr's window() answers: a function returning the window's
 //           metadata, or null as it does during `herdr-app check`.
-export async function loadMod({ source, files, home, exec, store, window: windowFn, theme: themeOverride, checking: checkingFn, layout: layoutFn, props: propsFn, layoutOptions: layoutOptionsFn, settings: settingsFn } = {}) {
+export async function loadMod({ source, files, home, exec, hc: hcFn, writeTextFile: writeTextFileFn, store, window: windowFn, theme: themeOverride, checking: checkingFn, layout: layoutFn, props: propsFn, layoutOptions: layoutOptionsFn, settings: settingsFn } = {}) {
   const modDir = path.dirname(MAIN);
   const notes = [];
   const env = {
     home: home ?? tmpdir("home"),
     exec: exec ?? (async () => { throw new Error("exec() was called, but this test gave none"); }),
+    hc: hcFn ?? (async () => ({ code: 0, stdout: '{"machines":[]}', stderr: "" })),
     appHome: () => env.home,
     readTextFile: async (p) => fs.readFileSync(p, "utf8"),
+    writeTextFile: writeTextFileFn ?? (async (p, text, expected) => {
+      const resolved = path.resolve(p);
+      const rootResolved = path.resolve(env.home);
+      if (resolved !== rootResolved && !resolved.startsWith(rootResolved + path.sep)) {
+        throw new Error(`writeTextFile outside env.home refused: ${p}`);
+      }
+      const exists = fs.existsSync(resolved);
+      if (expected === null) {
+        if (exists) throw new Error(`writeTextFile stale snapshot: expected null, but ${p} exists`);
+      } else if (typeof expected === "string") {
+        if (!exists) throw new Error(`writeTextFile stale snapshot: expected string, but ${p} is absent`);
+        const current = fs.readFileSync(resolved, "utf8");
+        if (current !== expected) throw new Error(`writeTextFile stale snapshot: content mismatch on ${p}`);
+      } else {
+        throw new TypeError(`writeTextFile expected must be string or null, got ${typeof expected}`);
+      }
+      fs.mkdirSync(path.dirname(resolved), { recursive: true });
+      const tmp = `${resolved}.tmp-${process.pid}-${++seq}`;
+      fs.writeFileSync(tmp, String(text), "utf8");
+      fs.renameSync(tmp, resolved);
+      return null;
+    }),
     notify: (n) => { notes.push(n); },
     window: windowFn,
     checking: checkingFn,

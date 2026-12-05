@@ -119,31 +119,51 @@ flowchart LR
 </details>
 
 <details>
-<summary><b>远端 Magpie 网关配置</b></summary>
+<summary><b>多网关切换与远端 Magpie 配置</b></summary>
 
 默认连接本机 `http://127.0.0.1:3425`，并读取 `~/.config/magpie/providers.json` 来发现已安装的供应商。
 
-如果你的 Magpie 运行在通过 `herdr-core` 连接的远端机器上，先运行 `hc machine ls` 查看 `herdr-core` 中注册的远端机器名（如 `my-remote-machine`）。面板会把网关轮询、配额查询和 `providers.json` 发现经 `herdr-core` 转发到该远端主机执行——无需暴露 3425 端口。
+随时点击顶栏同步按钮左侧的**服务器图标**（离线或 `config.json` 异常时同样可用），即可直接在面板内切换或新增网关目标：
 
-在 macOS / Linux 上，复制示例配置：
+- **Localhost**（`127.0.0.1:3425`，内置常驻）—— 连接本机 Magpie 网关，并支持从 `gateway.json` 自动发现非默认回环端口。
+- **Herdr Host**（经 `herdr-core` 转发）—— 将网关轮询、配额查询及 `gateway.json` / `providers.json` 发现转发至 `herdr-core` 已注册的远端主机执行，无需暴露 `3425` 端口；菜单打开时会自动读取 `hc machine ls --json` 提供一键快加标签。
+- **Direct URL**（`http://` 或 `https://` 直连）—— 直接连接局域网或隧道暴露的 Magpie 地址（支持 `host:port` 或完整 URL）；开启 `Masked` 隐私脱敏时自动隐藏非回环域名与 IP。
+
+面板内的切换与增删会原子写回 `mods/routing/config.json`，并保留 `stageStyle`、`backgroundPolling`、`demo` 等既有字段；旧版单目标配置（仅含顶层 `"remote"` 或 `"baseUrl"`）会自动无损迁移并保留 `Localhost` 项。
+
+也可以手动复制 `config.example.json` 并编辑 `~/.config/herdr-app/mods/routing/config.json`：
 
 ```bash
 cp ~/.config/herdr-app/mods/routing/config.example.json \
    ~/.config/herdr-app/mods/routing/config.json
 ```
 
-修改 `~/.config/herdr-app/mods/routing/config.json`：
-
 ```json
 {
   "remote": "my-remote-machine",
   "label": "my-remote-machine · 127.0.0.1:3425",
   "baseUrl": "http://127.0.0.1:3425",
-  "demo": false
+  "activeGateway": "remote-my-remote-machine",
+  "gateways": [
+    {
+      "id": "local",
+      "kind": "local",
+      "name": "Localhost",
+      "baseUrl": "http://127.0.0.1:3425"
+    },
+    {
+      "id": "remote-my-remote-machine",
+      "kind": "remote",
+      "remote": "my-remote-machine",
+      "baseUrl": "http://127.0.0.1:3425"
+    }
+  ],
+  "demo": false,
+  "backgroundPolling": "all"
 }
 ```
 
-当 `"remote"` 连接远端主机的 `127.0.0.1:3425`（或 `localhost:3425` / `[::1]:3425`）时，右键客户端胶囊切换模型/推理强度以及顶栏切换 Profile 也会经 `herdr-core` 在该远端主机上执行 `magpie` CLI。此外，`config.json` 还支持 `"backgroundPolling": "all" | "quota" | "off"`（默认 `"all"`），用于控制面板隐藏时的后台轮询策略。
+当 `"remote"` 连接远端主机的 `127.0.0.1:3425`（或 `localhost:3425` / `[::1]:3425`）时，右键客户端胶囊切换模型或推理强度也会经 `herdr-core` 在该远端主机上执行 `magpie` CLI。此外，`config.json` 还支持 `"backgroundPolling": "all" | "quota" | "off"`（默认 `"all"`），用于控制面板隐藏时的后台轮询策略。
 
 在 Windows 上，配置文件位于 `%USERPROFILE%\.config\herdr-app\mods\routing\config.json`。在 PowerShell 中可用单行无 BOM UTF-8 写入（PowerShell 5.1 的 `Set-Content -Encoding UTF8` 会写入 UTF-8 BOM 导致 JSON 解析失败，多行 Here-String 粘贴易出错）：
 

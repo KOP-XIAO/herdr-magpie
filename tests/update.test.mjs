@@ -172,7 +172,7 @@ function assertInstalled({ home, r, m, o }, from, to) {
     "mods/routing/main.js", "mods/routing/utils.js", "mods/routing/updater.js",
     "mods/routing/popovers.js", "mods/routing/gateway.js", "mods/routing/quota.js",
     "mods/routing/stage.js", "mods/routing/requests.js",
-    "mods/routing/icons/update.svg", "mods/routing/demo.json",
+    "mods/routing/icons/server.svg", "mods/routing/icons/update.svg", "mods/routing/demo.json",
     "mods/tabs-routing/main.js", "mods/tabs-routing/sidebar.js",
     "mods/tabs-routing/foot-left.svg", "mods/tabs-routing/foot-right.svg",
     "mods/tabs-routing/mod.json", "layouts/Magpie.json",

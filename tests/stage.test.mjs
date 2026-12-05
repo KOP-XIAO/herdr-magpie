@@ -544,9 +544,9 @@ test("account pills stay text-only without dots or icons, favor models on custom
   o.hoveredQuotaProv = "codex";
   assert.equal(find(o.render(m.cx), "acct-hover-card"), null);
   o.hoveredQuotaProv = null;
-  o.profileMenuOpen = true;
+  o.gatewayMenuOpen = true;
   assert.equal(find(o.render(m.cx), "acct-hover-card"), null);
-  o.profileMenuOpen = false;
+  o.gatewayMenuOpen = false;
   o.hoveredAcct = null;
   o.masked = true;
 
@@ -1261,19 +1261,13 @@ test("semantic error rows and header status filters toggle active/error buckets 
   assert.equal(find(o.render(m.cx), "filter-errors"), null);
 });
 
-test("magpie CLI quick-switch menus parse agent status, models, effort, and profiles and dispatch CLI commands", async () => {
+test("magpie CLI quick-switch menus parse agent status, models, and effort and dispatch CLI commands", async () => {
   const calls = [];
   let mockModel = "codex/gpt-6.2-sol";
   let mockEffort = "max";
   const execMock = async (cmd, args) => {
     calls.push([cmd, ...args]);
     const raw = args.join(" ");
-    if (raw.includes("magpie 'profiles'") || raw === "profiles") {
-      return {
-        code: 0,
-        stdout: "  Default  agy Orchestrator (Neon) · codex gpt-6.2-sol\n  Saver    codex gpt-6-astra\n",
-      };
-    }
     if (raw.includes("'models' 'codex'") || raw === "models codex") {
       return {
         code: 0,
@@ -1296,9 +1290,6 @@ test("magpie CLI quick-switch menus parse agent status, models, effort, and prof
       mockModel = modMatch[1];
       return { code: 0, stdout: "" };
     }
-    if (raw.includes("magpie 'use' 'Saver'") || raw === "use Saver") {
-      return { code: 0, stdout: "" };
-    }
     if (raw.includes("magpie 'codex'") || raw === "codex") {
       const short = mockModel.replace(/^codex\//, "");
       return { code: 0, stdout: `  Codex  ${short}  ·  effort ${mockEffort}  ·  memories ${mockModel}  ~/.codex/config.toml\n` };
@@ -1310,12 +1301,6 @@ test("magpie CLI quick-switch menus parse agent status, models, effort, and prof
   const o = m.make({ loaded: true, offline: "", configReady: true, size: { width: 368, height: 600 } });
   o.agents = [{ id: "codex", color: "#5e95d7" }];
   o.accounts = [{ key: "codex", name: "Codex", model: "gpt-6.2-sol" }];
-
-  await o.loadProfiles(m.cx);
-  assert.equal(o.profiles.length, 2);
-  // Active profile is not guessed from list[0] before explicit switch
-  assert.equal(o.activeProfile, "");
-  assert.notEqual(find(o.render(m.cx), "profile-toggle"), null);
 
   await o.openAgentMenu("codex", 0, m.cx);
   assert.equal(o.agentMenu.currentModel, "gpt-6.2-sol");
@@ -1335,91 +1320,189 @@ test("magpie CLI quick-switch menus parse agent status, models, effort, and prof
   assert.ok(calls.some((c) => c.join(" ").includes("'codex' 'codex/gpt-6-astra'")));
 
   o.closeMenus(m.cx);
-  o.profileMenuOpen = true;
-  assert.notEqual(find(o.render(m.cx), "profile-menu-popover"), null);
-  await o.applyProfile("Saver", m.cx);
-  assert.equal(o.activeProfile, "Saver");
-  assert.equal(o.profileMenuOpen, false);
-
-  // Offline hides profile-toggle cleanly
   o.offline = "offline";
-  assert.equal(find(o.render(m.cx), "profile-toggle"), null);
+  assert.notEqual(find(o.render(m.cx), "gateway-toggle"), null, "gateway switcher stays available while offline");
 });
 
-test("modern magpie profiles checkmark output detects active profile and single/empty-summary profiles cleanly", async () => {
-  let profileOutput = [
-    "✓ Default  agy Orchestrator (Neon) · codex codex/gpt-6.2-sol",
-    "  Saver    codex codex/gpt-6-astra",
-  ].join("\n");
-  const execMock = async (_cmd, args) => {
-    const raw = args.join(" ");
-    if (raw.includes("'profiles'") || raw === "profiles") {
-      return { code: 0, stdout: profileOutput };
-    }
-    return { code: 0, stdout: "" };
-  };
-  const m = await loadMod({ home: ROOT, exec: execMock });
-  const o = m.make({ loaded: true, offline: "", configReady: true, size: { width: 320, height: 600 } });
-  await o.loadProfiles(m.cx);
+test("gateway menu opens while offline, configError, or Direct URL, syncs narrow offline width, and survives poll() 4s errors", async () => {
+  let zoom = 1.25;
+  const backoffEntered = deferred();
+  const m = await loadMod({
+    settings: () => ({ zoom }),
+    exec: async (_cmd, args = []) => {
+      if (args.join(" ").includes("/v1/magpie/trace")) throw new Error("curl: (7) connection refused");
+      return { code: 0, stdout: "" };
+    },
+  });
+  m.cx.sleep = (ms) => (ms >= 4000 ? (backoffEntered.resolve(), new Promise(() => {})) : Promise.resolve());
+  const o = m.make({ configReady: true, offline: "Local trace error: refused", configError: true, _diskConfigCorrupt: true });
 
-  assert.equal(o.profiles.length, 2);
-  assert.equal(o.activeProfile, "Default");
-  assert.deepEqual(texts(find(o.render(m.cx), "profile-toggle")), ["Default", "▾"]);
+  // Offline narrow sidebar updates geometry width from #routing-main on_size_change instead of sticking at 336.
+  find(o.render(m.cx), "routing-main").__node.args.on_size_change({ width: 300, height: 500 }, m.cx);
+  assert.equal(o.geometry().W, 240);
+  find(o.render(m.cx), "gateway-toggle").__node.args.on_click({}, m.cx);
+  const offPop = find(o.render(m.cx), "gateway-menu-popover");
+  assert.ok(offPop, "gateway menu renders while offline and configError=true");
+  assert.equal(offPop.__node.args.w, 220, "clamps width to narrow offline viewport (240 - 20)");
+  assert.ok(find(offPop, "gateway-config-warning"));
 
-  o.profileMenuOpen = true;
-  const menuTree = o.render(m.cx);
-  assert.notEqual(find(menuTree, "pick-profile-Default"), null);
-  assert.ok(texts(find(menuTree, "pick-profile-Default")).includes("active"));
-  assert.notEqual(find(menuTree, "pick-profile-Saver"), null);
+  // Expand add-gateway form while offline, then let poll() hit an offline error:
+  // agentMenu closes, but gatewayMenuOpen + addGatewayOpen remain untouched!
+  find(offPop, "open-add-gateway").__node.args.on_click({}, m.cx);
+  o._gwHostInput.set_value("my-vps", m.cx);
+  o.configError = false;
+  o.agentMenu = { agent: "codex", cliAgent: "codex", gen: 1, loading: false, models: [] };
+  void o.poll(m.cx);
+  await backoffEntered.promise;
+  assert.equal(o.agentMenu, null, "poll() offline error closes stale agentMenu");
+  assert.equal(o.gatewayMenuOpen, true, "poll() offline error never closes gatewayMenuOpen");
+  assert.equal(o.addGatewayOpen, true, "poll() offline error never collapses add-gateway-form");
+  assert.equal(o._gwHostInput.value(), "my-vps", "in-progress user input survives poll() retry");
 
-  // Single active profile with no trailing summary still renders cleanly
-  o.profileMenuOpen = false;
-  profileOutput = "✓ Solo\n";
-  await o.loadProfiles(m.cx);
-  assert.equal(o.profiles.length, 1);
-  assert.equal(o.activeProfile, "Solo");
-  o.profileMenuOpen = true;
-  assert.deepEqual(texts(find(o.render(m.cx), "pick-profile-Solo")), ["Solo", "active"]);
+  // Short (220px) & narrow (240px) viewport: add-gateway form scrolls without clipping, and long machine chips truncate.
+  const longHost = "node-" + "x".repeat(96);
+  Object.assign(o, { panelHeight: 220, hcMachines: [longHost], addGatewayOpen: false });
+  const chipNode = find(o.render(m.cx), `quick-add-machine-${longHost}`).__node;
+  assert.ok(chipNode.methods.has("truncate") && chipNode.args.max_w === 200, "101-char machine chip truncates inside 220px popover");
+  Object.assign(o, { addGatewayOpen: true, addGatewayError: "Invalid Gateway URL" });
+  const shortTree = o.render(m.cx);
+  const shortPop = find(shortTree, "gateway-menu-popover");
+  assert.ok(shortPop.__node.methods.has("overflow_y_scroll") && !shortPop.__node.methods.has("overflow_hidden"));
+  assert.equal(find(shortPop, "gateway-menu-list"), null, "hides list when maxH < 260 and add form is open");
+  for (const id of ["add-gateway-form", "add-gateway-error", "cancel-add-gateway", "submit-add-gateway"]) {
+    assert.notEqual(find(shortPop, id), null, `${id} remains reachable at panelHeight=220`);
+  }
+  o.close();
 });
 
-test("an older Profile menu read cannot undo a successful profile switch", async () => {
-  const a = { code: 0, stdout: "✓ Default\n  Saver  codex saver-model\n" };
-  const b = { code: 0, stdout: "  Default  codex default-model\n✓ Saver\n" };
-  const replies = [Promise.resolve(a), Promise.withResolvers(), Promise.withResolvers()];
-  let reads = 0;
-  const m = await loadMod({ exec: async (_cmd, args) => {
-    if (args.join(" ").includes("'profiles'")) {
-      const reply = replies[reads++];
-      return reply.promise ?? reply;
-    }
-    return { code: 0, stdout: "" };
-  } });
-  const { cx } = m;
-  const o = m.make({ loaded: true, offline: "", configReady: true });
-  await o.loadProfiles(cx);
-  const draw = () => texts(find(o.render(cx), "profile-toggle"));
-  assert.deepEqual(draw(), ["Default", "▾"]);
+test("legacy & BOM config.json migrate losslessly, serialize concurrent CAS writes, and protect corrupt config.json (.bak on save)", async () => {
+  const bomHome = tmpdir("gw-bom");
+  const cfgPath = path.join(bomHome, "mods/routing/config.json");
+  fs.mkdirSync(path.dirname(cfgPath), { recursive: true });
+  const initialRaw = `\uFEFF${JSON.stringify({ remote: "columbus", mine: true, stageStyle: "stream" })}`;
+  fs.writeFileSync(cfgPath, initialRaw, "utf8");
+  const casExpected = [];
+  let injectConflictOnce = true;
+  const mBom = await loadMod({
+    home: bomHome,
+    exec: async () => ({ code: 0, stdout: "{}" }),
+    writeTextFile: async (p, text, expected) => {
+      casExpected.push(expected);
+      if (injectConflictOnce && expected === initialRaw) {
+        injectConflictOnce = false;
+        fs.writeFileSync(p, `\uFEFF${JSON.stringify({ remote: "columbus", mine: true, externalKey: 42 })}`, "utf8");
+        throw new Error("stale snapshot");
+      }
+      const cur = fs.existsSync(p) ? fs.readFileSync(p, "utf8") : null;
+      assert.equal(cur, expected, "CAS expected matches exact disk bytes including BOM");
+      fs.writeFileSync(p, text, "utf8");
+      return null;
+    },
+  });
+  const ob = mBom.make({ offline: "" });
+  await ob.initTarget(mBom.cx);
+  assert.equal(ob.remote, "columbus");
+  assert.equal(ob.gateways.length, 2, "materializes Localhost + legacy remote");
+  assert.equal(JSON.parse(mBom.store.getItem("routing.gateways")).activeGateway, "remote-columbus", "valid initTarget syncs localStorage backup");
+  await ob.selectGateway("local", mBom.cx);
+  assert.equal(casExpected[0], initialRaw, "first CAS attempt preserves leading \\uFEFF in expected");
+  assert.equal(ob.gateways.length, 2, "switching to Localhost never drops migrated remote entry");
+  const savedBom = JSON.parse(fs.readFileSync(cfgPath, "utf8"));
+  assert.equal(savedBom.activeGateway, "local");
+  assert.equal(savedBom.remote, null);
+  assert.equal(savedBom.mine, true);
+  assert.equal(savedBom.externalKey, 42, "CAS retry merges concurrent external keys");
 
-  const { spawns, stops } = cx;
-  const before = spawns.length;
-  find(o.render(cx), "profile-toggle").__node.args.on_click({}, cx);
-  assert.equal(cx.stops, stops + 1);
-  assert.equal(spawns.length, before + 1);
-  assert.equal(reads, 1, "opening the menu queues its read on the host");
-  const stale = spawns.at(-1)({ notify: cx.notify });
-  find(o.render(cx), "pick-profile-Saver").__node.args.on_click({}, cx);
-  await spawns.at(-1)({ notify: cx.notify });
-  assert.deepEqual(draw(), ["Saver", "▾"]);
-  const fresh = o.loadProfiles(cx);
-  replies[1].resolve(a);
-  await stale;
-  assert.deepEqual(draw(), ["Saver", "▾"], "the late read still describes Default");
-  assert.ok(o.profilesInFlight, "the older read cannot clear the post-switch read");
-  replies[2].resolve(b);
-  await fresh;
-  assert.equal(reads, 3);
-  assert.equal(o.profilesInFlight, null);
-  assert.deepEqual(draw(), ["Saver", "▾"]);
+  const concHome = tmpdir("gw-conc");
+  const mConc = await loadMod({ home: concHome, exec: async () => ({ code: 0, stdout: "{}" }) });
+  const oc = mConc.make({ configReady: true });
+  await Promise.all([
+    oc.quickAddMachine("box-a", mConc.cx),
+    oc.quickAddMachine("box-b", mConc.cx),
+  ]);
+  const concDisk = JSON.parse(fs.readFileSync(path.join(concHome, "mods/routing/config.json"), "utf8"));
+  assert.equal(concDisk.activeGateway, "remote-box-b");
+  assert.deepEqual(concDisk.gateways.map((g) => g.id), ["local", "remote-box-a", "remote-box-b"]);
+
+  const mReload = await loadMod({ home: tmpdir("gw-nocfg-reload"), store: mConc.store, exec: async () => ({ code: 0, stdout: "{}" }) });
+  const or = mReload.make();
+  await or.initTarget(mReload.cx);
+  assert.equal(or.remote, "box-b", "restores gateways from localStorage when config.json is absent");
+
+  const badHome = tmpdir("gw-corrupt");
+  const badCfg = path.join(badHome, "mods/routing/config.json");
+  fs.mkdirSync(path.dirname(badCfg), { recursive: true });
+  const brokenText = "{ broken: json // user hand-edited";
+  fs.writeFileSync(badCfg, brokenText, "utf8");
+  const mBad = await loadMod({ home: badHome, exec: async () => ({ code: 0, stdout: "{}" }) });
+  const preservedBackup = JSON.stringify({ activeGateway: "remote-kept", gateways: [{ id: "remote-kept", kind: "remote", remote: "kept-box" }] });
+  mBad.store.setItem("routing.gateways", preservedBackup);
+  const oBad = mBad.make();
+  await oBad.initTarget(mBad.cx);
+  assert.equal(oBad.configError, true);
+  assert.equal(oBad._diskConfigCorrupt, true);
+  assert.equal(mBad.store.getItem("routing.gateways"), preservedBackup, "corrupt config.json never overwrites localStorage on initTarget");
+
+  await oBad.selectGateway("local", mBad.cx);
+  assert.equal(oBad.configError, false, "memory switch to Localhost clears runtime configError");
+  assert.equal(fs.readFileSync(badCfg, "utf8"), brokenText, "selecting Localhost never overwrites corrupt config.json");
+  assert.equal(mBad.store.getItem("routing.gateways"), preservedBackup, "selecting Localhost on corrupt disk never wipes localStorage backup");
+  assert.equal(fs.existsSync(`${badCfg}.bak`), false);
+
+  await oBad.quickAddMachine("rescue-host", mBad.cx);
+  assert.equal(fs.readFileSync(`${badCfg}.bak`, "utf8"), brokenText, "explicit save backs up corrupt config.json to .bak");
+  assert.equal(JSON.parse(fs.readFileSync(badCfg, "utf8")).remote, "rescue-host");
+  assert.equal(oBad._diskConfigCorrupt, false);
+
+  // Fail-closed gateway validation: broken modern/legacy configs never unlock :3425 CLI, never pollute gateways,
+  // never fire curl in poll/refreshAll/fetchQuotas, and allow one-click recovery back to Localhost.
+  for (const [label, badObj, expRemote] of [
+    ["modern-remote-bad-url", { activeGateway: "r1", gateways: [{ id: "r1", kind: "remote", remote: "columbus", baseUrl: "/" }] }, null],
+    ["modern-url-cred", { activeGateway: "u1", gateways: [{ id: "u1", kind: "url", baseUrl: "http://user:secret@10.0.0.8:3425?token=1" }] }, null],
+    ["modern-missing-active", { activeGateway: "ghost-id", gateways: [] }, null],
+    ["legacy-bad-host", { remote: "-bad-flag" }, null],
+    ["legacy-remote-bad-url", { remote: "columbus", baseUrl: "/" }, "columbus"],
+    ["legacy-url-cred", { baseUrl: "http://user:secret@10.0.0.8:3425?token=1" }, null],
+    ["gateways-non-array", { gateways: {} }, null],
+    ["orphan-active-gateway", { activeGateway: "prod-gw" }, null],
+    ["blank-active-gateway", { activeGateway: "   ", gateways: [] }, null],
+    ["remote-non-string", { remote: [] }, null],
+    ["remote-item-blank-baseurl", { activeGateway: "r1", gateways: [{ id: "r1", kind: "remote", remote: "columbus", baseUrl: "   " }] }, null],
+    ["remote-item-empty-baseurl", { activeGateway: "r1", gateways: [{ id: "r1", kind: "remote", remote: "columbus", baseUrl: "" }] }, null],
+    ["local-item-empty-baseurl", { activeGateway: "local", gateways: [{ id: "local", kind: "local", baseUrl: "" }] }, null],
+  ]) {
+    const fh = tmpdir(`gw-fc-${label}`);
+    fs.mkdirSync(path.join(fh, "mods/routing"), { recursive: true });
+    fs.writeFileSync(path.join(fh, "mods/routing/config.json"), JSON.stringify(badObj));
+    let curlCount = 0;
+    const mFc = await loadMod({
+      home: fh,
+      exec: async (cmd, args = []) => {
+        if (cmd === "curl" && !args.join(" ").includes("github.com")) curlCount += 1;
+        return { code: 0, stdout: '{"object":"trace","seq":1,"routes":[]}\n__HM_HTTP_STATUS__:200' };
+      },
+    });
+    mFc.store.setItem("routing.gateways", preservedBackup);
+    const oFc = mFc.make({ offline: "" });
+    await oFc.initTarget(mFc.cx);
+    assert.ok(oFc.configError && oFc._diskConfigCorrupt && oFc.activeGatewayId === "" && !oFc.cliControlState().targetOk && !oFc.cliControlState().writable, `${label}: invalidTarget/configError/writable=false`);
+    assert.equal(mFc.store.getItem("routing.gateways"), preservedBackup, `${label}: preserves localStorage backup on initTarget`);
+    assert.equal(oFc.remote, expRemote, `${label}: remote`);
+    assert.deepEqual(oFc.gateways.map((g) => g.id), ["local"], `${label}: zero polluted gateways`);
+    await oFc.refreshAll(mFc.cx);
+    await oFc.fetchQuotas(mFc.cx);
+    const pollFc = oFc.poll(mFc.cx);
+    await flushMicrotasks(4);
+    assert.equal(oFc.offline, "Invalid gateway configuration", `${label}: poll fail-closed`);
+    assert.equal(curlCount, 0, `${label}: zero curl calls on invalid target`);
+    oFc.gatewayMenuOpen = true;
+    assert.equal(texts(find(oFc.render(mFc.cx), "pick-gateway-local")).includes("active"), false, `${label}: Localhost not marked active while invalid`);
+    await oFc.selectGateway("local", mFc.cx);
+    assert.ok(!oFc.configError && oFc.activeGatewayId === "local" && oFc.baseUrl === "http://127.0.0.1:3425", `${label}: Localhost recovery`);
+    assert.equal(mFc.store.getItem("routing.gateways"), preservedBackup, `${label}: Localhost recovery preserves localStorage backup`);
+    oFc.close();
+    await pollFc;
+  }
 });
 
 test("CLI controls enforce configReady, loopback baseUrl/remote target, and CLI agent allowlist + per-agent write locks", async () => {
@@ -1459,9 +1542,8 @@ test("CLI controls enforce configReady, loopback baseUrl/remote target, and CLI 
   const m = await loadMod({ home: ROOT, exec: execMock });
   const o = m.make({ loaded: true, offline: "" });
 
-  // 1. Gated before configReady, on remote gateway, or on non-default baseUrl
+  // 1. Gated before configReady, on remote non-loopback gateway, or on non-default baseUrl
   o.configReady = false;
-  await o.loadProfiles(m.cx);
   await o.openAgentMenu("codex", 0, m.cx);
   await o.openMagpiePanel(m.cx);
   assert.equal(cliCmds.length, 0);
@@ -1469,14 +1551,12 @@ test("CLI controls enforce configReady, loopback baseUrl/remote target, and CLI 
   o.configReady = true;
   o.remote = "prod-box";
   o.baseUrl = "http://10.0.0.5:3425";
-  await o.loadProfiles(m.cx);
   await o.openAgentMenu("codex", 0, m.cx);
   await o.openMagpiePanel(m.cx);
   assert.equal(cliCmds.length, 0);
 
   o.remote = null;
   o.baseUrl = "http://127.0.0.1:4444";
-  await o.loadProfiles(m.cx);
   await o.openAgentMenu("codex", 0, m.cx);
   await o.openMagpiePanel(m.cx);
   assert.equal(cliCmds.length, 0);
@@ -1521,23 +1601,6 @@ test("CLI controls enforce configReady, loopback baseUrl/remote target, and CLI 
   await slowOpen;
   assert.equal(o.agentMenu, currentMenu);
   assert.equal(o.agentMenu.cliAgent, "claude");
-
-  // 4. Empty profile list sets profilesLoaded so subsequent applyTraceSnapshot polls do not spam `magpie profiles`
-  let profileExecCount = 0;
-  const mEmptyProf = await loadMod({
-    home: ROOT,
-    exec: async (_cmd, args) => {
-      if (args.join(" ").includes("'profiles'")) profileExecCount += 1;
-      return { code: 0, stdout: "" };
-    },
-  });
-  const oe = mEmptyProf.make({ loaded: true, offline: "", configReady: true });
-  await oe.loadProfiles(mEmptyProf.cx);
-  assert.equal(profileExecCount, 1);
-  oe.applyTraceSnapshot({ object: "trace", seq: 1, routes: [], ids: [] }, mEmptyProf.cx);
-  oe.applyTraceSnapshot({ object: "trace", seq: 2, routes: [], ids: [] }, mEmptyProf.cx);
-  await Promise.resolve();
-  assert.equal(profileExecCount, 1);
 });
 
 test("a failed busy-state sleep clears the quota refresh slot and permits a retry", async () => {
@@ -1882,7 +1945,7 @@ test("initTarget treats a missing config.json as default-local, strips a BOM, an
   assert.equal(o.configError, false);
   assert.equal(o.cliControlState().targetOk, true);
   assert.equal(o.cliControlState().writable, true);
-  assert.ok(execLog.some((s) => s.includes("profiles")), "local magpie profiles are listed for a default-local install");
+  assert.equal(o.activeGatewayId, "local");
 
   // 2. A config written by Windows PowerShell 5.1 carries a UTF-8 BOM; it parses
   const bomHome = tmpdir("bomcfg");
@@ -1914,7 +1977,7 @@ test("initTarget treats a missing config.json as default-local, strips a BOM, an
   assert.equal(ctl.targetOk, false);
   assert.equal(ctl.writable, false);
   assert.match(ctl.reason, /invalid/);
-  assert.ok(!badLog.some((s) => s.includes("profiles")), "an invalid config never triggers local profile loading");
+  assert.equal(oBad._diskConfigCorrupt, true);
 
   // 4. A zero-byte config.json is an unreadable config, not an unconfigured
   //    install: CLI controls stay off and no default-local magpie is probed
@@ -1930,7 +1993,7 @@ test("initTarget treats a missing config.json as default-local, strips a BOM, an
   await oZero.initTarget(mZero.cx);
   assert.equal(oZero.configError, true, "a zero-byte config never falls back to the default local gateway");
   assert.equal(oZero.cliControlState().writable, false);
-  assert.ok(!zeroLog.some((s) => s.includes("profiles")), "a zero-byte config never triggers local profile loading");
+  assert.equal(oZero._diskConfigCorrupt, true);
 
   // whitespace-only (even under a BOM) is the same: no config content was ever written
   const wsHome = tmpdir("wscfg");
@@ -1955,7 +2018,7 @@ test("initTarget treats a missing config.json as default-local, strips a BOM, an
   await oDir.initTarget(mDir.cx);
   assert.equal(oDir.configError, true, "a config path that is a directory never falls back to default-local");
   assert.equal(oDir.cliControlState().writable, false);
-  assert.ok(!dirLog.some((s) => s.includes("profiles")), "an unreadable config never triggers local profile loading");
+  assert.equal(oDir._diskConfigCorrupt, false);
 
   // a host spelling of a permission error (no ENOENT in code or message) is the same
   const mAcc = await loadMod({ home: tmpdir("acccfg"), exec: async () => ({ code: 0, stdout: "" }) });
@@ -1995,20 +2058,16 @@ test("initTarget treats a missing config.json as default-local, strips a BOM, an
   await oArr.initTarget(mArr.cx);
   assert.equal(oArr.configError, true, "a JSON array is no config either");
   assert.equal(oArr.cliControlState().writable, false);
-  assert.ok(!arrLog.some((s) => s.includes("profiles")), "a non-object config never triggers local profile loading");
+  assert.equal(oArr._diskConfigCorrupt, true);
 });
 
-test("applyProfile and per-agent writes reject each other while parallel writes of different agents still run", async () => {
+test("parallel writes across different agents succeed while throwing notify never jams agent write locks", async () => {
   const cmds = [];
-  const pending = { claude: [], opencode: [], profile: [] };
+  const pending = { claude: [], opencode: [] };
   const release = (k) => { const rs = pending[k].splice(0); rs.forEach((r) => r()); return rs.length; };
   const execMock = async (_cmd, args) => {
     const raw = args.join(" ");
     cmds.push(raw);
-    if (raw.includes("'use' 'Saver'")) {
-      await new Promise((res) => pending.profile.push(res));
-      return { code: 0, stdout: "" };
-    }
     if (raw.includes("'claude' 'claude/sonnet'")) {
       await new Promise((res) => pending.claude.push(res));
       return { code: 0, stdout: "" };
@@ -2024,15 +2083,7 @@ test("applyProfile and per-agent writes reject each other while parallel writes 
   const o = m.make({ loaded: true, offline: "", configReady: true });
   o.agentMenu = { cliAgent: "claude", busy: "", error: "" };
 
-  // An agent write in flight blocks the whole-profile switch
   const writeP = o.setAgentModel("claude", "claude/sonnet", m.cx);
-  await new Promise((r) => setTimeout(r, 10));
-  assert.equal(o.agentWrites.size, 1);
-  await o.applyProfile("Saver", m.cx);
-  assert.ok(!cmds.some((s) => s.includes("'use' 'Saver'")), "profile switch is refused while an agent write is in flight");
-  assert.equal(o.profileBusy, "", "no half-started profile switch remains");
-
-  // Writes of OTHER agents still go through, exactly as before
   const ocWriteP = o.setAgentModel("oc", "opencode/fresh", m.cx);
   await new Promise((r) => setTimeout(r, 10));
   assert.ok(cmds.some((s) => s.includes("'opencode' 'opencode/fresh'")), "a different agent's write is never blocked");
@@ -2041,91 +2092,150 @@ test("applyProfile and per-agent writes reject each other while parallel writes 
   await ocWriteP;
   release("claude");
   await writeP;
-  await new Promise((r) => setTimeout(r, 10));
   assert.equal(o.agentWrites.size, 0);
 
-  // A profile switch in flight blocks single-agent writes
-  const profP = o.applyProfile("Saver", m.cx);
-  await new Promise((r) => setTimeout(r, 10));
-  assert.equal(o.profileBusy, "Saver");
-  const useCount = cmds.filter((s) => s.includes("'use' 'Saver'")).length;
-  assert.equal(useCount, 1, "the profile switch itself does run");
-  await o.setAgentModel("claude", "claude/sonnet", m.cx);
-  await o.setAgentEffort("claude", "low", m.cx);
-  assert.ok(!cmds.some((s) => s.includes("'effort' 'low'")), "effort write refused during a profile switch");
-  assert.equal(cmds.filter((s) => s.includes("'claude' 'claude/sonnet'")).length, 1,
-    "model write refused during a profile switch");
-  release("profile");
-  await profP;
-  assert.equal(o.profileBusy, "");
-
-  // a redraw notification that throws once must never jam the locks: the
-  // profile switch, the model write and the effort write each hand their
-  // lock back in their finally, whatever the panel's notify did
   const mLock = await loadMod({ home: ROOT, exec: async () => ({ code: 0, stdout: "" }) });
   const ol = mLock.make({ loaded: true, offline: "", configReady: true });
   let armed = true;
   const origNotify = mLock.cx.notify;
   mLock.cx.notify = () => { if (armed) { armed = false; throw new Error("redraw exploded"); } origNotify(); };
-  await ol.applyProfile("Saver", mLock.cx);
-  assert.equal(ol.profileBusy, "", "a throwing notify never jams the profile lock");
-  armed = true;
   await ol.setAgentModel("claude", "claude/sonnet", mLock.cx);
   assert.equal(ol.agentWrites.size, 0, "a throwing notify never jams the model-write lock");
   armed = true;
   await ol.setAgentEffort("claude", "low", mLock.cx);
   assert.equal(ol.agentWrites.size, 0, "a throwing notify never jams the effort-write lock");
-
-  // a profile switch that lands while an agent menu is open closes that menu
-  // for good: its rows describe the config from before the rewrite, so it is
-  // invalidated rather than left to turn stale entries clickable again
-  const mInv = await loadMod({ home: ROOT, exec: async () => ({ code: 0, stdout: "" }) });
-  const oi = mInv.make({ loaded: true, offline: "", configReady: true });
-  oi.agentMenu = { cliAgent: "claude", busy: "", error: "", gen: oi.agentMenuGen };
-  const genBefore = oi.agentMenuGen;
-  await oi.applyProfile("Saver", mInv.cx);
-  assert.equal(oi.activeProfile, "Saver", "the profile switch itself succeeds");
-  assert.equal(oi.agentMenu, null, "an open agent menu is closed by the profile rewrite");
-  assert.ok(oi.agentMenuGen > genBefore, "the menu generation is invalidated with it");
 });
 
-test("masked applyProfile failures never leak stderr or exception text, only a classed summary", async () => {
+test("gateway switcher covers hc machine ls quick-add, InputState contract/focus/Escape/release, URL & host validation, and active deletion fallback", async () => {
+  let hcCallsInCheck = 0;
+  const mCheck = await loadMod({
+    checking: () => true,
+    hc: async () => { hcCallsInCheck += 1; return { code: 0, stdout: '{"machines":["vps"]}', stderr: "" }; },
+  });
+  const oCheck = mCheck.make({ gatewayMenuOpen: true, addGatewayOpen: true });
+  assert.doesNotThrow(() => oCheck.render(mCheck.cx));
+  assert.equal(oCheck._gwHostInput, null);
+  await oCheck.loadHcMachines(mCheck.cx);
+  assert.equal(hcCallsInCheck, 0);
+
+  const InputMod = globalThis.__herdrMagpie[Object.keys(globalThis.__herdrMagpie).at(-1)].mods["gpui-base"];
+  const probeState = InputMod.InputState.new({ value: "x" });
+  for (const forbidden of ["on_key_down", "on_mouse_down", "track_focus"]) {
+    assert.throws(() => InputMod.Input.new(probeState)[forbidden](() => {}), /forbidden by GPUI host contract/);
+  }
+  probeState.release();
+  assert.throws(() => probeState.value(), /after release/);
+
+  const home = tmpdir("gw-ui");
   const m = await loadMod({
-    home: ROOT,
-    exec: async (_cmd, args) => {
-      const raw = args.join(" ");
-      if (raw.includes("'use'")) {
-        return { code: 2, stderr: "magpie: profile broken: /home/secret-person/.config/magpie/x.json not found" };
-      }
-      return { code: 0, stdout: "" };
+    home,
+    exec: async () => ({ code: 0, stdout: "{}" }),
+    hc: async (args) => {
+      assert.deepEqual(args, ["machine", "ls", "--json"]);
+      return {
+        code: 0,
+        stdout: JSON.stringify({
+          machines: [
+            { name: "local-self", local: true },
+            { name: "columbus" },
+            { name: "mac-studio" },
+            { name: "-bad-flag" },
+          ],
+        }),
+        stderr: "",
+      };
     },
   });
   const o = m.make({ loaded: true, offline: "", configReady: true });
-  o.masked = true;
-  await o.applyProfile("Saver", m.cx);
-  assert.equal(m.notes.length, 1);
-  assert.equal(m.notes[0].body.includes("secret-person"), false, "stderr paths never surface while masked");
-  assert.equal(m.notes[0].body.includes("not found"), false, "stderr text never surfaces while masked");
-  assert.match(m.notes[0].body, /^Failed to switch profile \(exit 2\)$/, "masked failure is a classed summary with the exit code");
+  m.cx.spawns.length = 0;
+  find(o.render(m.cx), "gateway-toggle").__node.args.on_click({}, m.cx);
+  while (m.cx.spawns.length) await m.cx.spawns.shift()(m.cx);
 
-  m.notes.length = 0;
-  o.masked = false;
-  await o.applyProfile("Saver", m.cx);
-  assert.equal(m.notes.length, 1);
-  assert.match(m.notes[1 - 1].body, /not found/, "unmasked still shows the CLI's own error text");
+  let pop = find(o.render(m.cx), "gateway-menu-popover");
+  assert.equal(find(pop, "quick-add-machine-local-self"), null, "skips local:true machines");
+  assert.equal(find(pop, "quick-add-machine--bad-flag"), null, "skips unsafe machine names");
+  assert.ok(find(pop, "quick-add-machine-columbus") && find(pop, "quick-add-machine-mac-studio"));
 
-  // an exception path (exec itself throwing) is a classed summary too
-  m.notes.length = 0;
-  const mThrow = await loadMod({
-    home: ROOT,
-    exec: async () => { throw new Error("spawn /home/secret-person/bin/magpie ENOENT"); },
-  });
-  const ot = mThrow.make({ loaded: true, offline: "", configReady: true });
-  ot.masked = true;
-  await ot.applyProfile("Saver", mThrow.cx);
-  assert.equal(mThrow.notes.length, 1);
-  assert.equal(mThrow.notes[0].body.includes("secret-person"), false);
-  assert.equal(mThrow.notes[0].body, "Failed to switch profile");
+  find(pop, "quick-add-machine-columbus").__node.args.on_click({}, m.cx);
+  while (m.cx.spawns.length) await m.cx.spawns.shift()(m.cx);
+  assert.equal(o.remote, "columbus");
+  assert.equal(o.gatewayMenuOpen, false);
+
+  find(o.render(m.cx), "gateway-toggle").__node.args.on_click({}, m.cx);
+  pop = find(o.render(m.cx), "gateway-menu-popover");
+  assert.equal(find(pop, "quick-add-machine-columbus"), null, "already-added machine hidden from quick-add");
+  find(pop, "open-add-gateway").__node.args.on_click({}, m.cx);
+  assert.equal(o._gwHostInput.is_focused(), true);
+  o._menuFocus.focused = false;
+  m.cx.advance(0);
+  assert.equal(o._menuFocus.focused, false, "0ms menu timer never steals focus while addGatewayOpen is true");
+
+  for (const badHost of ["", "-inject", "user@host", "host:22", "127.0.0.1", "a..b"]) {
+    o._gwHostInput.set_value(badHost);
+    assert.equal(await o.submitAddGateway(m.cx), false, `rejects invalid host: ${badHost}`);
+    assert.ok(find(o.render(m.cx), "add-gateway-error"));
+  }
+  o._gwHostInput.set_value("ok-host", m.cx);
+  assert.equal(o.addGatewayError, "", "typing clears validation error");
+
+  find(o.render(m.cx), "gw-mode-url").__node.args.on_click({}, m.cx);
+  assert.equal(o.addGatewayMode, "url");
+  assert.equal(o._gwUrlInput.is_focused(), true);
+
+  for (const badUrl of [
+    "", "-K/etc/passwd", "ftp://example.com:3425", "file:///etc/passwd",
+    "http://user:pass@example.com:3425", "http://example.com:3425?token=1",
+    "http://example.com:3425#frag", "http://example.com:3425\\bad",
+    "http://example.com:3425/{a,b}", "http://example.com:3425/[1-2]",
+    "http://example.com:0", "http://example.com:70000", "http://999.1.1.1:3425",
+  ]) {
+    o._gwUrlInput.set_value(badUrl);
+    assert.equal(await o.submitAddGateway(m.cx), false, `rejects unsafe URL: ${badUrl}`);
+  }
+
+  o._gwUrlInput.set_value("10.0.0.8:3425");
+  o._gwNameInput.set_value("LAN Relay");
+  o._gwUrlInput.emit("submit", {}, m.cx);
+  while (m.cx.spawns.length) await m.cx.spawns.shift()(m.cx);
+  assert.equal(o.baseUrl, "http://10.0.0.8:3425");
+  assert.equal(o.explicitBaseUrl, true);
+  const lanId = o.activeGatewayId;
+
+  const countBeforeLoopback = o.gateways.length;
+  o.toggleGatewayMenu(m.cx);
+  o.openAddGatewayForm(m.cx);
+  o.setAddGatewayMode("url", m.cx);
+  o._gwUrlInput.set_value("http://[::1]:3425/");
+  await o.submitAddGateway(m.cx);
+  assert.equal(o.activeGatewayId, "local");
+  assert.equal(o.gateways.length, countBeforeLoopback, "default loopback URL reuses built-in local entry");
+
+  o.toggleGatewayMenu(m.cx);
+  o.openAddGatewayForm(m.cx);
+  assert.equal(o._gwUrlInput.is_focused(), true);
+  find(o.render(m.cx), "gw-url-input-wrap").__node.args.on_key_down({ key: "Escape" }, m.cx);
+  assert.equal(o.addGatewayOpen, false);
+  assert.equal(o.gatewayMenuOpen, true);
+  assert.equal(o._gwUrlInput.is_focused(), false);
+  find(o.render(m.cx), "gateway-menu-popover").__node.args.on_key_down({ key: "Escape" }, m.cx);
+  assert.equal(o.gatewayMenuOpen, false);
+
+  await o.selectGateway(lanId, m.cx);
+  o.toggleGatewayMenu(m.cx);
+  pop = find(o.render(m.cx), "gateway-menu-popover");
+  assert.equal(find(pop, "del-gateway-local"), null, "built-in Localhost cannot be deleted");
+  find(pop, `del-gateway-${lanId}`).__node.args.on_click({}, m.cx);
+  while (m.cx.spawns.length) await m.cx.spawns.shift()(m.cx);
+  assert.equal(o.activeGatewayId, "local");
+  assert.equal(o.baseUrl, "http://127.0.0.1:3425");
+
+  const hostInputRef = o._gwHostInput;
+  o.close();
+  assert.equal(o._gwHostInput, null);
+  assert.equal(o._gwUrlInput, null);
+  assert.equal(o._gwNameInput, null);
+  assert.throws(() => hostInputRef.value(), /after release/);
+  assert.doesNotThrow(() => o.render(m.cx));
 });
 
 test("masked agent-menu failures never leak stderr or exception text, only a classed summary", async () => {
@@ -2181,7 +2291,7 @@ test("masked agent-menu failures never leak stderr or exception text, only a cla
   assert.equal(o.agentMenu.error.includes("secret-person"), false);
 });
 
-test("agent and profile menus render their write-in-flight disable states", async () => {
+test("agent menu renders its write-in-flight disable state", async () => {
   const m = await loadMod({
     home: ROOT,
     exec: async (_cmd, args) => {
@@ -2194,49 +2304,28 @@ test("agent and profile menus render their write-in-flight disable states", asyn
   });
   const o = m.make({ loaded: true, offline: "", configReady: true, size: { width: 368, height: 600 } });
   o.agents = [{ id: "claude", color: "#5e95d7" }];
-  o.profiles = [{ name: "Saver", summary: "codex gpt-6-astra" }];
 
   await o.openAgentMenu("claude", 0, m.cx);
 
-  // idle: the menu rows are live controls
   let tree = o.render(m.cx);
   let row = find(tree, "pick-model-claude/sonnet");
   assert.ok(row.__node.methods.has("on_click"), "an idle model row is clickable");
   assert.ok(!row.__node.methods.has("opacity"), "an idle model row is undimmed");
   assert.equal(find(tree, "effort-medium").__node.methods.has("on_click"), true, "an idle effort row is clickable");
 
-  // a profile switch in flight: the agent menu's rows grey out and go dead —
-  // the switch rewrites this agent's config too, so a click now would race it
-  o.profileBusy = "Saver";
-  tree = o.render(m.cx);
-  row = find(tree, "pick-model-claude/sonnet");
-  assert.ok(!row.__node.methods.has("on_click"), "a profile switch in flight deadens the model rows");
-  assert.equal(row.__node.args.opacity, 0.55, "a profile switch in flight dims the model rows");
-  const effRow = find(tree, "effort-medium");
-  assert.ok(!effRow.__node.methods.has("on_click"), "a profile switch in flight deadens the effort rows");
-  assert.equal(effRow.__node.args.opacity, 0.55, "a profile switch in flight dims the effort rows");
-  assert.ok(texts(find(tree, "agent-menu-popover")).includes("Applying…"), "the busy banner explains the dead rows");
-  o.profileBusy = "";
-  tree = o.render(m.cx);
-  row = find(tree, "pick-model-claude/sonnet");
-  assert.ok(row.__node.methods.has("on_click"), "the rows go live again once the profile switch is over");
-
-  // a single-agent write in flight: the profile menu's options grey out and
-  // go dead — the switch would rewrite the config the write is touching
-  o.closeMenus(m.cx);
-  o.profileMenuOpen = true;
-  tree = o.render(m.cx);
-  let profRow = find(tree, "pick-profile-Saver");
-  assert.ok(profRow.__node.methods.has("on_click"), "an idle profile option is clickable");
   o.agentWrites.set("claude", { op: "claude/sonnet", seq: 1 });
   tree = o.render(m.cx);
-  profRow = find(tree, "pick-profile-Saver");
-  assert.ok(!profRow.__node.methods.has("on_click"), "an agent write in flight deadens the profile options");
-  assert.equal(profRow.__node.args.opacity, 0.55, "an agent write in flight dims the profile options");
+  row = find(tree, "pick-model-claude/sonnet");
+  assert.ok(!row.__node.methods.has("on_click"), "an agent write in flight deadens the model rows");
+  assert.equal(row.__node.args.opacity, 0.55, "an agent write in flight dims the model rows");
+  const effRow = find(tree, "effort-medium");
+  assert.ok(!effRow.__node.methods.has("on_click"), "an agent write in flight deadens the effort rows");
+  assert.equal(effRow.__node.args.opacity, 0.55, "an agent write in flight dims the effort rows");
+  assert.ok(texts(find(tree, "agent-menu-popover")).includes("Applying…"), "the busy banner explains the dead rows");
   o.agentWrites.clear();
   tree = o.render(m.cx);
-  profRow = find(tree, "pick-profile-Saver");
-  assert.ok(profRow.__node.methods.has("on_click"), "the profile options go live again once the write is over");
+  row = find(tree, "pick-model-claude/sonnet");
+  assert.ok(row.__node.methods.has("on_click"), "the rows go live again once the write is over");
 });
 
 test("Masked protects identities produced by seatEntry across the Stage and Requests", async () => {
@@ -2993,7 +3082,6 @@ test("gateway.json auto-discovery adopts dynamic loopback ports for telemetry wh
         return { code: 0, stdout: JSON.stringify({ addr: "0.0.0.0:4425", pid: 991, serves: "app", version: "0.1.5000" }), stderr: "" };
       }
       if (joined.includes("providers.json")) return { code: 0, stdout: "{}" };
-      if (joined.includes("'profiles'")) return { code: 0, stdout: "  Work  active\n" };
       return { code: 0, stdout: "" };
     },
   });
@@ -3004,7 +3092,6 @@ test("gateway.json auto-discovery adopts dynamic loopback ports for telemetry wh
   // Option A1: discovered custom port stays read-only telemetry; CLI writes stay restricted to default 3425
   assert.equal(o.cliControlState().targetOk, false, "discovered custom port keeps CLI controls read-only");
   assert.equal(o.cliControlState().writable, false);
-  assert.equal(o.profiles.length, 0, "does not query default local profiles while viewing custom port");
 
   // gateway.json pointing at default port 3425 (via 0.0.0.0:3425) keeps CLI controls enabled
   const mDef = await loadMod({
@@ -3015,17 +3102,14 @@ test("gateway.json auto-discovery adopts dynamic loopback ports for telemetry wh
         return { code: 0, stdout: JSON.stringify({ addr: "0.0.0.0:3425", pid: 992 }), stderr: "" };
       }
       if (joined.includes("providers.json")) return { code: 0, stdout: "{}" };
-      if (joined.includes("'profiles'")) return { code: 0, stdout: "  Work  active\n" };
       return { code: 0, stdout: "" };
     },
   });
   const oDef = mDef.make({ offline: "" });
   await oDef.initTarget(mDef.cx);
-  await oDef.profilesInFlight;
   assert.equal(oDef.baseUrl, "http://127.0.0.1:3425");
   assert.equal(oDef.cliControlState().targetOk, true);
   assert.equal(oDef.cliControlState().writable, true);
-  assert.equal(oDef.profiles.length, 1);
 
   // Explicit baseUrl in config.json wins over gateway.json
   const expHome = tmpdir("gwexp");
@@ -3680,29 +3764,17 @@ test("switching gateways isolates in-flight single-flight slots, routes, icons, 
   assert.equal(o.traceBusy, false);
 
   // CLI writes in flight across switch release locks cleanly without stale UI write-backs / follow-up status queries
-  const useEntered = deferred(), useRes = deferred();
   const modelEntered = deferred(), modelRes = deferred();
   const cliAfterSwitch = [];
   const mCli = await loadMod({
     home: ROOT,
     exec: async (_cmd, args = []) => {
       const joined = args.join(" ");
-      if (joined.includes("'use'")) { useEntered.resolve(); return useRes.promise; }
       if (joined.includes("'claude' 'claude/sonnet'")) { modelEntered.resolve(); return modelRes.promise; }
       cliAfterSwitch.push(joined);
       return { code: 0, stdout: "" };
     },
   });
-  const oc = mCli.make({ configReady: true, loaded: true, offline: "" });
-  const pProf = oc.applyProfile("Saver", mCli.cx);
-  await useEntered.promise;
-  oc.switchTarget("http://127.0.0.1:4525", mCli.cx);
-  useRes.resolve({ code: 0, stdout: "" });
-  await pProf;
-  assert.equal(oc.profileBusy, "", "profile write lock still releases cleanly");
-  assert.equal(oc.activeProfile, "", "stale applyProfile never restores activeProfile after switch");
-  assert.equal(mCli.notes.length, 0, "stale applyProfile fires zero toasts after switch");
-
   const oc2 = mCli.make({ configReady: true, loaded: true, offline: "" });
   const pMod = oc2.setAgentModel("claude", "claude/sonnet", mCli.cx);
   await modelEntered.promise;
@@ -3713,6 +3785,301 @@ test("switching gateways isolates in-flight single-flight slots, routes, icons, 
   assert.equal(oc2.agentWrites.size, 0, "agent write lock still releases cleanly");
   assert.equal(cliAfterSwitch.length, 0, "stale setAgentModel skips follow-up local status query after switch");
   assert.equal(mCli.notes.length, 0, "stale setAgentModel fires zero toasts after switch");
+
+  // Cross-gateway switch isolates slow initTarget discovery, stale discoverProviders icons, hanging 35s pollEpoch,
+  // hardens curl flags (-g --proto =http,https -- url), and enforces masked Direct URL / IP / hostname privacy.
+  const slowDiscEntered = deferred(), slowDiscGate = deferred();
+  const slowProvEntered = deferred(), slowProvGate = deferred();
+  const longPollAEntered = deferred(), longPollAGate = deferred();
+  const longPollBDone = deferred();
+  const curlInvocations = [];
+  const isoHome = tmpdir("gw-iso");
+  fs.mkdirSync(path.join(isoHome, "mods/routing"), { recursive: true });
+  fs.writeFileSync(path.join(isoHome, "mods/routing/config.json"), JSON.stringify({
+    activeGateway: "remote-slow",
+    gateways: [
+      { id: "remote-slow", kind: "remote", remote: "slow-ssh" },
+      { id: "url-secret", kind: "url", baseUrl: "https://relay.secret-corp.internal:8443/gw" },
+      { id: "url-named", kind: "url", name: "HK-Relay", baseUrl: "http://198.51.100.42:3425" },
+    ],
+  }));
+  const mIso = await loadMod({
+    home: isoHome,
+    exec: async (cmd, args = [], opts = {}) => {
+      if (cmd === "curl" && !args.some((a) => String(a).includes("github.com"))) curlInvocations.push({ args, opts });
+      const joined = args.join(" ");
+      if (opts?.on === "slow-ssh" && joined.includes("gateway.json")) {
+        slowDiscEntered.resolve();
+        await slowDiscGate.promise;
+        return { code: 0, stdout: JSON.stringify({ addr: "127.0.0.1:4999" }), stderr: "" };
+      }
+      if (opts?.on === "slow-ssh" && joined.includes("providers.json")) {
+        slowProvEntered.resolve();
+        await slowProvGate.promise;
+        return { code: 0, stdout: JSON.stringify({ providers: [{ id: "poison-prov", icon: "openai" }] }), stderr: "" };
+      }
+      if (cmd === "curl" && args.at(-1)?.includes("relay.secret-corp.internal") && args.at(-1)?.includes("wait=1")) {
+        longPollAEntered.resolve();
+        return longPollAGate.promise;
+      }
+      if (cmd === "curl" && args.at(-1)?.includes("198.51.100.42") && args.at(-1)?.includes("/v1/magpie/trace")) {
+        longPollBDone.resolve();
+        return { code: 6, stdout: "", stderr: "curl: (6) Could not resolve host: relay.secret-corp.internal (198.51.100.42 https://relay.secret-corp.internal:8443/gw)" };
+      }
+      if (cmd === "curl" && args.at(-1)?.includes("/v1/magpie/trace")) {
+        return { code: 0, stdout: `${JSON.stringify({ object: "trace", seq: 1, totals: { requests: 1, rerouted: 0, errors: 0 }, routes: [] })}\n__HM_HTTP_STATUS__:200`, stderr: "" };
+      }
+      if (cmd === "curl" && args.at(-1)?.includes("/v1/magpie/quotas")) {
+        return { code: 0, stdout: `${JSON.stringify({ data: [] })}\n__HM_HTTP_STATUS__:200`, stderr: "" };
+      }
+      return { code: 0, stdout: "{}", stderr: "" };
+    },
+  });
+  mIso.cx.sleep = (ms) => (ms >= 4000 ? new Promise(() => {}) : Promise.resolve());
+  const oIso = mIso.make();
+  const initP = oIso.initTarget(mIso.cx);
+  await slowDiscEntered.promise;
+  assert.equal(oIso.configReady, true, "initTarget marks configReady immediately before slow remote discovery settles");
+
+  const staleProvEpoch = oIso.targetEpoch;
+  const staleProvP = oIso.discoverProviders(staleProvEpoch);
+  await slowProvEntered.promise;
+  await oIso.selectGateway("url-secret", mIso.cx);
+  slowDiscGate.resolve();
+  slowProvGate.resolve();
+  await Promise.all([initP, staleProvP]);
+  assert.equal(oIso.activeGatewayId, "url-secret", "slow initTarget discovery never overwrites newer gateway switch");
+  assert.equal(oIso.baseUrl, "https://relay.secret-corp.internal:8443/gw");
+  assert.equal(oIso.providerIcons.has("poison-prov"), false, "stale discoverProviders never pollutes new gateway icons");
+
+  assert.ok(curlInvocations.length >= 2);
+  for (const inv of curlInvocations) {
+    assert.deepEqual(inv.args.slice(0, 4), ["-g", "--proto", "=http,https", "-sS"]);
+    assert.equal(inv.args.at(-2), "--");
+  }
+  oIso.masked = true;
+  oIso.gatewayMenuOpen = true;
+  const maskedTree = oIso.render(mIso.cx);
+  const fullMaskedDump = [
+    texts(maskedTree).join(" "),
+    find(maskedTree, "gateway-toggle").__node.args.tooltip,
+    find(maskedTree, "open-magpie").__node.args.tooltip,
+  ].join(" | ");
+  assert.equal(texts(find(maskedTree, "gateway-toggle-label")).join(""), "Remote URL");
+  assert.doesNotMatch(fullMaskedDump, /secret-corp|8443|198\.51\.100\.42/, "masked UI/tooltips/menu leak zero domains or non-loopback IPs");
+  assert.match(find(maskedTree, "gateway-toggle").__node.args.tooltip, /^https:\/\/••• · Switch gateway$/);
+
+  oIso.masked = false;
+  assert.match(find(oIso.render(mIso.cx), "gateway-toggle").__node.args.tooltip, /https:\/\/relay\.secret-corp\.internal:8443\/gw/);
+  oIso.masked = true;
+  oIso.gatewayMenuOpen = false;
+
+  oIso.loaded = true;
+  const oldPollP = oIso.poll(mIso.cx);
+  await longPollAEntered.promise;
+  await oIso.selectGateway("url-named", mIso.cx);
+  await longPollBDone.promise;
+  await flushMicrotasks(8);
+  assert.equal(texts(find(oIso.render(mIso.cx), "gateway-toggle-label")).join(""), "HK-Relay", "custom Direct URL name shown while masked");
+  assert.match(find(oIso.render(mIso.cx), "gateway-toggle").__node.args.tooltip, /^HK-Relay · http:\/\/••• · Switch gateway$/);
+  assert.match(oIso.offline, /Remote trace error:.*\[redacted-host\].*\[redacted-url\]/);
+  assert.doesNotMatch(oIso.offline, /secret-corp|198\.51\.100\.42/, "masked curl error redacts hostnames, URLs, and non-127.0.0.1 IPv4");
+
+  longPollAGate.resolve({
+    code: 0,
+    stdout: `${JSON.stringify({ object: "trace", seq: 99, routes: [{ id: 777, agent: "codex", done: true, status: 200, tries: [] }] })}\n__HM_HTTP_STATUS__:200`,
+    stderr: "",
+  });
+  await oldPollP;
+  assert.equal(oIso.routes.has(777), false, "retired pollEpoch drops late long-poll snapshot from previous gateway");
+
+  oIso.offline = "Connecting to Magpie…";
+  oIso.failCount = 0;
+  await oIso.retryGateway(mIso.cx);
+  assert.equal(oIso.offline, "Magpie gateway unreachable", "masked retryGateway omits non-loopback baseUrl");
+  oIso.close();
+
+  // Bare IPv6, c-ares/OpenSSL domain redaction, extraHost scrubbing, and HH:MM:SS timestamp preservation.
+  let diagErr = "";
+  const mRed = await loadMod({
+    exec: async () => ({ code: 60, stdout: "", stderr: diagErr }),
+  });
+  mRed.cx.sleep = (ms) => (ms >= 4000 ? new Promise(() => {}) : Promise.resolve());
+  const oRed = mRed.make({
+    configReady: true,
+    baseUrl: "https://edge-gw.corp.internal:8443",
+    explicitBaseUrl: true,
+    masked: true,
+  });
+  diagErr = "Could not resolve: dns-a.corp.internal; subject name 'cert.corp.internal' != common name '*.corp.internal'; Immediate connect fail for 2001:db8::dead:beef: err; connect to 2001:0db8:85a3:0000:0000:8a2e:0370:7334 port 8443; fe80::1 ::1 14:05:09 EDGE-GW.CORP.INTERNAL";
+  const pRed = oRed.poll(mRed.cx);
+  await flushMicrotasks(6);
+  assert.doesNotMatch(oRed.offline, /corp\.internal|2001:|fe80::1/i);
+  assert.match(oRed.offline, /\[redacted-host\] ::1 14:05:09 \[redacted-host\]$/);
+  oRed.offline = "";
+  oRed.loaded = true;
+  const fixedTs = new Date(2026, 11, 6, 14, 5, 9).toISOString();
+  oRed.routes.set(51, {
+    id: 51, agent: "claude", model: "edge-gw.corp.internal/gpt-5", done: true, status: 200,
+    ms: 120, tokens: 80, time: fixedTs, tries: [{ id: "t1", name: "openai", status: 200, ms: 120, done: true }],
+  });
+  oRed.recompute();
+  oRed.expandedRouteId = 51;
+  find(oRed.render(mRed.cx), "detail-copy-51").__node.args.on_click({}, mRed.cx);
+  assert.match(mRed.cx.clipboard, /^14:05:09 \|/);
+  assert.doesNotMatch(mRed.cx.clipboard, /edge-gw\.corp\.internal/i);
+  oRed.close();
+  await pRed;
+
+  // Boot coroutine: slow remote gateway.json discovery still loads modVersion immediately and switching to Localhost starts live loops without stall.
+  const bootHome = tmpdir("gw-boot-slow");
+  fs.mkdirSync(path.join(bootHome, "mods/routing"), { recursive: true });
+  fs.writeFileSync(path.join(bootHome, "mods/routing/VERSION"), "0.15.0\n");
+  fs.writeFileSync(path.join(bootHome, "mods/routing/config.json"), JSON.stringify({ remote: "hung-ssh" }));
+  const bootDiscEntered = deferred(), bootDiscGate = deferred();
+  let localLongPolls = 0, localQuotaFetches = 0;
+  const mBoot = await loadMod({
+    home: bootHome,
+    exec: async (cmd, args = [], opts = {}) => {
+      const j = args.join(" ");
+      if (opts?.on === "hung-ssh" && j.includes("gateway.json")) { bootDiscEntered.resolve(); await bootDiscGate.promise; return { code: 0, stdout: "" }; }
+      if (cmd === "curl" && args.at(-1)?.includes("127.0.0.1:3425/v1/magpie/trace") && args.at(-1)?.includes("wait=1")) {
+        localLongPolls += 1;
+        return new Promise(() => {});
+      }
+      if (cmd === "curl" && args.at(-1)?.includes("127.0.0.1:3425/v1/magpie/trace")) {
+        return { code: 0, stdout: '{"object":"trace","seq":1,"routes":[]}\n__HM_HTTP_STATUS__:200' };
+      }
+      if (cmd === "curl" && args.at(-1)?.includes("127.0.0.1:3425/v1/magpie/quotas")) {
+        localQuotaFetches += 1;
+        return { code: 0, stdout: '{"data":[]}\n__HM_HTTP_STATUS__:200' };
+      }
+      return { code: 0, stdout: "" };
+    },
+  });
+  mBoot.cx.sleep = (ms) => (ms >= 4000 ? new Promise(() => {}) : Promise.resolve());
+  const oBoot = mBoot.make();
+  const bootTaskP = mBoot.cx.spawns.shift()(mBoot.cx);
+  await bootDiscEntered.promise;
+  await flushMicrotasks(6);
+  assert.equal(oBoot.modVersion, "0.15.0", "modVersion loads before slow remote gateway.json settles");
+  assert.equal(oBoot._livePolling, false);
+  await oBoot.selectGateway("local", mBoot.cx);
+  await flushMicrotasks(8);
+  assert.equal(oBoot._livePolling, true, "switching gateway mid-boot starts live loops immediately");
+  assert.equal(oBoot.pollEpoch, 1, "single exclusive pollEpoch allocated");
+  assert.equal(localLongPolls, 1, "local long-poll active immediately");
+  assert.ok(localQuotaFetches >= 1, "local quota loop active immediately");
+  bootDiscGate.resolve();
+  await bootTaskP;
+  await flushMicrotasks(4);
+  assert.equal(oBoot.pollEpoch, 1, "boot completion never spawns duplicate poll loop");
+  oBoot.close();
+
+  // First-read window: switching gateways while initial config.json readTextFile is hung never deadlocks configReady/modVersion or clobbers corrupt disk.
+  const hangHome = tmpdir("gw-boot-read-hang");
+  const hangCfgPath = path.join(hangHome, "mods/routing/config.json");
+  fs.mkdirSync(path.dirname(hangCfgPath), { recursive: true });
+  fs.writeFileSync(path.join(hangHome, "mods/routing/VERSION"), "0.15.0\n");
+  fs.writeFileSync(hangCfgPath, '{"remote":"-bad-flag"}');
+  const firstReadEntered = deferred(), firstReadGate = deferred();
+  let cfgReads = 0;
+  const mHang = await loadMod({
+    home: hangHome,
+    exec: async (cmd, args = []) => {
+      if (cmd === "curl" && args.at(-1)?.includes("wait=1")) return new Promise(() => {});
+      if (cmd === "curl" && args.at(-1)?.includes("/v1/magpie/quotas")) return { code: 0, stdout: '{"data":[]}\n__HM_HTTP_STATUS__:200' };
+      return { code: 0, stdout: '{"object":"trace","seq":1,"routes":[]}\n__HM_HTTP_STATUS__:200' };
+    },
+  });
+  mHang.cx.sleep = (ms) => (ms >= 4000 ? new Promise(() => {}) : Promise.resolve());
+  const origRead = mHang.env.readTextFile;
+  mHang.env.readTextFile = async (p) => {
+    if (p.endsWith("config.json") && ++cfgReads === 1) {
+      firstReadEntered.resolve();
+      const snap = fs.readFileSync(p, "utf8");
+      await firstReadGate.promise;
+      return snap;
+    }
+    return origRead(p);
+  };
+  const keptBackup = JSON.stringify({ activeGateway: "remote-kept", gateways: [{ id: "remote-kept", kind: "remote", remote: "kept" }] });
+  mHang.store.setItem("routing.gateways", keptBackup);
+  const oHang = mHang.make({ offline: "", pollPaused: true });
+  try {
+    const hangBootP = mHang.cx.spawns.shift()(mHang.cx);
+    await firstReadEntered.promise;
+    await oHang.quickAddMachine("fast-box", mHang.cx);
+    await oHang.selectGateway("local", mHang.cx);
+    oHang.offline = "";
+    firstReadGate.resolve();
+    await hangBootP;
+    await flushMicrotasks(6);
+    assert.equal(oHang.configReady, true, "early gateway switch unlocks configReady without waiting for hung initTarget");
+    assert.equal(oHang.pollPaused, false, "new poll epoch clears stale pollPaused");
+    assert.equal(oHang.cliControlState().writable, true, "CLI controls unlock after early switch to Localhost");
+    assert.equal(oHang.modVersion, "0.15.0", "early gateway switch still loads modVersion");
+    assert.equal(oHang._diskConfigCorrupt, false);
+    assert.equal(fs.readFileSync(`${hangCfgPath}.bak`, "utf8"), '{"remote":"-bad-flag"}');
+    assert.equal(JSON.parse(fs.readFileSync(hangCfgPath, "utf8")).activeGateway, "local");
+  } finally {
+    oHang.close();
+  }
+  fs.writeFileSync(hangCfgPath, '{"remote":"-bad-flag"}');
+  mHang.store.setItem("routing.gateways", keptBackup);
+  const oRace = mHang.make({ offline: "" });
+  try {
+    const oInitCorrupt = mHang.make({ offline: "", gatewaySwitchSeq: 0 });
+    const pInitCorrupt = oInitCorrupt.initTarget(mHang.cx);
+    oInitCorrupt.gatewaySwitchSeq = 1;
+    await pInitCorrupt;
+    assert.equal(oInitCorrupt._diskConfigCorrupt, true, "superseded initTarget still marks unhealed corrupt disk");
+    oInitCorrupt.close();
+    assert.equal(await oRace.persistGatewaysConfig({ allowOverwriteCorrupt: false }), false);
+    assert.equal(oRace._diskConfigCorrupt, true);
+    assert.equal(fs.readFileSync(hangCfgPath, "utf8"), '{"remote":"-bad-flag"}');
+    assert.equal(mHang.store.getItem("routing.gateways"), keptBackup);
+  } finally {
+    oRace.close();
+  }
+
+  // Corrupt disk + unawaited quickAddMachine("columbus") followed by selectGateway("local") while repair write is in flight:
+  // selectGateway("local") queues behind the repair in _configWriteChain and persists activeGateway="local" + columbus.
+  const chainHome = tmpdir("gw-corrupt-chain");
+  const chainCfg = path.join(chainHome, "mods/routing/config.json");
+  fs.mkdirSync(path.dirname(chainCfg), { recursive: true });
+  fs.writeFileSync(chainCfg, "{ corrupt", "utf8");
+  const repairWriteEntered = deferred(), repairWriteGate = deferred();
+  let cfgWriteCalls = 0;
+  const mChain = await loadMod({
+    home: chainHome,
+    exec: async () => ({ code: 0, stdout: '{"object":"trace","seq":1,"routes":[]}\n__HM_HTTP_STATUS__:200' }),
+    writeTextFile: async (p, text, expected) => {
+      const cur = fs.existsSync(p) ? fs.readFileSync(p, "utf8") : null;
+      assert.equal(cur, expected);
+      if (p === chainCfg && ++cfgWriteCalls === 1) {
+        repairWriteEntered.resolve();
+        await repairWriteGate.promise;
+      }
+      fs.writeFileSync(p, String(text), "utf8");
+      return null;
+    },
+  });
+  const oChain = mChain.make({ offline: "" });
+  try {
+    await oChain.initTarget(mChain.cx);
+    assert.equal(oChain._diskConfigCorrupt, true);
+    const pAdd = oChain.quickAddMachine("columbus", mChain.cx);
+    await repairWriteEntered.promise;
+    const pLocal = oChain.selectGateway("local", mChain.cx);
+    repairWriteGate.resolve();
+    await Promise.all([pAdd, pLocal]);
+    const healedDisk = JSON.parse(fs.readFileSync(chainCfg, "utf8"));
+    assert.equal(healedDisk.activeGateway, "local", "queued selectGateway('local') persists after corrupt-disk repair");
+    assert.deepEqual(healedDisk.gateways.map((g) => g.id), ["local", "remote-columbus"]);
+  } finally {
+    oChain.close();
+  }
 });
 
 test("pollQuota immediately re-queries after target switch during fetch and shortens 300s sleep on reveal transition", async () => {
@@ -5945,7 +6312,6 @@ test("menus defer focus until mount, tolerate focus errors, and quota-hover-card
     exec: async () => ({ code: 0, stdout: "", stderr: "" }),
   });
   const o = m.make({ loaded: true, configReady: true, offline: "", remote: "", size: { width: 340, height: 600 } });
-  o.profiles = [{ name: "work" }];
 
   // 1. openAgentMenu defers _menuFocus.focus() via timer.after(0) and survives focus() throwing.
   const openP = o.openAgentMenu("codex", 0, m.cx);
@@ -5967,19 +6333,19 @@ test("menus defer focus until mount, tolerate focus errors, and quota-hover-card
   assert.ok(o.agentMenu, "throwing _menuFocus.focus() never swallows openAgentMenu");
   o.closeMenus(m.cx);
 
-  // 2. #profile-toggle also defers focus and dismisses on Escape.
+  // 2. #gateway-toggle also defers focus and dismisses on Escape.
   let focusAfterToggle = 0;
   o._menuFocus.focus = () => { focusAfterToggle += 1; };
-  find(o.render(m.cx), "profile-toggle").__node.args.on_click({}, m.cx);
-  assert.equal(o.profileMenuOpen, true);
-  assert.equal(focusAfterToggle, 0, "profile-toggle defers focus until mount");
+  find(o.render(m.cx), "gateway-toggle").__node.args.on_click({}, m.cx);
+  assert.equal(o.gatewayMenuOpen, true);
+  assert.equal(focusAfterToggle, 0, "gateway-toggle defers focus until mount");
   m.cx.advance(0);
-  assert.equal(focusAfterToggle, 1, "profile-toggle focuses after 0ms tick");
+  assert.equal(focusAfterToggle, 1, "gateway-toggle focuses after 0ms tick");
   tree = o.render(m.cx);
-  const profPop = find(tree, "profile-menu-popover");
-  assert.ok(profPop?.__node?.methods?.has("track_focus"), "profile-menu-popover tracks focus");
-  profPop.__node.args.on_key_down({ key: "Escape", keystroke: "escape" }, m.cx);
-  assert.equal(o.profileMenuOpen, false, "Escape dismisses profile-menu-popover");
+  const gwPop = find(tree, "gateway-menu-popover");
+  assert.ok(gwPop?.__node?.methods?.has("track_focus"), "gateway-menu-popover tracks focus");
+  gwPop.__node.args.on_key_down({ key: "Escape", keystroke: "escape" }, m.cx);
+  assert.equal(o.gatewayMenuOpen, false, "Escape dismisses gateway-menu-popover");
 
   // 3. Hovering a quota summary chip never mutates quotaHistory during render.
   const oldTs = Date.now() - 90 * 60_000;
@@ -6003,8 +6369,8 @@ test("isSafeCliToken rejects empty, dash-prefixed, control-char, whitespace, and
   });
   const o = m.make({ loaded: true, configReady: true, offline: "", remote: "" });
   for (const bad of ["-evil", "", "--inject", "bad\nval", "has space", "foo&calc", "foo|bar", "foo;bar", "foo`id`", "foo$bar", "foo<bar", "foo>bar", 'foo"bar', "foo'bar"]) {
-    await o.applyProfile(bad, m.cx);
     await o.setAgentModel("codex", bad, m.cx);
+    await o.setAgentEffort("codex", bad, m.cx);
   }
   assert.equal(execCalls.length, 0, "unsafe CLI tokens never invoke magpie exec");
 
@@ -6342,13 +6708,13 @@ test("short viewports keep passive hover cards strictly disjoint from triggers w
   o.hoveredAgent = null;
 
   // 3. Click menus clamp height, deduct error line height, mark items flex_none, and dismiss only on Escape.
-  o.profiles = Array.from({ length: 8 }, (_, i) => ({ name: `p${i}`, summary: `desc ${i}` }));
-  o.profileMenuOpen = true;
+  o.gateways = [{ id: "local", kind: "local", name: "Localhost", baseUrl: "http://127.0.0.1:3425" }, ...Array.from({ length: 8 }, (_, i) => ({ id: `remote-p${i}`, kind: "remote", remote: `p${i}`, baseUrl: "http://127.0.0.1:3425" }))];
+  o.gatewayMenuOpen = true;
   tree = o.render(m.cx);
-  assert.ok(find(tree, "profile-menu-list").__node.methods.has("overflow_y_scroll"));
-  assert.ok(find(tree, "pick-profile-p0").__node.methods.has("flex_none"));
-  find(tree, "profile-menu-popover").__node.args.on_key_down({ keystroke: "escape" }, m.cx);
-  assert.equal(o.profileMenuOpen, false);
+  assert.ok(find(tree, "gateway-menu-list").__node.methods.has("overflow_y_scroll"));
+  assert.ok(find(tree, "pick-gateway-remote-p0").__node.methods.has("flex_none"));
+  find(tree, "gateway-menu-popover").__node.args.on_key_down({ keystroke: "escape" }, m.cx);
+  assert.equal(o.gatewayMenuOpen, false);
 
   o.agentMenu = {
     agent: "codex", cliAgent: "codex", rowIndex: 3, gen: 1, loading: false, busy: "", error: "switch failed",
@@ -6422,9 +6788,6 @@ test("remote loopback gateway unlocks Magpie CLI agent/profile controls (includi
     exec: async (cmd, args = [], opts = {}) => {
       execCalls.push({ cmd, args, opts });
       const raw = args.join(" ");
-      if (raw.includes("'profiles'")) {
-        return { code: 0, stdout: "✓ Default  pig deepseek-v4.1-flash\n  Fast     pig qwen-coder\n", stderr: "" };
-      }
       if (raw.includes("'models' 'pig'")) {
         return {
           code: 0,
@@ -6462,10 +6825,6 @@ test("remote loopback gateway unlocks Magpie CLI agent/profile controls (includi
   ];
   assert.equal(o.cliControlState().targetOk, true);
   assert.equal(o.cliControlState().writable, true);
-
-  await o.loadProfiles(m.cx);
-  assert.equal(o.activeProfile, "Default");
-  assert.equal(execCalls.at(-1)?.opts?.on, "columbus");
 
   // Right-click on pig pill dispatches remote CLI and parses 2-column id + efforts without mistaking efforts for label.
   const tree = o.render(m.cx);
@@ -6536,15 +6895,14 @@ test("StageView owner timer, remote profile tooltip, tight hover bounds, steady 
     return (stageEnts.push(ent), ent);
   };
   m.cx.notify = (target) => { if (target && stageEnts.includes(target)) entRedraws += 1; else m.cx.redraws += 1; };
-  const o = m.make({ loaded: true, configReady: true, offline: "", remote: "mac-studio", remoteLabel: "mac-studio · 127.0.0.1:3425", baseUrl: "http://127.0.0.1:3425", profiles: [{ name: "Default", active: true }], activeProfile: "Default", size: { width: 336, height: 176 } });
+  const o = m.make({ loaded: true, configReady: true, offline: "", remote: "mac-studio", remoteLabel: "mac-studio · 127.0.0.1:3425", baseUrl: "http://127.0.0.1:3425", gateways: [{ id: "local", kind: "local", name: "Localhost", baseUrl: "http://127.0.0.1:3425" }, { id: "remote-mac", kind: "remote", remote: "mac-studio", baseUrl: "http://127.0.0.1:3425" }], activeGatewayId: "remote-mac", size: { width: 336, height: 176 } });
   const tree = o.render(m.cx);
-  assert.ok(find(tree, "remote-host-tag") === null && find(tree, "profile-toggle").__node.args.tooltip === "mac-studio · 127.0.0.1:3425 · Switch Magpie routing profile");
-  o.profiles = [];
-  assert.equal(find(o.render(m.cx), "remote-host-tag").__node.args.tooltip, "mac-studio · 127.0.0.1:3425");
-  Object.assign(o, { profiles: Array.from({ length: 6 }, (_, i) => ({ name: `p${i}`, summary: `s${i}` })), profileMenuOpen: true });
-  const pList = find(o.render(m.cx), "profile-menu-list").__node;
-  assert.ok(pList.methods.has("overflow_y_scroll") && pList.args.max_h === 240 && pList.args.flex_shrink === 1);
-  o.profileMenuOpen = false;
+  assert.equal(find(tree, "gateway-toggle").__node.args.tooltip, "mac-studio · 127.0.0.1:3425 · Switch gateway");
+  assert.deepEqual(texts(find(tree, "gateway-toggle-label")), ["mac-studio"]);
+  Object.assign(o, { gateways: [{ id: "local", kind: "local", name: "Localhost", baseUrl: "http://127.0.0.1:3425" }, ...Array.from({ length: 6 }, (_, i) => ({ id: `remote-p${i}`, kind: "remote", remote: `p${i}`, baseUrl: "http://127.0.0.1:3425" }))], gatewayMenuOpen: true });
+  const pList = find(o.render(m.cx), "gateway-menu-list").__node;
+  assert.ok(pList.methods.has("overflow_y_scroll") && pList.args.max_h === 220 && pList.args.flex_shrink === 1);
+  o.gatewayMenuOpen = false;
 
   const origStageState = o.stageRenderState.bind(o);
   o.stageRenderState = () => { throw new Error("stage boom"); };
@@ -6625,5 +6983,171 @@ test("StageView owner timer, remote profile tooltip, tight hover bounds, steady 
     assert.doesNotThrow(() => o.render(m.cx));
   } finally {
     process.off("unhandledRejection", onRej);
+  }
+});
+
+test("unhydrated gateway switch during initial config read preserves disk/backup gateways and preferences", async () => {
+  // 1. Oracle counterexample probe: valid multi-gateway config.json + stageStyle="stream" + backgroundPolling="quota"
+  //    called with selectGateway("local") while initial initTarget readTextFile is hung.
+  const hydHome = tmpdir("gw-unhydrated-cfg");
+  const hydCfg = path.join(hydHome, "mods/routing/config.json");
+  fs.mkdirSync(path.dirname(hydCfg), { recursive: true });
+  fs.writeFileSync(hydCfg, JSON.stringify({
+    activeGateway: "r1",
+    stageStyle: "stream",
+    backgroundPolling: "quota",
+    gateways: [
+      { id: "local", kind: "local", name: "Localhost", baseUrl: "http://127.0.0.1:3425" },
+      { id: "r1", kind: "remote", remote: "columbus" },
+      { id: "u1", kind: "url", name: "LAN", baseUrl: "http://10.0.0.8:3425" },
+    ],
+  }, null, 2));
+  const read1Entered = deferred(), read1Gate = deferred();
+  let reads = 0;
+  const mHyd = await loadMod({
+    home: hydHome,
+    exec: async () => ({ code: 0, stdout: '{"object":"trace","seq":1,"routes":[]}\n__HM_HTTP_STATUS__:200' }),
+  });
+  const baseRead = mHyd.env.readTextFile;
+  mHyd.env.readTextFile = async (p) => {
+    if (p === hydCfg && ++reads === 1) {
+      read1Entered.resolve();
+      const raw = fs.readFileSync(p, "utf8");
+      await read1Gate.promise;
+      return raw;
+    }
+    return baseRead(p);
+  };
+  const oHyd = mHyd.make({ offline: "", pollPaused: true });
+  try {
+    const bootP = mHyd.cx.spawns.shift()(mHyd.cx);
+    await read1Entered.promise;
+    await oHyd.selectGateway("local", mHyd.cx);
+    read1Gate.resolve();
+    await bootP;
+    assert.equal(oHyd.activeGatewayId, "local");
+    assert.deepEqual(oHyd.gateways.map((g) => g.id), ["local", "r1", "u1"], "memory retains all 3 gateways");
+    assert.equal(oHyd.stageStyle, "stream", "restores stageStyle='stream' from disk");
+    assert.equal(oHyd.backgroundPolling, "quota", "restores backgroundPolling='quota' from disk");
+    const savedCfg = JSON.parse(fs.readFileSync(hydCfg, "utf8"));
+    assert.equal(savedCfg.activeGateway, "local");
+    assert.deepEqual(savedCfg.gateways.map((g) => g.id), ["local", "r1", "u1"], "disk retains all 3 gateways");
+    assert.equal(savedCfg.stageStyle, "stream");
+    assert.equal(savedCfg.backgroundPolling, "quota");
+    const savedBackup = JSON.parse(mHyd.store.getItem("routing.gateways"));
+    assert.equal(savedBackup.activeGateway, "local");
+    assert.deepEqual(savedBackup.gateways.map((g) => g.id), ["r1", "u1"], "localStorage retains custom gateways");
+  } finally {
+    oHyd.close();
+  }
+
+  // 2. Missing config.json + localStorage backup: early selectGateway("local") + manual cycleStageStyle preserves backup gateways.
+  const bakHome = tmpdir("gw-unhydrated-bak");
+  const bakCfg = path.join(bakHome, "mods/routing/config.json");
+  const missEntered = deferred(), missGate = deferred();
+  let missReads = 0;
+  const mBak = await loadMod({
+    home: bakHome,
+    exec: async () => ({ code: 0, stdout: '{"object":"trace","seq":1,"routes":[]}\n__HM_HTTP_STATUS__:200' }),
+  });
+  mBak.store.setItem("routing.gateways", JSON.stringify({
+    activeGateway: "r1",
+    gateways: [{ id: "r1", kind: "remote", remote: "columbus" }, { id: "u1", kind: "url", baseUrl: "http://10.0.0.8:3425" }],
+  }));
+  const baseBakRead = mBak.env.readTextFile;
+  mBak.env.readTextFile = async (p) => {
+    if (p === bakCfg && ++missReads === 1) {
+      missEntered.resolve();
+      await missGate.promise;
+    }
+    return baseBakRead(p);
+  };
+  const oBak = mBak.make({ offline: "", pollPaused: true });
+  try {
+    const bootBakP = mBak.cx.spawns.shift()(mBak.cx);
+    await missEntered.promise;
+    oBak.cycleStageStyle(mBak.cx);
+    await oBak.selectGateway("local", mBak.cx);
+    missGate.resolve();
+    await bootBakP;
+    assert.equal(oBak.stageStyle, "stream", "manual cycleStageStyle remains untouched");
+    assert.deepEqual(oBak.gateways.map((g) => g.id), ["local", "r1", "u1"], "hydrates missing disk from localStorage backup");
+    assert.deepEqual(JSON.parse(mBak.store.getItem("routing.gateways")).gateways.map((g) => g.id), ["r1", "u1"]);
+  } finally {
+    oBak.close();
+  }
+
+  // 3. Unhydrated add + delete + active-target dedup retains active memory id and filters deleted id.
+  const dedupHome = tmpdir("gw-unhydrated-dedup");
+  const dedupCfg = path.join(dedupHome, "mods/routing/config.json");
+  fs.mkdirSync(path.dirname(dedupCfg), { recursive: true });
+  fs.writeFileSync(dedupCfg, JSON.stringify({
+    activeGateway: "r-keep",
+    gateways: [
+      { id: "r-col", kind: "remote", name: "Prod", remote: "columbus" },
+      { id: "remote-temp", kind: "remote", remote: "temp" },
+      { id: "r-keep", kind: "remote", remote: "mac-studio" },
+    ],
+  }));
+  const dEntered = deferred(), dGate = deferred();
+  const mDedup = await loadMod({ home: dedupHome, exec: async () => ({ code: 0, stdout: "{}" }) });
+  const baseDedupRead = mDedup.env.readTextFile;
+  mDedup.env.readTextFile = async (p) => {
+    if (p === dedupCfg) { dEntered.resolve(); await dGate.promise; }
+    return baseDedupRead(p);
+  };
+  const oDedup = mDedup.make({ offline: "", pollPaused: true });
+  try {
+    const bootDedupP = mDedup.cx.spawns.shift()(mDedup.cx);
+    await dEntered.promise;
+    const p1 = oDedup.quickAddMachine("temp", mDedup.cx);
+    const p2 = oDedup.deleteGateway("remote-temp", mDedup.cx);
+    const p3 = oDedup.quickAddMachine("columbus", mDedup.cx);
+    dGate.resolve();
+    await Promise.all([bootDedupP, p1, p2, p3]);
+    assert.equal(oDedup.activeGatewayId, "remote-columbus", "keeps active memory gateway id");
+    assert.deepEqual(oDedup.gateways.map((g) => g.id), ["local", "remote-columbus", "r-keep"], "dedups columbus and drops deleted remote-temp");
+    assert.equal(oDedup.gateways[1].name, "Prod", "merges custom name from seed");
+  } finally {
+    oDedup.close();
+  }
+
+  // 4. Tombstone symmetry: deleting temp filters custom-id seed r-temp by endpoint, while add->delete->re-add columbus survives without orphan activeGateway.
+  const tombHome = tmpdir("gw-unhydrated-tomb");
+  const tombCfg = path.join(tombHome, "mods/routing/config.json");
+  fs.mkdirSync(path.dirname(tombCfg), { recursive: true });
+  fs.writeFileSync(tombCfg, JSON.stringify({
+    activeGateway: "r-keep",
+    gateways: [
+      { id: "r-temp", kind: "remote", remote: "temp" },
+      { id: "r-keep", kind: "remote", remote: "mac-studio" },
+    ],
+  }));
+  const tEntered = deferred(), tGate = deferred();
+  const mTomb = await loadMod({ home: tombHome, exec: async () => ({ code: 0, stdout: "{}" }) });
+  const baseTombRead = mTomb.env.readTextFile;
+  mTomb.env.readTextFile = async (p) => {
+    if (p === tombCfg) { tEntered.resolve(); await tGate.promise; }
+    return baseTombRead(p);
+  };
+  const oTomb = mTomb.make({ offline: "", pollPaused: true });
+  try {
+    const bootTombP = mTomb.cx.spawns.shift()(mTomb.cx);
+    await tEntered.promise;
+    const t1 = oTomb.quickAddMachine("temp", mTomb.cx);
+    const t2 = oTomb.deleteGateway("remote-temp", mTomb.cx);
+    const t3 = oTomb.quickAddMachine("columbus", mTomb.cx);
+    const t4 = oTomb.deleteGateway("remote-columbus", mTomb.cx);
+    const t5 = oTomb.quickAddMachine("columbus", mTomb.cx);
+    tGate.resolve();
+    await Promise.all([bootTombP, t1, t2, t3, t4, t5]);
+    assert.equal(oTomb.activeGatewayId, "remote-columbus");
+    assert.deepEqual(oTomb.gateways.map((g) => g.id), ["local", "r-keep", "remote-columbus"], "tombstone drops r-temp by endpoint and preserves re-added columbus");
+    const tombDisk = JSON.parse(fs.readFileSync(tombCfg, "utf8"));
+    assert.equal(tombDisk.activeGateway, "remote-columbus");
+    assert.deepEqual(tombDisk.gateways.map((g) => g.id), ["local", "r-keep", "remote-columbus"]);
+    assert.equal(oTomb._inspectDiskConfigSnapshot(mTomb.store.getItem("routing.gateways")).norm.invalidTarget, false);
+  } finally {
+    oTomb.close();
   }
 });
