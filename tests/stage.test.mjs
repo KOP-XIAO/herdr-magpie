@@ -6511,3 +6511,214 @@ test("remote loopback gateway unlocks Magpie CLI agent/profile controls (includi
   assert.equal(boxCtrl.writable, false);
   assert.equal(boxCtrl.reason, "CLI controls target box http://127.0.0.1:3425 only");
 });
+
+test("v0.14.0 review P0 fixes: remote tag with profiles, update set_props guard, timer error guards, and recoverFromRenderError", async () => {
+  let failNetwork = false;
+  const m = await loadMod({
+    home: ROOT,
+    exec: async (_cmd, args = []) => {
+      const joined = (args || []).join(" ");
+      if (failNetwork && (joined.includes("/v1/magpie/trace") || joined.includes("/v1/magpie/quotas"))) {
+        return { code: 1, stdout: "", stderr: "connection refused" };
+      }
+      if (joined.includes("/v1/magpie/trace")) {
+        return { code: 0, stdout: `${JSON.stringify({ object: "trace", seq: 2, totals: { requests: 1, rerouted: 0, errors: 0 }, routes: [] })}\n__HM_HTTP_STATUS__:200`, stderr: "" };
+      }
+      if (joined.includes("/v1/magpie/quotas")) {
+        return { code: 0, stdout: `${JSON.stringify({ data: [] })}\n__HM_HTTP_STATUS__:200`, stderr: "" };
+      }
+      return { code: 0, stdout: "", stderr: "" };
+    },
+  });
+
+  const stageEnts = [];
+  let entRedraws = 0;
+  m.cx.new = (Cls, initProps) => {
+    const view = new Cls(initProps);
+    view.init?.(initProps, m.cx);
+    const ent = {
+      view,
+      set_propsCalls: 0,
+      set_props(nextProps) {
+        this.set_propsCalls += 1;
+        view.update?.(nextProps);
+      },
+      release() { return true; },
+    };
+    stageEnts.push(ent);
+    return ent;
+  };
+  m.cx.notify = (target) => {
+    if (target && stageEnts.includes(target)) entRedraws += 1;
+    else m.cx.redraws += 1;
+  };
+
+  const o = m.make({
+    loaded: true,
+    configReady: true,
+    offline: "",
+    remote: "mac-studio",
+    remoteLabel: "mac-studio · 127.0.0.1:3425",
+    baseUrl: "http://127.0.0.1:3425",
+    profiles: [{ name: "Default", active: true }],
+    activeProfile: "Default",
+    size: { width: 340, height: 600 },
+  });
+
+  // 1. Remote loopback with profiles still renders #remote-host-tag alongside #profile-toggle.
+  const wideTree = o.render(m.cx);
+  const hostWide = find(wideTree, "remote-host-tag")?.__node;
+  const profWide = find(wideTree, "profile-toggle")?.__node;
+  assert.ok(hostWide && profWide, "remote tag and profile toggle coexist when remote loopback unlocks profiles");
+  assert.equal(hostWide.args.tooltip, "mac-studio · 127.0.0.1:3425");
+  assert.equal(hostWide.args.max_w, 76);
+  o.size = { width: 260, height: 600 };
+  assert.equal(find(o.render(m.cx), "remote-host-tag")?.__node.args.max_w, 52);
+  o.size = { width: 340, height: 600 };
+
+  // 2. Routing.update forwards bare via set_props without redundant notifyStage, and falls back if set_props throws.
+  const beforeUpdateNotify = entRedraws;
+  o.update({ bare: true }, m.cx);
+  assert.equal(o._stageEntity.set_propsCalls, 1);
+  assert.equal(entRedraws, beforeUpdateNotify, "successful set_props does not double-notify StageView");
+  o._stageEntity.set_props = () => { throw new Error("released handle"); };
+  o.update({ bare: false }, m.cx);
+  assert.equal(entRedraws, beforeUpdateNotify + 1, "throwing set_props falls back cleanly to notifyStage");
+
+  // 3. StageView.render() and renderBody() survive throwing timer.after(); _stageDirtyOnShow stays set on failure.
+  const origAfter = o._asyncCx.timer.after;
+  const origStageState = o.stageRenderState.bind(o);
+  o._asyncCx.timer.after = () => { throw new Error("phase error"); };
+  o.stageRenderState = () => { throw new Error("stage boom"); };
+  assert.doesNotThrow(() => o._stageEntity.view.render(m.cx));
+  assert.ok(o._stageRenderError);
+  o.stageRenderState = origStageState;
+  o._stageRenderError = null;
+  o._stageDirtyOnShow = true;
+  const okTree = o.render(m.cx);
+  assert.equal(find(okTree, "routing-error-boundary"), null);
+  assert.equal(o._stageDirtyOnShow, true, "keeps _stageDirtyOnShow armed when timer.after throws");
+  o._asyncCx.timer.after = origAfter;
+
+  // 4. recoverFromRenderError keeps _stageRenderError set when refreshAll + fetchQuotas both fail.
+  failNetwork = true;
+  o._stageRenderError = new Error("persistent fault");
+  const spawnsBefore = m.cx.spawns.length;
+  find(o.render(m.cx), "error-boundary-retry").__node.args.on_click({}, m.cx);
+  o._stageRenderError = new Error("persistent fault");
+  for (const fn of m.cx.spawns.splice(spawnsBefore)) await fn(m.cx);
+  assert.ok(o._stageRenderError, "failed recovery does not blindly clear _stageRenderError");
+});
+
+test("v0.14.0 review P0/P1 layout & lifecycle fixes: short hover flip, profile scroll, icon ver, fetchQuotas, resize, close()", async () => {
+  let panelHidden = false;
+  let quotaPayload = { data: [] };
+  const m = await loadMod({
+    home: ROOT,
+    layout: () => ({ id: "root", children: [{ id: "panel", hidden: panelHidden, content: { mod: "routing" } }] }),
+    exec: async (_cmd, args = []) => {
+      const joined = (args || []).join(" ");
+      if (joined.includes("/v1/magpie/quotas")) {
+        return { code: 0, stdout: `${JSON.stringify(quotaPayload)}\n__HM_HTTP_STATUS__:200`, stderr: "" };
+      }
+      return { code: 0, stdout: "", stderr: "" };
+    },
+  });
+  const stageEnts = [];
+  let entRedraws = 0;
+  m.cx.new = (Cls, initProps) => {
+    const view = new Cls(initProps);
+    view.init?.(initProps, m.cx);
+    const ent = { view, release() { return true; } };
+    stageEnts.push(ent);
+    return ent;
+  };
+  m.cx.notify = (target) => {
+    if (target && stageEnts.includes(target)) entRedraws += 1;
+    else m.cx.redraws += 1;
+  };
+
+  // 1. Short panel flips #quota-hover-card above instead of pinning to a 2px bottom slot, and marks acct cards flex_none.
+  const o = m.make({
+    loaded: true,
+    configReady: true,
+    offline: "",
+    remote: null,
+    size: { width: 336, height: 90 },
+    panelHeight: 220,
+  });
+  o.agents = [1, 2, 3].map((i) => ({ id: `codex-${i}`, color: "#5e95d7" }));
+  o.accounts = [{ key: "acct-0", name: "Acct 0", provider: "openai", model: "gpt-5" }];
+  o.quotas = {
+    codex: {
+      name: "Codex",
+      accounts: [1, 2].map((i) => ({ key: `k${i}`, user: `u${i}@ex.com`, windows: [{ name: "5 hours", remaining: 80 }] })),
+    },
+  };
+  o.hoveredQuotaProv = "codex";
+  const g = o.geometry();
+  const qTree = o.render(m.cx);
+  const qCard = find(qTree, "quota-hover-card");
+  const qTop = qCard.__node.args.top;
+  const qMaxH = qCard.__node.args.max_h;
+  assert.ok(qTop >= 34 && qTop + qMaxH <= 56 + g.H - 4, `flips above quota panel (${qTop}..${qTop + qMaxH} vs trigger ${56 + g.H})`);
+  assert.ok(qCard.__node.kids.some((k) => k?.__node?.methods?.has("flex_none")), "quota hover account cards mark flex_none");
+
+  // 2. Ultra-short clampPopoverLayout never exceeds panelH; #profile-menu-list scrolls even when panelHeight === 0.
+  o.hoveredQuotaProv = null;
+  o.panelHeight = 140;
+  o.agentMenu = {
+    agent: "codex-1", cliAgent: "codex", rowIndex: 0, gen: 1, loading: false, busy: "", error: "",
+    currentModel: "m1", models: Array.from({ length: 6 }, (_, i) => ({ id: `m${i}` })),
+  };
+  const aPop = find(o.render(m.cx), "agent-menu-popover");
+  assert.ok(aPop.__node.args.top + aPop.__node.args.max_h <= 140, "ultra-short panel clamps popover within panelHeight");
+  o.agentMenu = null;
+
+  o.panelHeight = 0;
+  o.size = { width: 336, height: 200 };
+  o.profiles = Array.from({ length: 8 }, (_, i) => ({ name: `p${i}`, summary: `s${i}` }));
+  o.profileMenuOpen = true;
+  const pList = find(o.render(m.cx), "profile-menu-list");
+  assert.ok(pList.__node.methods.has("overflow_y_scroll"), "#profile-menu-list scrolls even before measurement");
+  assert.equal(pList.__node.args.flex_shrink, 1);
+  o.profileMenuOpen = false;
+
+  // 3. #routing-main on_size_change clears stale panelHeight overrides.
+  o.panelHeight = 500;
+  find(o.render(m.cx), "routing-main").__node.args.on_size_change({ width: 336, height: 320 }, m.cx);
+  assert.equal(o.panelHeight, 0);
+  assert.equal(o.viewportHeight(), 320);
+
+  // 4. VersionedIconMap skips identical writes and fetchQuotas skips StageView redraws when icons are unchanged.
+  o.providerIcons.set("custom-gw", "openai");
+  const ver0 = o.providerIcons._hmVer;
+  o.providerIcons.set("custom-gw", "openai");
+  assert.equal(o.providerIcons._hmVer, ver0);
+
+  quotaPayload = { data: [{ provider: "new-prov", name: "New", icon: "anthropic", windows: [{ name: "5 hours", remaining: 70 }] }] };
+  const entBeforeNewIcon = entRedraws;
+  await o.fetchQuotas(m.cx);
+  assert.equal(entRedraws, entBeforeNewIcon + 1, "new discovered icon redraws StageView once on completion");
+
+  const entBeforeSteady = entRedraws;
+  await o.fetchQuotas(m.cx);
+  assert.equal(entRedraws, entBeforeSteady, "steady fetchQuotas with unchanged icons never redraws StageView");
+
+  // 5. close() wakes and terminates parked poll() / pollQuota() loops and blocks timer re-arm.
+  o.stopFrameTimer();
+  panelHidden = true;
+  o.alertsEnabled = false;
+  o._visCache.at = 0;
+  const pollP = o.poll(m.cx);
+  const quotaP = o.pollQuota(m.cx);
+  await Promise.resolve();
+  assert.equal(o.pollPaused, true);
+  assert.equal(o.quotaPaused, true);
+  o.close();
+  await Promise.all([pollP, quotaP]);
+  assert.equal(o._closed, true);
+  o.ensureFrameTimer(m.cx);
+  assert.equal(o._frameTimerActive, false);
+  assert.equal(o.applyTraceSnapshot({ object: "trace", seq: 99, routes: [] }, m.cx), false);
+});

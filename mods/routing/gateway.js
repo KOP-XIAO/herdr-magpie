@@ -348,6 +348,7 @@ export const gatewayMethods = {
   },
 
   applyTraceSnapshot(d, cx, opts = {}) {
+    if (this._closed) return false;
     const { sentAfter = this.seq, sentGen = this.traceGen, fromPoll = false } = opts;
     const seqBefore = this.seq;
     const routesBefore = this.routes.size;
@@ -418,11 +419,12 @@ export const gatewayMethods = {
   },
 
   async poll(cx) {
-    for (;;) {
+    while (!this._closed) {
       if (!this.wantsTracePolling()) {
         this.pollPaused = true;
         await this.waitForTraceResume();
         this.pollPaused = false;
+        if (this._closed) return;
         continue;
       }
       let sentGen = this.traceGen;
@@ -437,9 +439,11 @@ export const gatewayMethods = {
           ["-sS", "--max-time", "35", "-w", `${CURL_STATUS_MARKER}%{http_code}`, url],
           this.execOpts(40000),
         );
+        if (this._closed) return;
         const d = parseCurlJsonResponse(r);
         this.applyTraceSnapshot(d, cx, { sentAfter, sentGen, fromPoll: true });
       } catch (e) {
+        if (this._closed) return;
         if (sentGen !== this.traceGen || sentOkSeq !== this.traceOkSeq) continue;
         // If polling was paused while a long-poll request was in flight,
         // park immediately without counting that interruption as a trace fault.
@@ -479,6 +483,7 @@ export const gatewayMethods = {
           this.notifyAll(cx);
         }
         await this.sleepWithWaiters(cx, 4000, this._backoffWaiters);
+        if (this._closed) return;
       }
     }
   },
@@ -600,8 +605,10 @@ export const gatewayMethods = {
       this.notifyAll(cx2);
       this.spawnAction(cx2, async (/** @type {any} */ cx3) => {
         await this.loadDemo(cx3);
-        this._stageRenderError = null;
-        this.notifyAll(cx3);
+        if (!this.offline && this.loaded) {
+          this._stageRenderError = null;
+          this.notifyAll(cx3);
+        }
       });
       return;
     }
@@ -609,17 +616,23 @@ export const gatewayMethods = {
       this.notifyAll(cx2);
       this.spawnRecovery(cx2, async (/** @type {any} */ cx3) => {
         const res = await this.retryGateway(cx3);
-        this._stageRenderError = null;
-        this.notifyAll(cx3);
+        if (res) {
+          this._stageRenderError = null;
+          this.notifyAll(cx3);
+        }
         return res;
       });
       return;
     }
     this.notifyAll(cx2);
     this.spawnAction(cx2, async (/** @type {any} */ cx3) => {
+      const okBefore = this.traceOkSeq;
+      const quotasBefore = this.quotasAt;
       await Promise.allSettled([this.refreshAll(cx3), this.fetchQuotas(cx3)]);
-      this._stageRenderError = null;
-      this.notifyAll(cx3);
+      if (this.traceOkSeq !== okBefore || this.quotasAt !== quotasBefore) {
+        this._stageRenderError = null;
+        this.notifyAll(cx3);
+      }
     });
   },
 

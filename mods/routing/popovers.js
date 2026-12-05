@@ -19,13 +19,14 @@ import { computeBurnRate } from "./quota.js";
  */
 function clampPopoverLayout(panelH, desiredTop, estH, minTop, minMaxH = 120) {
   if (!(panelH > 0)) return { top: desiredTop, maxH: /** @type {number | null} */ (null) };
+  const effMin = Math.min(minMaxH, Math.max(48, Math.floor(panelH - minTop - 10)));
   const availBelow = panelH - desiredTop - 10;
   if (availBelow >= estH) {
-    return { top: desiredTop, maxH: Math.max(minMaxH, Math.floor(availBelow)) };
+    return { top: desiredTop, maxH: Math.max(effMin, Math.floor(availBelow)) };
   }
-  const fitEst = Math.min(estH, Math.max(minMaxH, panelH - minTop - 10));
+  const fitEst = Math.min(estH, Math.max(effMin, panelH - minTop - 10));
   const top = Math.max(minTop, Math.min(desiredTop, Math.floor(panelH - fitEst - 10)));
-  const maxH = Math.max(minMaxH, Math.floor(panelH - top - 10));
+  const maxH = Math.max(effMin, Math.floor(panelH - top - 10));
   return { top, maxH };
 }
 
@@ -57,13 +58,13 @@ function placeHoverCard(
     return { top: belowTop, maxH: Math.floor(panelH - belowTop - 8) };
   }
   const availAbove = triggerTop - 6 - minTop;
-  const availBelow = panelH - belowTop - 8;
-  if (availAbove >= Math.min(estH, minFlipH) && availAbove > availBelow) {
+  const availBelow = Math.max(0, panelH - belowTop - 8);
+  if (availAbove > availBelow && (availAbove >= Math.min(estH, minFlipH) || (availBelow < minBelowH && availAbove >= 36))) {
     const fitH = Math.min(estH, availAbove);
     const top = Math.max(minTop, Math.floor(triggerTop - 6 - fitH));
-    return { top, maxH: Math.floor(triggerTop - 6 - top) };
+    return { top, maxH: Math.max(0, Math.floor(triggerTop - 6 - top)) };
   }
-  return { top: belowTop, maxH: Math.max(minBelowH, Math.floor(availBelow)) };
+  return { top: belowTop, maxH: Math.floor(availBelow) };
 }
 
 /**
@@ -398,6 +399,7 @@ export const popoverMethods = {
       const writeInFlight = this.agentWrites.size > 0 || Boolean(this.profileBusy);
       const profEstH = Math.min(280, 44 + profs.length * 42);
       const profPos = clampPopoverLayout(panelH, 34 + dy, profEstH, 34 + dy);
+      const profListMaxH = profPos.maxH != null ? Math.min(240, Math.max(48, profPos.maxH - 42)) : 240;
       out.push(v_flex().id("profile-menu-popover").absolute().right(10).top(profPos.top).w(popW).overflow_hidden()
         .when(profPos.maxH != null, el => el.max_h(profPos.maxH))
         .p(8).gap(4).rounded(8).bg(sf.popBg).border(1).border_color(t.accent)
@@ -412,8 +414,7 @@ export const popoverMethods = {
         .child(h_flex().items_center().justify_between()
           .child(div().text_size(10.5).font_semibold().child("Switch Profile"))
           .when(Boolean(this.profileBusy), el => el.child(div().text_size(9).text_color(t.accent).child(`Switching ${this.profileBusy}…`))))
-        .child(v_flex().id("profile-menu-list").gap(4).min_h(0)
-          .when(profPos.maxH != null, el => el.max_h(Math.max(80, profPos.maxH - 36)).overflow_y_scroll())
+        .child(v_flex().id("profile-menu-list").max_h(profListMaxH).min_h(0).flex_shrink(1).overflow_y_scroll().gap(4)
           .children(profs.map((p) => {
             const isCur = p.name === this.activeProfile;
             return v_flex().id(`pick-profile-${p.name}`).flex_none().px(6).py(4).gap(2).rounded(5)
@@ -454,7 +455,7 @@ export const popoverMethods = {
             .child(div().flex_1().min_w(2))
             .when(Boolean(resetTxt), (el) => el.child(div().text_size(8).text_color(t.dim).flex_none().child(resetTxt)));
         });
-        return v_flex().p(6).gap(3).rounded(6).bg(sf.popWellBg).border(1).border_color(t.border)
+        return v_flex().flex_none().p(6).gap(3).rounded(6).bg(sf.popWellBg).border(1).border_color(t.border)
           .child(h_flex().items_center().gap(5)
             .child(div().size(5).rounded(2.5).bg(dotCol).flex_none())
             .child(div().text_size(9.5).font_semibold().text_color(t.foreground).truncate().child(lbl))

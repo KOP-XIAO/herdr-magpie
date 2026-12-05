@@ -73,9 +73,11 @@ class StageView extends View {
       const hadErr = Boolean(host._stageRenderError);
       host._stageRenderError = err || new Error("Stage render error");
       if (!hadErr) {
-        host._asyncCx?.timer?.after?.(0, (/** @type {any} */ cx2) => {
-          cx2?.notify?.();
-        });
+        try {
+          host._asyncCx?.timer?.after?.(0, (/** @type {any} */ cx2) => {
+            try { cx2?.notify?.(); } catch (_) {}
+          });
+        } catch (_) {}
       }
       return div().relative().size_full();
     }
@@ -249,6 +251,7 @@ export default class Routing extends View {
     /** @type {any} */
     this._stageEntity = null;
     this._stageDirtyOnShow = false;
+    this._closed = false;
     /** @type {any} */
     this._stageRenderError = null;
     this.panelHeight = 0;
@@ -307,7 +310,7 @@ export default class Routing extends View {
   /** @param {any} [cx] */
   ensureFrameTimer(cx) {
     const hostCx = cx || this._asyncCx;
-    if (this.demo || this.offline || !hostCx?.timer?.every || this._frameTimerActive) return;
+    if (this._closed || this.demo || this.offline || !hostCx?.timer?.every || this._frameTimerActive) return;
     try {
       const task = hostCx.timer.every(FRAME, (/** @type {any} */ cx2) => {
         this.onFrameTick(cx2);
@@ -329,6 +332,7 @@ export default class Routing extends View {
   }
 
   close() {
+    this._closed = true;
     this.stopFrameTimer();
     if (typeof this._idleTimer?.cancel === "function") {
       try { this._idleTimer.cancel(); } catch (_) {}
@@ -338,6 +342,10 @@ export default class Routing extends View {
       try { this._updateTimer.cancel(); } catch (_) {}
     }
     this._updateTimer = null;
+    this.drainWaiters(this._tracePauseWaiters);
+    this.drainWaiters(this._quotaPauseWaiters);
+    this.drainWaiters(this._backoffWaiters);
+    this.drainWaiters(this._quotaSleepWaiters);
     this.clearCopiedState();
     this.resetBrandZone();
     try { (/** @type {any} */ (this.requestsScroll))?.release?.(); } catch (_) {}
@@ -400,7 +408,7 @@ export default class Routing extends View {
 
   /** @param {any} cx2 */
   onIdleHeartbeat(cx2) {
-    if (this.demo) return;
+    if (this._closed || this.demo) return;
     const prevVisible = this._lastPanelVisible;
     const { winVisible, panelVisible } = this.readVisibility(true);
     this.syncVisibility(winVisible, panelVisible);
@@ -415,7 +423,7 @@ export default class Routing extends View {
 
   /** @param {any} cx2 */
   onFrameTick(cx2) {
-    if (this.demo) {
+    if (this._closed || this.demo) {
       this.stopFrameTimer();
       return;
     }
@@ -477,8 +485,14 @@ export default class Routing extends View {
     const changed = nextBare !== this.bare;
     this.bare = nextBare;
     if (changed) {
-      this._stageEntity?.set_props?.({ hostId: this._hostId, bare: this.bare });
-      this.notifyStage(cx);
+      let synced = false;
+      if (typeof this._stageEntity?.set_props === "function") {
+        try {
+          this._stageEntity.set_props({ hostId: this._hostId, bare: this.bare });
+          synced = true;
+        } catch (_) {}
+      }
+      if (!synced) this.notifyStage(cx);
     }
   }
 
@@ -847,11 +861,15 @@ export default class Routing extends View {
     const { winVisible, panelVisible } = this.readVisibility(true);
     if (!this.demo) {
       this.syncVisibility(winVisible, panelVisible);
-      if (panelVisible && this._stageDirtyOnShow) {
-        this._stageDirtyOnShow = false;
-        this._asyncCx?.timer?.after?.(0, (/** @type {any} */ cx3) => {
-          this.notifyStage(cx3);
-        });
+      if (panelVisible && this._stageDirtyOnShow && this._stageEntity) {
+        if (typeof this._asyncCx?.timer?.after === "function") {
+          try {
+            this._asyncCx.timer.after(0, (/** @type {any} */ cx3) => {
+              this.notifyStage(cx3);
+            });
+            this._stageDirtyOnShow = false;
+          } catch (_) {}
+        }
       }
     }
     const t = /** @type {Record<string, import("gpui-kit").Color>} */ (theme());
@@ -926,7 +944,7 @@ export default class Routing extends View {
     const brandZone = this.renderBrandZone(t, cliCtrl, rawRemote, bare, sf);
     const showBrandNotes = this.brandStage === "card" && !this.demo && Boolean(this.modVersion);
     const refreshBusy = Boolean(this.traceBusy || this.quotaBusy);
-    const showRemote = Boolean(this.remote) && !hasProfiles;
+    const showRemote = Boolean(this.remote);
     const syncBtn = !this.offline
       ? h_flex().id("refresh-all").size(20).rounded(5).items_center().justify_center().flex_none()
         .cursor_pointer()
@@ -978,6 +996,7 @@ export default class Routing extends View {
         .on_size_change((size, cx2) => {
           const rawH = Number(size?.height);
           if (Number.isFinite(rawH) && rawH > 0 && Math.abs(rawH - (this._rawPanelHeight || 0)) >= 2) {
+            this.panelHeight = 0;
             this._rawPanelHeight = rawH;
             cx2.notify();
           }
@@ -992,7 +1011,8 @@ export default class Routing extends View {
             .when(Boolean(syncBtn), el => el.child(syncBtn))
             .when(showRemote, el => el
               .child(div().id("remote-host-tag").text_size(9.5).text_color(t.dim)
-                .min_w(0).max_w(g.W <= 280 ? 96 : 120).truncate().child(this.remote)))
+                .min_w(0).max_w(hasProfiles ? (g.W <= 280 ? 52 : 76) : (g.W <= 280 ? 96 : 120))
+                .truncate().tooltip(rawRemote || this.remote).child(this.remote)))
             .when(hasProfiles, el => el
               .child(h_flex().id("profile-toggle").px(5).py(1).gap(3).rounded(4).items_center().flex_none()
                 .cursor_pointer().bg(this.profileMenuOpen ? t.selected : sf.chipBg)
@@ -1021,7 +1041,7 @@ export default class Routing extends View {
                     });
                   }
                 })
-                .child(div().text_size(9).font_medium().text_color(t.muted).max_w(g.W <= 280 ? 84 : 120).truncate().child(this.activeProfile || "Profile"))
+                .child(div().text_size(9).font_medium().text_color(t.muted).max_w(showRemote ? (g.W <= 280 ? 64 : 88) : (g.W <= 280 ? 84 : 120)).truncate().child(this.activeProfile || "Profile"))
                 .child(div().text_size(8.5).text_color(t.dim).flex_none().child("▾"))))))
         .when(Boolean(this.offline), el => {
           const showRecovery = this.hasRecoverableFault();

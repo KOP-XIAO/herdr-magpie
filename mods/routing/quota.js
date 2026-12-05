@@ -805,10 +805,12 @@ export const quotaMethods = {
         throw new Error(d?.error?.message || "invalid quota payload");
       }
       const qNow = Date.now();
+      const iconsVerBefore = this.providerIcons?._hmVer ?? 0;
       this.quotas = this.groupQuotaEntries(d.data, qNow);
       this.quotasAt = qNow;
       this.recordQuotaTelemetry(qNow);
-      if (this.notifyAll) this.notifyAll(cx);
+      const iconsChanged = (this.providerIcons?._hmVer ?? 0) !== iconsVerBefore;
+      if (iconsChanged && this.notifyAll) this.notifyAll(cx);
       else cx?.notify();
     })().finally(async () => {
       try {
@@ -818,8 +820,7 @@ export const quotaMethods = {
         if (mySeq === this.quotaFetchSeq) {
           this.quotaBusy = false;
           this.quotaInFlight = null;
-          if (this.notifyAll) this.notifyAll(cx);
-          else cx?.notify();
+          cx?.notify();
         }
       }
     });
@@ -827,21 +828,23 @@ export const quotaMethods = {
   },
 
   async pollQuota(cx) {
-    for (;;) {
+    while (!this._closed) {
       if (!this.wantsQuotaPolling()) {
         this.quotaPaused = true;
         await this.waitForQuotaResume();
         this.quotaPaused = false;
+        if (this._closed) return;
         continue;
       }
       const fetchEpoch = this.targetEpoch;
       try { await this.fetchQuotas(cx); } catch (_) { /* keep the last numbers */ }
+      if (this._closed) return;
       if (this.targetEpoch !== fetchEpoch) continue;
       let sleepBase = 0;
       const panelVisible = this.isPanelVisible();
       let isBg = !panelVisible;
       let nextWait = panelVisible ? QUOTA_POLL_MS : QUOTA_POLL_BG_MS;
-      for (;;) {
+      while (!this._closed) {
         if (nextWait <= 0 || this.targetEpoch !== fetchEpoch) break;
         sleepBase = Date.now();
         this._quotaSleepIsBg = isBg;
@@ -851,6 +854,7 @@ export const quotaMethods = {
         } finally {
           this._quotaSleepIsBg = false;
         }
+        if (this._closed) return;
         if (this.targetEpoch !== fetchEpoch) break;
         if (!this.wantsQuotaPolling()) break;
         if (this._quotaSleepShortened && this.isPanelVisible()) {
