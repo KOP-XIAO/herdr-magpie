@@ -149,6 +149,8 @@ Edit `~/.config/herdr-app/mods/routing/config.json`:
 }
 ```
 
+When `"remote"` connects to `127.0.0.1:3425` (or `localhost:3425` / `[::1]:3425`) on that remote host, right-clicking an agent pill to switch model or reasoning effort and switching profiles from the top bar also execute `magpie` CLI commands on that remote host through `herdr-core`. `config.json` also supports `"backgroundPolling": "all" | "quota" | "off"` (default `"all"`) to control polling while the panel is hidden.
+
 On Windows, the config file lives at `%USERPROFILE%\.config\herdr-app\mods\routing\config.json`. In PowerShell, write it as a single BOM-free UTF-8 line (PowerShell 5.1 `Set-Content -Encoding UTF8` writes a UTF-8 BOM that breaks JSON parsing, and multi-line Here-Strings are error-prone to paste):
 
 ```powershell

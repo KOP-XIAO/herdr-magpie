@@ -4,7 +4,7 @@ import {
   HTTP_REASONS, PROMPT_PART_COLORS, PROMPT_PART_NAMES,
   iconEl, agentLabel, shortModelName,
   computeTimingPhases, rgba, effortTone, routeSourceInfo, provLabel,
-  fmtRouteTime, elapsedSinceIso,
+  fmtRouteTime, elapsedSinceIso, redactDiagnosticText,
 } from "./utils.js";
 
 /**
@@ -134,6 +134,62 @@ function buildDetailSegBar(t, detailBarW, segs, totalVal, hPx) {
 }
 
 /**
+ * Build a plain-text diagnostic summary for an expanded request row.
+ * Redacts private source IDs, credentials, emails, and user home paths when `app.masked` is enabled.
+ * @param {import("./main.js").RoutingInstance} app
+ * @param {any} r
+ * @param {{
+ *   src: ReturnType<typeof routeSourceInfo>,
+ *   agent: string,
+ *   acct: string,
+ *   time: string,
+ *   stat: string,
+ *   modelLabel: string,
+ *   metrics: string,
+ *   detailRuleText: string,
+ * }} state
+ * @param {any[]} phases
+ */
+function formatRouteDiagnostic(app, r, state, phases) {
+  const { src, agent, acct, time, stat, modelLabel, metrics, detailRuleText } = state;
+  const lines = [
+    [
+      time || null,
+      `${agentLabel(agent)} -> ${acct}`,
+      modelLabel || null,
+      r.status ? `HTTP ${r.status}` : (r.done ? "done" : "active"),
+      stat || null,
+    ].filter(Boolean).join(" | "),
+  ];
+  if (metrics) lines.push(metrics);
+  if (r.prompt?.tokens > 0) {
+    const ctxWin = r.prompt.window > 0 ? ` / ${app.fmtTok(r.prompt.window)}` : "";
+    const ctxTurns = r.prompt.turns ? ` (${r.prompt.turns}t)` : "";
+    lines.push(`Context: ${app.fmtTok(r.prompt.tokens)}${ctxWin}${ctxTurns}`);
+  }
+  if (phases.length > 0) {
+    lines.push(`Timing: ${phases.map((p) => `${p.label} ${app.fmtMs(p.ms)}`).join(", ")} (total ${app.fmtMs(Math.round(r.ms || 0))})`);
+  }
+  if (detailRuleText) lines.push(detailRuleText);
+  if (src.rawId) {
+    const srcKind = src.isSession ? "session" : "conv";
+    lines.push(app.masked ? `Source: ${srcKind}` : `Source: ${srcKind} ${src.rawId}`);
+  }
+  if (r.tries?.length > 0) {
+    const triesTxt = r.tries.map((/** @type {any} */ tr, /** @type {number} */ idx) => {
+      const entry = app.seatEntry(r, tr);
+      const tSeat = (entry?.key ? app.acctOf(entry.key) : app.acctOf(tr.id)) || entry;
+      const tName = tSeat ? app.seatDisplayName(tSeat) : app.seatDisplayName(null, provLabel(tr.name || tr.id || "?"));
+      const tStat = !tr.done ? "active" : `${tr.status || "ok"}${tr.ms ? ` (${app.fmtMs(tr.ms)})` : ""}`;
+      return `#${idx + 1} ${tName} ${tStat}`;
+    }).join(", ");
+    lines.push(`Tries: ${triesTxt}`);
+  }
+  const text = lines.join("\n");
+  return app.masked ? redactDiagnosticText(text) : text;
+}
+
+/**
  * Render the expanded breakdown drawer (prompt context, timing phases, affinity/source badges, try rows).
  * @param {import("./main.js").RoutingInstance} app
  * @param {any} r
@@ -143,6 +199,10 @@ function buildDetailSegBar(t, detailBarW, segs, totalVal, hPx) {
  *   sf: any,
  *   rowInnerW: number,
  *   src: ReturnType<typeof routeSourceInfo>,
+ *   agent: string,
+ *   acct: string,
+ *   time: string,
+ *   stat: string,
  *   modelLabel: string,
  *   metrics: string,
  *   detailRuleText: string,
@@ -152,6 +212,7 @@ function buildDetailSegBar(t, detailBarW, segs, totalVal, hPx) {
 function renderExpandedDetail(app, r, state) {
   const { t, pal, sf, rowInnerW, src, modelLabel, metrics, detailRuleText, detailRuleTooltip } = state;
   const detailBarW = Math.max(120, Math.round(rowInnerW - 22));
+  const copied = app._copiedRouteId === r.id;
 
   /** @type {any} */
   let ctxBlock = null;
@@ -270,7 +331,7 @@ function renderExpandedDetail(app, r, state) {
         app.selectedSource = srcFiltered ? null : src.rawId;
         app.selectedAgent = null;
         app.selectedAcct = null;
-        cx2.notify();
+        app.notifyAll(cx2);
       })
       .child(div().w(3).h(9).rounded(2).bg(src.color).flex_none())
       .child(srcTxt));
@@ -299,7 +360,38 @@ function renderExpandedDetail(app, r, state) {
 
   return v_flex().id(`req-detail-${r.id}`).mt(5).px(8).py(6).gap(3).rounded(6).min_w(0).overflow_hidden()
     .bg(sf.cardBg).border(1).border_color(t.border)
-    .child(div().text_size(9.5).text_color(t.muted).min_w(0).truncate().child(modelLabel))
+    .child(h_flex().items_center().justify_between().gap(6).min_w(0)
+      .child(div().text_size(9.5).text_color(t.muted).min_w(0).flex_1().truncate().child(modelLabel))
+      .child(div().id(`detail-copy-${r.id}`).px(5).py(1).rounded(4).text_size(8.5).flex_none()
+        .cursor_pointer()
+        .bg(copied ? rgba(pal.ok, 0.14) : sf.innerChipBg)
+        .border(1).border_color(copied ? pal.ok : t.border)
+        .text_color(copied ? pal.ok : t.muted)
+        .hover(s => s.bg(t.hover).text_color(t.foreground))
+        .tooltip(copied ? "Copied to clipboard" : "Copy diagnostic summary")
+        .on_click((_e, cx2) => {
+          cx2.stop_propagation();
+          if (typeof cx2?.write_to_clipboard !== "function") return;
+          const summary = formatRouteDiagnostic(app, r, state, phases);
+          try {
+            cx2.write_to_clipboard(summary);
+          } catch (_) {
+            return;
+          }
+          if (typeof app.clearCopiedState === "function") {
+            app.clearCopiedState();
+          } else if (typeof app._copiedTimer?.cancel === "function") {
+            try { app._copiedTimer.cancel(); } catch (_) {}
+          }
+          app._copiedRouteId = r.id;
+          app._copiedTimer = cx2?.timer?.after?.(1500, (/** @type {any} */ cx3) => {
+            if (app._copiedRouteId === r.id) app._copiedRouteId = null;
+            app._copiedTimer = null;
+            cx3?.notify?.();
+          }) || null;
+          cx2.notify();
+        })
+        .child(copied ? "Copied" : "Copy")))
     .when(Boolean(metrics), el => el.child(div().text_size(9.5).text_color(t.dim).min_w(0).truncate().child(metrics)))
     .when(Boolean(detailRuleText), el => el.child(div().id(`detail-rule-${r.id}`).text_size(8.5).text_color(t.dim).min_w(0).truncate()
       .when(Boolean(detailRuleTooltip), rEl => rEl.tooltip(detailRuleTooltip))
@@ -447,7 +539,9 @@ export const requestMethods = {
 
     const detailBlock = expanded
       ? renderExpandedDetail(this, r, {
-        t, pal, sf, rowInnerW, src, modelLabel, metrics, detailRuleText, detailRuleTooltip,
+        t, pal, sf, rowInnerW, src, agent,
+        acct: doneModel ? doneModel.acct : liveBase.acct,
+        time, stat, modelLabel, metrics, detailRuleText, detailRuleTooltip,
       })
       : null;
 
@@ -522,7 +616,7 @@ export const requestMethods = {
               this.selectedSource = srcFilteredRow ? null : src.rawId;
               this.selectedAgent = null;
               this.selectedAcct = null;
-              cx2.notify();
+              this.notifyAll(cx2);
             })
             .child(div().w(srcFilteredRow ? 4 : 3).h(10).rounded(2).bg(src.color).flex_none())))
         .when(Boolean(src.kindLabel), el => el.child(

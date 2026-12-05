@@ -808,7 +808,8 @@ export const quotaMethods = {
       this.quotas = this.groupQuotaEntries(d.data, qNow);
       this.quotasAt = qNow;
       this.recordQuotaTelemetry(qNow);
-      cx?.notify();
+      if (this.notifyAll) this.notifyAll(cx);
+      else cx?.notify();
     })().finally(async () => {
       try {
         const held = Date.now() - t0;
@@ -817,7 +818,8 @@ export const quotaMethods = {
         if (mySeq === this.quotaFetchSeq) {
           this.quotaBusy = false;
           this.quotaInFlight = null;
-          cx?.notify();
+          if (this.notifyAll) this.notifyAll(cx);
+          else cx?.notify();
         }
       }
     });
@@ -1301,8 +1303,13 @@ export const quotaMethods = {
           )));
       }
       if (!rows.length) rows.push(div().text_size(10).text_color(t.dim).child("No quota reported yet."));
-      const body = div().relative().max_h(360).min_h(0).flex_shrink(1)
-        .child(v_flex().id("quota-body").max_h(360).min_h(0).flex_shrink(1)
+      const panelH = this.viewportHeight?.() || 0;
+      const stageH = this.geometry().H;
+      const quotaBodyMaxH = panelH > 0
+        ? Math.max(110, Math.min(360, Math.floor((panelH - stageH - 180) * 0.55)))
+        : 360;
+      const body = div().relative().max_h(quotaBodyMaxH).min_h(0).flex_shrink(1)
+        .child(v_flex().id("quota-body").max_h(quotaBodyMaxH).min_h(0).flex_shrink(1)
           .overflow_y_scroll().px(6).pt(4).pb(10).gap(6)
           .on_mouse_up("left", (_e, cx2) => { commitAnyDrag(cx2); })
           .children(rows))

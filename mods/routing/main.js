@@ -36,6 +36,52 @@ import { requestMethods } from "./requests.js";
  * @typedef {Routing & Record<string, any>} RoutingInstance
  */
 
+/** @type {Map<number, RoutingInstance>} */
+const STAGE_HOSTS = new Map();
+let nextStageHostId = 1;
+
+/** Retained nested view so 30 FPS stage animations do not rebuild Quota/Requests rows. */
+class StageView extends View {
+  /** @param {any} initProps */
+  init(initProps) {
+    this.hostId = Number(initProps?.hostId || 0);
+    this.bare = Boolean(initProps?.bare);
+  }
+
+  /** @param {any} nextProps */
+  update(nextProps) {
+    if (nextProps?.hostId != null) this.hostId = Number(nextProps.hostId);
+    if (typeof nextProps?.bare === "boolean") this.bare = nextProps.bare;
+  }
+
+  render() {
+    const host = STAGE_HOSTS.get(this.hostId);
+    if (!host || host.offline) return div().relative().size_full();
+    try {
+      const t = /** @type {Record<string, import("gpui-kit").Color>} */ (theme());
+      const pal = statusPalette(t);
+      const bare = host.isBare();
+      const sf = surfaceTokens(t, bare);
+      const g = host.geometry();
+      const now = Date.now();
+      const animNow = host.demo ? 620 : now;
+      const state = host.stageRenderState();
+      const children = host.renderStageChildren({ t, pal, sf, g, ...state, animNow, now });
+      host._stageRenderError = null;
+      return div().relative().size_full().children(children);
+    } catch (err) {
+      const hadErr = Boolean(host._stageRenderError);
+      host._stageRenderError = err || new Error("Stage render error");
+      if (!hadErr) {
+        host._asyncCx?.timer?.after?.(0, (/** @type {any} */ cx2) => {
+          cx2?.notify?.();
+        });
+      }
+      return div().relative().size_full();
+    }
+  }
+}
+
 export default class Routing extends View {
   /**
    * @param {any} _props
@@ -197,8 +243,32 @@ export default class Routing extends View {
     this._frameTimerActive = false;
     /** @type {any} */
     this._idleTimer = null;
+    /** @type {any} */
+    this._updateTimer = null;
+    this._hostId = nextStageHostId++;
+    /** @type {any} */
+    this._stageEntity = null;
+    this._stageDirtyOnShow = false;
+    /** @type {any} */
+    this._stageRenderError = null;
+    this.panelHeight = 0;
+    this._rawPanelHeight = 0;
+    /** @type {any} */
+    this._copiedRouteId = null;
+    /** @type {any} */
+    this._copiedTimer = null;
 
     if (checking?.()) return;
+
+    if (typeof cx?.new === "function") {
+      STAGE_HOSTS.set(this._hostId, this);
+      try {
+        this._stageEntity = cx.new(StageView, { hostId: this._hostId, bare: this.bare });
+      } catch (_) {
+        this._stageEntity = null;
+        STAGE_HOSTS.delete(this._hostId);
+      }
+    }
 
     cx.spawn(async (/** @type {any} */ cx2) => {
       await this.initTarget(cx2);
@@ -206,7 +276,7 @@ export default class Routing extends View {
       cx2.spawn(async (/** @type {any} */ cx3) => this.poll(cx3));
       cx2.spawn(async (/** @type {any} */ cx3) => this.pollQuota(cx3));
     });
-    cx.timer.every(60000, (/** @type {any} */ cx2) => {
+    this._updateTimer = cx.timer.every(60000, (/** @type {any} */ cx2) => {
       this.maybeCheckUpdate(cx2, "routine");
     });
     try {
@@ -250,7 +320,77 @@ export default class Routing extends View {
     }
   }
 
+  clearCopiedState() {
+    if (typeof this._copiedTimer?.cancel === "function") {
+      try { this._copiedTimer.cancel(); } catch (_) {}
+    }
+    this._copiedTimer = null;
+    this._copiedRouteId = null;
+  }
+
+  close() {
+    this.stopFrameTimer();
+    if (typeof this._idleTimer?.cancel === "function") {
+      try { this._idleTimer.cancel(); } catch (_) {}
+    }
+    this._idleTimer = null;
+    if (typeof this._updateTimer?.cancel === "function") {
+      try { this._updateTimer.cancel(); } catch (_) {}
+    }
+    this._updateTimer = null;
+    this.clearCopiedState();
+    this.resetBrandZone();
+    try { (/** @type {any} */ (this.requestsScroll))?.release?.(); } catch (_) {}
+    try { (/** @type {any} */ (this._menuFocus))?.release?.(); } catch (_) {}
+    STAGE_HOSTS.delete(this._hostId);
+    try { this._stageEntity?.release?.(); } catch (_) {}
+    this._stageEntity = null;
+  }
+
+  viewportHeight() {
+    if (this.panelHeight > 0) return this.panelHeight;
+    if (this._rawPanelHeight > 0) {
+      const sObj = /** @type {any} */ (settings);
+      const z = Number(typeof sObj === "function" ? sObj()?.zoom : sObj?.zoom);
+      const zoom = Number.isFinite(z) && z > 0 ? z : 1;
+      return this._rawPanelHeight / zoom;
+    }
+    return this.size?.height > 260 ? this.size.height : 0;
+  }
+
+  /** @param {any} [cx] */
+  notifyStage(cx) {
+    if (!this._stageEntity) return false;
+    try {
+      const hostCx = cx || this._asyncCx;
+      if (typeof hostCx?.notify !== "function") return false;
+      hostCx.notify(this._stageEntity);
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /**
+   * Notify both the root panel view and retained stage child entity.
+   * @param {any} [cx]
+   * @param {boolean} [fromStage]
+   */
+  notifyAll(cx, fromStage = false) {
+    if (fromStage) {
+      try { cx?.notify?.(); } catch (_) {}
+      try { this._asyncCx?.notify?.(); } catch (_) {}
+      return;
+    }
+    try { cx?.notify?.(); } catch (_) {}
+    if (this._stageEntity) this.notifyStage(cx);
+  }
+
   stopFrameTimer() {
+    if (this._frameTimer == null) {
+      this._frameTimerActive = false;
+      return;
+    }
     if (typeof this._frameTimer?.cancel === "function") {
       try { this._frameTimer.cancel(); } catch (_) {}
     }
@@ -264,8 +404,9 @@ export default class Routing extends View {
     const prevVisible = this._lastPanelVisible;
     const { winVisible, panelVisible } = this.readVisibility(true);
     this.syncVisibility(winVisible, panelVisible);
-    if (prevVisible === false && panelVisible === true) {
-      cx2?.notify?.();
+    if (panelVisible && (prevVisible === false || this._stageDirtyOnShow)) {
+      this._stageDirtyOnShow = false;
+      this.notifyAll(cx2);
     }
     if (panelVisible && this.needsFrameLoop()) {
       this.ensureFrameTimer(cx2 || this._asyncCx);
@@ -315,20 +456,30 @@ export default class Routing extends View {
     if (secTick) this.lastSecTick = now;
     if (changed || secTick) {
       this._lastAnimDrawAt = now;
-      cx2.notify();
+      this.notifyAll(cx2);
     } else if (animating) {
       if (this.isWindowActive() || now < this._lastAnimDrawAt || now - this._lastAnimDrawAt >= BG_FRAME) {
         this._lastAnimDrawAt = now;
-        cx2.notify();
+        if (this._stageEntity) this.notifyStage(cx2);
+        else cx2.notify();
       }
     } else if (!this.needsFrameLoop()) {
       this.stopFrameTimer();
     }
   }
 
-  /** @param {any} _props */
-  update(_props) {
-    this.bare = Boolean(_props?.bare);
+  /**
+   * @param {any} _props
+   * @param {any} [cx]
+   */
+  update(_props, cx) {
+    const nextBare = Boolean(_props?.bare);
+    const changed = nextBare !== this.bare;
+    this.bare = nextBare;
+    if (changed) {
+      this._stageEntity?.set_props?.({ hostId: this._hostId, bare: this.bare });
+      this.notifyStage(cx);
+    }
   }
 
   isBare() {
@@ -387,7 +538,9 @@ export default class Routing extends View {
    */
   syncVisibility(winVisible, panelVisible) {
     const prevVisible = this._lastPanelVisible;
+    const visible = Boolean(winVisible && panelVisible);
     this._lastPanelVisible = panelVisible;
+    if (!visible) this._stageDirtyOnShow = true;
     this.wakePausedLoops({ winVisible, panelVisible });
     if (panelVisible === true && this._quotaSleepIsBg) {
       this._quotaSleepShortened = true;
@@ -497,6 +650,7 @@ export default class Routing extends View {
         retired = true;
       }
     }
+    if (retired) this._stageDirtyOnShow = true;
     return retired;
   }
 
@@ -662,15 +816,7 @@ export default class Routing extends View {
     return out;
   }
 
-  renderBody() {
-    const { winVisible, panelVisible } = this.readVisibility(true);
-    if (!this.demo) this.syncVisibility(winVisible, panelVisible);
-    const t = /** @type {Record<string, import("gpui-kit").Color>} */ (theme());
-    const pal = statusPalette(t);
-    const bare = this.isBare();
-    const sf = surfaceTokens(t, bare);
-    const now = Date.now();
-    const g = this.geometry();
+  stageRenderState() {
     const views = this.derivedViews();
     const inFlightAllUnfiltered = views.inFlightAll;
     const liveAgents = new Set(), liveSeats = new Map();
@@ -683,7 +829,6 @@ export default class Routing extends View {
         liveSeats.set(f.seat, f.color);
       }
     }
-
     for (const r of inFlightAllUnfiltered) {
       const agent = r.agent || "agent";
       if (this.agentIndex(agent) < 0) continue;
@@ -691,16 +836,36 @@ export default class Routing extends View {
       const key = this.seatEntry(r, r.tries?.[r.tries.length - 1])?.key;
       if (key && this.acctIndex(key) >= 0) liveSeats.set(key, hueOf(agent));
     }
-
-    const animNow = this.demo ? 620 : now;
     const focusAgent = this.hoveredAgent || this.selectedAgent;
     const focusAcct = this.hoveredAcct || this.selectedAcct;
     const hovering = Boolean(focusAgent || focusAcct);
     const hasLive = liveAgents.size > 0 && !hovering;
-    const children = this.renderStageChildren({
-      t, pal, sf, g, liveAgents, liveSeats, hasLive, hovering,
-      focusAgent, focusAcct, animNow, now,
-    });
+    return { liveAgents, liveSeats, hasLive, hovering, focusAgent, focusAcct };
+  }
+
+  renderBody() {
+    const { winVisible, panelVisible } = this.readVisibility(true);
+    if (!this.demo) {
+      this.syncVisibility(winVisible, panelVisible);
+      if (panelVisible && this._stageDirtyOnShow) {
+        this._stageDirtyOnShow = false;
+        this._asyncCx?.timer?.after?.(0, (/** @type {any} */ cx3) => {
+          this.notifyStage(cx3);
+        });
+      }
+    }
+    const t = /** @type {Record<string, import("gpui-kit").Color>} */ (theme());
+    const pal = statusPalette(t);
+    const bare = this.isBare();
+    const sf = surfaceTokens(t, bare);
+    const now = Date.now();
+    const g = this.geometry();
+    const views = this.derivedViews();
+    const inFlightAllUnfiltered = views.inFlightAll;
+    const animNow = this.demo ? 620 : now;
+    const stageChild = this._stageEntity
+      ? this._stageEntity
+      : this.renderStageChildren({ t, pal, sf, g, ...this.stageRenderState(), animNow, now });
 
     /** @param {any} r */
     const matchesFilter = (r) => {
@@ -783,12 +948,16 @@ export default class Routing extends View {
       .on_hover((isOn, cx2) => {
         if (!isOn) {
           let changed = false;
-          if (this.stageHovered) { this.stageHovered = false; changed = true; }
-          if (this.hoveredAgent !== null) { this.hoveredAgent = null; changed = true; }
-          if (this.hoveredAcct !== null) { this.hoveredAcct = null; changed = true; }
+          let stageChanged = false;
+          if (this.stageHovered) { this.stageHovered = false; changed = true; stageChanged = true; }
+          if (this.hoveredAgent !== null) { this.hoveredAgent = null; changed = true; stageChanged = true; }
+          if (this.hoveredAcct !== null) { this.hoveredAcct = null; changed = true; stageChanged = true; }
           if (this.hoveredQuotaProv !== null) { this.hoveredQuotaProv = null; changed = true; }
           if (this.brandStage || this.brandHovered.size) { this.resetBrandZone(); changed = true; }
-          if (changed) cx2.notify();
+          if (changed) {
+            if (stageChanged) this.notifyAll(cx2);
+            else cx2.notify();
+          }
         }
       })
       .on_mouse_down("left", (_e, cx2) => {
@@ -806,6 +975,13 @@ export default class Routing extends View {
         });
       })
       .child(v_flex().id("routing-main").size_full()
+        .on_size_change((size, cx2) => {
+          const rawH = Number(size?.height);
+          if (Number.isFinite(rawH) && rawH > 0 && Math.abs(rawH - (this._rawPanelHeight || 0)) >= 2) {
+            this._rawPanelHeight = rawH;
+            cx2.notify();
+          }
+        })
         .child((bare
           ? h_flex().h(32).flex_none().px(HEADER_GUTTER).gap(8).items_center()
           : h_flex().px(HEADER_GUTTER).pt(HEADER_TOP).pb(6).gap(8).items_center())
@@ -825,6 +1001,7 @@ export default class Routing extends View {
                 .tooltip("Switch Magpie routing profile")
                 .on_click((_, cx2) => {
                   cx2.stop_propagation();
+                  const stageHoverCleared = this.hoveredAcct !== null || this.hoveredAgent !== null;
                   this.agentMenu = null;
                   this.hoveredQuotaProv = null;
                   this.hoveredAcct = null;
@@ -834,7 +1011,8 @@ export default class Routing extends View {
                   if (nextOpen) {
                     this.spawnAction(cx2, (/** @type {any} */ cx3) => this.loadProfiles(cx3));
                   }
-                  cx2.notify();
+                  if (stageHoverCleared) this.notifyAll(cx2);
+                  else cx2.notify();
                   if (nextOpen) {
                     cx2?.timer?.after?.(0, () => {
                       if (this.agentMenu || this.profileMenuOpen) {
@@ -847,7 +1025,7 @@ export default class Routing extends View {
                 .child(div().text_size(8.5).text_color(t.dim).flex_none().child("▾"))))))
         .when(Boolean(this.offline), el => {
           const showRecovery = this.hasRecoverableFault();
-          const canStartLocal = this.cliControlState().targetOk;
+          const canStartLocal = !this.remote && this.cliControlState().targetOk;
           const startErrText = this.formatStartGatewayError();
           const startErrColor = this.startGatewayError?.kind === "pending" ? pal.warn : pal.err;
           return el.child(v_flex().px(12).py(16).gap(10)
@@ -878,23 +1056,28 @@ export default class Routing extends View {
           .child(div().id("stage-card").relative().mx(10).mb(8).p(6).rounded(10).bg(sf.cardBg).border(1).border_color(t.border)
             .on_hover((isOn, cx2) => {
               let changed = false;
+              let stageChanged = false;
               if (this.stageHovered !== isOn) { this.stageHovered = isOn; changed = true; }
               if (!isOn) {
-                if (this.hoveredAgent !== null) { this.hoveredAgent = null; changed = true; }
-                if (this.hoveredAcct !== null) { this.hoveredAcct = null; changed = true; }
+                if (this.hoveredAgent !== null) { this.hoveredAgent = null; changed = true; stageChanged = true; }
+                if (this.hoveredAcct !== null) { this.hoveredAcct = null; changed = true; stageChanged = true; }
               }
-              if (changed) cx2.notify();
+              if (changed) {
+                if (stageChanged) this.notifyAll(cx2);
+                else cx2.notify();
+              }
             })
-            .child(div().relative().w_full().h(g.H)
-              .id("stage").on_size_change((size, cx2) => {
-                const sObj = /** @type {any} */ (settings);
-                const zoom = Number(typeof sObj === "function" ? sObj()?.zoom : sObj?.zoom) || 1;
-                const w = size.width / zoom, h = size.height / zoom;
-                const widthChanged = Math.abs(w - this.size.width) >= 0.5;
-                this.size = { width: w, height: h };
-                if (widthChanged) cx2.notify();
-              })
-              .children(children))
+            .child(((el2) => (Array.isArray(stageChild) ? el2.children(stageChild) : el2.child(stageChild)))(
+              div().relative().w_full().h(g.H)
+                .id("stage").on_size_change((size, cx2) => {
+                  const sObj = /** @type {any} */ (settings);
+                  const zoom = Number(typeof sObj === "function" ? sObj()?.zoom : sObj?.zoom) || 1;
+                  const w = size.width / zoom, h = size.height / zoom;
+                  const widthChanged = Math.abs(w - this.size.width) >= 0.5;
+                  this.size = { width: w, height: h };
+                  if (widthChanged) this.notifyAll(cx2);
+                })
+            ))
             .when(this.stageHovered, el2 => el2.child(
               h_flex().id("stage-style-toggle").absolute().right(6).bottom(3)
                 .px(6).py(1).gap(4).rounded(5).items_center().cursor_pointer()
@@ -915,7 +1098,7 @@ export default class Routing extends View {
             .when(hasFilter, el => el.child(h_flex().id("clear-filter").px(5).py(1).gap(4).rounded(4).min_w(0)
               .bg(sf.chipBg).border(1).border_color(t.border).items_center().cursor_pointer()
               .hover(s => s.bg(t.hover))
-              .on_click((_, cx2) => { this.selectedAgent = null; this.selectedAcct = null; this.selectedSource = null; this.statusFilter = null; cx2.notify(); })
+              .on_click((_, cx2) => { this.selectedAgent = null; this.selectedAcct = null; this.selectedSource = null; this.statusFilter = null; this.notifyAll(cx2); })
               .when(!sourceOnlyFilter, chip => chip.child(
                 div().text_size(9.5).text_color(t.accent).max_w(g.W < 300 ? 64 : 88).min_w(0).truncate().child(filterLabel)))
               .when(sourceOnlyFilter, chip => chip.child(
@@ -946,7 +1129,7 @@ export default class Routing extends View {
             .child(h_flex().id("toggle-masked").gap(4).items_center().flex_none()
               .cursor_pointer()
               .tooltip(this.masked ? "Privacy masking ON — click to reveal account names" : "Privacy masking OFF — click to mask account names")
-              .on_click((_, cx2) => { this.masked = !this.masked; cx2.notify(); })
+              .on_click((_, cx2) => { this.masked = !this.masked; this.notifyAll(cx2); })
               .child(svg(`mods/routing/icons/${this.masked ? "eye-off" : "eye"}.svg`).size(11)
                 .text_color(this.masked ? t.muted : t.accent))
               .child(div().text_size(9.5)
@@ -963,7 +1146,9 @@ export default class Routing extends View {
               .border(1).border_color(this.alertsEnabled ? t.border : sf.panelBg)
               .text_color(this.alertsEnabled ? t.accent : t.dim)
               .hover(s => s.bg(t.hover).text_color(t.foreground))
-              .tooltip(this.alertsEnabled ? "Quota & error notifications ON (click to mute)" : "Notifications muted (click to enable)")
+              .tooltip(this.alertsEnabled
+                ? `Quota & error notifications ON (background polling: ${this.backgroundPolling}) — click to mute`
+                : "Notifications muted (background polling paused when hidden) — click to enable")
               .on_click((_, cx2) => { cx2.stop_propagation(); this.toggleAlerts(cx2); })
               .child(svg(`mods/routing/icons/${this.alertsEnabled ? "bell" : "bell-off"}.svg`).size(10.5).flex_none()
                 .text_color(this.alertsEnabled ? t.accent : t.dim))
@@ -985,6 +1170,8 @@ export default class Routing extends View {
     this.agentMenuGen += 1;
     this.agentMenu = null;
     this.profileMenuOpen = false;
+    this._stageRenderError = null;
+    this.clearCopiedState();
     this.stageHovered = false;
     this.hoveredAgent = null;
     this.hoveredAcct = null;
@@ -1018,7 +1205,7 @@ export default class Routing extends View {
             .on_click((_, cx2) => {
               cx2?.stop_propagation?.();
               this.clearRenderErrorState();
-              cx2?.notify?.();
+              this.notifyAll(cx2);
             })
             .child("Reset filters"))
           .child(div().id("error-boundary-retry").px(8).py(3).rounded(5).text_size(10.5).font_medium()
@@ -1032,6 +1219,12 @@ export default class Routing extends View {
   }
 
   render() {
+    if (this.offline && this._stageRenderError) {
+      this._stageRenderError = null;
+    }
+    if (this._stageRenderError && !this.offline) {
+      return this.renderErrorFallback(this._stageRenderError);
+    }
     try {
       return this.renderBody();
     } catch (err) {

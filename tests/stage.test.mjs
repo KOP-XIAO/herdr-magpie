@@ -1468,6 +1468,7 @@ test("CLI controls enforce configReady, loopback baseUrl/remote target, and CLI 
 
   o.configReady = true;
   o.remote = "prod-box";
+  o.baseUrl = "http://10.0.0.5:3425";
   await o.loadProfiles(m.cx);
   await o.openAgentMenu("codex", 0, m.cx);
   await o.openMagpiePanel(m.cx);
@@ -1482,7 +1483,7 @@ test("CLI controls enforce configReady, loopback baseUrl/remote target, and CLI 
 
   // Non-agent IDs never dispatch CLI even when loopback target is ready; loopback localhost alias is accepted
   o.baseUrl = "http://localhost:3425/";
-  for (const bogus of ["magpie", "remote-magpie", "agent", "?", "pig"]) {
+  for (const bogus of ["magpie", "remote-magpie", "agent", "?"]) {
     await o.openAgentMenu(bogus, 0, m.cx);
   }
   assert.equal(cliCmds.length, 0);
@@ -2711,7 +2712,8 @@ test("adaptive light-theme status palette, narrow model-only badge fallback, and
 
   o.agents = [{ id: "claude", color: "#d97757" }];
   o.hoveredAgent = "claude";
-  o.remote = "http://remote:3425";
+  o.remote = "prod-box";
+  o.baseUrl = "http://10.0.0.5:3425";
   const remoteTree = o.render(m.cx);
   assert.equal(texts(find(remoteTree, "agent-pill-claude")).includes("⋯"), false, "non-writable remote mode suppresses ⋯");
   assert.ok(!texts(find(remoteTree, "open-magpie")).includes("↗"), "non-clickable remote gateway omits ↗");
@@ -6062,4 +6064,450 @@ test("tabs-routing deduplicates syncSidebar across pre-apply and partial-apply f
 
   tDedup.syncSidebar({ size: { px: 44 }, hidden: false }, mDedup.cx);
   assert.equal(tDedup.pendingSidebar, null, "converged rail frame clears pendingSidebar immediately");
+});
+
+test("StageView retained entity stays synchronized across hover-clear, hidden recovery, quota icons, error boundary, and close()", async () => {
+  let panelVisible = true;
+  let zoom = 1;
+  let quotaPayload = { data: [] };
+  let throwStage = false;
+  let healOnTraceRefresh = false;
+  const layoutDoc = () => ({
+    id: "root",
+    children: [{
+      id: "panel",
+      hidden: !panelVisible,
+      content: { mod: "routing" },
+    }],
+  });
+  const m = await loadMod({
+    home: ROOT,
+    layout: layoutDoc,
+    settings: () => ({ zoom }),
+    exec: async (_cmd, args = []) => {
+      const joined = args.join(" ");
+      if (joined.includes("/v1/magpie/trace")) {
+        if (healOnTraceRefresh) throwStage = false;
+        return {
+          code: 0,
+          stdout: `${JSON.stringify({ object: "trace", seq: 2, totals: { requests: 2, rerouted: 0, errors: 0 }, routes: [{ id: 2, agent: "codex", model: "gpt-5", done: true, status: 200, tries: [{ id: "openai", name: "OpenAI", done: true, status: 200 }] }] })}\n__HM_HTTP_STATUS__:200`,
+          stderr: "",
+        };
+      }
+      if (joined.includes("/v1/magpie/quotas")) {
+        return { code: 0, stdout: `${JSON.stringify(quotaPayload)}\n__HM_HTTP_STATUS__:200`, stderr: "" };
+      }
+      if (joined.includes("'models' 'codex'")) {
+        return { code: 0, stdout: "  codex/gpt-5  GPT-5  low/high\n", stderr: "" };
+      }
+      if (joined.includes("'codex'")) {
+        return { code: 0, stdout: "  Codex  gpt-5  ·  effort high\n", stderr: "" };
+      }
+      return { code: 0, stdout: "", stderr: "" };
+    },
+  });
+  const stageEnts = [];
+  let rootRedraws = 0;
+  let entRedraws = 0;
+  let released = 0;
+  let focusReleased = 0;
+  m.cx.focus_handle = () => ({
+    calls: 0,
+    focused: false,
+    focus() { this.calls += 1; this.focused = true; },
+    is_focused() { return this.focused; },
+    release() { focusReleased += 1; return true; },
+  });
+  m.cx.new = (Cls, initProps) => {
+    const view = new Cls(initProps);
+    view.init?.(initProps, m.cx);
+    const ent = {
+      view,
+      _mounted: false,
+      _retainedTree: null,
+      set_props(nextProps) {
+        view.update?.(nextProps);
+        if (this._mounted) this._retainedTree = view.render(m.cx);
+      },
+      mount() {
+        if (!this._mounted) {
+          this._mounted = true;
+          this._retainedTree = view.render(m.cx);
+        }
+        return this._retainedTree;
+      },
+      release() { released += 1; return true; },
+    };
+    stageEnts.push(ent);
+    return ent;
+  };
+  m.cx.notify = (target) => {
+    if (target && stageEnts.includes(target)) {
+      entRedraws += 1;
+      if (target._mounted) target._retainedTree = target.view.render(m.cx);
+    } else {
+      rootRedraws += 1;
+      m.cx.redraws += 1;
+    }
+  };
+  const renderRoot = (inst) => {
+    const rootTree = inst.render(m.cx);
+    const st = find(rootTree, "stage");
+    if (st && st.__node.kids.includes(inst._stageEntity)) inst._stageEntity.mount();
+    else if (inst._stageEntity) inst._stageEntity._mounted = false;
+    return rootTree;
+  };
+
+  const o = m.make({ loaded: true, configReady: true, offline: "", size: { width: 336, height: 200 } });
+  let scrollReleased = 0;
+  o.requestsScroll.release = () => { scrollReleased += 1; return true; };
+
+  o.agents = [{ id: "codex", color: "#5e95d7" }, { id: "custom-gw", color: "#5aa66c" }];
+  o.accounts = [{ key: "openai", name: "OpenAI", provider: "openai", model: "gpt-5" }];
+  o.stageStyle = "stream";
+  o.routes.set(1, { id: 1, agent: "custom-gw", model: "gpt-5", done: true, status: 200, tries: [{ id: "openai", name: "OpenAI", done: true, status: 200 }] });
+  o.routes.set(2, { id: 2, agent: "codex", model: "gpt-5", done: true, status: 200, tries: [{ id: "openai", name: "OpenAI", done: true, status: 200 }] });
+  o.hoveredAcct = "openai";
+  o.lastSecTick = Date.now() + 5000;
+
+  const rootTree = renderRoot(o);
+  assert.notEqual(find(o._stageEntity._retainedTree, "wire-glow-codex-openai"), null);
+
+  // Dynamic zoom recalculates viewportHeight from raw pixel size without re-firing on_size_change.
+  find(rootTree, "routing-main").__node.args.on_size_change({ width: 336, height: 720 }, m.cx);
+  assert.equal(o.viewportHeight(), 720);
+  zoom = 1.5;
+  assert.equal(o.viewportHeight(), 480);
+  zoom = 1;
+
+  // Steady 30 FPS stream tick updates retained StageView only.
+  const frameTimer = m.cx.timers.find((t) => t.ms === 33);
+  const rootBefore = rootRedraws, entBefore = entRedraws;
+  frameTimer.fn(m.cx);
+  assert.equal(entRedraws, entBefore + 1);
+  assert.equal(rootRedraws, rootBefore);
+
+  // 1. openAgentMenu clears hover state in retained StageView tree immediately.
+  o.hoveredAgent = "codex";
+  o.notifyAll(m.cx);
+  assert.ok(texts(find(o._stageEntity._retainedTree, "agent-pill-codex")).includes("⋯"));
+  await o.openAgentMenu("codex", 0, m.cx);
+  assert.equal(texts(find(o._stageEntity._retainedTree, "agent-pill-codex")).includes("⋯"), false);
+  o.closeMenus(m.cx);
+
+  // 2. Hiding panel while a completed route's return flight is in-air retires the flight silently,
+  //    and re-showing refreshes retained StageView even when render() runs before onIdleHeartbeat.
+  o.flights.set(2, {
+    id: 2, agent: "codex", color: "#5e95d7", seat: "openai",
+    state: "fly", phase: "back", tryIndex: 0, t0: Date.now(), dur: 600, segs: o.backSegs({ agent: "codex", seat: "openai" }),
+  });
+  o.notifyStage(m.cx);
+  assert.notEqual(find(o._stageEntity._retainedTree, "wire-glow-codex-openai"), null);
+  panelVisible = false;
+  o._visCache.at = 0;
+  o.onFrameTick(m.cx);
+  assert.equal(o.flights.size, 0, "hidden tick retires finished return flight");
+  assert.notEqual(find(o._stageEntity._retainedTree, "wire-glow-codex-openai"), null, "retained StageView is untouched while hidden");
+  panelVisible = true;
+  o._visCache.at = 0;
+  renderRoot(o);
+  m.cx.advance(0);
+  assert.equal(find(o._stageEntity._retainedTree, "wire-glow-codex-openai"), null, "re-showing panel flushes stale flight from retained StageView");
+
+  // 3. fetchQuotas updates discovered providerIcons inside retained StageView.
+  assert.equal(find(o._stageEntity._retainedTree, "agent-icon-custom-gw").__node.kids[0].__node.label, "div");
+  quotaPayload = { data: [{ provider: "custom-gw", name: "Custom", icon: "openai", windows: [{ name: "5 hours", remaining: 80 }] }] };
+  await o.fetchQuotas(m.cx);
+  assert.equal(find(o._stageEntity._retainedTree, "agent-icon-custom-gw").__node.kids[0].__node.label, "svg");
+
+  // 4. StageView render exception propagates to root #routing-error-boundary and recovers cleanly.
+  const origStageState = o.stageRenderState.bind(o);
+  throwStage = true;
+  o.stageRenderState = () => {
+    if (throwStage) throw new Error("stage boom for alice@example.com");
+    return origStageState();
+  };
+  o.notifyStage(m.cx);
+  m.cx.advance(0);
+  const errTree = renderRoot(o);
+  assert.notEqual(find(errTree, "routing-error-boundary"), null);
+  assert.equal(o._stageEntity._mounted, false);
+  assert.equal(texts(find(errTree, "error-boundary-message")).join("").includes("alice@example.com"), false);
+  throwStage = false;
+  find(errTree, "error-boundary-reset").__node.args.on_click({}, m.cx);
+  assert.equal(find(renderRoot(o), "routing-error-boundary"), null);
+  assert.notEqual(find(o._stageEntity._retainedTree, "agent-pill-codex"), null);
+
+  // Async #error-boundary-retry unlocks even when the synchronous pre-fetch frame re-triggers _stageRenderError.
+  throwStage = true;
+  o.notifyStage(m.cx);
+  m.cx.advance(0);
+  const errBeforeRetry = renderRoot(o);
+  assert.equal(o._stageEntity._mounted, false);
+  healOnTraceRefresh = true;
+  const retrySpawnMark = m.cx.spawns.length;
+  find(errBeforeRetry, "error-boundary-retry").__node.args.on_click({}, m.cx);
+  renderRoot(o);
+  m.cx.advance(0);
+  assert.notEqual(find(renderRoot(o), "routing-error-boundary"), null);
+  assert.equal(o._stageEntity._mounted, false);
+  for (const fn of m.cx.spawns.splice(retrySpawnMark)) await fn(m.cx);
+  assert.equal(find(renderRoot(o), "routing-error-boundary"), null);
+  assert.equal(o._stageEntity._mounted, true);
+  assert.notEqual(find(o._stageEntity._retainedTree, "agent-pill-codex"), null);
+  healOnTraceRefresh = false;
+
+  // switchTarget() and offline transitions clear _stageRenderError without blocking #offline-retry.
+  throwStage = true;
+  o.notifyStage(m.cx);
+  m.cx.advance(0);
+  assert.notEqual(find(renderRoot(o), "routing-error-boundary"), null);
+  assert.equal(o._stageEntity._mounted, false);
+  throwStage = false;
+  o.switchTarget("http://127.0.0.1:4525", m.cx);
+  assert.equal(o._stageRenderError, null);
+  o.failCount = 3;
+  o.offline = "Remote trace error: refused";
+  o._stageRenderError = new Error("stale stage error");
+  const offTree = renderRoot(o);
+  assert.equal(find(offTree, "routing-error-boundary"), null);
+  assert.notEqual(find(offTree, "offline-retry"), null);
+  assert.equal(o._stageRenderError, null);
+  o.offline = "";
+  assert.equal(find(renderRoot(o), "routing-error-boundary"), null);
+
+  // update(bare) forwards props to StageView; close() cancels _updateTimer and releases handles.
+  o.update({ bare: true }, m.cx);
+  assert.equal(o._stageEntity.view.bare, true);
+  o.brandStage = "ver";
+  const updateTimer = m.cx.timers.find((t) => t.ms === 60000);
+  o.close();
+  assert.equal(updateTimer.canceled, true);
+  assert.equal(o.brandStage, "");
+  assert.equal(scrollReleased, 1);
+  assert.equal(focusReleased, 1);
+  assert.equal(released, 1);
+});
+
+test("short viewports keep passive hover cards strictly disjoint from triggers without scroll wrappers and clamp click menus", async () => {
+  const m = await loadMod({ home: ROOT, exec: async () => ({ code: 0, stdout: "", stderr: "" }) });
+  const o = m.make({
+    loaded: true,
+    configReady: true,
+    offline: "",
+    remote: null,
+    size: { width: 336, height: 176 },
+    panelHeight: 360,
+  });
+  o.agents = Array.from({ length: 5 }, (_, i) => ({ id: i === 0 ? "codex" : `claude-${i}`, color: "#5e95d7" }));
+  o.accounts = Array.from({ length: 5 }, (_, i) => ({ key: `acct-${i}`, name: `Acct ${i}`, provider: "openai", model: "gpt-5" }));
+  o.routes.set(1, { id: 1, agent: "codex", done: true, status: 200, ms: 100, tokens: 10, tries: [{ id: "acct-0", done: true, status: 200 }] });
+  const g = o.geometry();
+
+  const assertDisjoint = (card, trigTop, trigBottom, label) => {
+    const top = card.__node.args.top;
+    const maxH = card.__node.args.max_h;
+    assert.ok(Number.isFinite(top) && Number.isFinite(maxH) && top >= 34 && top + maxH <= 360, `${label} stays in panel (${top}..${top + maxH})`);
+    assert.ok(top + maxH <= trigTop - 4 || top >= trigBottom + 4,
+      `${label} [${top}, ${top + maxH}] must not overlap trigger [${trigTop - 4}, ${trigBottom + 4}]`);
+  };
+
+  // 1. Quota hover card flips above collapsed #quota-panel [56 + g.H, g.H + 114] with no #quota-hover-body scroll wrapper.
+  o.quotas = {
+    codex: {
+      name: "Codex",
+      accounts: [1, 2, 3, 4].map((i) => ({ key: `k${i}`, user: `u${i}@ex.com`, windows: [{ name: "5 hours", remaining: 80 }] })),
+    },
+  };
+  o.quotaOpen = false;
+  o.hoveredQuotaProv = "codex";
+  let tree = o.render(m.cx);
+  const qCard = find(tree, "quota-hover-card");
+  assertDisjoint(qCard, 56 + g.H, g.H + 114, "quota-hover-card");
+  assert.equal(find(qCard, "quota-hover-body"), null, "passive quota-hover-card has no unreachable scroll container");
+  o.hoveredQuotaProv = null;
+
+  // 2. Stage pill hover cards never overlap top-row (row 0) or bottom-row (row 4) pills.
+  for (const idx of [0, 4]) {
+    const bAcct = g.acct(idx);
+    o.hoveredAcct = `acct-${idx}`;
+    o.hoveredAgent = null;
+    assertDisjoint(find(o.render(m.cx), "acct-hover-card"), 42 + bAcct.cy - 13, 42 + bAcct.cy + 13, `acct-hover-card row ${idx}`);
+
+    const bAgent = g.agent(idx);
+    o.hoveredAcct = null;
+    o.hoveredAgent = o.agents[idx].id;
+    assertDisjoint(find(o.render(m.cx), "agent-hover-card"), 42 + bAgent.cy - 13, 42 + bAgent.cy + 13, `agent-hover-card row ${idx}`);
+  }
+  o.hoveredAgent = null;
+
+  // 3. Click menus clamp height, deduct error line height, mark items flex_none, and dismiss only on Escape.
+  o.profiles = Array.from({ length: 8 }, (_, i) => ({ name: `p${i}`, summary: `desc ${i}` }));
+  o.profileMenuOpen = true;
+  tree = o.render(m.cx);
+  assert.ok(find(tree, "profile-menu-list").__node.methods.has("overflow_y_scroll"));
+  assert.ok(find(tree, "pick-profile-p0").__node.methods.has("flex_none"));
+  find(tree, "profile-menu-popover").__node.args.on_key_down({ keystroke: "escape" }, m.cx);
+  assert.equal(o.profileMenuOpen, false);
+
+  o.agentMenu = {
+    agent: "codex", cliAgent: "codex", rowIndex: 3, gen: 1, loading: false, busy: "", error: "switch failed",
+    currentModel: "m1", currentEffort: "medium",
+    models: Array.from({ length: 8 }, (_, i) => ({ id: `m${i}` })),
+  };
+  tree = o.render(m.cx);
+  const agentPop = find(tree, "agent-menu-popover");
+  const modelsList = find(agentPop, "agent-models-list");
+  assert.ok(modelsList.__node.args.max_h >= 48 && modelsList.__node.args.max_h < 160);
+  assert.equal(modelsList.__node.args.min_h, 0);
+  assert.equal(modelsList.__node.args.flex_shrink, 1);
+  assert.ok(find(agentPop, "pick-model-m0").__node.methods.has("flex_none"));
+  agentPop.__node.args.on_key_down({ key: "Escape" }, m.cx);
+  assert.equal(o.agentMenu, null);
+});
+
+test("expanded request detail Copy button guards clipboard failures and clears state on switchTarget", async () => {
+  const m = await loadMod({ home: ROOT });
+  const o = m.make({ loaded: true, offline: "", size: { width: 340, height: 600 } });
+  o.routes.set(42, {
+    id: 42,
+    agent: "codex",
+    model: "gpt-5",
+    done: true,
+    status: 200,
+    ms: 850,
+    ttft: 120,
+    in: 1000,
+    out: 200,
+    tokens: 1200,
+    conv: "conv-secret-123",
+    time: "2026-12-05T08:00:00Z",
+    prompt: { tokens: 1000, window: 10000, turns: 2, parts: [] },
+    tries: [{ id: "openai", name: "OpenAI", who: "alice@example.com", done: true, status: 200, ms: 850 }],
+  });
+  o.expandedRouteId = 42;
+  o.masked = true;
+
+  // Throwing write_to_clipboard never sets false-positive Copied state.
+  const origWrite = m.cx.write_to_clipboard;
+  m.cx.write_to_clipboard = () => { throw new Error("clipboard denied"); };
+  find(o.render(m.cx), "detail-copy-42").__node.args.on_click({}, m.cx);
+  assert.equal(o._copiedRouteId, null);
+  assert.equal(texts(find(o.render(m.cx), "detail-copy-42")).join(""), "Copy");
+  m.cx.write_to_clipboard = origWrite;
+
+  find(o.render(m.cx), "detail-copy-42").__node.args.on_click({}, m.cx);
+  assert.match(m.cx.clipboard, /Codex ->/);
+  assert.match(m.cx.clipboard, /Source: conv$/m);
+  assert.equal(m.cx.clipboard.includes("conv-secret-123"), false);
+  assert.equal(m.cx.clipboard.includes("alice@example.com"), false);
+  assert.equal(texts(find(o.render(m.cx), "detail-copy-42")).join(""), "Copied");
+
+  m.cx.advance(1500);
+  assert.equal(texts(find(o.render(m.cx), "detail-copy-42")).join(""), "Copy");
+
+  o.masked = false;
+  find(o.render(m.cx), "detail-copy-42").__node.args.on_click({}, m.cx);
+  assert.match(m.cx.clipboard, /conv-secret-123/);
+  o.switchTarget("http://127.0.0.1:3425", m.cx);
+  assert.equal(o._copiedRouteId, null);
+  assert.equal(o._copiedTimer, null);
+});
+
+test("remote loopback gateway unlocks Magpie CLI agent/profile controls (including pig and 2-column models) while keeping GUI/daemon actions local-only", async () => {
+  const execCalls = [];
+  const m = await loadMod({
+    home: ROOT,
+    window: () => ({ platform: "windows" }),
+    exec: async (cmd, args = [], opts = {}) => {
+      execCalls.push({ cmd, args, opts });
+      const raw = args.join(" ");
+      if (raw.includes("'profiles'")) {
+        return { code: 0, stdout: "✓ Default  pig deepseek-v4.1-flash\n  Fast     pig qwen-coder\n", stderr: "" };
+      }
+      if (raw.includes("'models' 'pig'")) {
+        return {
+          code: 0,
+          stdout: [
+            "  Pig",
+            "  gugugaga/deepseek-v4.1-flash                   low/high/max",
+            "  gugugaga/reasoning-pro                         off/low/high/ultra",
+            "  bailian/qwen-coder             Qwen Coder      Low/Medium/High/extra_high",
+            "  openai/gpt-4o                  GPT-4o          text/vision",
+            "  openai/gpt-4o-mini             text/vision",
+          ].join("\n"),
+          stderr: "",
+        };
+      }
+      if (raw.includes("'pig'")) {
+        return { code: 0, stdout: "  Pig  gugugaga/deepseek-v4.1-flash  ·  effort high  ~/.pig/agent/settings.json\n", stderr: "" };
+      }
+      return { code: 0, stdout: "", stderr: "" };
+    },
+  });
+  const o = m.make({
+    loaded: true,
+    configReady: true,
+    offline: "",
+    remote: "columbus",
+    remoteLabel: "columbus · 127.0.0.1:3425",
+    baseUrl: "http://127.0.0.1:3425",
+    size: { width: 340, height: 600 },
+  });
+  o.agents = [
+    { id: "pig", color: "#5aa66c" },
+    { id: "kimi-code", color: "#2e9fc9" },
+    { id: "grok-build", color: "#d97757" },
+    { id: "factory", color: "#858ad7" },
+  ];
+  assert.equal(o.cliControlState().targetOk, true);
+  assert.equal(o.cliControlState().writable, true);
+
+  await o.loadProfiles(m.cx);
+  assert.equal(o.activeProfile, "Default");
+  assert.equal(execCalls.at(-1)?.opts?.on, "columbus");
+
+  // Right-click on pig pill dispatches remote CLI and parses 2-column id + efforts without mistaking efforts for label.
+  const tree = o.render(m.cx);
+  assert.equal(find(tree, "open-magpie").__node.args.on_click, undefined, "#open-magpie stays non-clickable on remote host");
+  assert.equal(find(tree, "open-magpie").__node.args.tooltip, "columbus · 127.0.0.1:3425");
+  const beforeRightClick = m.cx.spawns.length;
+  find(tree, "agent-pill-pig").__node.args.on_mouse_down({}, m.cx);
+  for (const fn of m.cx.spawns.splice(beforeRightClick)) await fn(m.cx);
+  assert.ok(execCalls.some((c) => c.opts?.on === "columbus" && c.args.join(" ").includes("'models' 'pig'")));
+  assert.deepEqual(o.agentMenu.models, [
+    { id: "gugugaga/deepseek-v4.1-flash", label: "deepseek-v4.1-flash", efforts: ["low", "high", "max"] },
+    { id: "gugugaga/reasoning-pro", label: "reasoning-pro", efforts: ["off", "low", "high", "ultra"] },
+    { id: "bailian/qwen-coder", label: "Qwen Coder", efforts: ["low", "medium", "high", "extra_high"] },
+    { id: "openai/gpt-4o", label: "GPT-4o  text/vision", efforts: [] },
+    { id: "openai/gpt-4o-mini", label: "text/vision", efforts: [] },
+  ]);
+  assert.notEqual(find(o.render(m.cx), "effort-max"), null);
+
+  // factory alias -> droid, kimi-code, and grok-build all get right-click handlers.
+  for (const id of ["kimi-code", "grok-build", "factory"]) {
+    assert.equal(typeof find(tree, `agent-pill-${id}`).__node.args.on_mouse_down, "function", `${id} enables CLI quick-switch`);
+  }
+  await o.openAgentMenu("factory", 3, m.cx);
+  assert.equal(o.agentMenu.cliAgent, "droid");
+  o.closeMenus(m.cx);
+
+  // Local-only GUI/tray actions stay blocked on remote loopback even from Windows host.
+  const callsBeforeLocalOnly = execCalls.length;
+  await o.openMagpiePanel(m.cx);
+  o.offline = "Remote trace error: connection refused";
+  o.failCount = 3;
+  assert.equal(o.hasRecoverableFault({ local: true }), false);
+  assert.equal(find(o.render(m.cx), "start-magpie"), null);
+  assert.equal(await o.startMagpie(m.cx), false);
+  assert.equal(execCalls.length, callsBeforeLocalOnly, "openMagpiePanel/startMagpie never execute on remote host");
+
+  // Non-loopback remote baseUrl remains read-only with host-specific reason.
+  o.offline = "";
+  o.remote = "box";
+  o.baseUrl = "http://10.0.0.5:3425";
+  const boxCtrl = o.cliControlState();
+  assert.equal(boxCtrl.targetOk, false);
+  assert.equal(boxCtrl.writable, false);
+  assert.equal(boxCtrl.reason, "CLI controls target box http://127.0.0.1:3425 only");
 });

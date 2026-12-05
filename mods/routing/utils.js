@@ -638,7 +638,7 @@ export const agentLabel = (id) => {
 export const CLI_AGENT_ALIASES = Object.assign(Object.create(null), {
   "claude-code": "claude", claudecode: "claude", cc: "claude",
   "gemini-cli": "gemini", "agy-cli": "agy", "pi-desktop": "pi",
-  githubcopilot: "copilot", oc: "opencode",
+  githubcopilot: "copilot", oc: "opencode", factory: "droid",
 });
 
 export const CLI_AGENTS = new Set([
@@ -647,16 +647,16 @@ export const CLI_AGENTS = new Set([
   "claude-desktop", "claude-science", "cline", "codebuddy", "codex",
   "commandcode", "copilot", "copilot-jetbrains", "craft-agents", "crush",
   "cursor", "cursor-local", "deveco", "devin", "dim", "droid", "ds-bot",
-  "dsh", "empryo", "fx", "gemini", "goose", "grok", "grok-app", "hanako",
-  "hermes", "jcode", "kigi", "kimi", "kirocrew", "kun", "liveagent", "lody",
-  "mimocode", "minimax-code", "miniq", "morph", "mothx", "mu", "muse",
-  "nanobot", "newmax", "nowledge-mem", "obsidian", "omo", "omp",
+  "dsh", "empryo", "fx", "gemini", "goose", "grok", "grok-app", "grok-build",
+  "hanako", "hermes", "jcode", "kigi", "kimi", "kimi-code", "kirocrew", "kun",
+  "liveagent", "lody", "mimocode", "minimax-code", "miniq", "morph", "mothx",
+  "mu", "muse", "nanobot", "newmax", "nowledge-mem", "obsidian", "omo", "omp",
   "open-code-review", "openbot", "openchamber", "openclaw", "opencode",
   "openmausbot", "openpencil", "paimon", "paseo", "pencil", "penguin", "pi",
-  "prime-agent", "qoder", "qoder-cn", "qwen", "qwenpaw", "raycast", "reasonix",
-  "shelley", "snow", "stepcode", "t3code", "tuanjie-cowork", "vibe", "vscode",
-  "vscode-insiders", "vscodium", "workbuddy", "workbuddy-ai", "zcode", "zed",
-  "zoo-code",
+  "pig", "prime-agent", "qoder", "qoder-cn", "qwen", "qwenpaw", "raycast",
+  "reasonix", "shelley", "snow", "stepcode", "t3code", "tuanjie-cowork",
+  "vibe", "vscode", "vscode-insiders", "vscodium", "workbuddy", "workbuddy-ai",
+  "zcode", "zed", "zoo-code",
 ]);
 
 /** @param {any} id */
@@ -735,22 +735,36 @@ export const parseAgentStatus = (stdout) => {
   return { model: "", effort: "" };
 };
 
+const MODEL_EFFORTS_RE = /^(?:(?:off|none|min|minimal|low|med|medium|normal|default|high|xhigh|x-high|extra-high|extra_high|extrahigh|max|ultra)\/)+(?:off|none|min|minimal|low|med|medium|normal|default|high|xhigh|x-high|extra-high|extra_high|extrahigh|max|ultra)$/i;
+
 /** @param {any} stdout */
 export const parseAgentModels = (stdout) => {
   const models = [];
   const seen = new Set();
   for (const raw of stripAnsi(stdout).split(/\r?\n/)) {
     if (/^\s+\S+\s+is shown\b/i.test(raw) || /:\s+\d+\s+more models/i.test(raw)) break;
-    const m = /^\s{2}([a-zA-Z0-9._:@-]+\/[a-zA-Z0-9._:@/-]+)\s{2,}(.+?)(?:\s{2,}((?:[a-z0-9-]+\/)+[a-z0-9-]+))?\s*$/.exec(raw);
-    if (!m) continue;
-    const id = m[1].trim();
+    if (!/^\s{2}\S/.test(raw)) continue;
+    const cols = raw.trim().split(/\s{2,}/);
+    if (cols.length < 2 || !/^[a-zA-Z0-9._:@-]+\/[a-zA-Z0-9._:@/-]+$/.test(cols[0])) continue;
+    const id = cols[0];
     if (seen.has(id)) continue;
     seen.add(id);
-    models.push({
-      id,
-      label: m[2].trim(),
-      efforts: m[3] ? m[3].trim().split("/") : [],
-    });
+    const lastCol = cols[cols.length - 1];
+    if (MODEL_EFFORTS_RE.test(lastCol)) {
+      const efforts = lastCol.toLowerCase().split("/");
+      const mid = cols.slice(1, -1).join("  ").trim();
+      models.push({
+        id,
+        label: mid || shortModelName(id, id.slice(0, id.indexOf("/"))),
+        efforts,
+      });
+    } else {
+      models.push({
+        id,
+        label: cols.slice(1).join("  ").trim(),
+        efforts: [],
+      });
+    }
   }
   return models;
 };
