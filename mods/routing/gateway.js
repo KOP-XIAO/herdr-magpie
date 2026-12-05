@@ -33,6 +33,7 @@ export const gatewayMethods = {
   },
 
   async initTarget(cx) {
+    if (this._closed) return;
     let cfg = null;
     let rawCfg = null;
     try {
@@ -46,6 +47,7 @@ export const gatewayMethods = {
       if (notFound) rawCfg = null;
       else { rawCfg = null; this.configError = true; }
     }
+    if (this._closed) return;
     if (rawCfg != null) {
       const stripped = String(rawCfg).replace(/^\uFEFF/, "");
       if (!stripped.trim()) {
@@ -91,6 +93,7 @@ export const gatewayMethods = {
       }
       this._updateTimer = null;
       await this.loadDemo(cx);
+      if (this._closed) return;
       if (cfg.stageStyle && STAGE_STYLES.includes(cfg.stageStyle)) this.stageStyle = cfg.stageStyle;
       this.notifyAll(cx);
       return;
@@ -103,12 +106,17 @@ export const gatewayMethods = {
       } finally {
         this.targetDiscovering = false;
       }
+      if (this._closed) return;
     } else {
       this.configReady = true;
     }
-    this.discoverProviders().then(() => this.notifyAll(cx)).catch(() => {});
+    this.discoverProviders().then(() => {
+      if (this._closed) return;
+      this.notifyAll(cx);
+    }).catch(() => {});
     if (!this.configError) this.loadProfiles(cx).catch(() => {});
     this.readModVersion().then(() => {
+      if (this._closed) return;
       this.announceVersion();
       this.notifyAll(cx);
       this.maybeCheckUpdate(cx, "routine");
@@ -117,15 +125,18 @@ export const gatewayMethods = {
   },
 
   async loadDemo(cx) {
+    if (this._closed) return;
     const now = Date.now();
     let d = null;
     try {
       const raw = await readTextFile(`${appHome()}/mods/routing/demo.json`);
+      if (this._closed) return;
       d = JSON.parse(raw || "{}");
     } catch (e) {
+      if (this._closed) return;
       this.offline = `demo.json: ${String(e).slice(0, 160)}`;
       this._stageRenderError = null;
-      cx.notify();
+      try { cx?.notify?.(); } catch (_) {}
       return;
     }
     if (d.label) this.remoteLabel = String(d.label);
@@ -282,15 +293,18 @@ export const gatewayMethods = {
     this.wakeBackoff();
     this.wakeQuotaSleep();
     this.notifyStage(cx);
-    if (hadStageErr) cx?.notify?.();
+    if (hadStageErr && !this._closed) {
+      try { cx?.notify?.(); } catch (_) {}
+    }
   },
 
   async discoverGateway({ allowReset = false, cx = null, expectedGen = null, expectedOkSeq = null, expectedEpoch = null } = {}) {
-    if (this.demo || this.configError || this.explicitBaseUrl) return false;
+    if (this._closed || this.demo || this.configError || this.explicitBaseUrl) return false;
     const mySeq = ++this.discoverySeq;
     try {
       const res = await this.readMagpieConfigFile("gateway.json");
       if (
+        this._closed ||
         mySeq !== this.discoverySeq ||
         this.demo || this.configError || this.explicitBaseUrl ||
         (expectedGen != null && expectedGen !== this.traceGen) ||
@@ -332,9 +346,10 @@ export const gatewayMethods = {
   },
 
   async discoverProviders() {
+    if (this._closed) return;
     try {
       const res = await this.readMagpieConfigFile("providers.json");
-      if (res.status !== "ok" || !res.content) return;
+      if (this._closed || res.status !== "ok" || !res.content) return;
       const d = JSON.parse(res.content);
       for (const p of d.providers || []) {
         if (p.id && p.icon && !String(p.icon).startsWith("file:")) {
@@ -348,6 +363,7 @@ export const gatewayMethods = {
   },
 
   applyTraceSnapshot(d, cx, opts = {}) {
+    if (this._closed) return false;
     const { sentAfter = this.seq, sentGen = this.traceGen, fromPoll = false } = opts;
     const seqBefore = this.seq;
     const routesBefore = this.routes.size;
@@ -418,11 +434,12 @@ export const gatewayMethods = {
   },
 
   async poll(cx) {
-    for (;;) {
+    while (!this._closed) {
       if (!this.wantsTracePolling()) {
         this.pollPaused = true;
         await this.waitForTraceResume();
         this.pollPaused = false;
+        if (this._closed) return;
         continue;
       }
       let sentGen = this.traceGen;
@@ -437,9 +454,11 @@ export const gatewayMethods = {
           ["-sS", "--max-time", "35", "-w", `${CURL_STATUS_MARKER}%{http_code}`, url],
           this.execOpts(40000),
         );
+        if (this._closed) return;
         const d = parseCurlJsonResponse(r);
         this.applyTraceSnapshot(d, cx, { sentAfter, sentGen, fromPoll: true });
       } catch (e) {
+        if (this._closed) return;
         if (sentGen !== this.traceGen || sentOkSeq !== this.traceOkSeq) continue;
         // If polling was paused while a long-poll request was in flight,
         // park immediately without counting that interruption as a trace fault.
@@ -452,8 +471,9 @@ export const gatewayMethods = {
             expectedGen: sentGen,
             expectedOkSeq: sentOkSeq,
           }).catch(() => false);
+          if (this._closed) return;
           if (moved) {
-            cx.notify();
+            try { cx?.notify?.(); } catch (_) {}
             continue;
           }
           if (sentGen !== this.traceGen || sentOkSeq !== this.traceOkSeq) continue;
@@ -479,16 +499,17 @@ export const gatewayMethods = {
           this.notifyAll(cx);
         }
         await this.sleepWithWaiters(cx, 4000, this._backoffWaiters);
+        if (this._closed) return;
       }
     }
   },
 
   async refreshAll(cx) {
-    if (this.demo) return;
+    if (this._closed || this.demo) return;
     if (this.traceInFlight) return this.traceInFlight;
     const mySeq = ++this.traceRefreshSeq;
     this.traceBusy = true;
-    cx?.notify();
+    try { cx?.notify?.(); } catch (_) {}
     this.traceInFlight = (async () => {
       try {
         const sentAfter = this.seq;
@@ -499,6 +520,7 @@ export const gatewayMethods = {
           ["-sS", "--max-time", "15", "-w", `${CURL_STATUS_MARKER}%{http_code}`, url],
           this.execOpts(20000),
         );
+        if (this._closed) return;
         const d = parseCurlJsonResponse(r);
         if (d?.object === "trace") {
           this.applyTraceSnapshot(d, cx, { sentAfter, sentGen, fromPoll: false });
@@ -508,7 +530,9 @@ export const gatewayMethods = {
         if (mySeq === this.traceRefreshSeq) {
           this.traceBusy = false;
           this.traceInFlight = null;
-          cx?.notify();
+          if (!this._closed) {
+            try { cx?.notify?.(); } catch (_) {}
+          }
         }
       }
     })();
@@ -561,7 +585,9 @@ export const gatewayMethods = {
     if (this.alertsEnabled) {
       this.wakePausedLoops();
     }
-    cx.notify();
+    if (!this._closed) {
+      try { cx?.notify?.(); } catch (_) {}
+    }
   },
 
   async runMagpieCli(args, timeout = 12000) {
@@ -600,6 +626,7 @@ export const gatewayMethods = {
       this.notifyAll(cx2);
       this.spawnAction(cx2, async (/** @type {any} */ cx3) => {
         await this.loadDemo(cx3);
+        if (this._closed) return;
         this._stageRenderError = null;
         this.notifyAll(cx3);
       });
@@ -609,6 +636,7 @@ export const gatewayMethods = {
       this.notifyAll(cx2);
       this.spawnRecovery(cx2, async (/** @type {any} */ cx3) => {
         const res = await this.retryGateway(cx3);
+        if (this._closed) return;
         this._stageRenderError = null;
         this.notifyAll(cx3);
         return res;
@@ -618,12 +646,14 @@ export const gatewayMethods = {
     this.notifyAll(cx2);
     this.spawnAction(cx2, async (/** @type {any} */ cx3) => {
       await Promise.allSettled([this.refreshAll(cx3), this.fetchQuotas(cx3)]);
+      if (this._closed) return;
       this._stageRenderError = null;
       this.notifyAll(cx3);
     });
   },
 
   async loadProfiles(cx) {
+    if (this._closed) return;
     if (!this.cliControlState().targetOk) {
       this.profilesLoadSeq += 1;
       this.profiles = [];
@@ -638,7 +668,7 @@ export const gatewayMethods = {
     this.profilesInFlight = (async () => {
       try {
         const r = await this.runMagpieCli(["profiles"], 10000);
-        if (mySeq !== this.profilesLoadSeq || !this.cliControlState().targetOk) return;
+        if (this._closed || mySeq !== this.profilesLoadSeq || !this.cliControlState().targetOk) return;
         this.profilesLoaded = true;
         if (r?.code !== 0 && !r?.stdout) return;
         const list = parseProfiles(r.stdout || "");
@@ -649,7 +679,9 @@ export const gatewayMethods = {
         } else if (this.activeProfile && !list.some((p) => p.name === this.activeProfile)) {
           this.activeProfile = "";
         }
-        cx?.notify();
+        if (!this._closed) {
+          try { cx?.notify?.(); } catch (_) {}
+        }
       } catch (_) { /* magpie CLI optional */ }
       finally {
         if (mySeq === this.profilesLoadSeq) {
@@ -661,14 +693,16 @@ export const gatewayMethods = {
   },
 
   async applyProfile(name, cx) {
-    if (!isSafeCliToken(name)) return;
+    if (this._closed || !isSafeCliToken(name)) return;
     if (!this.cliControlState().writable || this.profileBusy || this.agentWrites.size > 0) return;
     const startEpoch = this.targetEpoch;
     this.profileBusy = name;
     try {
-      cx?.notify();
+      if (!this._closed) {
+        try { cx?.notify?.(); } catch (_) {}
+      }
       const r = await this.runMagpieCli(["use", name], 15000);
-      if (this.targetEpoch !== startEpoch) return;
+      if (this._closed || this.targetEpoch !== startEpoch) return;
       if (r?.code === 0) {
         this.profilesLoadSeq += 1;
         this.profilesInFlight = null;
@@ -683,22 +717,26 @@ export const gatewayMethods = {
         notify({ title: "Magpie Profile Error", level: "error", timeout: 6000, body: msg });
       }
     } catch (e) {
-      if (this.targetEpoch === startEpoch) {
+      if (!this._closed && this.targetEpoch === startEpoch) {
         notify({ title: "Magpie Profile Error", level: "error", timeout: 6000,
           body: this.masked ? "Failed to switch profile" : String(/** @type {any} */ (e)?.message || e) });
       }
     } finally {
       this.profileBusy = "";
-      cx?.notify();
+      if (!this._closed) {
+        try { cx?.notify?.(); } catch (_) {}
+      }
     }
   },
 
   async openMagpiePanel(cx) {
-    if (this.remote || !this.cliControlState().targetOk) return;
+    if (this._closed || this.remote || !this.cliControlState().targetOk) return;
     try {
       await this.runMagpieCli(["panel"], 8000);
     } catch (_) { /* ignore */ }
-    cx?.notify();
+    if (!this._closed) {
+      try { cx?.notify?.(); } catch (_) {}
+    }
   },
 
   formatStartGatewayError() {
@@ -719,9 +757,11 @@ export const gatewayMethods = {
   },
 
   async retryGateway(cx) {
+    if (this._closed) return false;
     if (this.demo) {
       this.startGatewayError = null;
       await this.loadDemo(cx);
+      if (this._closed) return false;
       return Boolean(this.loaded && !this.offline);
     }
     const startEpoch = this.targetEpoch;
@@ -732,11 +772,14 @@ export const gatewayMethods = {
     this.failCount = 0;
     this.offline = "Connecting to Magpie…";
     this._stageRenderError = null;
-    cx?.notify();
+    if (!this._closed) {
+      try { cx?.notify?.(); } catch (_) {}
+    }
     let moved = false;
     if (!this.configError && !this.explicitBaseUrl) {
       moved = await this.discoverGateway({ allowReset: true, cx, expectedEpoch: startEpoch }).catch(() => false);
     }
+    if (this._closed) return false;
     if (!moved && this.targetEpoch !== startEpoch) {
       return Boolean(this.loaded && !this.offline);
     }
@@ -745,6 +788,7 @@ export const gatewayMethods = {
     this.wakePausedLoops();
     this.wakeBackoff();
     await this.refreshAll(cx);
+    if (this._closed) return false;
     if (this.targetEpoch !== activeEpoch) {
       return Boolean(this.loaded && !this.offline);
     }
@@ -753,37 +797,44 @@ export const gatewayMethods = {
       this.offline = (!moved && prevOffline && prevOffline !== "Connecting to Magpie…")
         ? prevOffline
         : `Magpie gateway unreachable (${this.baseUrl})`;
-      cx?.notify();
+      if (!this._closed) {
+        try { cx?.notify?.(); } catch (_) {}
+      }
     }
     return Boolean(this.loaded && !this.offline);
   },
 
   async startMagpie(cx) {
-    if (this.remote || this.startingGateway || !this.cliControlState().targetOk) return false;
+    if (this._closed || this.remote || this.startingGateway || !this.cliControlState().targetOk) return false;
     const startEpoch = this.targetEpoch;
     const startOkSeq = this.traceOkSeq;
     this.startingGateway = true;
     this.startGatewayError = null;
     try {
-      cx?.notify();
+      if (!this._closed) {
+        try { cx?.notify?.(); } catch (_) {}
+      }
       let r;
       if (!this.remote && this.isWindows()) {
         const ps = "$cmd = Get-Command magpie -ErrorAction SilentlyContinue;"
           + " if (-not $cmd) { [Console]::Error.WriteLine('magpie not found on PATH'); exit 127 };"
           + " Start-Process -FilePath $cmd.Source -ArgumentList 'tray' -WindowStyle Hidden";
         r = await exec("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", ps], this.execOpts(10000));
+        if (this._closed) return false;
       } else {
         r = await this.runMagpieCli(["daemon", "start"], 8000);
+        if (this._closed) return false;
         if (r?.code !== 0) {
-          if (this.remote || this.targetEpoch !== startEpoch || this.traceOkSeq !== startOkSeq || !this.cliControlState().targetOk) return false;
+          if (this._closed || this.remote || this.targetEpoch !== startEpoch || this.traceOkSeq !== startOkSeq || !this.cliControlState().targetOk) return false;
           const sh = 'PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH";'
             + ' command -v magpie >/dev/null 2>&1 || { echo "magpie not found on PATH" >&2; exit 127; };'
             + ' nohup magpie tray </dev/null >/dev/null 2>&1 &';
           r = await exec("sh", ["-c", sh], this.execOpts(8000));
+          if (this._closed) return false;
         }
       }
       if (r?.code !== 0) {
-        if (this.targetEpoch === startEpoch && this.traceOkSeq === startOkSeq && (!this.loaded || this.offline)) {
+        if (!this._closed && this.targetEpoch === startEpoch && this.traceOkSeq === startOkSeq && (!this.loaded || this.offline)) {
           if (r?.code === 127) {
             this.startGatewayError = { kind: "not_found" };
           } else {
@@ -793,14 +844,24 @@ export const gatewayMethods = {
         }
         return false;
       }
+      if (this._closed) return false;
       if (this.targetEpoch !== startEpoch || this.traceOkSeq !== startOkSeq) {
         return Boolean(this.loaded && !this.offline);
       }
-      if (cx?.sleep) await cx.sleep(1200);
+      if (!this._closed && cx?.sleep) {
+        try {
+          await cx.sleep(1200);
+        } catch (e) {
+          if (this._closed) return false;
+          throw e;
+        }
+      }
+      if (this._closed) return false;
       if (this.targetEpoch !== startEpoch || this.traceOkSeq !== startOkSeq) {
         return Boolean(this.loaded && !this.offline);
       }
       const moved = await this.discoverGateway({ allowReset: true, cx, expectedEpoch: startEpoch, expectedOkSeq: startOkSeq }).catch(() => false);
+      if (this._closed) return false;
       if (!moved && (this.targetEpoch !== startEpoch || this.traceOkSeq !== startOkSeq)) {
         return Boolean(this.loaded && !this.offline);
       }
@@ -809,6 +870,7 @@ export const gatewayMethods = {
       this.wakePausedLoops();
       this.wakeBackoff();
       await this.refreshAll(cx);
+      if (this._closed) return false;
       if (this.targetEpoch !== postDiscoveryEpoch || this.traceOkSeq !== postDiscoveryOkSeq) {
         return Boolean(this.loaded && !this.offline);
       }
@@ -823,18 +885,20 @@ export const gatewayMethods = {
       this.startGatewayError = { kind: "pending" };
       return false;
     } catch (e) {
-      if (this.targetEpoch === startEpoch && this.traceOkSeq === startOkSeq && (!this.loaded || this.offline)) {
+      if (!this._closed && this.targetEpoch === startEpoch && this.traceOkSeq === startOkSeq && (!this.loaded || this.offline)) {
         this.startGatewayError = { kind: "exception", raw: String(/** @type {any} */ (e)?.message || e).slice(0, 140) };
       }
       return false;
     } finally {
       this.startingGateway = false;
-      try { cx?.notify(); } catch (_) { /* keep lock released even if notify throws */ }
+      if (!this._closed) {
+        try { cx?.notify?.(); } catch (_) { /* keep lock released even if notify throws */ }
+      }
     }
   },
 
   async openAgentMenu(agentId, rowIndex, cx) {
-    if (!this.cliControlState().writable) return;
+    if (this._closed || !this.cliControlState().writable) return;
     const cliAgent = resolveCliAgent(agentId);
     if (!cliAgent) return;
     const gen = ++this.agentMenuGen;
@@ -856,17 +920,20 @@ export const gatewayMethods = {
       models: [],
     };
     this.notifyAll(cx);
-    cx?.timer?.after?.(0, () => {
-      if (this.agentMenu || this.profileMenuOpen) {
-        try { this._menuFocus?.focus?.(); } catch (_) {}
-      }
-    });
+    try {
+      cx?.timer?.after?.(0, () => {
+        if (this._closed) return;
+        if (this.agentMenu || this.profileMenuOpen) {
+          try { this._menuFocus?.focus?.(); } catch (_) {}
+        }
+      });
+    } catch (_) {}
     try {
       const [statusRes, modelsRes] = await Promise.all([
         this.runMagpieCli([cliAgent], 10000),
         this.runMagpieCli(["models", cliAgent], 12000),
       ]);
-      if (!this.agentMenu || this.agentMenu.gen !== gen || !this.cliControlState().writable) return;
+      if (this._closed || !this.agentMenu || this.agentMenu.gen !== gen || !this.cliControlState().writable) return;
       const st = parseAgentStatus(statusRes?.stdout || "");
       const models = parseAgentModels(modelsRes?.stdout || "");
       const wroteDuringLoad = (this.agentWriteDoneSeq.get(cliAgent) || 0) !== startWriteSeq;
@@ -882,7 +949,7 @@ export const gatewayMethods = {
         error: this.agentMenu.error || ((!curModel && !models.length) ? "No CLI config or models found for this agent." : ""),
       };
     } catch (e) {
-      if (!this.agentMenu || this.agentMenu.gen !== gen) return;
+      if (this._closed || !this.agentMenu || this.agentMenu.gen !== gen) return;
       this.agentMenu = {
         ...this.agentMenu,
         loading: false,
@@ -892,11 +959,13 @@ export const gatewayMethods = {
           : String(/** @type {any} */ (e)?.message || e).slice(0, 140),
       };
     }
-    cx?.notify();
+    if (!this._closed) {
+      try { cx?.notify?.(); } catch (_) {}
+    }
   },
 
   async setAgentModel(agentId, modelId, cx) {
-    if (!isSafeCliToken(modelId)) return;
+    if (this._closed || !isSafeCliToken(modelId)) return;
     if (!this.cliControlState().writable) return;
     const cliAgent = resolveCliAgent(agentId);
     if (!cliAgent || this.profileBusy || this.agentWrites.has(cliAgent)) return;
@@ -907,13 +976,15 @@ export const gatewayMethods = {
       if (this.agentMenu?.cliAgent === cliAgent) {
         this.agentMenu = { ...this.agentMenu, busy: modelId, error: "" };
       }
-      cx?.notify();
+      if (!this._closed) {
+        try { cx?.notify?.(); } catch (_) {}
+      }
       const r = await this.runMagpieCli([cliAgent, modelId], 12000);
-      if (this.targetEpoch !== startEpoch) return;
+      if (this._closed || this.targetEpoch !== startEpoch) return;
       if (r?.code === 0) {
         if (!this.cliControlState().targetOk) return;
         const stRes = await this.runMagpieCli([cliAgent], 8000).catch(/** @returns {null} */ () => null);
-        if (this.targetEpoch !== startEpoch) return;
+        if (this._closed || this.targetEpoch !== startEpoch) return;
         const st = parseAgentStatus(stRes?.stdout || "");
         const resolvedModel = st.model || modelId.replace(/^magpie\//, "");
         this.agentWriteDoneSeq.set(cliAgent, seq);
@@ -934,7 +1005,7 @@ export const gatewayMethods = {
         }
       }
     } catch (e) {
-      if (this.targetEpoch === startEpoch && this.agentMenu?.cliAgent === cliAgent) {
+      if (!this._closed && this.targetEpoch === startEpoch && this.agentMenu?.cliAgent === cliAgent) {
         this.agentMenu = { ...this.agentMenu, error: this.masked ? "Failed to switch model" : String(/** @type {any} */ (e)?.message || e) };
       }
     } finally {
@@ -942,12 +1013,14 @@ export const gatewayMethods = {
       if (this.agentMenu?.cliAgent === cliAgent) {
         this.agentMenu = { ...this.agentMenu, busy: this.agentWrites.get(cliAgent)?.op || "" };
       }
-      cx?.notify();
+      if (!this._closed) {
+        try { cx?.notify?.(); } catch (_) {}
+      }
     }
   },
 
   async setAgentEffort(agentId, effort, cx) {
-    if (!isSafeCliToken(effort)) return;
+    if (this._closed || !isSafeCliToken(effort)) return;
     if (!this.cliControlState().writable) return;
     const cliAgent = resolveCliAgent(agentId);
     if (!cliAgent || this.profileBusy || this.agentWrites.has(cliAgent)) return;
@@ -959,9 +1032,11 @@ export const gatewayMethods = {
       if (this.agentMenu?.cliAgent === cliAgent) {
         this.agentMenu = { ...this.agentMenu, busy: op, error: "" };
       }
-      cx?.notify();
+      if (!this._closed) {
+        try { cx?.notify?.(); } catch (_) {}
+      }
       const r = await this.runMagpieCli([cliAgent, "effort", effort], 12000);
-      if (this.targetEpoch !== startEpoch) return;
+      if (this._closed || this.targetEpoch !== startEpoch) return;
       if (r?.code === 0) {
         this.agentWriteDoneSeq.set(cliAgent, seq);
         if (this.agentMenu?.cliAgent === cliAgent) {
@@ -977,7 +1052,7 @@ export const gatewayMethods = {
         }
       }
     } catch (e) {
-      if (this.targetEpoch === startEpoch && this.agentMenu?.cliAgent === cliAgent) {
+      if (!this._closed && this.targetEpoch === startEpoch && this.agentMenu?.cliAgent === cliAgent) {
         this.agentMenu = { ...this.agentMenu, error: this.masked ? "Failed to set effort" : String(/** @type {any} */ (e)?.message || e) };
       }
     } finally {
@@ -985,7 +1060,9 @@ export const gatewayMethods = {
       if (this.agentMenu?.cliAgent === cliAgent) {
         this.agentMenu = { ...this.agentMenu, busy: this.agentWrites.get(cliAgent)?.op || "" };
       }
-      cx?.notify();
+      if (!this._closed) {
+        try { cx?.notify?.(); } catch (_) {}
+      }
     }
   },
 };

@@ -69,7 +69,7 @@ export const updaterMethods = {
   },
 
   updateDue(reason, now) {
-    if (this.demo || !this.configReady || this.updateChecking || this.updateBusy) return false;
+    if (this._closed || this.demo || !this.configReady || this.updateChecking || this.updateBusy) return false;
     const u = this.upd;
     const last = Math.max(u.checkedAt, u.triedAt);
     if (last > now) return true; // the clock was set back: the kept times mean nothing
@@ -80,8 +80,13 @@ export const updaterMethods = {
   },
 
   maybeCheckUpdate(cx, reason) {
-    if (!this.updateDue(reason, Date.now())) return;
-    this.checkLatest().then(() => cx?.notify(), () => cx?.notify());
+    if (this._closed || !this.updateDue(reason, Date.now())) return;
+    const done = () => {
+      if (!this._closed) {
+        try { cx?.notify?.(); } catch (_) {}
+      }
+    };
+    this.checkLatest().then(done, done);
   },
 
   // releases/latest redirects to the newest published, non-draft, non-prerelease
@@ -164,7 +169,7 @@ export const updaterMethods = {
   },
 
   releaseNotesDue(now = Date.now(), { force = false } = {}) {
-    if (this.demo || !this.configReady || this.releaseNotesLoading) return false;
+    if (this._closed || this.demo || !this.configReady || this.releaseNotesLoading) return false;
     const r = this.relNotes;
     const last = Math.max(r.fetchedAt, r.triedAt);
     if (last > now) return true; // the clock was set back: the kept times mean nothing
@@ -189,16 +194,19 @@ export const updaterMethods = {
   },
 
   async fetchReleaseNotes(cx) {
-    if (this.demo || !this.configReady || this.releaseNotesLoading) return false;
+    if (this._closed || this.demo || !this.configReady || this.releaseNotesLoading) return false;
     this.releaseNotesLoading = true;
     this.relNotes.triedAt = Date.now();
-    cx?.notify();
+    if (!this._closed) {
+      try { cx?.notify?.(); } catch (_) {}
+    }
     let ok = false;
     try {
       // Keep curl flags strictly within minimal allowlists (no custom headers):
       // GitHub REST API accepts curl's default User-Agent cleanly.
       const r = await exec("curl", ["-fsSL", "--max-time", "10",
         `https://api.github.com/repos/${UPDATE_REPO}/releases?per_page=10`], { timeout: 15000 });
+      if (this._closed) return false;
       if (r.code !== 0) throw new Error((r.stderr || "").trim() || `curl exited ${r.code}`);
       const parsed = JSON.parse(r.stdout || "");
       if (!Array.isArray(parsed)) throw new Error("invalid releases payload");
@@ -216,11 +224,14 @@ export const updaterMethods = {
       }
       ok = true;
     } catch (_) {
+      if (this._closed) return false;
       this.relNotes.fails += 1; // keep any previously cached notes silently
     } finally {
       this.releaseNotesLoading = false;
-      this.saveReleaseNotes();
-      cx?.notify();
+      if (!this._closed) {
+        this.saveReleaseNotes();
+        try { cx?.notify?.(); } catch (_) {}
+      }
     }
     return ok;
   },
@@ -231,17 +242,23 @@ export const updaterMethods = {
   },
 
   async manualCheckUpdate(cx) {
-    if (this.demo || !this.configReady || this.updateBusy || this.updateChecking) return false;
+    if (this._closed || this.demo || !this.configReady || this.updateBusy || this.updateChecking) return false;
     let moved = false;
     try {
       const p = this.checkLatest();
-      cx?.notify();
+      if (!this._closed) {
+        try { cx?.notify?.(); } catch (_) {}
+      }
       moved = await p;
+      if (this._closed) return false;
       if (this.upd.fails === 0) {
         await this.maybeFetchReleaseNotes(cx, this.updateReady() ? { force: true } : undefined);
+        if (this._closed) return moved;
       }
     } finally {
-      cx?.notify();
+      if (!this._closed) {
+        try { cx?.notify?.(); } catch (_) {}
+      }
     }
     return moved;
   },
@@ -416,26 +433,34 @@ export const updaterMethods = {
   },
 
   async updateMod(cx) {
-    if (this.demo || this.updateBusy) return;
+    if (this._closed || this.demo || this.updateBusy) return;
     this.updateBusy = true;
     this.updateError = "";
-    cx.notify();
+    if (!this._closed) {
+      try { cx?.notify?.(); } catch (_) {}
+    }
     try {
       const { version: v } = await this.checkLatestResult(); // reuse a pending check or ask before installing
+      if (this._closed) return;
       if (!SEMVER.test(v) || !this.newerThan(v, this.modVersion)) return; // nothing newer after all
       const r = this.isWindows()
         ? await exec("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", this.updateScriptWindows(v)], { timeout: 480000 })
         : await exec("sh", ["-c", this.updateScript(v)], { timeout: 480000 });
+      if (this._closed) return;
       if (r.code !== 0) throw new Error((r.stderr || "").trim().split("\n").pop() || `exited ${r.code}`);
       await this.readModVersion();
+      if (this._closed) return;
       this.announceVersion();
     } catch (e) {
+      if (this._closed) return;
       this.updateError = String(/** @type {any} */ (e)?.message ?? e).slice(0, 160);
       notify({ title: "herdr-magpie update failed", level: "error", timeout: 9000,
         body: `${this.updateError}\nhttps://github.com/${UPDATE_REPO}/releases/latest` });
     } finally {
       this.updateBusy = false;
-      cx.notify();
+      if (!this._closed) {
+        try { cx?.notify?.(); } catch (_) {}
+      }
     }
   },
 };

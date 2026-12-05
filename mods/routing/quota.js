@@ -787,11 +787,11 @@ export const quotaMethods = {
   },
 
   async fetchQuotas(cx) {
-    if (this.demo) return;
+    if (this._closed || this.demo) return;
     if (this.quotaInFlight) return this.quotaInFlight;
     const mySeq = ++this.quotaFetchSeq;
     this.quotaBusy = true;
-    cx?.notify();
+    try { cx?.notify?.(); } catch (_) {}
     const t0 = Date.now();
     this.quotaInFlight = (async () => {
       const r = await exec(
@@ -799,27 +799,39 @@ export const quotaMethods = {
         ["-sS", "--max-time", "20", "-w", `${CURL_STATUS_MARKER}%{http_code}`, `${this.baseUrl}/v1/magpie/quotas`],
         this.execOpts(25000),
       );
+      if (this._closed) return;
       const d = parseCurlJsonResponse(r);
       if (mySeq !== this.quotaFetchSeq) return;
       if (!Array.isArray(d?.data)) {
         throw new Error(d?.error?.message || "invalid quota payload");
       }
       const qNow = Date.now();
+      const iconsVerBefore = this.providerIcons?._hmVer ?? 0;
       this.quotas = this.groupQuotaEntries(d.data, qNow);
       this.quotasAt = qNow;
       this.recordQuotaTelemetry(qNow);
-      if (this.notifyAll) this.notifyAll(cx);
-      else cx?.notify();
+      const iconsChanged = (this.providerIcons?._hmVer ?? 0) !== iconsVerBefore;
+      if (iconsChanged && this.notifyAll) this.notifyAll(cx);
+      else {
+        try { cx?.notify?.(); } catch (_) {}
+      }
     })().finally(async () => {
       try {
         const held = Date.now() - t0;
-        if (held < 800 && cx?.sleep) await cx.sleep(800 - held);
+        if (!this._closed && held < 800 && cx?.sleep) {
+          try {
+            await cx.sleep(800 - held);
+          } catch (e) {
+            if (!this._closed) throw e;
+          }
+        }
       } finally {
         if (mySeq === this.quotaFetchSeq) {
           this.quotaBusy = false;
           this.quotaInFlight = null;
-          if (this.notifyAll) this.notifyAll(cx);
-          else cx?.notify();
+          if (!this._closed) {
+            try { cx?.notify?.(); } catch (_) {}
+          }
         }
       }
     });
@@ -827,21 +839,23 @@ export const quotaMethods = {
   },
 
   async pollQuota(cx) {
-    for (;;) {
+    while (!this._closed) {
       if (!this.wantsQuotaPolling()) {
         this.quotaPaused = true;
         await this.waitForQuotaResume();
         this.quotaPaused = false;
+        if (this._closed) return;
         continue;
       }
       const fetchEpoch = this.targetEpoch;
       try { await this.fetchQuotas(cx); } catch (_) { /* keep the last numbers */ }
+      if (this._closed) return;
       if (this.targetEpoch !== fetchEpoch) continue;
       let sleepBase = 0;
       const panelVisible = this.isPanelVisible();
       let isBg = !panelVisible;
       let nextWait = panelVisible ? QUOTA_POLL_MS : QUOTA_POLL_BG_MS;
-      for (;;) {
+      while (!this._closed) {
         if (nextWait <= 0 || this.targetEpoch !== fetchEpoch) break;
         sleepBase = Date.now();
         this._quotaSleepIsBg = isBg;
@@ -851,6 +865,7 @@ export const quotaMethods = {
         } finally {
           this._quotaSleepIsBg = false;
         }
+        if (this._closed) return;
         if (this.targetEpoch !== fetchEpoch) break;
         if (!this.wantsQuotaPolling()) break;
         if (this._quotaSleepShortened && this.isPanelVisible()) {

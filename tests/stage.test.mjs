@@ -6511,3 +6511,119 @@ test("remote loopback gateway unlocks Magpie CLI agent/profile controls (includi
   assert.equal(boxCtrl.writable, false);
   assert.equal(boxCtrl.reason, "CLI controls target box http://127.0.0.1:3425 only");
 });
+
+test("StageView owner timer, remote profile tooltip, tight hover bounds, steady icons, and close() safety", async () => {
+  let panelHidden = false, holdQuotas = null, holdLatest = null, holdTrace = null, quotaPayload = { data: [] }, entRedraws = 0;
+  const stageEnts = [], afterCalls = [];
+  const m = await loadMod({
+    home: ROOT,
+    layout: () => ({ id: "root", children: [{ id: "panel", hidden: panelHidden, content: { mod: "routing" } }] }),
+    exec: async (_cmd, args = []) => {
+      const s = (args || []).join(" ");
+      if (holdLatest && s.includes("/releases/latest")) { holdLatest.entered.resolve(); await holdLatest.gate.promise; }
+      if (holdTrace && s.includes("/v1/magpie/trace")) { holdTrace.entered.resolve(); await holdTrace.gate.promise; }
+      if (!s.includes("/v1/magpie/quotas")) return { code: 0, stdout: "", stderr: "" };
+      if (holdQuotas) await holdQuotas.promise;
+      return { code: 0, stdout: `${JSON.stringify(quotaPayload)}\n__HM_HTTP_STATUS__:200`, stderr: "" };
+    },
+  });
+  const origAfter = m.cx.timer.after;
+  const recordAfter = (ms, fn, opts) => (afterCalls.push({ ms, fn, opts }), origAfter(ms, fn, opts));
+  m.cx.timer.after = recordAfter;
+  m.cx.new = (Cls, p0) => {
+    const view = new Cls(p0); view.init?.(p0, m.cx);
+    const ent = { view, set_propsCalls: 0, set_props(p) { this.set_propsCalls += 1; view.update?.(p); }, release: () => true };
+    return (stageEnts.push(ent), ent);
+  };
+  m.cx.notify = (target) => { if (target && stageEnts.includes(target)) entRedraws += 1; else m.cx.redraws += 1; };
+  const o = m.make({ loaded: true, configReady: true, offline: "", remote: "mac-studio", remoteLabel: "mac-studio · 127.0.0.1:3425", baseUrl: "http://127.0.0.1:3425", profiles: [{ name: "Default", active: true }], activeProfile: "Default", size: { width: 336, height: 176 } });
+  const tree = o.render(m.cx);
+  assert.ok(find(tree, "remote-host-tag") === null && find(tree, "profile-toggle").__node.args.tooltip === "mac-studio · 127.0.0.1:3425 · Switch Magpie routing profile");
+  o.profiles = [];
+  assert.equal(find(o.render(m.cx), "remote-host-tag").__node.args.tooltip, "mac-studio · 127.0.0.1:3425");
+  Object.assign(o, { profiles: Array.from({ length: 6 }, (_, i) => ({ name: `p${i}`, summary: `s${i}` })), profileMenuOpen: true });
+  const pList = find(o.render(m.cx), "profile-menu-list").__node;
+  assert.ok(pList.methods.has("overflow_y_scroll") && pList.args.max_h === 240 && pList.args.flex_shrink === 1);
+  o.profileMenuOpen = false;
+
+  const origStageState = o.stageRenderState.bind(o);
+  o.stageRenderState = () => { throw new Error("stage boom"); };
+  afterCalls.length = 0;
+  o._stageEntity.view.render(m.cx);
+  assert.equal(afterCalls.at(-1)?.opts?.owner, o);
+  o._stageRenderError = null;
+  m.cx.timer.after = () => { throw new Error("phase error"); };
+  assert.doesNotThrow(() => o._stageEntity.view.render(m.cx));
+  Object.assign(o, { stageRenderState: origStageState, _stageRenderError: null, _stageDirtyOnShow: true });
+  o.render(m.cx);
+  assert.equal(o._stageDirtyOnShow, true);
+  m.cx.timer.after = recordAfter;
+  const beforeUpd = entRedraws;
+  o.update({ bare: true }, m.cx);
+  assert.ok(o._stageEntity.set_propsCalls === 1 && entRedraws === beforeUpd);
+  o._stageEntity.set_props = () => { throw new Error("released"); };
+  o.update({ bare: false }, m.cx);
+  assert.equal(entRedraws, beforeUpd + 1);
+
+  o.agents = [1, 2, 3, 4].map((i) => ({ id: `codex-${i}`, color: "#5e95d7" }));
+  o.accounts = [0, 1, 2, 3, 4].map((i) => ({ key: `acct-${i}`, name: `Acct ${i}`, provider: "openai", model: "gpt-5" }));
+  Object.assign(o, { panelHeight: 220, hoveredAcct: "acct-0" });
+  const row0Card = find(o.render(m.cx), "acct-hover-card").__node.args;
+  assert.ok(row0Card.top === 42 + o.geometry().acct(0).cy + 13 + 6 && row0Card.max_h >= 110 && row0Card.top + row0Card.max_h <= 220);
+  Object.assign(o, { hoveredAcct: null, accounts: [{ key: "acct-0", name: "Acct 0", provider: "openai", model: "gpt-5" }], agents: [1, 2, 3].map((i) => ({ id: `codex-${i}`, color: "#5e95d7" })), quotas: { codex: { name: "Codex", accounts: [{ key: "k1", user: "u@ex.com", windows: [{ name: "5 hours", remaining: 80 }] }] } }, hoveredQuotaProv: "codex" });
+  const qCard = find(o.render(m.cx), "quota-hover-card").__node;
+  assert.ok(qCard.args.top >= 34 && qCard.args.max_h >= 48 && qCard.args.top + qCard.args.max_h <= 56 + o.geometry().H - 4 && qCard.kids.some((k) => k?.__node?.methods?.has("flex_none")));
+  o.panelHeight = 80;
+  assert.equal(find(o.render(m.cx), "quota-hover-card"), null);
+  Object.assign(o, { hoveredQuotaProv: null, hoveredAcct: "acct-0" });
+  assert.equal(find(o.render(m.cx), "acct-hover-card"), null);
+  Object.assign(o, { hoveredAcct: null, panelHeight: 140, agentMenu: { agent: "codex-1", cliAgent: "codex", rowIndex: 0, gen: 1, loading: false, busy: "", error: "", currentModel: "m0", models: [{ id: "m0" }] } });
+  const aPop = find(o.render(m.cx), "agent-menu-popover").__node.args;
+  assert.ok(aPop.top + aPop.max_h <= 140);
+  o.agentMenu = null;
+
+  o.providerIcons.set("custom-gw", "openai");
+  const ver0 = o.providerIcons._hmVer;
+  o.providerIcons.set("custom-gw", "openai");
+  assert.equal(o.providerIcons._hmVer, ver0);
+  quotaPayload = { data: [{ provider: "new-prov", name: "New", icon: "anthropic", windows: [{ name: "5 hours", remaining: 70 }] }] };
+  const entBeforeIcon = entRedraws;
+  await o.fetchQuotas(m.cx);
+  await o.fetchQuotas(m.cx);
+  assert.equal(entRedraws, entBeforeIcon + 1);
+
+  const unhandled = [], onRej = (e) => unhandled.push(e);
+  process.on("unhandledRejection", onRej);
+  try {
+    let initClosed = false, recClosed = false, sleepClosed = false, oClosed = false;
+    const oInit = m.make({ offline: "" }), recSpawns = [], oRec = m.make({ configReady: true, offline: "err", failCount: 1 });
+    holdLatest = { entered: deferred(), gate: deferred() };
+    await oInit.initTarget({ ...m.cx, notify: () => { if (initClosed) throw new Error("closed cx"); } });
+    await holdLatest.entered.promise; initClosed = true; oInit.close(); holdLatest.gate.resolve(); holdLatest = null;
+    holdTrace = { entered: deferred(), gate: deferred() };
+    const recCx = { ...m.cx, spawn: (fn) => recSpawns.push(fn(recCx)), notify: () => { if (recClosed) throw new Error("closed cx"); } };
+    oRec.recoverFromRenderError(recCx);
+    await holdTrace.entered.promise; recClosed = true; oRec.close(); holdTrace.gate.resolve(); holdTrace = null;
+    await Promise.all(recSpawns);
+    const sleepEntered = deferred(), sleepGate = deferred(), oSleep = m.make({ loaded: true, configReady: true, offline: "" });
+    const tailQ = oSleep.fetchQuotas({ sleep: () => (sleepEntered.resolve(), sleepGate.promise), notify: () => { if (sleepClosed) throw new Error("closed cx"); } });
+    await sleepEntered.promise; sleepClosed = true; oSleep.close(); sleepGate.reject(new Error("sleep canceled on close"));
+    await tailQ;
+    assert.ok(oSleep.quotaInFlight === null && oSleep.quotaBusy === false);
+    o.stopFrameTimer();
+    panelHidden = true;
+    Object.assign(o, { alertsEnabled: false, _visCache: { at: 0, winVisible: null, panelVisible: null } });
+    const pollP = o.poll(m.cx), quotaP = o.pollQuota(m.cx);
+    await Promise.resolve();
+    holdQuotas = deferred();
+    const inFlightQ = o.fetchQuotas({ ...m.cx, notify: () => { if (oClosed) throw new Error("closed cx"); } });
+    oClosed = true; o.close();
+    holdQuotas.resolve();
+    await Promise.all([pollP, quotaP, inFlightQ]);
+    await flushMicrotasks(16);
+    assert.ok(unhandled.length === 0 && o.requestsScroll === null && o._menuFocus === null);
+    assert.doesNotThrow(() => o.render(m.cx));
+  } finally {
+    process.off("unhandledRejection", onRej);
+  }
+});
