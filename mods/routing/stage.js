@@ -276,7 +276,9 @@ export const stageMethods = {
   },
 
   geometry() {
-    const W = this.size.width || 336;
+    const W = (this.offline && this._rawPanelWidth > 0 && typeof this.viewportWidth === "function")
+      ? this.viewportWidth()
+      : (this.size.width || 336);
     const agents = /** @type {any[]} */ (this.agents || []);
     const accounts = /** @type {any[]} */ (this.accounts || []);
     const memo = this._geoCache;

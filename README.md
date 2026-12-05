@@ -125,31 +125,51 @@ Older installs without the update pill can run the two install lines above once.
 </details>
 
 <details>
-<summary><b>Remote Magpie Host Configuration</b></summary>
+<summary><b>Multi-Gateway Switcher &amp; Remote Host Configuration</b></summary>
 
 By default, `herdr-magpie` connects to `http://127.0.0.1:3425` on your local machine and reads `~/.config/magpie/providers.json` to discover your installed providers.
 
-If your Magpie gateway runs on a remote Herdr machine (via `herdr-core`), first run `hc machine ls` to see the machine names registered in `herdr-core` (e.g. `my-remote-machine`). The panel then forwards gateway polling, quota queries, and `providers.json` discovery through `herdr-core` to run on that remote host — you do not need to expose port 3425.
+Click the **server icon** to the left of the top-bar sync button at any time (even while offline or when `config.json` needs repair) to switch or add gateways directly in the panel:
 
-On macOS / Linux, copy `config.example.json` to `config.json`:
+- **Localhost** (`127.0.0.1:3425`, built-in) — connects to the local Magpie gateway and auto-discovers non-default loopback ports from `gateway.json`.
+- **Herdr Host** (`herdr-core`) — forwards gateway polling, quota queries, and `gateway.json` / `providers.json` discovery through `herdr-core` to a registered remote machine without exposing port `3425`. Registered hosts from `hc machine ls --json` appear as one-click quick-add chips inside the menu.
+- **Direct URL** (`http://` or `https://`) — connects directly to a LAN or tunnel Magpie endpoint (`host:port` or full URL). Non-loopback URLs and hostnames are automatically redacted while `Masked` privacy is enabled.
+
+Changes made in the switcher are saved atomically to `mods/routing/config.json` while preserving other top-level settings (`stageStyle`, `backgroundPolling`, `demo`). Legacy single-target configs (`"remote"` / `"baseUrl"` without `"gateways"`) migrate automatically while keeping `Localhost` selectable.
+
+You can also edit `~/.config/herdr-app/mods/routing/config.json` manually (copy from `config.example.json` first if needed):
 
 ```bash
 cp ~/.config/herdr-app/mods/routing/config.example.json \
    ~/.config/herdr-app/mods/routing/config.json
 ```
 
-Edit `~/.config/herdr-app/mods/routing/config.json`:
-
 ```json
 {
   "remote": "my-remote-machine",
   "label": "my-remote-machine · 127.0.0.1:3425",
   "baseUrl": "http://127.0.0.1:3425",
-  "demo": false
+  "activeGateway": "remote-my-remote-machine",
+  "gateways": [
+    {
+      "id": "local",
+      "kind": "local",
+      "name": "Localhost",
+      "baseUrl": "http://127.0.0.1:3425"
+    },
+    {
+      "id": "remote-my-remote-machine",
+      "kind": "remote",
+      "remote": "my-remote-machine",
+      "baseUrl": "http://127.0.0.1:3425"
+    }
+  ],
+  "demo": false,
+  "backgroundPolling": "all"
 }
 ```
 
-When `"remote"` connects to `127.0.0.1:3425` (or `localhost:3425` / `[::1]:3425`) on that remote host, right-clicking an agent pill to switch model or reasoning effort and switching profiles from the top bar also execute `magpie` CLI commands on that remote host through `herdr-core`. `config.json` also supports `"backgroundPolling": "all" | "quota" | "off"` (default `"all"`) to control polling while the panel is hidden.
+When `"remote"` connects to `127.0.0.1:3425` (or `localhost:3425` / `[::1]:3425`) on that remote host, right-clicking an agent pill to switch model or reasoning effort also executes `magpie` CLI commands on that remote host through `herdr-core`. `config.json` also supports `"backgroundPolling": "all" | "quota" | "off"` (default `"all"`) to control polling while the panel is hidden.
 
 On Windows, the config file lives at `%USERPROFILE%\.config\herdr-app\mods\routing\config.json`. In PowerShell, write it as a single BOM-free UTF-8 line (PowerShell 5.1 `Set-Content -Encoding UTF8` writes a UTF-8 BOM that breaks JSON parsing, and multi-line Here-Strings are error-prone to paste):
 

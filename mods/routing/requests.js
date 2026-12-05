@@ -4,7 +4,7 @@ import {
   HTTP_REASONS, PROMPT_PART_COLORS, PROMPT_PART_NAMES,
   iconEl, agentLabel, shortModelName,
   computeTimingPhases, rgba, effortTone, routeSourceInfo, provLabel,
-  fmtRouteTime, elapsedSinceIso, redactDiagnosticText,
+  fmtRouteTime, elapsedSinceIso, redactDiagnosticText, nonLoopbackGatewayHost,
 } from "./utils.js";
 
 /**
@@ -186,7 +186,9 @@ function formatRouteDiagnostic(app, r, state, phases) {
     lines.push(`Tries: ${triesTxt}`);
   }
   const text = lines.join("\n");
-  return app.masked ? redactDiagnosticText(text) : text;
+  if (!app.masked) return text;
+  const extraHost = nonLoopbackGatewayHost(app.effectiveGatewayBaseUrl?.() || app.baseUrl);
+  return redactDiagnosticText(text, extraHost);
 }
 
 /**

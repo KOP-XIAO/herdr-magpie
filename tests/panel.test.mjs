@@ -320,30 +320,46 @@ test("the brand zone's pill is inert until the config is ready and stays inside 
   o.offline = "Gateway unreachable";
   assert.ok(find(o.render(cx), "brand-pill"), "the pill is drawn even while the gateway is offline");
   assert.equal(find(o.render(cx), "refresh-all"), null, "the sync button yields while offline");
+  assert.ok(find(o.render(cx), "gateway-toggle"), "the gateway switcher stays reachable while offline");
   o.offline = "";
 
-  // A long profile name plus an open version capsule must still fit the frame:
-  // the profile text truncates, and the capsule is an overlay that costs the
-  // header no layout width.
-  o.profiles = [{ name: "Work-Production-US", active: true, summary: "" }];
-  o.activeProfile = "Work-Production-US";
-  o.remoteLabel = "localhost · 127.0.0.1:3425";
+  // Default localhost draws a compact 20x20 server icon to the left of sync-all.
+  const localHeader = o.render(cx);
+  const localActionsTxt = texts(find(localHeader, "header-actions"));
+  assert.deepEqual(localActionsTxt, ["mods/routing/icons/server.svg", "mods/routing/icons/sync.svg"]);
+  assert.equal(find(localHeader, "gateway-toggle").__node.args.size, 20);
+  assert.equal(find(localHeader, "gateway-toggle-label"), null);
+
+  // A remote/custom gateway expands #gateway-toggle-label at rest, and collapses back
+  // to the 20x20 icon on <=280px panels while the brand version capsule is hovered.
+  o.gateways = [
+    { id: "local", kind: "local", name: "Localhost", remote: null, baseUrl: "http://127.0.0.1:3425" },
+    { id: "remote-prod", kind: "remote", name: "Work-Production-US", remote: "prod-us", baseUrl: "http://127.0.0.1:3425" },
+  ];
+  o.activeGatewayId = "remote-prod";
+  o.remote = "prod-us";
+  o.remoteLabel = "Work-Production-US";
   o.size = { width: 280, height: 200 };
   o.upd.latest = "0.8.0";
-  const profileName = (tree) => find(tree, "profile-toggle")?.__node.kids
-    .find((k) => k.__node?.methods?.has("truncate"));
   hover(o, cx, "open-magpie", false);
   hover(o, cx, "brand-version-slot", false);
   cx.advance(180);
   const resting = o.render(cx);
   assert.equal(find(resting, "brand-version-slot"), null);
-  assert.equal(profileName(resting)?.__node.args.max_w, 84);
+  const restingLbl = find(resting, "gateway-toggle-label").__node;
+  assert.equal(restingLbl.args.max_w, 84);
+  assert.deepEqual(texts(find(resting, "gateway-toggle-label")), ["Work-Production-US"]);
+  const actions = find(resting, "header-actions").__node;
+  const sync = find(resting, "refresh-all").__node;
+  assert.equal(actions.args.min_w, 0);
+  assert.ok(!actions.methods.has("flex_none"), "expanded gateway action group can shrink");
+  assert.ok(sync.methods.has("flex_none") && sync.args.size === 20);
 
   hover(o, cx, "open-magpie");
   hover(o, cx, "brand-version-slot");
   const narrowTree = o.render(cx);
-  assert.deepEqual(texts(profileName(narrowTree)), ["Work-Production-US"]);
-  assert.equal(profileName(narrowTree)?.__node.args.max_w, 84, "hovering leaves the profile's text budget intact");
+  assert.equal(find(narrowTree, "gateway-toggle-label"), null, "<=280px brand hover collapses gateway toggle to icon");
+  assert.equal(find(narrowTree, "gateway-toggle").__node.args.size, 20);
   assert.ok(find(narrowTree, "brand-pill"));
   const slot = find(narrowTree, "brand-version-slot").__node;
   assert.ok(slot.methods.has("absolute") && !slot.methods.has("relative"),
@@ -355,30 +371,21 @@ test("the brand zone's pill is inert until the config is ready and stays inside 
   assert.equal(notes.args.w, 260);
   assert.ok(notes.methods.has("overflow_hidden"));
 
-  find(o.render(cx), "profile-toggle").__node.args.on_click({}, cx);
-  const menu = find(o.render(cx), "profile-menu-popover");
-  assert.ok(texts(menu).includes("Switch Profile"));
+  find(o.render(cx), "gateway-toggle").__node.args.on_click({}, cx);
+  const menu = find(o.render(cx), "gateway-menu-popover");
+  assert.ok(texts(menu).includes("Switch Gateway"));
   assert.equal(menu.__node.args.w, 260);
   assert.equal(menu.__node.args.right, 10);
   assert.ok(menu.__node.methods.has("overflow_hidden"));
-  o.profileMenuOpen = false;
+  o.closeMenus(cx);
 
-  o.remote = "a-very-long-remote-machine-name-that-does-not-fit-in-the-top-bar";
-  o.baseUrl = "http://10.0.0.5:3425";
-  const remoteTree = o.render(cx);
-  const actions = find(remoteTree, "header-actions").__node;
-  const host = find(remoteTree, "remote-host-tag").__node;
-  const sync = find(remoteTree, "refresh-all").__node;
-  assert.equal(actions.args.min_w, 0);
-  assert.ok(!actions.methods.has("flex_none"), "the remote action group can shrink");
-  assert.equal(host.args.min_w, 0);
-  assert.ok(host.args.max_w <= 100 && host.methods.has("truncate"));
-  assert.ok(sync.methods.has("flex_none") && sync.args.size === 20);
-  o.remote = null;
-  o.baseUrl = "http://127.0.0.1:3425";
-
+  hover(o, cx, "open-magpie");
+  hover(o, cx, "brand-version-slot");
   o.size = { width: 281, height: 200 };
-  assert.equal(profileName(o.render(cx))?.__node.args.max_w, 120);
+  assert.equal(find(o.render(cx), "gateway-toggle-label")?.__node.args.max_w, 120);
+  o.remote = null;
+  o.activeGatewayId = "local";
+  o.baseUrl = "http://127.0.0.1:3425";
   o.size = { width: 185, height: 200 };
   assert.ok(find(o.render(cx), "brand-pill"), "the capsule is drawn even at the narrowest width");
 

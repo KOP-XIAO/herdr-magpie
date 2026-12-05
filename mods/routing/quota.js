@@ -3,7 +3,7 @@ import { h_flex, v_flex, Scrollbar } from "gpui-base";
 import { exec, notify } from "herdr";
 import {
   QUOTA_POLL_MS, QUOTA_POLL_BG_MS, CURL_STATUS_MARKER, ICON_PATTERNS, HTTP_REASONS,
-  hashCreate, hashNum, hashStr, hashVal, parseCurlJsonResponse,
+  hashCreate, hashNum, hashStr, hashVal, parseCurlJsonResponse, parseDirectGatewayUrl,
   winLeftValue, quotaWindowBarSpec,
   iconNamed, iconEl, provLabel, titleCase, agentLabel, shortQuotaError,
   statusPalette, surfaceTokens,
@@ -787,16 +787,17 @@ export const quotaMethods = {
   },
 
   async fetchQuotas(cx) {
-    if (this._closed || this.demo) return;
+    if (this._closed || this.demo || this.configError || !parseDirectGatewayUrl(this.baseUrl).ok) return;
     if (this.quotaInFlight) return this.quotaInFlight;
     const mySeq = ++this.quotaFetchSeq;
     this.quotaBusy = true;
     try { cx?.notify?.(); } catch (_) {}
     const t0 = Date.now();
     this.quotaInFlight = (async () => {
+      const quotaUrl = `${this.baseUrl}/v1/magpie/quotas`;
       const r = await exec(
         "curl",
-        ["-sS", "--max-time", "20", "-w", `${CURL_STATUS_MARKER}%{http_code}`, `${this.baseUrl}/v1/magpie/quotas`],
+        ["-g", "--proto", "=http,https", "-sS", "--max-time", "20", "-w", `${CURL_STATUS_MARKER}%{http_code}`, "--", quotaUrl],
         this.execOpts(25000),
       );
       if (this._closed) return;
@@ -844,6 +845,11 @@ export const quotaMethods = {
         this.quotaPaused = true;
         await this.waitForQuotaResume();
         this.quotaPaused = false;
+        if (this._closed) return;
+        continue;
+      }
+      if (this.configError || !parseDirectGatewayUrl(this.baseUrl).ok) {
+        await new Promise((r) => { this._quotaSleepWaiters.add(r); });
         if (this._closed) return;
         continue;
       }
