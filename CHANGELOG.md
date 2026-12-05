@@ -9,6 +9,28 @@ together at one version.
 
 ## [Unreleased]
 
+## [0.15.0] - 2026-12-06
+
+### Added
+
+- **Top-bar multi-gateway switcher (`#gateway-toggle` + `#gateway-menu-popover`)**: added a persistent gateway target button (`mods/routing/icons/server.svg`) to the left of `#refresh-all` whenever `!this.demo`, completely decoupled from `!this.offline`, `configError`, and `cliCtrl.writable` so unreachable or misconfigured panels can always switch back to `Localhost` or edit targets. Renders as a compact `20×20` icon button on default local loopback (`127.0.0.1:3425`, `localhost:3425`, `[::1]:3425`) or when yielding to brand hover on narrow panels (`<= 280px`), and expands inline with the active host/URL label otherwise.
+- **`hc machine ls --json` quick-add & dual-mode gateway form**: opening `#gateway-menu-popover` queries `hc(["machine", "ls", "--json"])` in the background (filtering `local` and unsafe hostnames) to surface one-click `#quick-add-machine-*` chips, alongside an inline `+ Add remote gateway` form supporting both **Herdr Host** (`validateHerdrHost` + remote `gateway.json` discovery) and **Direct URL** (`parseDirectGatewayUrl` in pure ECMAScript without `new URL()`, reusing built-in `Localhost` on default `:3425` loopback URLs) with GPUI-compliant wrapped `Input` / lazy `InputState` lifecycle management.
+- **Atomic CAS `config.json` persistence, BOM preservation, and corrupt-config backup**: serialized gateway saves through `_configWriteChain` using raw-byte `writeTextFile(path, next, expected)` snapshots (preserving leading `\uFEFF` BOM for CAS comparison and merging unknown top-level keys such as `stageStyle` and `backgroundPolling`) plus `localStorage` fallback synced only after valid `config.json` loads or verified saves; legacy single-target configs (`remote` or custom `baseUrl` without `gateways`) materialize alongside built-in `Localhost`, and corrupt `config.json` files are backed up to `config.json.bak` only when the user explicitly adds or deletes a gateway.
+
+### Changed
+
+- **Replaced top-bar single-host `magpie profiles` UI with multi-gateway switching**: removed `#remote-host-tag`, `#profile-toggle`, `#profile-menu-popover`, `loadProfiles`, `applyProfile`, and `parseProfiles` from `mods/routing` while keeping right-click stage agent pill model and reasoning-effort quick-switching (`openAgentMenu`, `setAgentModel`, `setAgentEffort`) unchanged across local and remote loopback targets.
+- **Cross-gateway concurrency isolation & non-blocking startup**: `initTarget()` now marks `configReady = true` and starts `readModVersion()` immediately before slow remote `gateway.json` discovery settles; switching gateways during a slow boot probe immediately starts live `poll` and `pollQuota` loops via `_ensureLiveLoops()`, and `activateGatewayTarget()` isolates `gatewaySwitchSeq`, `targetEpoch`, `discoverySeq`, exclusive `pollEpoch` tokens (immediately retiring in-flight 35s `&wait=1` long-polls), `localProviderIcons` / `providerIcons`, and `discoverProviders(expectedEpoch)` across rapid switches.
+
+### Fixed
+
+- **Offline narrow/short-panel popover layout & 4s backoff menu stability**: `#routing-main` `on_size_change` now records zoom-adjusted panel width even while `#stage` is unmounted (`offline` / `configError`), `#gateway-menu-popover` switches to vertical scroll (collapsing `#gateway-menu-list` when `maxH < 260` while `#add-gateway-form` is open) and truncates long `#quick-add-machine-*` chips within narrow `240px` panels, and `poll()` error transitions close only `agentMenu` instead of calling `closeMenus()`.
+- **Fail-closed gateway config validation, `curl` hardening, & `Masked` diagnostic redaction**: `normalizeGatewaysConfig()`, `poll()`, `refreshAll()`, and `fetchQuotas()` now fail closed on invalid modern or legacy `remote` / `baseUrl` / `activeGateway` targets without falling back to `:3425` CLI or issuing `curl` requests while keeping one-click `Localhost` recovery active; hardened gateway `curl` invocations with `["-g", "--proto", "=http,https", "-sS", ..., "--", url]`, masked non-loopback Direct URLs to `${scheme}://•••`, and scrubbed bare/bracketed non-loopback IPv6, IPv4, OpenSSL/c-ares DNS/certificate domains, and active gateway `extraHost` literals (preserving `HH:MM:SS` timestamps) from diagnostics and clipboard summaries.
+
+### Upgrade
+
+- The `Magpie` layout and `tabs-routing` mod ship unchanged at `0.15.0` alongside the updated `routing` mod (preserving the existing 8-module layout plus `mods/routing/icons/server.svg`). Upgrade in-panel via the one-click version capsule (`↑ v0.14.1` → `0.15.0`), or run `curl -fsSL https://dorokuma.github.io/hm | bash` (macOS/Linux/WSL) or `irm https://dorokuma.github.io/hm.ps1 | iex` (Windows PowerShell). Existing layouts and `mods/routing/config.json` (both single-target and multi-gateway) are preserved automatically.
+
 ## [0.14.1] - 2026-12-05
 
 ### Fixed
