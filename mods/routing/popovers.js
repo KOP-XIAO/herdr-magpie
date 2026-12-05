@@ -365,6 +365,10 @@ export const popoverMethods = {
     const activeGw = (this.gateways || []).find((x) => x.id === this.activeGatewayId) || null;
     if (this.remote) {
       const customName = activeGw?.kind === "remote" ? String(activeGw.name || "") : "";
+      const explicitPort = (activeGw?.kind === "remote" && activeGw.explicitBaseUrl && eff && isLoopbackOrigin(eff))
+        ? (/:(\d{1,5})(?:\/|$)/.exec(eff)?.[1] || "")
+        : "";
+      const defaultRemoteLabel = explicitPort ? `${this.remote}:${explicitPort}` : String(this.remote);
       const addrSummary = (this.masked && eff && !isLoopbackOrigin(eff))
         ? `${urlSchemeOf(eff)}://•••`
         : (eff || DEFAULT_BASE_URL).replace(/^https?:\/\//i, "");
@@ -372,7 +376,7 @@ export const popoverMethods = {
       return {
         compact,
         isDefaultLocal: false,
-        shortLabel: customName || String(this.remote),
+        shortLabel: customName || defaultRemoteLabel,
         tooltip: `${customName ? `${customName} (${hostSummary})` : hostSummary} · Switch gateway`,
       };
     }
@@ -549,19 +553,22 @@ export const popoverMethods = {
         gateways.filter((gw) => gw.kind === "remote" && gw.remote).map((gw) => String(gw.remote).toLowerCase()),
       );
       const quickMachines = (this.hcMachines || []).filter((mName) => !existingRemoteSet.has(String(mName).toLowerCase()));
+      const modeRemote = this.addGatewayMode !== "url";
       const showQuickAdd = quickMachines.length > 0 && !this.addGatewayOpen;
-      const formH = this.addGatewayOpen ? (this.addGatewayError ? 172 : 152) : 28;
+      const formBaseH = modeRemote ? 182 : 152;
+      const formH = this.addGatewayOpen ? (this.addGatewayError ? formBaseH + 20 : formBaseH) : 28;
       const quickH = showQuickAdd ? 38 : 0;
       const cfgWarnH = this.configError ? 20 : 0;
       const tightForm = Boolean(this.addGatewayOpen && panelH > 0 && (panelH - (34 + dy) - 10) < 260);
       const gwEstH = Math.min(360, 42 + cfgWarnH + (tightForm ? 0 : gateways.length * 40) + quickH + formH);
       const gwPos = clampPopoverLayout(panelH, 34 + dy, gwEstH, 34 + dy);
-      const hideListForForm = Boolean(this.addGatewayOpen && gwPos.maxH != null && gwPos.maxH < 260);
-      const gwScrollable = gwPos.maxH != null || Boolean(this.addGatewayOpen);
+      const hideListForForm = Boolean(
+        this.addGatewayOpen && gwPos.maxH != null && gwPos.maxH < Math.max(260, 40 + cfgWarnH + formH + 56),
+      );
+      const gwScrollable = hideListForForm;
       const gwListMaxH = gwPos.maxH != null
         ? Math.min(220, Math.max(48, gwPos.maxH - 40 - cfgWarnH - quickH - formH))
         : 220;
-      const modeRemote = this.addGatewayMode !== "url";
       out.push(v_flex().id("gateway-menu-popover").absolute().right(10).top(gwPos.top).w(popW)
         .when(gwScrollable, el => el.overflow_y_scroll())
         .when(!gwScrollable, el => el.overflow_hidden())
@@ -580,7 +587,7 @@ export const popoverMethods = {
             .child("×")))
         .when(Boolean(this.configError), el => el.child(
           div().id("gateway-config-warning").text_size(8.5).text_color(pal.warn)
-            .child("config.json is invalid — pick Localhost or save to repair.")))
+            .child("config.json is invalid — pick Localhost for this session, or add/save a gateway to back up & repair.")))
         .when(!hideListForForm, el => el.child(v_flex().id("gateway-menu-list").max_h(gwListMaxH).min_h(0).flex_shrink(1).overflow_y_scroll().gap(4)
           .children(gateways.map((gw) => {
             const isCur = !this.configError && gw.id === this.activeGatewayId;
@@ -611,6 +618,13 @@ export const popoverMethods = {
                   })
                   .child("×")));
           }))))
+        .when(!this.addGatewayOpen, el => el.child(
+          h_flex().id("open-add-gateway").flex_none().px(6).py(4).rounded(5).items_center().justify_center()
+            .bg(sf.popWellBg).border(1).border_color(t.border)
+            .text_size(9.5).font_medium().text_color(t.accent)
+            .cursor_pointer().hover(s => s.bg(t.hover).border_color(t.accent))
+            .on_click((_, cx2) => { cx2.stop_propagation(); this.openAddGatewayForm(cx2); })
+            .child("+ Add remote gateway")))
         .when(showQuickAdd, el => el.child(
           v_flex().flex_none().gap(3).pt(2)
             .child(div().text_size(8.5).text_color(t.dim).child("Herdr machines"))
@@ -625,13 +639,6 @@ export const popoverMethods = {
                     this.spawnAction(cx2, (/** @type {any} */ cx3) => this.quickAddMachine(mName, cx3));
                   })
                   .child(`+ ${mName}`))))))
-        .when(!this.addGatewayOpen, el => el.child(
-          h_flex().id("open-add-gateway").flex_none().px(6).py(4).rounded(5).items_center().justify_center()
-            .bg(sf.popWellBg).border(1).border_color(t.border)
-            .text_size(9.5).font_medium().text_color(t.accent)
-            .cursor_pointer().hover(s => s.bg(t.hover).border_color(t.accent))
-            .on_click((_, cx2) => { cx2.stop_propagation(); this.openAddGatewayForm(cx2); })
-            .child("+ Add remote gateway")))
         .when(Boolean(this.addGatewayOpen), el => el.child(
           v_flex().id("add-gateway-form").flex_none().pt(4).gap(5).border_t(1).border_color(t.border)
             .child(h_flex().gap(4).items_center()
@@ -658,6 +665,13 @@ export const popoverMethods = {
                 .child(this._gwHostInput
                   ? Input.new(this._gwHostInput)
                   : div().h(24).px(6).rounded(4).bg(sf.popWellBg).border(1).border_color(t.border).text_size(9.5).text_color(t.dim).child("e.g. columbus"))))
+            .when(modeRemote, f => f.child(
+              div().id("gw-remote-port-input-wrap").w_full()
+                .on_mouse_down("left", (_e, cx2) => cx2.stop_propagation())
+                .on_key_down((e, cx2) => { if (keyNameOf(e) === "escape") this.handleGatewayEscape(cx2); })
+                .child(this._gwRemotePortInput
+                  ? Input.new(this._gwRemotePortInput)
+                  : div().h(24).px(6).rounded(4).bg(sf.popWellBg).border(1).border_color(t.border).text_size(9.5).text_color(t.dim).child("Optional port or URL (auto if blank)"))))
             .when(!modeRemote, f => f.child(
               div().id("gw-url-input-wrap").w_full()
                 .on_mouse_down("left", (_e, cx2) => cx2.stop_propagation())

@@ -840,47 +840,52 @@ export const quotaMethods = {
   },
 
   async pollQuota(cx) {
-    while (!this._closed) {
-      if (!this.wantsQuotaPolling()) {
-        this.quotaPaused = true;
-        await this.waitForQuotaResume();
-        this.quotaPaused = false;
-        if (this._closed) return;
-        continue;
-      }
-      if (this.configError || !parseDirectGatewayUrl(this.baseUrl).ok) {
-        await new Promise((r) => { this._quotaSleepWaiters.add(r); });
-        if (this._closed) return;
-        continue;
-      }
-      const fetchEpoch = this.targetEpoch;
-      try { await this.fetchQuotas(cx); } catch (_) { /* keep the last numbers */ }
-      if (this._closed) return;
-      if (this.targetEpoch !== fetchEpoch) continue;
-      let sleepBase = 0;
-      const panelVisible = this.isPanelVisible();
-      let isBg = !panelVisible;
-      let nextWait = panelVisible ? QUOTA_POLL_MS : QUOTA_POLL_BG_MS;
+    this._quotaPolling = true;
+    try {
       while (!this._closed) {
-        if (nextWait <= 0 || this.targetEpoch !== fetchEpoch) break;
-        sleepBase = Date.now();
-        this._quotaSleepIsBg = isBg;
-        this._quotaSleepShortened = false;
-        try {
-          await this.sleepWithWaiters(cx, nextWait, this._quotaSleepWaiters);
-        } finally {
-          this._quotaSleepIsBg = false;
-        }
-        if (this._closed) return;
-        if (this.targetEpoch !== fetchEpoch) break;
-        if (!this.wantsQuotaPolling()) break;
-        if (this._quotaSleepShortened && this.isPanelVisible()) {
-          nextWait = Math.max(0, sleepBase + QUOTA_POLL_MS - Date.now());
-          isBg = false;
+        if (!this.wantsQuotaPolling()) {
+          this.quotaPaused = true;
+          await this.waitForQuotaResume();
+          this.quotaPaused = false;
+          if (this._closed) return;
           continue;
         }
-        break;
+        if (this.configError || this.targetDiscovering || !parseDirectGatewayUrl(this.baseUrl).ok) {
+          await new Promise((r) => { this._quotaSleepWaiters.add(r); });
+          if (this._closed) return;
+          continue;
+        }
+        const fetchEpoch = this.targetEpoch;
+        try { await this.fetchQuotas(cx); } catch (_) { /* keep the last numbers */ }
+        if (this._closed) return;
+        if (this.targetEpoch !== fetchEpoch) continue;
+        let sleepBase = 0;
+        const panelVisible = this.isPanelVisible();
+        let isBg = !panelVisible;
+        let nextWait = panelVisible ? QUOTA_POLL_MS : QUOTA_POLL_BG_MS;
+        while (!this._closed) {
+          if (nextWait <= 0 || this.targetEpoch !== fetchEpoch) break;
+          sleepBase = Date.now();
+          this._quotaSleepIsBg = isBg;
+          this._quotaSleepShortened = false;
+          try {
+            await this.sleepWithWaiters(cx, nextWait, this._quotaSleepWaiters);
+          } finally {
+            this._quotaSleepIsBg = false;
+          }
+          if (this._closed) return;
+          if (this.targetEpoch !== fetchEpoch) break;
+          if (!this.wantsQuotaPolling()) break;
+          if (this._quotaSleepShortened && this.isPanelVisible()) {
+            nextWait = Math.max(0, sleepBase + QUOTA_POLL_MS - Date.now());
+            isBg = false;
+            continue;
+          }
+          break;
+        }
       }
+    } finally {
+      this._quotaPolling = false;
     }
   },
 

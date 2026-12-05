@@ -3,7 +3,7 @@ import { exec, hc, appHome, readTextFile, writeTextFile, notify, checking } from
 import {
   DEFAULT_BASE_URL, STAGE_STYLES, BACKGROUND_POLL_MODES, CURL_STATUS_MARKER, HTTP_REASONS,
   VersionedIconMap, parseGatewayInfo, loopbackBaseAliases, isDefaultLocalLoopback, isLoopbackOrigin,
-  urlSchemeOf, validateHerdrHost, parseDirectGatewayUrl, createLocalGateway, nonLoopbackGatewayHost,
+  urlSchemeOf, validateHerdrHost, parseDirectGatewayUrl, parseRemoteGatewayEndpoint, createLocalGateway, nonLoopbackGatewayHost,
   parseHcMachines, normalizeGatewaysConfig, parseCurlJsonResponse,
   redactDiagnosticText, resolveCliAgent, agentLabel, stripAnsi, shellQuote,
   isSafeCliToken, parseAgentStatus, parseAgentModels, hueOf,
@@ -131,7 +131,7 @@ export const gatewayMethods = {
   _gatewayEndpointKey(gw) {
     if (!gw || gw.id === "local" || gw.kind === "local") return "local";
     if (gw.kind === "remote") {
-      return `remote:${String(gw.remote || "").toLowerCase()}|${gw.baseUrl || DEFAULT_BASE_URL}`;
+      return `remote:${String(gw.remote || "").toLowerCase()}|${gw.baseUrl || DEFAULT_BASE_URL}|${gw.explicitBaseUrl ? "explicit" : "auto"}`;
     }
     return `url:${gw.baseUrl || ""}`;
   },
@@ -450,7 +450,8 @@ export const gatewayMethods = {
     return { status: "error", content: "" };
   },
 
-  switchTarget(nextBaseUrl, cx = null) {
+  switchTarget(nextBaseUrl, cx = null, opts = {}) {
+    const { preserveGatewayMenu = false } = opts;
     this.baseUrl = nextBaseUrl;
     this.targetEpoch += 1;
     this.traceGen += 1;
@@ -499,7 +500,12 @@ export const gatewayMethods = {
     this.alertCooldowns.clear();
     this.notifiedErrors.clear();
     this.hoveredQuotaProv = null;
-    this.closeMenus(cx);
+    if (preserveGatewayMenu) {
+      this.agentMenuGen += 1;
+      this.agentMenu = null;
+    } else {
+      this.closeMenus(cx);
+    }
     this.wakeBackoff();
     this.wakeQuotaSleep();
     this.notifyStage(cx);
@@ -533,7 +539,7 @@ export const gatewayMethods = {
           this.remoteLabel = this.remote ? `${this.remote} · ${info.hostPort}` : `localhost · ${info.hostPort}`;
         }
         if (changed) {
-          this.switchTarget(info.baseUrl, cx);
+          this.switchTarget(info.baseUrl, cx, { preserveGatewayMenu: true });
           return true;
         }
         return false;
@@ -547,7 +553,7 @@ export const gatewayMethods = {
           this.remoteLabel = this.remote ? `${this.remote} · ${defHost}` : `localhost · ${defHost}`;
         }
         if (changed) {
-          this.switchTarget(DEFAULT_BASE_URL, cx);
+          this.switchTarget(DEFAULT_BASE_URL, cx, { preserveGatewayMenu: true });
         }
         return changed;
       }
@@ -882,7 +888,7 @@ export const gatewayMethods = {
   },
 
   blurAndClearGatewayInputs() {
-    for (const st of [this._gwHostInput, this._gwUrlInput, this._gwNameInput]) {
+    for (const st of [this._gwHostInput, this._gwRemotePortInput, this._gwUrlInput, this._gwNameInput]) {
       if (!st) continue;
       try { st.blur?.(); } catch (_) {}
       try { st.set_value?.(""); } catch (_) {}
@@ -895,8 +901,8 @@ export const gatewayMethods = {
     const createState = (placeholder) => {
       const st = InputState.new({ placeholder, value: "" });
       st.on("change", (_ev, cx2) => {
-        if (this._closed) return;
-        if (this.addGatewayError) this.addGatewayError = "";
+        if (this._closed || !this.addGatewayError) return;
+        this.addGatewayError = "";
         try { cx2?.notify?.(); } catch (_) {}
       });
       st.on("submit", (_ev, cx2) => {
@@ -906,6 +912,7 @@ export const gatewayMethods = {
       return st;
     };
     if (!this._gwHostInput) this._gwHostInput = createState("e.g. columbus");
+    if (!this._gwRemotePortInput) this._gwRemotePortInput = createState("Optional port or URL (auto if blank)");
     if (!this._gwUrlInput) this._gwUrlInput = createState("http://10.0.0.5:3425 or https://gw.example.com");
     if (!this._gwNameInput) this._gwNameInput = createState("Optional display name");
     return true;
@@ -1000,17 +1007,26 @@ export const gatewayMethods = {
     this.closeMenus(cx);
   },
 
-  async loadHcMachines(cx) {
+  async loadHcMachines(cx, { force = false } = {}) {
     if (this._closed || this.demo || checking?.()) return;
+    if (!force && this._hcMachinesInFlight) return this._hcMachinesInFlight;
+    if (!force && this._hcMachinesAt > 0 && (Date.now() - this._hcMachinesAt) < 15000) return;
     const mySeq = ++this._hcMachinesSeq;
-    try {
-      const r = await hc(["machine", "ls", "--json"]);
-      if (this._closed || mySeq !== this._hcMachinesSeq || r?.code !== 0) return;
-      this.hcMachines = parseHcMachines(r.stdout || "");
-      if (!this._closed && this.gatewayMenuOpen) {
-        try { cx?.notify?.(); } catch (_) {}
-      }
-    } catch (_) { /* optional hc discovery */ }
+    const p = (async () => {
+      try {
+        const r = await hc(["machine", "ls", "--json"]);
+        if (this._closed || mySeq !== this._hcMachinesSeq || r?.code !== 0) return;
+        this.hcMachines = parseHcMachines(r.stdout || "");
+        this._hcMachinesAt = Date.now();
+        if (!this._closed && this.gatewayMenuOpen) {
+          try { cx?.notify?.(); } catch (_) {}
+        }
+      } catch (_) { /* optional hc discovery */ }
+    })().finally(() => {
+      if (this._hcMachinesInFlight === p) this._hcMachinesInFlight = null;
+    });
+    this._hcMachinesInFlight = p;
+    return p;
   },
 
   _nextGatewayId(prefix, seed) {
@@ -1062,7 +1078,7 @@ export const gatewayMethods = {
     return `${JSON.stringify(merged, null, 2)}\n`;
   },
 
-  persistGatewaysConfig({ allowOverwriteCorrupt = false } = {}) {
+  persistGatewaysConfig({ allowOverwriteCorrupt = false, warnOnFailure = false } = {}) {
     if (this._closed || this.demo || checking?.()) return Promise.resolve(false);
     const task = (this._configWriteChain || Promise.resolve()).catch(() => {}).then(async () => {
       if (this._closed || this.demo || checking?.()) return false;
@@ -1125,6 +1141,18 @@ export const gatewayMethods = {
       }
       if (sawMissing) this.saveGatewaysBackup();
       return false;
+    }).then((ok) => {
+      if (!ok && warnOnFailure && !this._closed && !this.demo && !checking?.()) {
+        try {
+          notify({
+            title: "Magpie Gateway",
+            level: "warning",
+            timeout: 6000,
+            body: "Applied in memory, but failed to save mods/routing/config.json.",
+          });
+        } catch (_) {}
+      }
+      return Boolean(ok);
     });
     this._configWriteChain = task;
     return task;
@@ -1149,23 +1177,19 @@ export const gatewayMethods = {
         : (target.name || nextBaseUrl);
     this.discoveredBaseUrl = null;
     this.gatewayMeta = null;
-    this.targetDiscovering = false;
     this.discoverySeq += 1;
     this.localProviderIcons = new Map();
     this.providerIcons = new VersionedIconMap();
     this.agentWrites.clear();
     this.startingGateway = false;
+    this.targetDiscovering = !this.explicitBaseUrl;
     this._ensureModVersion(cx || this._asyncCx);
-    this.switchTarget(nextBaseUrl, cx);
-    if (keepMenuOpen) this.gatewayMenuOpen = true;
-    if (!this._closed && !this.demo && !checking?.()) {
-      if (this._livePolling) {
-        void this.poll(this._pollCx || cx || this._asyncCx).catch(() => {});
-      } else if (this._bootPollingRequested) {
-        this._ensureLiveLoops(this._pollCx || cx || this._asyncCx);
-      }
-    } else {
+    this.switchTarget(nextBaseUrl, cx, { preserveGatewayMenu: keepMenuOpen });
+    if (this._closed || this.demo || checking?.()) {
       this.pollEpoch = (this.pollEpoch || 0) + 1;
+    } else if (this._livePolling) {
+      this.pollEpoch = (this.pollEpoch || 0) + 1;
+      this.drainWaiters(this._tracePauseWaiters);
     }
     this.notifyAll(cx);
     return mySwitchSeq;
@@ -1191,6 +1215,29 @@ export const gatewayMethods = {
       if (this._closed || this.targetEpoch !== activeEpoch) return;
       this.notifyAll(cx);
     }).catch(() => {});
+    const hostCx = this._pollCx || cx || this._asyncCx;
+    if (!this._closed && !this.demo && !checking?.()) {
+      if (this._livePolling) {
+        this.drainWaiters(this._tracePauseWaiters);
+        void this.poll(hostCx).catch(() => {});
+        if (this._quotaPolling) {
+          this.wakeQuotaSleep();
+        } else {
+          this.fetchQuotas(cx).catch(() => {});
+        }
+        if (!this.wantsTracePolling()) {
+          await this.refreshAll(cx);
+        }
+        return;
+      }
+      if (this._bootPollingRequested) {
+        this._ensureLiveLoops(hostCx);
+        if (!this.wantsTracePolling()) {
+          await this.refreshAll(cx);
+        }
+        return;
+      }
+    }
     await this.refreshAll(cx);
   },
 
@@ -1222,15 +1269,33 @@ export const gatewayMethods = {
     this._deletedGatewayIds?.delete(gw.id);
     this._deletedGatewayEndpoints?.delete(this._gatewayEndpointKey(gw));
     const mySwitchSeq = this.activateGatewayTarget(gw, cx);
-    const persistP = this.persistGatewaysConfig({ allowOverwriteCorrupt: true });
+    const persistP = this.persistGatewaysConfig({ allowOverwriteCorrupt: true, warnOnFailure: true });
     await Promise.allSettled([this._runPostSwitchRefresh(mySwitchSeq, cx), persistP]);
     return true;
   },
 
   async submitAddGateway(cx) {
-    if (this._closed || this.demo) return false;
+    if (this._closed || this.demo || !this.addGatewayOpen) return false;
     if (!this.gateways?.length) this.gateways = [createLocalGateway()];
     const customName = String(this._gwNameInput?.value?.() || "").trim().slice(0, 64);
+    const upsertUrlGateway = (parsed) => {
+      if (parsed.isDefaultLocal) return this.gateways[0];
+      let hit = this.gateways.find((g) => g.kind === "url" && g.baseUrl === parsed.baseUrl) || null;
+      if (hit) {
+        if (customName) hit.name = customName;
+        return hit;
+      }
+      hit = {
+        id: this._nextGatewayId("url", `${parsed.host}-${parsed.port || parsed.scheme}`),
+        kind: "url",
+        name: customName,
+        remote: null,
+        baseUrl: parsed.baseUrl,
+        explicitBaseUrl: true,
+      };
+      this.gateways.push(hit);
+      return hit;
+    };
     let gw = null;
     if (this.addGatewayMode === "url") {
       const rawUrl = String(this._gwUrlInput?.value?.() || "");
@@ -1240,24 +1305,7 @@ export const gatewayMethods = {
         try { cx?.notify?.(); } catch (_) {}
         return false;
       }
-      if (parsed.isDefaultLocal) {
-        gw = this.gateways[0];
-      } else {
-        gw = this.gateways.find((g) => g.kind === "url" && g.baseUrl === parsed.baseUrl) || null;
-        if (gw) {
-          if (customName) gw.name = customName;
-        } else {
-          gw = {
-            id: this._nextGatewayId("url", `${parsed.host}-${parsed.port || parsed.scheme}`),
-            kind: "url",
-            name: customName,
-            remote: null,
-            baseUrl: parsed.baseUrl,
-            explicitBaseUrl: true,
-          };
-          this.gateways.push(gw);
-        }
-      }
+      gw = upsertUrlGateway(parsed);
     } else {
       const rawHost = String(this._gwHostInput?.value?.() || "");
       const hv = validateHerdrHost(rawHost);
@@ -1266,8 +1314,36 @@ export const gatewayMethods = {
         try { cx?.notify?.(); } catch (_) {}
         return false;
       }
+      const ep = parseRemoteGatewayEndpoint(this._gwRemotePortInput?.value?.());
+      if (!ep.ok) {
+        this.addGatewayError = ep.error;
+        try { cx?.notify?.(); } catch (_) {}
+        return false;
+      }
       if (hv.host.toLowerCase() === "localhost") {
-        gw = this.gateways[0];
+        if (!ep.explicit || isDefaultLocalLoopback(ep.baseUrl)) {
+          gw = this.gateways[0];
+        } else {
+          gw = upsertUrlGateway(parseDirectGatewayUrl(ep.baseUrl));
+        }
+      } else if (ep.explicit) {
+        gw = this.gateways.find((g) => g.kind === "remote" && String(g.remote || "").toLowerCase() === hv.host.toLowerCase() && Boolean(g.explicitBaseUrl) && g.baseUrl === ep.baseUrl) || null;
+        if (gw) {
+          if (customName) gw.name = customName;
+        } else {
+          const idSeed = ep.port
+            ? `${hv.host}-${ep.port}`
+            : `${hv.host}-${ep.baseUrl.replace(/^https?:\/\//i, "")}`;
+          gw = {
+            id: this._nextGatewayId("remote", idSeed),
+            kind: "remote",
+            name: customName,
+            remote: hv.host,
+            baseUrl: ep.baseUrl,
+            explicitBaseUrl: true,
+          };
+          this.gateways.push(gw);
+        }
       } else {
         gw = this.gateways.find((g) => g.kind === "remote" && String(g.remote || "").toLowerCase() === hv.host.toLowerCase() && !g.explicitBaseUrl) || null;
         if (gw) {
@@ -1293,7 +1369,7 @@ export const gatewayMethods = {
     this.addGatewayOpen = false;
     this.addGatewayError = "";
     const mySwitchSeq = this.activateGatewayTarget(gw, cx);
-    const persistP = this.persistGatewaysConfig({ allowOverwriteCorrupt: true });
+    const persistP = this.persistGatewaysConfig({ allowOverwriteCorrupt: true, warnOnFailure: true });
     await Promise.allSettled([this._runPostSwitchRefresh(mySwitchSeq, cx), persistP]);
     return true;
   },
@@ -1311,14 +1387,14 @@ export const gatewayMethods = {
     this.gateways.splice(idx, 1);
     if (wasActive) {
       const mySwitchSeq = this.activateGatewayTarget(this.gateways[0], cx, { keepMenuOpen: wasMenuOpen });
-      const persistP = this.persistGatewaysConfig({ allowOverwriteCorrupt: true });
+      const persistP = this.persistGatewaysConfig({ allowOverwriteCorrupt: true, warnOnFailure: true });
       await Promise.allSettled([this._runPostSwitchRefresh(mySwitchSeq, cx), persistP]);
       return true;
     }
     if (!this._closed) {
       try { cx?.notify?.(); } catch (_) {}
     }
-    await this.persistGatewaysConfig({ allowOverwriteCorrupt: true });
+    await this.persistGatewaysConfig({ allowOverwriteCorrupt: true, warnOnFailure: true });
     return true;
   },
 
@@ -1369,12 +1445,72 @@ export const gatewayMethods = {
       try { cx?.notify?.(); } catch (_) {}
     }
     let moved = false;
-    if (!this.configError && !this.explicitBaseUrl) {
-      moved = await this.discoverGateway({ allowReset: true, cx, expectedEpoch: startEpoch }).catch(() => false);
+    let reloadedConfig = false;
+    if (this.configError) {
+      const cfgPath = `${appHome()}/mods/routing/config.json`;
+      const snap = await this._readRawFileSnapshot(cfgPath);
+      if (this._closed) return false;
+      if (this.targetEpoch !== startEpoch) {
+        return Boolean(this.loaded && !this.offline);
+      }
+      if (snap.status === "missing") {
+        this.configError = false;
+        this._diskConfigCorrupt = false;
+        this._applyNormalizedTarget(normalizeGatewaysConfig(null));
+        this._gatewaysHydrated = true;
+        this.switchTarget(this.baseUrl, cx, { preserveGatewayMenu: true });
+        moved = true;
+        reloadedConfig = true;
+      } else if (snap.status === "ok" && snap.raw !== null) {
+        const inspected = this._inspectDiskConfigSnapshot(snap.raw);
+        if (!inspected.corrupt) {
+          if (inspected.parsed?.demo) {
+            this.configError = false;
+            this._diskConfigCorrupt = false;
+            this.demo = true;
+            this.stopFrameTimer();
+            if (typeof this._idleTimer?.cancel === "function") {
+              try { this._idleTimer.cancel(); } catch (_) {}
+            }
+            this._idleTimer = null;
+            if (typeof this._updateTimer?.cancel === "function") {
+              try { this._updateTimer.cancel(); } catch (_) {}
+            }
+            this._updateTimer = null;
+            await this.loadDemo(cx);
+            if (this._closed) return false;
+            return Boolean(this.loaded && !this.offline);
+          }
+          if (inspected.norm) {
+            this.configError = false;
+            this._diskConfigCorrupt = false;
+            this._applyNormalizedTarget(inspected.norm);
+            this._gatewaysHydrated = true;
+            this.saveGatewaysBackup();
+            this.switchTarget(this.baseUrl, cx, { preserveGatewayMenu: true });
+            moved = true;
+            reloadedConfig = true;
+          }
+        }
+      }
     }
-    if (this._closed) return false;
-    if (!moved && this.targetEpoch !== startEpoch) {
+    const expectedAfterReload = moved ? this.targetEpoch : startEpoch;
+    if (!this.configError && !this.explicitBaseUrl) {
+      const discMoved = await this.discoverGateway({ allowReset: true, cx, expectedEpoch: expectedAfterReload }).catch(() => false);
+      if (this._closed) return false;
+      if (!discMoved && this.targetEpoch !== expectedAfterReload) {
+        return Boolean(this.loaded && !this.offline);
+      }
+      moved = moved || discMoved;
+    } else if (this.targetEpoch !== expectedAfterReload) {
       return Boolean(this.loaded && !this.offline);
+    }
+    if (reloadedConfig && !this.configError) {
+      const provEpoch = this.targetEpoch;
+      this.discoverProviders(provEpoch).then(() => {
+        if (this._closed || this.targetEpoch !== provEpoch) return;
+        this.notifyAll(cx);
+      }).catch(() => {});
     }
     const activeEpoch = this.targetEpoch;
     const activeOkSeq = moved ? this.traceOkSeq : startOkSeq;
@@ -1384,6 +1520,11 @@ export const gatewayMethods = {
     if (this._closed) return false;
     if (this.targetEpoch !== activeEpoch) {
       return Boolean(this.loaded && !this.offline);
+    }
+    if (moved && this._livePolling && !this.demo && !checking?.()) {
+      this.drainWaiters(this._tracePauseWaiters);
+      void this.poll(this._pollCx || cx || this._asyncCx).catch(() => {});
+      if (this._quotaPolling) this.wakeQuotaSleep();
     }
     if (!this.loaded && this.offline === "Connecting to Magpie…" && this.traceOkSeq === activeOkSeq) {
       this.failCount = moved ? 1 : Math.max(prevFails, 1);

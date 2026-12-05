@@ -7151,3 +7151,418 @@ test("unhydrated gateway switch during initial config read preserves disk/backup
     oTomb.close();
   }
 });
+
+test("v0.15.0 audit regressions: config normalization, redaction boundaries, switch poll isolation, menu stability, and persistence UX", async () => {
+  // P0 #1: Empty string `remote: ""` remains backward-compatible for non-remote configs, while `kind: "remote"` and non-string/empty baseUrl still fail closed.
+  let normZoom = 1;
+  const mNorm = await loadMod({ settings: () => ({ zoom: normZoom }), exec: async () => ({ code: 0, stdout: "{}" }) });
+  const oNorm = mNorm.make();
+  try {
+    for (const [label, cfg, expId, expUrl] of [
+      ["legacy-empty-remote", { remote: "" }, "local", "http://127.0.0.1:3425"],
+      ["legacy-blank-remote", { remote: "   " }, "local", "http://127.0.0.1:3425"],
+      ["legacy-empty-remote-url", { remote: "", baseUrl: "http://10.0.0.5:3425" }, "url-10.0.0.5-3425", "http://10.0.0.5:3425"],
+      ["item-url-empty-remote", { activeGateway: "u1", gateways: [{ id: "u1", kind: "url", remote: "", baseUrl: "http://10.0.0.5:3425" }] }, "u1", "http://10.0.0.5:3425"],
+      ["item-untyped-empty-remote", { gateways: [{ id: "u2", remote: "", baseUrl: "http://10.0.0.6:3425" }], baseUrl: "http://10.0.0.6:3425" }, "u2", "http://10.0.0.6:3425"],
+      ["item-local-empty-remote", { activeGateway: "local", gateways: [{ id: "local", kind: "local", remote: "" }] }, "local", "http://127.0.0.1:3425"],
+    ]) {
+      const snap = oNorm._inspectDiskConfigSnapshot(JSON.stringify(cfg));
+      assert.equal(snap.corrupt, false, `${label}: accepted`);
+      assert.equal(snap.norm.activeGatewayId, expId, `${label}: activeGatewayId`);
+      assert.equal(snap.norm.active.baseUrl, expUrl, `${label}: baseUrl`);
+    }
+    for (const [label, badCfg] of [
+      ["explicit-remote-empty", { activeGateway: "r1", gateways: [{ id: "r1", kind: "remote", remote: "" }] }],
+      ["remote-non-string", { remote: [] }],
+      ["empty-baseurl", { baseUrl: "" }],
+    ]) {
+      assert.equal(oNorm._inspectDiskConfigSnapshot(JSON.stringify(badCfg)).corrupt, true, `${label}: fails closed`);
+    }
+
+    // P0 #2: #gateway-config-warning copy matches intentional non-destructive Localhost session recovery.
+    oNorm.configError = true;
+    oNorm.gatewayMenuOpen = true;
+    const warnTree = oNorm.render(mNorm.cx);
+    assert.match(texts(find(warnTree, "gateway-config-warning")).join(" "), /session/i);
+    assert.match(texts(find(warnTree, "gateway-config-warning")).join(" "), /back up & repair/i);
+
+    // P1 #7: Normal/tall viewport has single scroll container (#gateway-menu-list only, outer overflow_hidden), short viewport swaps to outer overflow_y_scroll.
+    oNorm.configError = false;
+    oNorm.panelHeight = 600;
+    oNorm.gateways.push({ id: "remote-a", kind: "remote", name: "", remote: "box-a", baseUrl: "http://127.0.0.1:3425", explicitBaseUrl: false });
+    oNorm.openAddGatewayForm(mNorm.cx);
+    const tallTree = oNorm.render(mNorm.cx);
+    const tallPop = find(tallTree, "gateway-menu-popover");
+    const tallList = find(tallTree, "gateway-menu-list");
+    assert.ok(tallPop.__node.methods.has("overflow_hidden"), "tall popover keeps outer overflow_hidden");
+    assert.equal(tallPop.__node.methods.has("overflow_y_scroll"), false, "no nested double scroll on tall popover");
+    assert.ok(tallList && tallList.__node.methods.has("overflow_y_scroll"), "tall list keeps overflow_y_scroll");
+
+    oNorm.panelHeight = 220;
+    const shortTree = oNorm.render(mNorm.cx);
+    const shortPop = find(shortTree, "gateway-menu-popover");
+    assert.equal(shortPop.__node.methods.has("overflow_y_scroll"), true);
+    assert.equal(find(shortTree, "gateway-menu-list"), null);
+    oNorm.closeMenus(mNorm.cx);
+
+    // P1 #10: Offline #routing-main on_size_change never pollutes this.size.width while geometry().W reflects raw width / zoom.
+    normZoom = 1.25;
+    oNorm.offline = "Offline";
+    oNorm.size = { width: 336, height: 200 };
+    find(oNorm.render(mNorm.cx), "routing-main").__node.args.on_size_change({ width: 300, height: 500 }, mNorm.cx);
+    assert.equal(oNorm.size.width, 336, "offline resize leaves this.size.width unpolluted");
+    assert.equal(oNorm.geometry().W, 240, "offline geometry().W still tracks _rawPanelWidth / zoom");
+    normZoom = 1;
+    oNorm.offline = "";
+
+    // P1 #6: InputState change only notifies root view when clearing non-empty addGatewayError.
+    oNorm.gatewayMenuOpen = true;
+    oNorm.openAddGatewayForm(mNorm.cx);
+    oNorm.addGatewayError = "";
+    const redrawBeforeClean = mNorm.cx.redraws;
+    oNorm._gwHostInput.set_value("col", mNorm.cx);
+    oNorm._gwHostInput.set_value("columbus", mNorm.cx);
+    assert.equal(mNorm.cx.redraws, redrawBeforeClean, "typing with empty addGatewayError emits 0 redraws");
+    oNorm.addGatewayError = "Validation error";
+    oNorm._gwHostInput.set_value("columbus-2", mNorm.cx);
+    assert.equal(oNorm.addGatewayError, "", "typing clears addGatewayError");
+    assert.equal(mNorm.cx.redraws, redrawBeforeClean + 1, "clearing addGatewayError emits 1 redraw");
+    oNorm._gwHostInput.set_value("columbus-3", mNorm.cx);
+    assert.equal(mNorm.cx.redraws, redrawBeforeClean + 1, "subsequent typing emits 0 redraws");
+
+    // P2 #14 & P2 #12: validateHerdrHost rejects all IPv4 addresses; submitAddGateway guards against !addGatewayOpen.
+    for (const badIp of ["10.0.0.5", "192.168.1.1", "0.0.0.0", "127.0.0.1"]) {
+      oNorm.addGatewayOpen = true;
+      oNorm.addGatewayMode = "remote";
+      oNorm._gwHostInput.set_value(badIp);
+      assert.equal(await oNorm.submitAddGateway(mNorm.cx), false, `rejects IPv4 ${badIp}`);
+      assert.equal(oNorm.addGatewayError, "Use Direct URL or Localhost for IP addresses.");
+    }
+    oNorm.closeMenus(mNorm.cx);
+    oNorm._gwHostInput.set_value("ignored-when-closed");
+    assert.equal(await oNorm.submitAddGateway(mNorm.cx), false, "submitAddGateway refuses when form is closed");
+  } finally {
+    oNorm.close();
+  }
+
+  // P0 #3: redactDiagnosticText extraHost preserves token boundaries around short hostnames like "ai".
+  const mShort = await loadMod({
+    exec: async () => ({ code: 7, stdout: "", stderr: "OpenAI failed connecting to ai:443 via https://ai/v1 and 2001:db8::99" }),
+  });
+  mShort.cx.sleep = (ms) => (ms >= 4000 ? new Promise(() => {}) : Promise.resolve());
+  const oShort = mShort.make({ configReady: true, baseUrl: "https://ai", explicitBaseUrl: true, masked: true });
+  const pShort = oShort.poll(mShort.cx);
+  await flushMicrotasks(6);
+  assert.equal(oShort.offline, "Remote trace error: OpenAI failed connecting to [redacted-host]:443 via [redacted-url] and [redacted-host]");
+  oShort.close();
+  await pShort;
+
+  // P1 #8: Loopback origin with non-empty path uses unmasked loopback URL in Local diagnostics without pretending to be default Localhost.
+  const mLoopPath = await loadMod({ exec: async () => ({ code: 7, stdout: "", stderr: "refused" }) });
+  for (const loopUrl of ["http://127.0.0.1:3425/sub", "http://[::1]:4525/api"]) {
+    const oLoop = mLoopPath.make({ configReady: true, baseUrl: loopUrl, explicitBaseUrl: true, masked: true, offline: "Connecting to Magpie…", failCount: 0 });
+    await oLoop.retryGateway(mLoopPath.cx);
+    assert.equal(oLoop.offline, `Magpie gateway unreachable (${loopUrl})`, `${loopUrl}: recognized as loopback origin`);
+    assert.equal(oLoop.cliControlState().targetOk, false, `${loopUrl}: non-default path/port never unlocks Localhost CLI`);
+    oLoop.close();
+  }
+
+  // P0 #5: discoverGateway switching ports keeps #gateway-menu-popover, #add-gateway-form, and typed inputs open.
+  const mKeep = await loadMod({
+    exec: async (_cmd, args = []) => {
+      if (args.join(" ").includes("gateway.json")) return { code: 0, stdout: JSON.stringify({ addr: "127.0.0.1:4525" }), stderr: "" };
+      return { code: 0, stdout: "" };
+    },
+  });
+  const oKeep = mKeep.make({ configReady: true, loaded: true, offline: "", baseUrl: "http://127.0.0.1:3425" });
+  oKeep.gatewayMenuOpen = true;
+  oKeep.openAddGatewayForm(mKeep.cx);
+  oKeep._gwHostInput.set_value("draft-box");
+  oKeep._gwNameInput.set_value("Draft Label");
+  const movedMenu = await oKeep.discoverGateway({ cx: mKeep.cx });
+  assert.equal(movedMenu, true);
+  assert.equal(oKeep.baseUrl, "http://127.0.0.1:4525");
+  assert.equal(oKeep.gatewayMenuOpen, true, "discoverGateway preserves open gateway menu");
+  assert.equal(oKeep.addGatewayOpen, true, "discoverGateway preserves open add form");
+  assert.equal(oKeep._gwHostInput.value(), "draft-box", "discoverGateway preserves typed host draft");
+  assert.equal(oKeep._gwNameInput.value(), "Draft Label", "discoverGateway preserves typed name draft");
+  oKeep.close();
+
+  // P0 #4 & P1 #9: Gateway switch discovers target BEFORE starting trace/quota loops (0 premature :3425 calls, 1 trace + 1 quota on discovered port)
+  // AND retires paused poll() by draining _tracePauseWaiters.
+  let hiddenBg = false;
+  const callsByUrl = [];
+  const waitResolvers = [];
+  const swHome = tmpdir("gw-switch-clean");
+  fs.mkdirSync(path.join(swHome, "mods/routing"), { recursive: true });
+  fs.writeFileSync(path.join(swHome, "mods/routing/config.json"), JSON.stringify({
+    activeGateway: "local",
+    gateways: [{ id: "remote-box", kind: "remote", remote: "box" }],
+  }));
+  const mSw = await loadMod({
+    home: swHome,
+    layout: () => ({ id: "root", children: [{ id: "routing", hidden: hiddenBg, content: { mod: "routing" } }] }),
+    exec: async (cmd, args = [], opts = {}) => {
+      const j = args.join(" ");
+      if (opts?.on === "box" && j.includes("gateway.json")) {
+        return { code: 0, stdout: JSON.stringify({ addr: "127.0.0.1:4525" }), stderr: "" };
+      }
+      if (cmd === "curl") {
+        const url = args.at(-1) || "";
+        if (!url.includes("github.com")) callsByUrl.push(url);
+        if (url.includes("wait=1")) {
+          return new Promise((r) => waitResolvers.push(() => r({ code: 0, stdout: '{"object":"trace","seq":1,"routes":[]}\n__HM_HTTP_STATUS__:200', stderr: "" })));
+        }
+        if (url.includes("/v1/magpie/quotas")) return { code: 0, stdout: '{"data":[]}\n__HM_HTTP_STATUS__:200', stderr: "" };
+        if (url.includes("/v1/magpie/trace")) return { code: 0, stdout: '{"object":"trace","seq":1,"routes":[]}\n__HM_HTTP_STATUS__:200', stderr: "" };
+      }
+      return { code: 0, stdout: "", stderr: "" };
+    },
+  });
+  mSw.cx.sleep = (ms) => (ms >= 4000 ? new Promise(() => {}) : Promise.resolve());
+  const oSw = mSw.make();
+  await oSw.initTarget(mSw.cx);
+  oSw._livePolling = true;
+  oSw._quotaPolling = false;
+  const pollTaskSw = oSw.poll(mSw.cx);
+  await flushMicrotasks(6);
+  const pollQuotaSw = oSw.pollQuota(mSw.cx);
+  await flushMicrotasks(6);
+  callsByUrl.length = 0;
+
+  await oSw.selectGateway("remote-box", mSw.cx);
+  await flushMicrotasks(10);
+  const afterTrace4525 = callsByUrl.filter((u) => u === "http://127.0.0.1:4525/v1/magpie/trace?after=0");
+  const afterQuota4525 = callsByUrl.filter((u) => u === "http://127.0.0.1:4525/v1/magpie/quotas");
+  const any3425 = callsByUrl.filter((u) => u.includes("127.0.0.1:3425"));
+  assert.equal(any3425.length, 0, "0 premature trace/quota requests sent to 127.0.0.1:3425 before remote discovery");
+  assert.equal(afterTrace4525.length, 1, "exactly 1 initial trace fetch on discovered 4525");
+  assert.equal(afterQuota4525.length, 1, "exactly 1 initial quota fetch on discovered 4525");
+
+  // P1 #9: Switch while poll() is paused in _tracePauseWaiters drains _tracePauseWaiters and exits old loop immediately.
+  hiddenBg = true;
+  oSw.backgroundPolling = "off";
+  const pausedPoll = oSw.poll(mSw.cx);
+  await flushMicrotasks(4);
+  assert.equal(oSw.pollPaused, true);
+  assert.equal(oSw._tracePauseWaiters.size, 1);
+  oSw.activateGatewayTarget(oSw.gateways[0], mSw.cx);
+  assert.equal(oSw._tracePauseWaiters.size, 0, "activateGatewayTarget drains parked _tracePauseWaiters");
+  await pausedPoll;
+  oSw.close();
+  while (waitResolvers.length) waitResolvers.shift()();
+  await Promise.allSettled([pollTaskSw, pollQuotaSw]);
+
+  // P1 #11: loadHcMachines single-flight deduplication + TTL cache + #open-add-gateway anchored above quick-add chips.
+  let hcCalls = 0;
+  const hcGate = deferred();
+  const mHc = await loadMod({
+    hc: async () => {
+      hcCalls += 1;
+      await hcGate.promise;
+      return { code: 0, stdout: JSON.stringify({ machines: [{ name: "alpha" }, { name: "beta" }] }), stderr: "" };
+    },
+  });
+  const oHc = mHc.make({ configReady: true });
+  mHc.cx.spawns.length = 0;
+  oHc.toggleGatewayMenu(mHc.cx);
+  const pHc1 = mHc.cx.spawns.shift()(mHc.cx);
+  oHc.toggleGatewayMenu(mHc.cx);
+  oHc.toggleGatewayMenu(mHc.cx);
+  const pHc2 = mHc.cx.spawns.shift()(mHc.cx);
+  assert.equal(hcCalls, 1, "concurrent menu opens coalesce into 1 hc machine ls call");
+  hcGate.resolve();
+  await Promise.all([pHc1, pHc2]);
+  oHc.toggleGatewayMenu(mHc.cx);
+  oHc.toggleGatewayMenu(mHc.cx);
+  await mHc.cx.spawns.shift()(mHc.cx);
+  assert.equal(hcCalls, 1, "15s TTL cache reuses recent hc machines result");
+  const hcPop = find(oHc.render(mHc.cx), "gateway-menu-popover");
+  const idxOf = (targetId) => hcPop.__node.kids.findIndex((k) => Boolean(find(k, targetId)));
+  assert.ok(idxOf("open-add-gateway") >= 0 && idxOf("quick-add-machine-alpha") > idxOf("open-add-gateway"),
+    "quick-add chips render below + Add remote gateway to prevent layout shift");
+  oHc.close();
+
+  // P2 #13: retryGateway reloads externally repaired config.json when configError is set.
+  const retryHome = tmpdir("gw-retry-heal");
+  const retryCfg = path.join(retryHome, "mods/routing/config.json");
+  fs.mkdirSync(path.dirname(retryCfg), { recursive: true });
+  fs.writeFileSync(retryCfg, "{ bad json", "utf8");
+  const mRetry = await loadMod({
+    home: retryHome,
+    exec: async (cmd, args = []) => {
+      const url = args.at(-1) || "";
+      if (cmd === "curl" && url.includes("10.0.0.77:3425/v1/magpie/trace")) {
+        return { code: 0, stdout: '{"object":"trace","seq":1,"routes":[]}\n__HM_HTTP_STATUS__:200', stderr: "" };
+      }
+      if (cmd === "curl" && url.includes("10.0.0.77:3425/v1/magpie/quotas")) {
+        return { code: 0, stdout: '{"data":[]}\n__HM_HTTP_STATUS__:200', stderr: "" };
+      }
+      return { code: 0, stdout: "", stderr: "" };
+    },
+  });
+  const oRetry = mRetry.make();
+  await oRetry.initTarget(mRetry.cx);
+  assert.equal(oRetry.configError, true);
+  fs.writeFileSync(retryCfg, JSON.stringify({ activeGateway: "u-fixed", gateways: [{ id: "u-fixed", kind: "url", baseUrl: "http://10.0.0.77:3425" }] }), "utf8");
+  const okAfterHeal = await oRetry.retryGateway(mRetry.cx);
+  assert.equal(okAfterHeal, true, "retryGateway succeeds after external config.json repair");
+  assert.equal(oRetry.configError, false);
+  assert.equal(oRetry._diskConfigCorrupt, false);
+  assert.equal(oRetry.baseUrl, "http://10.0.0.77:3425");
+  oRetry.close();
+
+  // P2 #15: Explicit save failures emit warning toast without touching non-destructive selectGateway.
+  const warnHome = tmpdir("gw-save-warn");
+  const warnCfg = path.join(warnHome, "mods/routing/config.json");
+  fs.mkdirSync(path.dirname(warnCfg), { recursive: true });
+  fs.writeFileSync(warnCfg, JSON.stringify({ activeGateway: "local", gateways: [] }), "utf8");
+  const mWarn = await loadMod({
+    home: warnHome,
+    exec: async () => ({ code: 0, stdout: '{"object":"trace","seq":1,"routes":[]}\n__HM_HTTP_STATUS__:200' }),
+    writeTextFile: async () => { throw new Error("EACCES"); },
+  });
+  const oWarn = mWarn.make();
+  await oWarn.initTarget(mWarn.cx);
+  await oWarn.quickAddMachine("warn-box", mWarn.cx);
+  assert.equal(mWarn.notes.length, 1);
+  assert.equal(mWarn.notes[0].level, "warning");
+  assert.match(mWarn.notes[0].body, /config\.json/);
+  await oWarn.deleteGateway("remote-warn-box", mWarn.cx);
+  assert.equal(mWarn.notes.length, 2);
+  assert.equal(mWarn.notes[1].level, "warning");
+  oWarn.close();
+});
+
+test("Herdr Host optional port/endpoint supports multiple Magpie instances on the same host and validates cleanly", async () => {
+  const multiHome = tmpdir("gw-remote-multi");
+  const multiCfg = path.join(multiHome, "mods/routing/config.json");
+  const m = await loadMod({
+    home: multiHome,
+    exec: async (cmd, args = []) => {
+      if (cmd === "curl" && args.at(-1)?.includes("/v1/magpie/trace")) {
+        return { code: 0, stdout: '{"object":"trace","seq":1,"routes":[]}\n__HM_HTTP_STATUS__:200', stderr: "" };
+      }
+      if (cmd === "curl" && args.at(-1)?.includes("/v1/magpie/quotas")) {
+        return { code: 0, stdout: '{"data":[]}\n__HM_HTTP_STATUS__:200', stderr: "" };
+      }
+      return { code: 0, stdout: "", stderr: "" };
+    },
+  });
+  const o = m.make({ configReady: true });
+  try {
+    o.gatewayMenuOpen = true;
+    o.openAddGatewayForm(m.cx);
+    assert.ok(o._gwRemotePortInput, "initializes _gwRemotePortInput when opening form");
+    assert.ok(find(o.render(m.cx), "gw-remote-port-input-wrap"), "renders port input in Herdr Host mode");
+    o.setAddGatewayMode("url", m.cx);
+    assert.equal(find(o.render(m.cx), "gw-remote-port-input-wrap"), null, "hides remote port input in Direct URL mode");
+    o.setAddGatewayMode("remote", m.cx);
+
+    // Input change redraw suppression & cancel cleanup on _gwRemotePortInput
+    o.addGatewayError = "";
+    const redrawsBefore = m.cx.redraws;
+    o._gwRemotePortInput.set_value("4525", m.cx);
+    assert.equal(m.cx.redraws, redrawsBefore, "clean _gwRemotePortInput typing skips root redraw");
+    o.addGatewayError = "prev err";
+    o._gwRemotePortInput.set_value("4526", m.cx);
+    assert.equal(o.addGatewayError, "");
+    assert.equal(m.cx.redraws, redrawsBefore + 1);
+    o.cancelAddGateway(m.cx);
+    assert.equal(o._gwRemotePortInput.value(), "", "cancel clears _gwRemotePortInput");
+
+    // 1. Auto-discovery entry on columbus (blank port)
+    o.openAddGatewayForm(m.cx);
+    o._gwHostInput.set_value("columbus");
+    o._gwRemotePortInput.set_value("");
+    assert.equal(await o.submitAddGateway(m.cx), true);
+    assert.equal(o.activeGatewayId, "remote-columbus");
+    assert.equal(o.explicitBaseUrl, false);
+
+    // 2. Explicit port 4525 on same host columbus
+    o.gatewayMenuOpen = true;
+    o.openAddGatewayForm(m.cx);
+    o._gwHostInput.set_value("columbus");
+    o._gwRemotePortInput.set_value("4525");
+    assert.equal(await o.submitAddGateway(m.cx), true);
+    assert.equal(o._gwRemotePortInput.value(), "", "submit clears _gwRemotePortInput");
+    assert.equal(o.activeGatewayId, "remote-columbus-4525");
+    assert.equal(o.baseUrl, "http://127.0.0.1:4525");
+    assert.equal(o.explicitBaseUrl, true);
+    assert.equal(texts(find(o.render(m.cx), "gateway-toggle-label")).join(""), "columbus:4525",
+      "top bar distinguishes explicit loopback instance port on same host");
+
+    // 3. Colon-prefixed port :4526 + custom name on same host columbus
+    o.gatewayMenuOpen = true;
+    o.openAddGatewayForm(m.cx);
+    o._gwHostInput.set_value("columbus");
+    o._gwRemotePortInput.set_value(":4526");
+    o._gwNameInput.set_value("Columbus Canary");
+    assert.equal(await o.submitAddGateway(m.cx), true);
+    assert.equal(o.activeGatewayId, "remote-columbus-4526");
+    assert.equal(o.baseUrl, "http://127.0.0.1:4526");
+    assert.equal(texts(find(o.render(m.cx), "gateway-toggle-label")).join(""), "Columbus Canary");
+
+    // 4. Explicit non-loopback URL via Herdr Host port/URL field stays masked in label & tooltip
+    o.gatewayMenuOpen = true;
+    o.openAddGatewayForm(m.cx);
+    o._gwHostInput.set_value("columbus");
+    o._gwRemotePortInput.set_value("https://10.0.0.9:8443");
+    o.masked = true;
+    assert.equal(await o.submitAddGateway(m.cx), true);
+    const privDump = [
+      texts(find(o.render(m.cx), "gateway-toggle-label")).join(""),
+      find(o.render(m.cx), "gateway-toggle").__node.args.tooltip,
+    ].join(" | ");
+    assert.equal(texts(find(o.render(m.cx), "gateway-toggle-label")).join(""), "columbus");
+    assert.doesNotMatch(privDump, /10\.0\.0\.9|8443/, "masked non-loopback endpoint never leaks IP/port");
+
+    // 5. localhost + custom port creates Direct URL gateway instead of collapsing to :3425
+    o.gatewayMenuOpen = true;
+    o.openAddGatewayForm(m.cx);
+    o._gwHostInput.set_value("localhost");
+    o._gwRemotePortInput.set_value("4777");
+    assert.equal(await o.submitAddGateway(m.cx), true);
+    assert.equal(o.activeGatewayId, "url-127.0.0.1-4777");
+    assert.equal(o.remote, null);
+    assert.equal(o.baseUrl, "http://127.0.0.1:4777");
+
+    // 6. Invalid port/URL inputs rejected cleanly without adding gateways
+    const countBeforeBad = o.gateways.length;
+    for (const badEp of ["0", "70000", "http://user:pass@10.0.0.5:3425", "-bad"]) {
+      o.gatewayMenuOpen = true;
+      o.openAddGatewayForm(m.cx);
+      o._gwHostInput.set_value("columbus");
+      o._gwRemotePortInput.set_value(badEp);
+      assert.equal(await o.submitAddGateway(m.cx), false, `rejects invalid remote endpoint: ${badEp}`);
+      assert.ok(o.addGatewayError.length > 0);
+      assert.equal(o.gateways.length, countBeforeBad);
+    }
+
+    // 7. All instances coexist in config.json and survive clean reload
+    const diskCfg = JSON.parse(fs.readFileSync(multiCfg, "utf8"));
+    assert.deepEqual(
+      diskCfg.gateways.map((g) => g.id),
+      ["local", "remote-columbus", "remote-columbus-4525", "remote-columbus-4526", "remote-columbus-8443", "url-127.0.0.1-4777"],
+    );
+    const mReload = await loadMod({
+      home: multiHome,
+      exec: async () => ({ code: 0, stdout: '{"object":"trace","seq":1,"routes":[]}\n__HM_HTTP_STATUS__:200' }),
+    });
+    const oReload = mReload.make();
+    await oReload.initTarget(mReload.cx);
+    assert.deepEqual(
+      oReload.gateways.map((g) => g.id),
+      ["local", "remote-columbus", "remote-columbus-4525", "remote-columbus-4526", "remote-columbus-8443", "url-127.0.0.1-4777"],
+    );
+    oReload.close();
+
+    // 8. close() releases _gwRemotePortInput cleanly
+    const portInputRef = o._gwRemotePortInput;
+    o.close();
+    assert.equal(o._gwRemotePortInput, null);
+    assert.throws(() => portInputRef.value(), /after release/, "close() releases _gwRemotePortInput");
+  } finally {
+    if (!o._closed) o.close();
+  }
+});

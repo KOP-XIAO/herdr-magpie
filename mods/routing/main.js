@@ -203,8 +203,13 @@ export default class Routing extends View {
     /** @type {string[]} */
     this.hcMachines = [];
     this._hcMachinesSeq = 0;
+    /** @type {Promise<any> | null} */
+    this._hcMachinesInFlight = null;
+    this._hcMachinesAt = 0;
     /** @type {import("gpui-base").InputState | null} */
     this._gwHostInput = null;
+    /** @type {import("gpui-base").InputState | null} */
+    this._gwRemotePortInput = null;
     /** @type {import("gpui-base").InputState | null} */
     this._gwUrlInput = null;
     /** @type {import("gpui-base").InputState | null} */
@@ -224,6 +229,7 @@ export default class Routing extends View {
     this.pollEpoch = 0;
     this._bootPollingRequested = false;
     this._livePolling = false;
+    this._quotaPolling = false;
     /** @type {any} */
     this._pollCx = null;
     /** @type {string | null} */
@@ -376,6 +382,8 @@ export default class Routing extends View {
     this._closed = true;
     this._bootPollingRequested = false;
     this._livePolling = false;
+    this._quotaPolling = false;
+    this._hcMachinesInFlight = null;
     this.pollEpoch = (this.pollEpoch || 0) + 1;
     this.stopFrameTimer();
     if (typeof this._idleTimer?.cancel === "function") {
@@ -394,6 +402,8 @@ export default class Routing extends View {
     this.resetBrandZone();
     try { (/** @type {any} */ (this._gwHostInput))?.release?.(); } catch (_) {}
     this._gwHostInput = null;
+    try { (/** @type {any} */ (this._gwRemotePortInput))?.release?.(); } catch (_) {}
+    this._gwRemotePortInput = null;
     try { (/** @type {any} */ (this._gwUrlInput))?.release?.(); } catch (_) {}
     this._gwUrlInput = null;
     try { (/** @type {any} */ (this._gwNameInput))?.release?.(); } catch (_) {}
@@ -1085,16 +1095,6 @@ export default class Routing extends View {
             if (Math.abs(rawW - (this._rawPanelWidth || 0)) >= 1) {
               this._rawPanelWidth = rawW;
               if (this.offline) changed = true;
-            }
-            if (this.offline) {
-              const sObj = /** @type {any} */ (settings);
-              const z = Number(typeof sObj === "function" ? sObj()?.zoom : sObj?.zoom);
-              const zoom = Number.isFinite(z) && z > 0 ? z : 1;
-              const w = rawW / zoom;
-              if (Math.abs(w - this.size.width) >= 0.5) {
-                this.size = { width: w, height: this.size.height };
-                changed = true;
-              }
             }
           }
           if (Number.isFinite(rawH) && rawH > 0 && Math.abs(rawH - (this._rawPanelHeight || 0)) >= 2) {
