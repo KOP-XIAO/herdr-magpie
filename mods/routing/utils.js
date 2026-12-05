@@ -459,6 +459,7 @@ export class VersionedIconMap extends Map {
    * @param {any} val
    */
   set(key, val) {
+    if (this.has(key) && super.get(key) === val) return this;
     this.__v = (this.__v || 0) + 1;
     return super.set(key, val);
   }

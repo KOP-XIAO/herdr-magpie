@@ -9,6 +9,18 @@ together at one version.
 
 ## [Unreleased]
 
+## [0.14.1] - 2026-12-05
+
+### Fixed
+
+- **StageView error timer owner binding, `bare` prop fallback, and full `_closed` teardown**: `StageView.render()` now schedules its error-boundary notification timer with `{ owner: host }` and safe `(host._asyncCx || cx2)?.notify?.()` guards so GPUI wakes the root `Routing` view rather than the nested `StageView` entity; `Routing.renderBody()` keeps `_stageDirtyOnShow` armed if `timer.after` throws; `Routing.update()` falls back to `notifyStage()` if `set_props` throws; and `Routing.close()` sets `_closed = true`, drains parked poll/backoff/sleep queues, nulls released `requestsScroll` and `_menuFocus` handles, and short-circuits in-flight `initTarget`, `poll`, `pollQuota`, `refreshAll`, `fetchQuotas` (including `cx.sleep` cancellation during the 800ms busy-hold tail), `spawnAction` / `recoverFromRenderError` / `retryGateway`, Magpie CLI actions, and self-update / release-notes continuations without throwing or firing stale toasts on closed contexts.
+- **Tight row-0 stage hover fallback, `48px` minimum readable height, and short-viewport popovers**: `placeHoverCard()` now falls back to `triggerBottom + 6` directly beneath top-row stage pills when `desiredBelow` below the full stage is cramped, suppresses passive hover cards (`null`) instead of rendering crushed `< 48px` sliver boxes on ultra-short panels, clamps `#agent-menu-popover` and `#profile-menu-popover` within ultra-short `panelH` via `effMin`, caps `#profile-menu-list` (`max_h` + `overflow_y_scroll`) even before initial height measurement, and marks `#quota-hover-card` account subcards `flex_none`.
+- **Clean remote top-bar tooltip and steady-state `VersionedIconMap` stage isolation**: kept the single-badge header layout when remote profiles are unlocked while surfacing `${remoteLabel} · Switch Magpie routing profile` on `#profile-toggle` (and `${remoteLabel}` on `#remote-host-tag` when no profiles exist), and short-circuited identical `VersionedIconMap.set()` writes so routine `fetchQuotas()` refreshes skip redundant `StageView` repaints when provider icons are unchanged.
+
+### Upgrade
+
+- The `Magpie` layout and `tabs-routing` mod ship unchanged at `0.14.1` alongside the updated `routing` mod. Upgrade in-panel via the one-click version capsule (`↑ v0.14.0` → `0.14.1`), or run `curl -fsSL https://dorokuma.github.io/hm | bash` (macOS/Linux/WSL) or `irm https://dorokuma.github.io/hm.ps1 | iex` (Windows PowerShell). Existing layouts and `mods/routing/config.json` are preserved automatically.
+
 ## [0.14.0] - 2026-12-05
 
 ### Added

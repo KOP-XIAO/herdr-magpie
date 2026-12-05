@@ -19,19 +19,21 @@ import { computeBurnRate } from "./quota.js";
  */
 function clampPopoverLayout(panelH, desiredTop, estH, minTop, minMaxH = 120) {
   if (!(panelH > 0)) return { top: desiredTop, maxH: /** @type {number | null} */ (null) };
+  const effMin = Math.min(minMaxH, Math.max(48, Math.floor(panelH - minTop - 10)));
   const availBelow = panelH - desiredTop - 10;
   if (availBelow >= estH) {
-    return { top: desiredTop, maxH: Math.max(minMaxH, Math.floor(availBelow)) };
+    return { top: desiredTop, maxH: Math.max(effMin, Math.floor(availBelow)) };
   }
-  const fitEst = Math.min(estH, Math.max(minMaxH, panelH - minTop - 10));
+  const fitEst = Math.min(estH, Math.max(effMin, panelH - minTop - 10));
   const top = Math.max(minTop, Math.min(desiredTop, Math.floor(panelH - fitEst - 10)));
-  const maxH = Math.max(minMaxH, Math.floor(panelH - top - 10));
+  const maxH = Math.max(effMin, Math.floor(panelH - top - 10));
   return { top, maxH };
 }
 
 /**
  * Position a passive hover card strictly outside `[triggerTop - 4, triggerBottom + 4]`
  * so the overlay never covers its own hover trigger and causes 60Hz oscillation.
+ * Returns `null` when neither side has at least `48px` of readable vertical room.
  * @param {number} panelH
  * @param {number} triggerTop
  * @param {number} triggerBottom
@@ -40,6 +42,7 @@ function clampPopoverLayout(panelH, desiredTop, estH, minTop, minMaxH = 120) {
  * @param {number} [desiredBelow]
  * @param {number} [minFlipH]
  * @param {number} [minBelowH]
+ * @returns {{ top: number, maxH: number | null } | null}
  */
 function placeHoverCard(
   panelH,
@@ -56,14 +59,28 @@ function placeHoverCard(
   if (panelH - belowTop - 10 >= estH) {
     return { top: belowTop, maxH: Math.floor(panelH - belowTop - 8) };
   }
-  const availAbove = triggerTop - 6 - minTop;
-  const availBelow = panelH - belowTop - 8;
-  if (availAbove >= Math.min(estH, minFlipH) && availAbove > availBelow) {
+  const aboveBottom = Math.min(triggerTop - 6, panelH - 8);
+  const availAbove = Math.max(0, aboveBottom - minTop);
+  const availBelow = Math.max(0, panelH - belowTop - 8);
+  const tightTop = triggerBottom + 6;
+  const tightAvail = Math.max(0, panelH - tightTop - 8);
+  const bestBelowTop = availBelow >= minBelowH ? belowTop : tightTop;
+  const bestBelowAvail = availBelow >= minBelowH ? availBelow : tightAvail;
+  const MIN_H = 48;
+  const flipAbove = () => {
     const fitH = Math.min(estH, availAbove);
-    const top = Math.max(minTop, Math.floor(triggerTop - 6 - fitH));
-    return { top, maxH: Math.floor(triggerTop - 6 - top) };
+    const top = Math.max(minTop, Math.floor(aboveBottom - fitH));
+    return { top, maxH: Math.floor(aboveBottom - top) };
+  };
+  if (availAbove >= Math.min(estH, minFlipH) && availAbove >= bestBelowAvail) return flipAbove();
+  if (bestBelowAvail >= Math.max(MIN_H, Math.min(estH, minBelowH))) {
+    return { top: bestBelowTop, maxH: Math.floor(bestBelowAvail) };
   }
-  return { top: belowTop, maxH: Math.max(minBelowH, Math.floor(availBelow)) };
+  if (availAbove >= MIN_H && availAbove >= bestBelowAvail) return flipAbove();
+  if (bestBelowAvail >= MIN_H) {
+    return { top: bestBelowTop, maxH: Math.floor(bestBelowAvail) };
+  }
+  return null;
 }
 
 /**
@@ -398,6 +415,7 @@ export const popoverMethods = {
       const writeInFlight = this.agentWrites.size > 0 || Boolean(this.profileBusy);
       const profEstH = Math.min(280, 44 + profs.length * 42);
       const profPos = clampPopoverLayout(panelH, 34 + dy, profEstH, 34 + dy);
+      const profListMaxH = profPos.maxH != null ? Math.min(240, Math.max(48, profPos.maxH - 42)) : 240;
       out.push(v_flex().id("profile-menu-popover").absolute().right(10).top(profPos.top).w(popW).overflow_hidden()
         .when(profPos.maxH != null, el => el.max_h(profPos.maxH))
         .p(8).gap(4).rounded(8).bg(sf.popBg).border(1).border_color(t.accent)
@@ -412,8 +430,7 @@ export const popoverMethods = {
         .child(h_flex().items_center().justify_between()
           .child(div().text_size(10.5).font_semibold().child("Switch Profile"))
           .when(Boolean(this.profileBusy), el => el.child(div().text_size(9).text_color(t.accent).child(`Switching ${this.profileBusy}…`))))
-        .child(v_flex().id("profile-menu-list").gap(4).min_h(0)
-          .when(profPos.maxH != null, el => el.max_h(Math.max(80, profPos.maxH - 36)).overflow_y_scroll())
+        .child(v_flex().id("profile-menu-list").max_h(profListMaxH).min_h(0).flex_shrink(1).overflow_y_scroll().gap(4)
           .children(profs.map((p) => {
             const isCur = p.name === this.activeProfile;
             return v_flex().id(`pick-profile-${p.name}`).flex_none().px(6).py(4).gap(2).rounded(5)
@@ -454,7 +471,7 @@ export const popoverMethods = {
             .child(div().flex_1().min_w(2))
             .when(Boolean(resetTxt), (el) => el.child(div().text_size(8).text_color(t.dim).flex_none().child(resetTxt)));
         });
-        return v_flex().p(6).gap(3).rounded(6).bg(sf.popWellBg).border(1).border_color(t.border)
+        return v_flex().flex_none().p(6).gap(3).rounded(6).bg(sf.popWellBg).border(1).border_color(t.border)
           .child(h_flex().items_center().gap(5)
             .child(div().size(5).rounded(2.5).bg(dotCol).flex_none())
             .child(div().text_size(9.5).font_semibold().text_color(t.foreground).truncate().child(lbl))
@@ -475,17 +492,19 @@ export const popoverMethods = {
       const quotaBottom = g.H + 114 + dy;
       const qEstH = Math.min(320, 52 + acctCards.length * 76);
       const qPos = placeHoverCard(panelH, quotaTop, quotaBottom, qEstH, 34 + dy, g.H + 120 + dy, 116, 72);
-      out.push(v_flex().id("quota-hover-card").absolute().left(10).right(10).max_w(312).top(qPos.top).overflow_hidden()
-        .when(qPos.maxH != null, el => el.max_h(qPos.maxH))
-        .p(8).gap(6).rounded(8).bg(sf.popBg).border(1).border_color(t.border)
-        .child(h_flex().items_center().gap(6)
-          .child(iconEl(provId, 13, t.muted, this.providerIcons))
-          .child(div().text_size(11).font_semibold().truncate().flex_1().min_w(0).child(provLabel(group.name || provId)))
-          .when(accts.length > 1, (el) => el.child(div().text_size(8.5).text_color(t.dim).flex_none().child(`×${accts.length}`)))
-          .when(Boolean(rate), (el) => el.child(div().px(5).py(1).rounded(4).bg(sf.popWellBg).border(1).border_color(t.border)
-            .text_size(8.5).text_color(rate.estHoursLeft < 4 ? pal.warn : t.accent).flex_none()
-            .child(`~${rate.pctPerHr}%/h · ~${rate.estHoursLeft}h`))))
-        .children(acctCards));
+      if (qPos) {
+        out.push(v_flex().id("quota-hover-card").absolute().left(10).right(10).max_w(312).top(qPos.top).overflow_hidden()
+          .when(qPos.maxH != null, el => el.max_h(qPos.maxH))
+          .p(8).gap(6).rounded(8).bg(sf.popBg).border(1).border_color(t.border)
+          .child(h_flex().items_center().gap(6)
+            .child(iconEl(provId, 13, t.muted, this.providerIcons))
+            .child(div().text_size(11).font_semibold().truncate().flex_1().min_w(0).child(provLabel(group.name || provId)))
+            .when(accts.length > 1, (el) => el.child(div().text_size(8.5).text_color(t.dim).flex_none().child(`×${accts.length}`)))
+            .when(Boolean(rate), (el) => el.child(div().px(5).py(1).rounded(4).bg(sf.popWellBg).border(1).border_color(t.border)
+              .text_size(8.5).text_color(rate.estHoursLeft < 4 ? pal.warn : t.accent).flex_none()
+              .child(`~${rate.pctPerHr}%/h · ~${rate.estHoursLeft}h`))))
+          .children(acctCards));
+      }
     }
     const hoveredSeat = (!this.agentMenu && !this.profileMenuOpen && !showQuotaHover && this.hoveredAcct) ? this.acctOf(this.hoveredAcct) : null;
     const hoveredAgentObj = (!this.agentMenu && !this.profileMenuOpen && !showQuotaHover && !hoveredSeat && this.hoveredAgent) ? (this.agents.find((a) => a.id === this.hoveredAgent) || null) : null;
@@ -517,6 +536,7 @@ export const popoverMethods = {
        */
       const pushStageHoverCard = (id, headerRow, detailRows, hintTxt) => {
         const cardPos = placeHoverCard(panelH, pillTop, pillBottom, 128, 34 + dy, desiredBelow, 104, 64);
+        if (!cardPos) return;
         out.push(v_flex().id(id).absolute().left(10).right(10).max_w(312).top(cardPos.top).overflow_hidden()
           .when(cardPos.maxH != null, el => el.max_h(cardPos.maxH))
           .p(8).gap(5).rounded(8).bg(sf.popBg).border(1).border_color(t.border)
