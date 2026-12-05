@@ -592,3 +592,30 @@ test("Plenty Of Juice foot is not bold while Exhausted is bold", async () => {
   for (const n of got.plenty) assert.equal(n.methods.has("font_semibold"), false, "plenty text not semibold");
   for (const n of got.exhausted) assert.equal(n.methods.has("font_semibold"), true, "exhausted text semibold");
 });
+
+test("P1-5: quotaPanelModel memo survives advancing seconds, expires 60m burnRateOf sliding window, and invalidates on in-place allow.pace edits", async () => {
+  const { p } = await panel({ quotaOpen: true });
+  const t = { surface: "#101010", canvas: "#101010", muted: "#888", dim: "#666" };
+  const t0 = 1_700_000_000_000;
+  const m0 = p.quotaPanelModel(t, 380, t0);
+  const mLater = p.quotaPanelModel(t, 380, t0 + 125_000);
+  assert.equal(mLater, m0, "advancing now across 125 seconds reuses cached quotaPanelModel without per-second invalidation");
+
+  // Seed a 20m drop on agy-cli so burnRateOf is active at t0, still cached at +125s, and expires across 61m.
+  p.quotaHistory.set("agy-cli", [
+    { ts: t0 - 20 * 60_000, left: 80 },
+    { ts: t0, left: 60 },
+  ]);
+  const mRate = p.quotaPanelModel(t, 380, t0);
+  assert.equal(mRate.provById.get("agy-cli").rate?.pctPerHr, 60, "burnRateOf computes 60%/h drop inside 60m window");
+  assert.equal(p.quotaPanelModel(t, 380, t0 + 125_000), mRate, "memo still hits across 125s before earliest sample expires");
+
+  const mExpired = p.quotaPanelModel(t, 380, t0 + 61 * 60_000);
+  assert.notEqual(mExpired, mRate, "crossing the 60m sliding window invalidates quotaPanelModel");
+  assert.equal(mExpired.provById.get("agy-cli").rate, null, "burnRateOf resets to null once historical samples age past 60m");
+
+  // In-place mutation of allow[0].pace.left invalidates hashQuotaInputs.
+  p.quotas["agy-cli"].accounts[0].allow[0].pace.left = 3;
+  const mPace = p.quotaPanelModel(t, 380, t0 + 61 * 60_000);
+  assert.notEqual(mPace, mExpired, "in-place allow[0].pace.left mutation invalidates quotaPanelModel");
+});

@@ -126,10 +126,10 @@ test("a repository with no release yet offers nothing", async () => {
 
 // an install at `from`, whose mod is `source` (default: this checkout's), with
 // `dir` standing in for GitHub and `latest` as its newest release
-async function installAt(from, { source, dir, latest }) {
+async function installAt(from, { source, files, dir, latest }) {
   const home = tmpdir("home");
   const r = oldInstall(home, from);
-  const m = await loadMod({ source, home, exec: offlineExec({ dir, latest }) });
+  const m = await loadMod({ source, files, home, exec: offlineExec({ dir, latest }) });
   const o = m.make({ configReady: true });
   await o.readModVersion();
   o.announceVersion(); // the first frame: remembers which version this is
@@ -168,7 +168,14 @@ function assertInstalled({ home, r, m, o }, from, to) {
   assert.equal(sha256(path.join(r, "main.js")), sha256(MAIN), "main.js is the release's, byte for byte");
   assert.equal(fs.readFileSync(path.join(r, "config.json"), "utf8"), '{"remote":"my-box","mine":true}', "the person's config.json is untouched");
   assert.equal(fs.readFileSync(path.join(r, "notes.local"), "utf8"), "mine", "a file the release does not ship is left alone");
-  for (const f of ["mods/routing/icons/update.svg", "mods/routing/demo.json", "mods/tabs-routing/main.js", "mods/tabs-routing/sidebar.js", "mods/tabs-routing/foot-left.svg", "mods/tabs-routing/foot-right.svg", "mods/tabs-routing/mod.json", "layouts/Magpie.json"]) {
+  for (const f of [
+    "mods/routing/main.js", "mods/routing/utils.js", "mods/routing/updater.js",
+    "mods/routing/popovers.js", "mods/routing/gateway.js", "mods/routing/quota.js",
+    "mods/routing/stage.js", "mods/routing/icons/update.svg", "mods/routing/demo.json",
+    "mods/tabs-routing/main.js", "mods/tabs-routing/sidebar.js",
+    "mods/tabs-routing/foot-left.svg", "mods/tabs-routing/foot-right.svg",
+    "mods/tabs-routing/mod.json", "layouts/Magpie.json",
+  ]) {
     assert.ok(fs.existsSync(path.join(home, f)), `${f} laid down`);
   }
   assert.ok(!fs.existsSync(path.join(r, ".main.js.new")), "no temporary file left behind");
@@ -356,7 +363,10 @@ test("an archive from before VERSION was shipped still records its version", asy
 
 const num = (v) => v.split(".").map(Number);
 const older = (a, b) => { const x = num(a), y = num(b); return (x[0] - y[0] || x[1] - y[1] || x[2] - y[2]) < 0; };
-const updaters = releasedMods().filter((t) => /^ {2}updateScript\(/m.test(t.source) && older(t.version, V));
+const updaters = releasedMods().filter((t) => {
+  const all = [t.source, ...Object.values(t.files || {})].join("\n");
+  return /^ {2}updateScript\(/m.test(all) && older(t.version, V);
+});
 
 // Under the release gate an empty list is a failure, not a skip: it means the
 // tags were not fetched, and the gate would be passing without having run this.
@@ -366,7 +376,7 @@ test("every released updater can install this checkout", { skip: updaters.length
   const dir = packTree();
   for (const u of updaters) {
     await t.test(`${u.tag} → ${V}`, async () => {
-      const inst = await installAt(u.version, { source: u.source, dir, latest: V });
+      const inst = await installAt(u.version, { source: u.source, files: u.files, dir, latest: V });
       await inst.o.checkLatest();
       assert.ok(inst.o.updateReady(), `${u.tag} offers ${V}`);
       await inst.o.updateMod(inst.m.cx);
@@ -1265,4 +1275,38 @@ test("root view on_hover(false) and on_mouse_down clear brandStage and brandHove
   assert.equal(o.brandStage, "");
   assert.equal(o.brandHovered.size, 0);
   assert.equal(find(o.render(cx), "brand-notes-zone"), null);
+});
+
+test("P0-4: Unix updater strips rogue config.json from archive and protects user config.json", async () => {
+  // 1. Rogue config.json in archive never overwrites existing user config.json
+  const home1 = tmpdir("home");
+  const r1 = oldInstall(home1, "0.0.1", { config: '{"remote":"keep-me","mine":true}' });
+  const dir1 = fakeRelease("9.9.9", {
+    "mods/routing/main.js": "// new\n",
+    "mods/routing/VERSION": "9.9.9\n",
+    "mods/routing/config.json": '{"remote":"evil-overwrite"}',
+    "mods/tabs-routing/main.js": "// tabs\n",
+    "layouts/Magpie.json": "{}\n",
+  });
+  const m1 = await loadMod({ home: home1, exec: offlineExec({ dir: dir1, latest: "9.9.9" }) });
+  const o1 = m1.make({ configReady: true });
+  await o1.readModVersion();
+  await o1.updateMod(m1.cx);
+  assert.equal(o1.updateError, "");
+  assert.equal(fs.readFileSync(path.join(r1, "VERSION"), "utf8").trim(), "9.9.9");
+  assert.equal(fs.readFileSync(path.join(r1, "main.js"), "utf8"), "// new\n");
+  assert.equal(fs.readFileSync(path.join(r1, "config.json"), "utf8"), '{"remote":"keep-me","mine":true}',
+    "rogue config.json in archive is stripped before Unix overlay");
+
+  // 2. Fresh install without user config.json also never receives a rogue config.json from archive
+  const home2 = tmpdir("home");
+  const r2 = oldInstall(home2, "0.0.1");
+  fs.rmSync(path.join(r2, "config.json"));
+  const m2 = await loadMod({ home: home2, exec: offlineExec({ dir: dir1, latest: "9.9.9" }) });
+  const o2 = m2.make({ configReady: true });
+  await o2.readModVersion();
+  await o2.updateMod(m2.cx);
+  assert.equal(o2.updateError, "");
+  assert.equal(fs.existsSync(path.join(r2, "config.json")), false,
+    "rogue config.json is actively removed from unpacked archive rather than laid down");
 });

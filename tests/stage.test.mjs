@@ -817,11 +817,11 @@ test("request row line 1 model badge fits common model names untruncated at narr
 test("rgba clamps non-finite and out-of-range alpha into a valid two-digit hex channel", async () => {
   // rgba() is a module-local function, so it is exercised through the exact
   // source slice the mod itself ships (the same lines the harness loads).
-  const src = fs.readFileSync(MAIN, "utf8");
-  const start = src.indexOf("const rgba = ");
+  const src = fs.readFileSync(path.join(ROOT, "mods/routing/utils.js"), "utf8");
+  const start = src.indexOf("export const rgba = ");
   const end = src.indexOf("};", start) + 2;
-  assert.ok(start >= 0 && end > start, "main.js still defines rgba");
-  const rgba = new Function(`${src.slice(start, end)}; return rgba;`)();
+  assert.ok(start >= 0 && end > start, "utils.js still defines rgba");
+  const rgba = new Function(`${src.slice(start, end).replace(/^export /, "")}; return rgba;`)();
 
   for (const a of [NaN, Infinity, -Infinity]) {
     assert.equal(rgba("#d97757", a), "#d9775700", `non-finite alpha ${a} clamps to 00`);
@@ -1140,7 +1140,7 @@ test("minimal stage style skips intermediate fly-frame redraws without dropping 
       birdT0: now - 100,
       awayT0: null,
     });
-    o.lastSecTick = now + 5000;
+    o.lastSecTick = now;
 
     // Minimal skips intermediate fly-frame notify() calls
     o.stageStyle = "minimal";
@@ -2910,16 +2910,19 @@ test("visibility-aware frame timer and polling pause when hidden and resume imme
   // Window visible, but panel hidden -> still skips
   winVisible = true;
   layoutDoc = { id: "root", children: [{ id: "panel", hidden: true, children: [{ id: "routing", content: { mod: "routing" } }] }] };
+  o._visCache.at = 0;
   frameTimer.fn(m.cx);
   assert.equal(m.cx.redraws, beforeDraw, "skips frame redraw while panel is hidden");
 
   // Panel shown, but stack active is "files" -> skips
   layoutDoc = { id: "root", children: [{ id: "panel", hidden: false, children: [{ id: "panel-body", type: "stack", active: "files", children: [{ id: "files", content: { mod: "files" } }, { id: "routing", content: { mod: "routing" } }] }] }] };
+  o._visCache.at = 0;
   frameTimer.fn(m.cx);
   assert.equal(m.cx.redraws, beforeDraw, "skips frame redraw while another tab in panel-body is active");
 
   // Layout has no routing entry (standalone/bridge/minimal layout) -> allowed
   layoutDoc = { id: "root", children: [] };
+  o._visCache.at = 0;
   frameTimer.fn(m.cx);
   assert.equal(m.cx.redraws, beforeDraw + 1, "runs frame redraw when routing is visible or absent from layout");
 
@@ -3395,14 +3398,16 @@ test("hidden panel with alerts enabled bounds routes <= 60 without rescanning un
   assert.equal(o.flights.size, 0, "completed flights do not accumulate while hidden");
   assert.equal(m.notes.length, 1, "error alerts still fire while routing panel is hidden");
 
-  // #8: Steady-state hidden ticks evaluate layout once per visible-window frame (0 when minimized) and skip redundant flight scans
+  // Steady-state hidden ticks throttle layout() probes within VIS_POLL_MS (re-probing only after timeout/force) and skip redundant flight scans
   let retireCalls = 0;
   const origRetire = o.retireHiddenFlights.bind(o);
   o.retireHiddenFlights = () => { retireCalls += 1; return origRetire(); };
+  o._visCache.at = 0;
   layoutCalls = 0;
   frameTimer.fn(m.cx);
   frameTimer.fn(m.cx);
-  assert.equal(layoutCalls, 2, "layout evaluated once per frame when window visible");
+  frameTimer.fn(m.cx);
+  assert.equal(layoutCalls, 1, "steady-state hidden frames within 250ms coalesce layout() to one probe");
   assert.equal(retireCalls, 0, "steady-state hidden frames do not rescan flights");
 
   winVisible = false;
@@ -5132,7 +5137,6 @@ test("an offline stage with a live unfinished route paints nothing for three fra
   // unfinished route itself, which is what the next connected frame redraws.
   o.routes.set(1, { id: 1, agent: "claude", model: "m", done: false, tries: [{ id: "anthropic", name: "a", done: false }] });
   const routeBefore = o.routes.get(1);
-  o.lastSecTick = Date.now() + 5000;
 
   // The stage card being unmounted is the visible half; the frame must not even
   // build the wire list for it. That is counted on the instance's own
@@ -5149,6 +5153,7 @@ test("an offline stage with a live unfinished route paints nothing for three fra
   const realNow = Date.now;
   const FIXED = 1_700_000_000_000;
   Date.now = () => FIXED;
+  o.lastSecTick = FIXED;
   try {
     // Online first: the frame is running and the live wire is on stage, which is
     // the state the outage is compared against.
@@ -5427,4 +5432,323 @@ test("tabs-routing honours the four-stage width budget, single panes() walk and 
   fresh.store.data.set("panels", JSON.stringify({ s1: "files" }));
   ctv.choosePanel({ id: "s1" }, "routing", fresh.cx);
   assert.equal(fresh.store.data.get("panels"), JSON.stringify({ s1: "files" }), "checking() writes nothing");
+});
+
+function sampleTabsLayout({ sidebarHidden = true, leftMarginHidden = true } = {}) {
+  return {
+    id: "root",
+    children: [
+      { id: "sidebar", hidden: sidebarHidden, size: { px: 240 } },
+      { id: "sheet-left-margin", hidden: leftMarginHidden },
+      { id: "panel", hidden: true, children: [{ id: "panel-body", type: "stack", active: "routing", children: [{ id: "routing", content: { mod: "routing" } }] }] },
+    ],
+  };
+}
+
+test("tabs-routing validates #rgb/#rrggbb/#rrggbbaa, trims hex strings, and rejects low-alpha or malformed program_background colors", async () => {
+  let bg = "  #abc  ";
+  const m = await loadTabsMod({
+    spaces: () => [{ id: "s1", active: true, tabs: [{ id: "t1", name: "tab", active: true }] }],
+    panes: () => [{ tab: "t1", program: { name: "zsh", key: "zsh" }, program_background: bg }],
+    layout: () => sampleTabsLayout(),
+  });
+  const tv = new m.Tabs();
+  tv.init({}, m.cx);
+
+  // #rgb shorthand with surrounding whitespace trimmed
+  let tab = find(tv.render(m.cx), "tab-t1").__node;
+  assert.equal(tab.args.bg, "#abc", "sheetColor trims surrounding whitespace");
+  assert.equal(tab.args.text_color, "#000000", "light #abc selects crisp black ink");
+  assert.doesNotMatch(find(tv.render(m.cx), "close-t1").__node.args.text_color, /NaN/i);
+
+  // #rrggbbaa with high alpha (>= 0.5)
+  bg = "#102030cc";
+  tab = find(tv.render(m.cx), "tab-t1").__node;
+  assert.equal(tab.args.bg, "#102030cc");
+  assert.equal(tab.args.text_color, "#ffffff", "dark #102030cc selects crisp white ink");
+  assert.doesNotMatch(find(tv.render(m.cx), "close-t1").__node.args.text_color, /NaN/i);
+
+  // Low-alpha (#ffffff10, #fff1) and invalid color strings fall back cleanly to theme colors
+  for (const bad of ["#ffffff10", "#fff1", "rgb(1, 2, 3)", "#zzzzzz", "", "notacolor"]) {
+    bg = bad;
+    tab = find(tv.render(m.cx), "tab-t1").__node;
+    assert.equal(tab.args.bg, "#808080", `background ${JSON.stringify(bad)} falls back to theme background`);
+    assert.equal(tab.args.text_color, "#808080", `background ${JSON.stringify(bad)} falls back to theme foreground`);
+  }
+});
+
+test("tabs-routing deduplicates sheet-left-margin layout.show/hide across pending frames and self-heals after 1s timeout", async () => {
+  let doc = sampleTabsLayout({ sidebarHidden: true, leftMarginHidden: true });
+  const m = await loadTabsMod({
+    spaces: () => [{ id: "s1", active: true, tabs: [{ id: "t1", name: "tab", active: true }] }],
+    layout: () => doc,
+  });
+  const tv = new m.Tabs();
+  tv.init({}, m.cx);
+
+  // Render three consecutive frames while async layout has not updated leftMarginHidden yet.
+  tv.render(m.cx);
+  tv.render(m.cx);
+  tv.render(m.cx);
+  const marginCmds1 = m.runs.filter(([cmd, arg]) => (cmd === "layout.show" || cmd === "layout.hide") && arg?.id === "sheet-left-margin");
+  assert.equal(marginCmds1.length, 1, "only dispatches layout.show once while pendingMargin is in flight");
+  assert.deepEqual(marginCmds1[0], ["layout.show", { id: "sheet-left-margin" }]);
+
+  // If host drops the update for 1000ms, timer clears pendingMargin and notifies so next render self-heals.
+  const redrawsBefore = m.cx.redraws;
+  m.cx.advance(1000);
+  assert.equal(tv.pendingMargin, null, "1s timer clears stale pendingMargin");
+  assert.equal(m.cx.redraws, redrawsBefore + 1, "1s timer triggers redraw");
+  tv.render(m.cx);
+  const marginCmdsRetry = m.runs.filter(([cmd, arg]) => cmd === "layout.show" && arg?.id === "sheet-left-margin");
+  assert.equal(marginCmdsRetry.length, 2, "re-dispatches layout.show after 1s timeout recovery");
+
+  // Host applies layout update, then sidebar is restored.
+  doc = sampleTabsLayout({ sidebarHidden: false, leftMarginHidden: false });
+  tv.render(m.cx);
+  tv.render(m.cx);
+  const marginCmds2 = m.runs.filter(([cmd, arg]) => cmd === "layout.hide" && arg?.id === "sheet-left-margin");
+  assert.equal(marginCmds2.length, 1, "dispatches layout.hide once when sidebar becomes visible");
+});
+
+test("tabs-routing skips repeated identical on_size_change widths and coalesces per render frame", async () => {
+  const m = await loadTabsMod({
+    spaces: () => [{
+      id: "s1",
+      active: true,
+      tabs: [
+        { id: "t1", name: "one", active: false },
+        { id: "t2", name: "two", active: true },
+      ],
+    }],
+    layout: () => sampleTabsLayout(),
+  });
+  const tv = new m.Tabs();
+  tv.init({}, m.cx);
+
+  let scrolls = 0;
+  tv.scroll.scroll_to_item = () => { scrolls += 1; };
+
+  const tree = tv.render(m.cx);
+  const slot1 = find(tree, "tab-slot-t1").__node;
+  const slot2 = find(tree, "tab-slot-t2").__node;
+  const tabScroll = find(tree, "tab-scroll").__node;
+
+  const redrawsBefore = m.cx.redraws;
+  scrolls = 0;
+  slot1.args.on_size_change({ width: 90 }, m.cx);
+  slot2.args.on_size_change({ width: 110 }, m.cx);
+  tabScroll.args.on_size_change({ width: 320 }, m.cx);
+  assert.equal(m.cx.redraws, redrawsBefore + 1, "coalesces multiple size changes in one render frame to 1 notify");
+  assert.equal(scrolls, 3);
+
+  const tree2 = tv.render(m.cx);
+  const redrawsBefore2 = m.cx.redraws;
+  scrolls = 0;
+  find(tree2, "tab-slot-t1").__node.args.on_size_change({ width: 90 }, m.cx);
+  find(tree2, "tab-slot-t2").__node.args.on_size_change({ width: 110 }, m.cx);
+  find(tree2, "tab-scroll").__node.args.on_size_change({ width: 320 }, m.cx);
+  assert.equal(scrolls, 0, "unchanged widths do not trigger scroll_to_item");
+  assert.equal(m.cx.redraws, redrawsBefore2, "unchanged widths do not trigger cx.notify");
+});
+
+// --- P0 / P1 regression tests ------------------------------------------------
+
+test("P0-1 & P1-6: frame timer throttles layout() probes to VIS_POLL_MS, slows unfocused animations to BG_FRAME, and tolerates clock rollback", async () => {
+  let layoutCalls = 0;
+  let winActive = true;
+  let now = 1_000_000;
+  const realNow = Date.now;
+  const layoutDoc = { id: "root", children: [{ id: "panel", hidden: false, children: [{ id: "panel-body", type: "stack", active: "routing", children: [{ id: "routing", content: { mod: "routing" } }] }] }] };
+  const m = await loadMod({
+    home: ROOT,
+    window: () => ({ platform: "linux", visible: true, active: winActive }),
+    layout: () => { layoutCalls += 1; return layoutDoc; },
+  });
+  const o = m.make({ configReady: true, offline: "", stageStyle: "stream" });
+  o.agents = [{ id: "claude", color: "#d97757" }];
+  o.accounts = [{ key: "anthropic", name: "Anthropic", provider: "anthropic" }];
+  o.routes.set(1, { id: 1, agent: "claude", time: new Date(now).toISOString(), done: false, tries: [{ id: "anthropic", name: "Anthropic", done: false }] });
+  const frameTimer = m.cx.timers.find((t) => t.ms === 33);
+
+  Date.now = () => now;
+  try {
+    layoutCalls = 0;
+    for (let i = 0; i < 10; i++) {
+      now += 33;
+      frameTimer.fn(m.cx);
+    }
+    // At t=1_000_033..1_000_330 (297ms span across 10 ticks) with VIS_POLL_MS=250: at most 2 probes, never 10.
+    assert.ok(layoutCalls <= 2, `10 ticks over 330ms invoke layout() at most twice (got ${layoutCalls})`);
+
+    // Unfocused visible window throttles animation-only redraws to BG_FRAME (100ms).
+    winActive = false;
+    o.lastSecTick = now;
+    o._lastAnimDrawAt = now;
+    const beforeBg = m.cx.redraws;
+    now += 33;
+    frameTimer.fn(m.cx);
+    assert.equal(m.cx.redraws, beforeBg, "unfocused window skips pure animation redraw within 100ms");
+    now += 70; // total +103ms >= BG_FRAME
+    frameTimer.fn(m.cx);
+    assert.equal(m.cx.redraws, beforeBg + 1, "unfocused window redraws once BG_FRAME (100ms) elapses");
+
+    // Clock rollback invalidates _visCache, lastSecTick, and _lastAnimDrawAt instead of stalling.
+    const callsBeforeRollback = layoutCalls;
+    const redrawsBeforeRollback = m.cx.redraws;
+    now -= 5000;
+    frameTimer.fn(m.cx);
+    assert.equal(layoutCalls, callsBeforeRollback + 1, "clock rollback re-probes layout() immediately");
+    assert.equal(m.cx.redraws, redrawsBeforeRollback + 1, "clock rollback resets frame tick timestamps without freezing");
+  } finally {
+    Date.now = realNow;
+  }
+});
+
+test("P0-2: render() and agentHoverInfo() never mutate accounts[] on unregistered seats and preserve Shown metadata", async () => {
+  const m = await loadMod();
+  const o = m.make({ loaded: true, offline: "", configReady: true, size: { width: 420, height: 600 } });
+  o.agents = [{ id: "claude", color: "#d97757" }];
+  o.accounts = []; // purposefully empty while route holds an unregistered try
+  o.routes.set(1, {
+    id: 1,
+    agent: "claude",
+    provider: "anthropic",
+    done: false,
+    time: new Date().toISOString(),
+    tries: [{ id: "seat-extra", name: "Extra Seat", who: "alice@corp.internal", provider: "anthropic", model: "anthropic/claude-3-7-sonnet", done: false }],
+  });
+  o.render(m.cx);
+  assert.equal(o.accounts.length, 0, "render() must not push seats into accounts[] when masked");
+
+  // Shown (masked=false) in-flight and completed rows keep unregistered seat name, model, and who without mutating accounts[].
+  o.masked = false;
+  o.expandedRouteId = 1;
+  const activeTree = o.render(m.cx);
+  assert.equal(o.accounts.length, 0, "render() must not push seats into accounts[] when Shown (in-flight)");
+  const activeRowTexts = texts(find(activeTree, "req-row-1")).join(" ");
+  assert.match(activeRowTexts, /Extra Seat/, "Shown in-flight row displays unregistered seat name instead of '?'");
+  assert.match(activeRowTexts, /alice@corp\.internal/, "Shown in-flight row displays unregistered seat who");
+  assert.match(activeRowTexts, /claude-3-7-sonnet/, "Shown in-flight row derives cleanModel from unregistered seat");
+
+  o.routes.set(1, {
+    id: 1,
+    agent: "claude",
+    provider: "anthropic",
+    done: true,
+    status: 200,
+    tokens: 120,
+    ms: 420,
+    time: new Date().toISOString(),
+    tries: [{ id: "seat-extra", name: "Extra Seat", who: "alice@corp.internal", provider: "anthropic", model: "anthropic/claude-3-7-sonnet", done: true, status: 200, ms: 420 }],
+  });
+  const doneTree = o.render(m.cx);
+  assert.equal(o.accounts.length, 0, "render() must not push seats into accounts[] when Shown (done + expanded)");
+  const doneRowTexts = texts(find(doneTree, "req-row-1")).join(" ");
+  assert.match(doneRowTexts, /Extra Seat/, "Shown doneRowModel displays unregistered seat name");
+  assert.match(doneRowTexts, /alice@corp\.internal/, "Shown doneRowModel displays unregistered seat who");
+  const detailTexts = texts(find(doneTree, "req-detail-1")).join(" ");
+  assert.match(detailTexts, /Extra Seat/, "Shown expanded tryRows displays unregistered seat name");
+
+  const info = o.agentHoverInfo(o.agents[0]);
+  assert.equal(o.accounts.length, 0, "agentHoverInfo() must not push seats into accounts[]");
+  assert.match(info.routeTxt, /Extra Seat/, "hover card still formats unregistered seat metadata");
+});
+
+test("P0-3: poll() validates curl exit code, HTTP status marker, JSON errors, masked redaction, Local/Remote prefix, and mid-poll hide", async () => {
+  let layoutVisible = true;
+  const layoutDoc = () => ({ id: "root", children: [{ id: "panel", hidden: !layoutVisible, children: [{ id: "routing", content: { mod: "routing" } }] }] });
+
+  const runPollStep = async ({ remote = null, masked = true, replyFn }) => {
+    const m = await loadMod({
+      layout: layoutDoc,
+      exec: async () => replyFn(),
+    });
+    const o = m.make({ configReady: true, offline: "", remote, masked, baseUrl: "http://127.0.0.1:3425" });
+    o.routes.clear();
+    m.cx.sleep = () => new Promise(() => {}); // park after first poll failure
+    void o.poll(m.cx);
+    await new Promise((r) => setTimeout(r, 15));
+    return o;
+  };
+
+  // 1. Local HTTP 502 HTML page reported via curl -w marker (masked=true -> HTTP 502 Bad Gateway)
+  const o502 = await runPollStep({
+    replyFn: async () => ({ code: 0, stdout: "<html><body>502 Bad Gateway internal-node</body></html>\n__HM_HTTP_STATUS__:502", stderr: "" }),
+  });
+  assert.equal(o502.offline, "Local trace error: HTTP 502 Bad Gateway", "masked HTTP 502 shows clean status reason without raw HTML body");
+
+  // 2. HTTP 401 JSON error: masked=true redacts body to HTTP 401 Unauthorized; masked=false extracts error.message
+  const err401Payload = `${JSON.stringify({ error: { message: "Invalid token tok_sensitive_demo_val for alice@corp.internal" } })}\n__HM_HTTP_STATUS__:401`;
+  const o401Masked = await runPollStep({
+    masked: true,
+    replyFn: async () => ({ code: 0, stdout: err401Payload, stderr: "" }),
+  });
+  assert.equal(o401Masked.offline, "Local trace error: HTTP 401 Unauthorized", "masked HTTP 401 redacts sensitive JSON error body");
+
+  const o401Shown = await runPollStep({
+    masked: false,
+    replyFn: async () => ({ code: 0, stdout: err401Payload, stderr: "" }),
+  });
+  assert.equal(
+    o401Shown.offline,
+    "Local trace error: HTTP 401: Invalid token tok_sensitive_demo_val for alice@corp.internal",
+    "unmasked HTTP 401 surfaces extracted JSON error.message",
+  );
+
+  // 3. Remote curl non-zero exit code scrubs credentials/emails/tokens when masked=true
+  const oRemote = await runPollStep({
+    remote: "gpu-box",
+    masked: true,
+    replyFn: async () => ({
+      code: 7,
+      stdout: "",
+      stderr: "curl: (7) Failed to connect http://demo_u:demo_p@127.0.0.1:3425 for alice@corp.internal (tok_sensitive_demo_val)",
+    }),
+  });
+  assert.match(oRemote.offline, /^Remote trace error: curl: \(7\)/, "remote error keeps Remote prefix");
+  assert.doesNotMatch(oRemote.offline, /demo_u|demo_p|alice@corp\.internal|tok_sensitive_demo_val/, "masked curl error scrubs URL credentials, email, and token");
+
+  // 4. Corrupt JSON on HTTP 200 reports Invalid JSON clearly
+  const oJson = await runPollStep({
+    replyFn: async () => ({ code: 0, stdout: "{truncated\n__HM_HTTP_STATUS__:200", stderr: "" }),
+  });
+  assert.match(oJson.offline, /^Local trace error: Invalid JSON:/);
+
+  // 5. Hiding panel while long-poll request fails skips offline escalation and parks immediately
+  layoutVisible = true;
+  const mHide = await loadMod({
+    layout: layoutDoc,
+    exec: async () => {
+      layoutVisible = false;
+      throw new Error("aborted on hide");
+    },
+  });
+  const oHide = mHide.make({ configReady: true, offline: "", alertsEnabled: false });
+  const parkedP = new Promise((res) => {
+    const orig = oHide.waitForResume.bind(oHide);
+    oHide.waitForResume = () => { res(); return orig(); };
+  });
+  void oHide.poll(mHide.cx);
+  await parkedP;
+  assert.equal(oHide.pollPaused, true, "parks cleanly when panel hides mid-poll");
+  assert.equal(oHide.failCount || 0, 0, "does not escalate failCount for hidden mid-poll interruption");
+  assert.equal(oHide.offline, "", "does not show trace error when panel was hidden mid-poll");
+});
+
+test("P1-7: LruMap refreshes recency on get() and set() instead of behaving as FIFO", async () => {
+  const m = await loadMod();
+  const o = m.make();
+  const LruMap = o._estWCache.constructor;
+  const lru = new LruMap(2);
+  lru.put("a", 1);
+  lru.put("b", 2);
+  assert.equal(lru.get("a"), 1, "reading 'a' refreshes it as most recently used");
+  lru.put("c", 3);
+  assert.equal(lru.get("a"), 1, "'a' survives eviction after read");
+  assert.equal(lru.get("b"), undefined, "cold 'b' is evicted instead");
+  lru.put("a", 10);
+  lru.put("d", 4);
+  assert.equal(lru.get("a"), 10, "overwriting 'a' also refreshes its recency");
+  assert.equal(lru.get("c"), undefined, "cold 'c' is evicted");
 });

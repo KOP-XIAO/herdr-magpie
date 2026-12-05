@@ -214,7 +214,7 @@ if [ -z "$PINNED" ]; then ok "README and RECIPE name no release version (badge a
 else bad "README and RECIPE name no release version" "these would go stale at the next release:" $(cut -d: -f1,2 <<<"$PINNED"); fi
 
 section "Sources"
-for f in mods/routing/main.js mods/tabs-routing/main.js mods/tabs-routing/sidebar.js; do
+for f in mods/routing/*.js mods/tabs-routing/*.js; do
   if ERR=$(node --check "$f" 2>&1); then ok "$f parses"; else bad "$f parses" "$(head -3 <<<"$ERR")"; fi
 done
 for f in layouts/Magpie.json mods/routing/mod.json mods/tabs-routing/mod.json mods/routing/demo.json mods/routing/config.example.json; do
