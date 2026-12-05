@@ -9,6 +9,29 @@ together at one version.
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-05
+
+### Added
+
+- **Remote loopback CLI quick-switch & profile controls**: when `mods/routing/config.json` sets `"remote"` against the remote machine's loopback Magpie gateway (`127.0.0.1:3425`, `localhost:3425`, `[::1]:3425` — default, explicit, or discovered via `gateway.json`), `cliControlState()` now unlocks right-clicking agent pills (`openAgentMenu`, `setAgentModel`, `setAgentEffort`) and switching top-bar profiles (`loadProfiles`, `applyProfile`) over `herdr-core` on that remote host, while keeping desktop GUI/daemon launches (`#open-magpie` / `openMagpiePanel`, `#start-magpie` / `startMagpie`) strictly local-only and keeping non-loopback remote addresses read-only.
+- **One-click diagnostic summary copy in expanded request drawers**: expanded `#req-detail-*` cards now include a `#detail-copy-*` button (`formatRouteDiagnostic`) that copies route timing, prompt context, rule, source, and per-try breakdown lines to the clipboard with automatic privacy redaction when `Masked` is enabled, guarding against missing or throwing `write_to_clipboard` handlers and clearing transient `Copied` timers across `switchTarget()`, `clearRenderErrorState()`, and `close()`.
+- **Magpie 0.1.5721 CLI agent allowlist & `backgroundPolling` config example**: added native CLI support for `pig`, `kimi-code`, and `grok-build` (plus the `factory` → `droid` alias), documented `"backgroundPolling": "all"` in `mods/routing/config.example.json` and both READMEs without overriding `localStorage` `stageStyle`, and surfaced the active `backgroundPolling` mode in `#toggle-alerts` tooltips.
+
+### Changed
+
+- **Retained `StageView` child entity for 30 FPS animation isolation**: isolated stage curves, beams, port dots, and birds into a retained `StageView` nested entity (`cx.new`) so steady 30 FPS `Stream` and `Magpie` animation frames repaint only the stage canvas without rebuilding `Agent Quota` or `Requests` trees.
+- **Viewport-aware popover clamping and dynamic `quota-body` height budgeting**: click menus (`#agent-menu-popover`, `#profile-menu-popover`) clamp vertical layout via `clampPopoverLayout()` with scrollable `.flex_none()` item lists, error-banner height deduction, and `Escape` dismissal (`keyNameOf`), while expanded `#quota-body` scales `max_h` dynamically from `viewportHeight()` (`_rawPanelHeight / zoom`) so `Requests` remains visible on short or zoomed panels.
+
+### Fixed
+
+- **Trigger-disjoint passive hover card placement (`placeHoverCard`)**: `#quota-hover-card`, `#acct-hover-card`, and `#agent-hover-card` now flip cleanly above their trigger (`#quota-panel` or hovered stage pill) or stay strictly below `[triggerTop - 4, triggerBottom + 4]` without unreachable scroll wrappers, eliminating 60Hz hover-oscillation flicker on short viewports.
+- **Retained `StageView` state synchronization, error boundary recovery, and `close()` cleanup**: synchronized `StageView` across `openAgentMenu` and `#profile-toggle` hover clears, `switchTarget`, hidden-to-visible flight retirement (`_stageDirtyOnShow` across both `onIdleHeartbeat` and `renderBody` micro-frame flushes), `fetchQuotas` provider icon updates, and `bare` prop updates (`set_props`); forwarded `StageView.render()` exceptions to `#routing-error-boundary` while online and auto-cleared `_stageRenderError` across async `#error-boundary-retry`, `switchTarget`, `loadDemo`, `applyTraceSnapshot`, and `offline` transitions; and updated `Routing.close()` to cancel `_updateTimer`, reset brand hover timers, and release scroll, focus, and stage handles.
+- **Two- and three-column `magpie models` effort parsing**: updated `parseAgentModels()` to recognize all reasoning effort tiers (`off`, `none`, `min`, `minimal`, `low`, `med`, `medium`, `normal`, `default`, `high`, `xhigh`, `x-high`, `extra-high`, `extra_high`, `extrahigh`, `max`, `ultra`, case-insensitive), strip the provider prefix via `shortModelName(id, provider)` on two-column effort rows (e.g. `gugugaga/deepseek-v4.1-flash  low/high/max` → `deepseek-v4.1-flash`), and leave non-effort slash columns (e.g. `text/vision`) in `label` without polluting `efforts`.
+
+### Upgrade
+
+- Upgrade in-panel via the one-click version capsule (`↑ v0.14.0`), or run `curl -fsSL https://dorokuma.github.io/hm | bash` (macOS/Linux/WSL) or `irm https://dorokuma.github.io/hm.ps1 | iex` (Windows PowerShell). Existing layouts and `mods/routing/config.json` are preserved automatically.
+
 ## [0.13.0] - 2026-12-05
 
 ### Added
