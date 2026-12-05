@@ -9,6 +9,19 @@ together at one version.
 
 ## [Unreleased]
 
+## [0.12.1] - 2026-12-05
+
+### Changed
+
+- **Modularized `mods/routing` into seven focused ES modules**: split the monolithic `routing` view into `main.js`, `utils.js`, `updater.js`, `popovers.js`, `gateway.js`, `quota.js` and `stage.js`, with strict `jsconfig.json` (`checkJs` + `strict`) JSDoc/type annotations across both `routing` and `tabs-routing`. `scripts/release-check.sh`, the PR CI gate, and the historical/live updater suites now syntax-check and verify all seven module files on disk.
+- **Visibility-aware polling, unfocused frame throttling and zero-allocation caches**: cached `layout()` visibility probes (`VIS_POLL_MS = 250ms`), throttled unfocused stage redraws to 10 FPS (`BG_FRAME`), paused or slowed background trace and quota loops when the window or panel is hidden, replaced FIFO map clearing with a true bounded `LruMap`, and switched `quotaPanelModel()` to a zero-allocation dual-32-bit FNV-1a input signature (`hashQuotaInputs`).
+
+### Fixed
+
+- **Read-only render seat resolution and off-stage `Shown` labels**: replaced render-time `seatOf()` mutations with a pure `resolveSeatKey()` lookup, preserved off-stage seat names, models and `who` identities in both `Masked` and `Shown` modes across request rows and expanded try lists, and guarded `readVisibility()` and the 33ms frame loop against wall-clock rollbacks.
+- **Gateway HTTP status checking and masked offline redaction**: `parseCurlJsonResponse()` now inspects `curl` HTTP status codes, extracts structured JSON error messages for `Shown` diagnostics, and redacts non-2xx offline errors to clean `HTTP <code> <Reason>` summaries (and scrubs URL credentials, addresses and bearer tokens from transport errors) while `Masked` is active.
+- **Quota cache invalidation, updater config safety and `tabs-routing` polish**: `hashQuotaInputs()` now covers `allow` pace and state fields, `quotaPanelModel()` expires cached 60-minute burn-rate windows on schedule, the Unix self-updater strips any stray `config.json` from unpacked archives before copying, and `tabs-routing` deduplicates `sheet-left-margin` commands (with a 1s self-healing timeout) and tab/scroll width notifications while ignoring `< 50%` alpha hex backgrounds in `parseHexRgb()`.
+
 ## [0.12.0] - 2026-12-04
 
 **Requires Herdr >= 0.1.19.** This release adapts the layout, both mods and the
