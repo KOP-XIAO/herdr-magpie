@@ -1,0 +1,1374 @@
+import { div, svg } from "gpui-kit";
+import { h_flex, v_flex, Scrollbar } from "gpui-base";
+import { exec, notify } from "herdr";
+import {
+  QUOTA_POLL_MS, QUOTA_POLL_BG_MS, CURL_STATUS_MARKER, ICON_PATTERNS, HTTP_REASONS,
+  hashCreate, hashNum, hashStr, hashVal, parseCurlJsonResponse,
+  iconNamed, iconEl, provLabel, titleCase, agentLabel, shortQuotaError,
+  statusPalette, surfaceTokens,
+} from "./utils.js";
+
+/**
+ * Compute a zero-allocation dual-32bit signature over all mutable quota inputs.
+ * @param {any} quotas
+ * @param {any} quotaHistory
+ * @param {any} providerOrder
+ * @param {any} accountOrder
+ */
+function hashQuotaInputs(quotas, quotaHistory, providerOrder, accountOrder) {
+  const st = hashCreate();
+  const qEntries = quotas ? Object.entries(quotas) : [];
+  hashNum(st, qEntries.length);
+  for (let ei = 0; ei < qEntries.length; ei++) {
+    const [id, g] = qEntries[ei];
+    hashStr(st, id);
+    hashVal(st, g?.name);
+    const accts = g?.accounts;
+    const aLen = accts ? accts.length : 0;
+    hashNum(st, aLen);
+    for (let ai = 0; ai < aLen; ai++) {
+      const a = accts[ai];
+      hashVal(st, a.key);
+      hashVal(st, a.alias);
+      hashVal(st, a.user);
+      hashVal(st, a.num);
+      hashVal(st, a.left);
+      hashVal(st, a.plan);
+      hashVal(st, a.balance);
+      hashVal(st, a.balanceError);
+      hashVal(st, a.error);
+      hashVal(st, a.leftResetsAt);
+      const allows = a.allow;
+      const alLen = allows ? allows.length : 0;
+      hashNum(st, alLen);
+      for (let hi = 0; hi < alLen; hi++) {
+        const h = allows[hi];
+        hashVal(st, h?.label);
+        hashVal(st, h?.left);
+        hashVal(st, h?.long?.left);
+        hashVal(st, h?.pace?.left);
+        hashVal(st, h?.state);
+      }
+      const wins = a.windows;
+      const wLen = wins ? wins.length : 0;
+      hashNum(st, wLen);
+      for (let wi = 0; wi < wLen; wi++) {
+        const w = wins[wi];
+        hashVal(st, w?.name);
+        hashVal(st, w?.left);
+        hashVal(st, w?.remaining);
+        hashVal(st, w?.used);
+        hashVal(st, w?.unlimited);
+        hashVal(st, w?.resetsAt);
+        hashVal(st, w?.text);
+        hashVal(st, w?.pool);
+      }
+    }
+  }
+  if (quotaHistory && quotaHistory.size) {
+    hashNum(st, quotaHistory.size);
+    for (const [id, pts] of quotaHistory) {
+      hashStr(st, id);
+      const pLen = pts ? pts.length : 0;
+      hashNum(st, pLen);
+      for (let pi = 0; pi < pLen; pi++) {
+        hashVal(st, pts[pi]?.ts);
+        hashVal(st, pts[pi]?.left);
+      }
+    }
+  } else {
+    hashNum(st, 0);
+  }
+  const poLen = providerOrder ? providerOrder.length : 0;
+  hashNum(st, poLen);
+  for (let i = 0; i < poLen; i++) hashVal(st, providerOrder[i]);
+
+  if (accountOrder) {
+    const aoKeys = Object.keys(accountOrder);
+    if (aoKeys.length > 1) aoKeys.sort();
+    hashNum(st, aoKeys.length);
+    for (let i = 0; i < aoKeys.length; i++) {
+      const prov = aoKeys[i];
+      hashStr(st, prov);
+      const arr = accountOrder[prov];
+      const len = arr ? arr.length : 0;
+      hashNum(st, len);
+      for (let j = 0; j < len; j++) hashVal(st, arr[j]);
+    }
+  } else {
+    hashNum(st, 0);
+  }
+  return st;
+}
+
+/**
+ * Quota parsing, allowance math, drag-reordering, telemetry/alerts, and quotaPanel rendering.
+ * @type {Record<string, (...args: any[]) => any> & ThisType<import("./main.js").RoutingInstance>}
+ */
+export const quotaMethods = {
+  safeAcctAlias(q) {
+    const alias = String(q?.alias || "").trim();
+    if (!alias) return "";
+    if (!this.masked) return alias;
+    if (alias.includes("@")) return "";
+    if (alias.toLowerCase() === String(q?.user || "").trim().toLowerCase()) return "";
+    return alias;
+  },
+
+  winLeft(w) {
+    if (w?.unlimited) return 100;
+    if (w?.remaining != null) return w.remaining;
+    if (w?.used != null) return Math.max(0, 100 - w.used);
+    return 100;
+  },
+
+  winSpan(name) {
+    const tail = String(name || "").split("·").pop().trim().toLowerCase();
+    const word = { hourly: 1, daily: 24, weekly: 168, monthly: 720 }[tail];
+    if (word) return word;
+    const m = /^(\d+(?:\.\d+)?)\s*(min|mins|minute|minutes|h|hr|hrs|hour|hours|d|day|days|w|wk|wks|week|weeks|mo|month|months)$/.exec(tail);
+    if (!m) return null;
+    const unit = m[2][0] === "h" ? 1 : m[2][0] === "d" ? 24 : m[2][0] === "w" ? 168 : m[2].startsWith("mo") ? 720 : 1 / 60;
+    return Number(m[1]) * unit;
+  },
+
+  allowances(windows) {
+    const stacks = new Map(), out = [];
+    for (const w of windows) {
+      const span = this.winSpan(w.name);
+      if (span == null) {
+        const left = this.winLeft(w);
+        out.push({ label: `w:${String(w.name || "").toLowerCase()}`, left, resetsAt: w.resetsAt || "",
+          long: null, pace: null, state: !w.unlimited && Math.round(left) <= 0 ? "spent" : "ok" });
+        continue;
+      }
+      const key = (w.pool || (w.name.includes("·") ? w.name.split("·")[0] : "")).trim().toLowerCase();
+      if (!stacks.has(key)) stacks.set(key, []);
+      stacks.get(key).push({ w, span });
+    }
+    for (const [key, stack] of stacks) {
+      const longest = stack.reduce((/** @type {any} */ a, /** @type {any} */ b) => (b.span > a.span ? b : a));
+      const shortest = stack.reduce((/** @type {any} */ a, /** @type {any} */ b) => (b.span < a.span ? b : a));
+      /** @param {any} s */
+      const part = (s) => ({ left: this.winLeft(s.w), resetsAt: s.w.resetsAt || "" });
+      /** @param {any} s */
+      const isSpent = (s) => !s.w.unlimited && Math.round(this.winLeft(s.w)) <= 0;
+      const spent = stack.filter(isSpent);
+      const resets = spent.map((/** @type {any} */ s) => s.w.resetsAt).filter(Boolean).sort();
+      out.push({
+        label: `s:${key}`,
+        left: spent.length ? 0 : this.winLeft(longest.w),
+        resetsAt: spent.length ? (resets[resets.length - 1] || "") : (longest.w.resetsAt || ""),
+        long: part(longest),
+        pace: shortest === longest ? null : part(shortest),
+        state: isSpent(longest) ? "spent" : spent.length ? "paused" : "ok",
+      });
+    }
+    return out;
+  },
+
+  quotaRead(allows, compact = false, t = null) {
+    const pal = statusPalette(t);
+    const RED = pal.err, GOLD = pal.warn, GREEN = pal.ok;
+    /** @param {number} v */
+    const tone = (v) => (v < 10 ? RED : v < 30 ? GOLD : GREEN);
+    /** @param {number} v */
+    const pct = (v) => Math.max(0, Math.round(v));
+    if (!allows?.length) return null;
+    if (allows.every((/** @type {any} */ a) => a.state === "spent")) {
+      return { segs: [{ text: compact ? "0%" : "Exhausted", color: RED, strong: true }] };
+    }
+    const long = Math.min(...allows.map((/** @type {any} */ a) => pct(a.long ? a.long.left : a.left)));
+    const paces = allows.filter((/** @type {any} */ a) => a.pace).map((/** @type {any} */ a) => pct(a.pace.left));
+    const pace = paces.length ? Math.min(...paces) : null;
+    if (pace == null || compact) {
+      const v = pace === 0 ? 0 : long;
+      return { segs: [{ text: `${v}%`, color: tone(v), strong: true }] };
+    }
+    return { segs: [
+      { text: `${pace}%`, color: tone(pace), strong: true },
+      { text: "·", color: null, sep: true },
+      { text: `${long}%`, color: tone(long), strong: true },
+    ] };
+  },
+
+  quotaFamilies(allows) {
+    if (!allows || allows.length < 2) return null;
+    if (allows.every((/** @type {any} */ a) => a.state === "spent")) return null;
+    const fams = new Map();
+    for (const a of allows) {
+      const pool = String(a.label || "").startsWith("s:") ? a.label.slice(2) : "";
+      const hit = pool ? ICON_PATTERNS.find(([re]) => re.test(pool)) : null;
+      if (!hit) return null;
+      if (!fams.has(hit[1])) fams.set(hit[1], []);
+      fams.get(hit[1]).push(a);
+    }
+    if (fams.size < 2) return null;
+    /** @param {string} icon */
+    const rank = (icon) => (/gemini/.test(icon) ? 0 : /claude/.test(icon) ? 1 : 2);
+    return [...fams].map(([icon, list]) => ({ icon, allows: list }))
+      .sort((a, b) => rank(a.icon) - rank(b.icon) || a.icon.localeCompare(b.icon));
+  },
+
+  normalizeQuotaItem(p, now = Date.now()) {
+    const provider = String(p?.provider || p?.id || "unknown");
+    const baseProvider = provider.replace(/^remote-magpie\//, "");
+    const windows = (p?.windows || []).map((/** @type {any} */ w) => ({
+      name: w.name || "",
+      remaining: w.remaining,
+      used: w.used,
+      resetsAt: w.resetsIn != null ? new Date(now + w.resetsIn * 1000).toISOString() : (w.resetsAt || ""),
+      pool: w.pool || "",
+      text: Boolean(w.text),
+      display: w.display || "",
+      amount: w.amount,
+      limit: w.limit,
+      unit: w.unit || "",
+      unlimited: Boolean(w.unlimited),
+    }));
+    const totalExact = windows.find((/** @type {any} */ w) => w.name === "Total" && !w.text);
+    const totalCredits = windows.find((/** @type {any} */ w) => /^total\s+credits$/i.test(w.name) && !w.text);
+    const total = totalExact || totalCredits;
+    const groups = new Map();
+    for (const w of windows) {
+      if (w.name === "Total" || w.text) continue;
+      const cleanName = w.pool ? w.name : w.name.replace(/\s*\((high|medium|low)\)|-tiered$/i, "");
+      let key;
+      if (w.pool) {
+        key = `pool:${w.pool}|${w.resetsAt || cleanName}`;
+      } else if (w.amount != null || w.limit != null || w.unit) {
+        key = `meter:${cleanName.toLowerCase()}`;
+      } else if (cleanName.includes("·")) {
+        const prefix = cleanName.split("·")[0].trim().toLowerCase();
+        key = `group:${prefix}|${w.resetsAt || cleanName}`;
+      } else {
+        const pctKey = Math.round(this.winLeft(w) * 10);
+        key = w.resetsAt ? `at:${w.resetsAt}|${pctKey}` : `no:${cleanName}`;
+      }
+      const cur = groups.get(key);
+      if (!cur) { groups.set(key, { ...w, name: cleanName }); continue; }
+      if (w.pool && !cur.pool) groups.set(key, { ...w, name: cleanName });
+    }
+    let shown = [...groups.values()];
+    if (baseProvider === "cursor" && shown.some((w) => /grok/i.test(w.name))) {
+      shown = shown.filter((w) => /grok/i.test(w.name));
+    }
+    const hadText = Boolean(p?.hadText) || windows.some((/** @type {any} */ w) => w.text);
+    const nonTotal = shown.filter((w) => !/^total\s+credits$/i.test(w.name));
+    const avgSource = nonTotal.length ? nonTotal : shown;
+    const reported = p?.left !== undefined && p?.left !== null && !(p?.windows || []).length;
+    const byTotal = !reported && baseProvider !== "cursor" && Boolean(total);
+    /**
+     * @param {number} left
+     * @param {string} [resetsAt]
+     */
+    const single = (left, resetsAt) => [/** @type {any} */ ({ label: "s:", left, resetsAt: resetsAt || "", long: null, pace: null,
+      state: Math.round(left) <= 0 ? "spent" : "ok" })];
+    const held = reported || byTotal ? [] : this.allowances(avgSource);
+    const allow = reported ? single(Number(p.left)) : byTotal ? single(this.winLeft(total), total.resetsAt) : held;
+    const shownLeft = allow.length ? Math.min(...allow.map((/** @type {any} */ h) => h.left)) : null;
+    const heldResets = held.map((/** @type {any} */ h) => h.resetsAt).filter(Boolean).sort();
+    const blockedResets = held.filter((/** @type {any} */ h) => Math.round(h.left) <= 0).map((/** @type {any} */ h) => h.resetsAt).filter(Boolean).sort();
+    const leftResetsAt = held.length === 1 ? held[0].resetsAt : (blockedResets[0] || heldResets[0] || "");
+    return {
+      provider,
+      baseProvider,
+      left: shownLeft,
+      allow,
+      leftResetsAt,
+      name: p?.name || provider,
+      plan: p?.plan || "",
+      alias: p?.alias || "",
+      user: p?.user || "",
+      from: p?.from || "",
+      until: p?.until || "",
+      renew: p?.renew || "",
+      windows: shown,
+      hadText,
+      kind: p?.kind || ((p?.balance || (p?.error && !(p?.windows || []).length)) ? "balance" : "subscription"),
+      balance: p?.balance || "",
+      error: p?.error || "",
+      balanceError: "",
+    };
+  },
+
+  loadQuotaPrefs() {
+    try {
+      const raw = typeof localStorage !== "undefined" ? localStorage.getItem("routing.quotaPrefs") : null;
+      if (!raw) return;
+      const d = JSON.parse(raw);
+      if (typeof d?.quotaOpen === "boolean") this.quotaOpen = d.quotaOpen;
+      if (Array.isArray(d?.expandedProviders)) this.expandedProviders = new Set(d.expandedProviders.map(String));
+      if (Array.isArray(d?.expandedAccounts)) this.expandedAccounts = new Set(d.expandedAccounts.map(String));
+      if (Array.isArray(d?.providerOrder)) this.providerOrder = d.providerOrder.map(String);
+      if (d?.accountOrder && typeof d.accountOrder === "object" && !Array.isArray(d.accountOrder)) {
+        this.accountOrder = d.accountOrder;
+      }
+    } catch (_) { /* ignore storage errors */ }
+  },
+
+  saveQuotaPrefs() {
+    try {
+      if (this.demo || typeof localStorage === "undefined") return;
+      localStorage.setItem("routing.quotaPrefs", JSON.stringify({
+        quotaOpen: Boolean(this.quotaOpen),
+        expandedProviders: [...this.expandedProviders],
+        expandedAccounts: [...this.expandedAccounts],
+        providerOrder: this.providerOrder,
+        accountOrder: this.accountOrder,
+      }));
+    } catch (_) { /* ignore storage errors */ }
+  },
+
+  orderedProviders() {
+    const entries = Object.entries(this.quotas || {});
+    if (!this.providerOrder?.length) return entries;
+    const rank = new Map(this.providerOrder.map((id, i) => [id, i]));
+    return [...entries].sort(([a], [b]) => {
+      const ra = rank.has(a) ? rank.get(a) : 1e9;
+      const rb = rank.has(b) ? rank.get(b) : 1e9;
+      return ra - rb;
+    });
+  },
+
+  /**
+   * Build memoized pure data for the quota panel and summary chips.
+   * Uses a zero-allocation structural hash so animation ticks never rebuild
+   * or allocate strings when quotas and layout inputs are unchanged.
+   */
+  quotaPanelModel(t, W, now = Date.now()) {
+    const pal = statusPalette(t);
+    let { h1, h2 } = hashQuotaInputs(this.quotas, this.quotaHistory, this.providerOrder, this.accountOrder);
+    const dragProv = this.dragProvider || "";
+    const dragAP = this.dragAcct?.prov || "";
+    const dragAK = this.dragAcct?.key || "";
+    const memo = this._quotaModelCache;
+    if (memo
+      && memo.h1 === h1 && memo.h2 === h2
+      && now >= memo.builtAt && now <= memo.nextHistoryExpiry
+      && memo.quotas === this.quotas
+      && memo.quotasAt === this.quotasAt
+      && memo.quotaOpen === this.quotaOpen
+      && memo.masked === this.masked
+      && memo.light === pal.light
+      && memo.muted === t?.muted
+      && memo.dim === t?.dim
+      && memo.W === W
+      && memo.hoveredQuotaProv === this.hoveredQuotaProv
+      && memo.quotaBusy === this.quotaBusy
+      && memo.quotaInFlight === this.quotaInFlight
+      && memo.dragProv === dragProv
+      && memo.dragAP === dragAP
+      && memo.dragAK === dragAK) {
+      return memo.model;
+    }
+
+    const providers = this.orderedProviders();
+    const provIds = providers.map((/** @type {any} */ [id]) => id);
+    const nameW = Math.max(68, Math.min(118, W - 196));
+    const barW = Math.max(40, Math.min(84, W - 220));
+    const tightFams = W < 300;
+    /** @param {any} w */
+    const poolOf = (w) => {
+      if (w.pool) return w.pool;
+      const n = w.name.toLowerCase();
+      if (/claude|gpt/.test(n)) return "claude & gpt";
+      const m = n.match(/^([a-z0-9 .&-]+?)(?:\s*·|$)/);
+      return m ? m[1].trim() : n;
+    };
+    /** @param {string} name */
+    const creditRank = (name) => /^credits$/i.test(name) ? 0
+      : /^extra\s+credits$/i.test(name) ? 1
+      : /^total\s+credits$/i.test(name) ? 2 : -1;
+    /** @param {any} group */
+    const summarizeGroup = (group) => {
+      const accts = group.accounts || [];
+      const best = new Map();
+      const oneEach = accts.every((/** @type {any} */ a) => (a.allow || []).length <= 1);
+      for (const a of accts) for (const h of a.allow || []) {
+        const label = oneEach ? "" : h.label;
+        const cur = best.get(label);
+        const better = !cur || h.left > cur.left
+          || (h.left === cur.left && (h.long?.left ?? 0) > (cur.long?.left ?? 0));
+        if (better) best.set(label, h);
+      }
+      const allow = [...best.values()];
+      const bestBalance = allow.length ? "" : (accts.find((/** @type {any} */ a) => a.balance)?.balance || "");
+      const allErr = !allow.length && !bestBalance && accts.length > 0 && accts.every((/** @type {any} */ a) => Boolean(a.error));
+      return { allow, bestBalance, allErr, count: accts.length };
+    };
+    /**
+     * @param {string} id
+     * @param {string} [name]
+     */
+    const shortName = (id, name) => {
+      const clean = provLabel(name || id)
+        .replace(/\s*·\s*Remote magpie$/i, "")
+        .replace(/\s*\((China|International)\)$/i, "")
+        .replace(/^Google\s+/i, "");
+      return clean || String(id);
+    };
+    /** @param {any} q */
+    const accountBarsModel = (q) => {
+      const wins = (q.windows || []).filter((/** @type {any} */ w) => !w.text)
+        .map((/** @type {any} */ w) => ({ w, pool: poolOf(w), cr: creditRank(w.name) }))
+        .sort((/** @type {any} */ a, /** @type {any} */ b) => {
+          if (a.cr >= 0 && b.cr >= 0) return a.cr - b.cr;
+          if (a.pool !== b.pool) {
+            const rank = /gemini/i.test(a.pool) ? 0 : /claude|gpt/.test(a.pool) ? 1 : 2;
+            const rankB = /gemini/i.test(b.pool) ? 0 : /claude|gpt/.test(b.pool) ? 1 : 2;
+            if (rank !== rankB) return rank - rankB;
+            return a.pool.localeCompare(b.pool);
+          }
+          return Date.parse(a.w.resetsAt || "9999") - Date.parse(b.w.resetsAt || "9999");
+        })
+        .slice(0, 10);
+      const nextReset = q.leftResetsAt || wins.map((/** @type {any} */ x) => x.w.resetsAt).filter(Boolean).sort()[0];
+      const bars = wins.map((/** @type {any} */ { w }) => {
+        const label = titleCase(w.name);
+        const left = this.winLeft(w);
+        const frac = w.unlimited ? 1 : Math.max(0, Math.min(1, left / 100));
+        const exhausted = !w.unlimited && Math.round(left) <= 0;
+        const color = w.unlimited ? pal.ok : left < 10 ? pal.err : left < 30 ? pal.warn : pal.ok;
+        const valText = w.unlimited ? "Unlimited" : exhausted ? "Exhausted" : `${Math.round(left)}%`;
+        return { label, frac, color, valText };
+      });
+      let foot = null;
+      if (wins.length && q.balance) foot = { text: `Balance: ${q.balance}`, color: t.muted, size: 8.5 };
+      else if (wins.length && q.balanceError) foot = { text: `Balance: ${shortQuotaError(q.balanceError, this.masked)}`, color: t.dim, size: 8.5 };
+      else if (!wins.length && q.balance) foot = { text: `${q.balance} left`, color: pal.ok, size: 9.5 };
+      else if (!wins.length && q.error) foot = { text: `Balance: ${shortQuotaError(q.error, this.masked)}`, color: t.dim, size: 8.5 };
+      else if (!wins.length && typeof q.left === "number" && Number.isFinite(q.left) && Math.round(q.left) <= 0) foot = { text: "Exhausted", color: pal.err, size: 9, dot: true, bold: true };
+      else if (!wins.length) foot = { text: "Plenty Of Juice — Build On.", color: pal.ok, size: 9, dot: true };
+      return { bars, foot, nextReset };
+    };
+    const provModels = providers.map((/** @type {any} */ [id, group]) => {
+      const rawAccounts = group.accounts || [];
+      const accounts = this.orderedAccounts(id, rawAccounts);
+      const summary = summarizeGroup(group);
+      const plans = accounts.map((/** @type {any} */ a) => a.plan ? titleCase(a.plan) : "").filter(Boolean);
+      const sharedPlan = plans.length === accounts.length && new Set(plans).size === 1 ? plans[0] : "";
+      const baseLabels = accounts.map((/** @type {any} */ q, /** @type {number} */ idx) => this.safeAcctAlias(q)
+        ? (!this.masked && q.user ? `${q.alias} · ${q.user}` : q.alias)
+        : (!this.masked && q.user ? q.user : `Account ${q.num || idx + 1}`));
+      const labelCounts = new Map();
+      for (const lbl of baseLabels) labelCounts.set(lbl, (labelCounts.get(lbl) || 0) + 1);
+      const labelSeen = new Map();
+      const acctPlans = accounts.map((/** @type {any} */ q, /** @type {number} */ idx) => {
+        const acctPlanRaw = q.plan ? titleCase(q.plan) : "";
+        const acctPlan = acctPlanRaw && acctPlanRaw !== sharedPlan && acctPlanRaw.toLowerCase() !== String(q.alias || "").toLowerCase()
+          ? acctPlanRaw : "";
+        const baseLbl = baseLabels[idx];
+        const seenIdx = (labelSeen.get(baseLbl) || 0) + 1;
+        labelSeen.set(baseLbl, seenIdx);
+        return {
+          acctPlan,
+          acctLabel: (labelCounts.get(baseLbl) || 0) > 1 ? `${baseLbl} #${seenIdx}` : baseLbl,
+          dotColor: q.left != null
+            ? (q.left < 10 ? pal.err : q.left < 30 ? pal.warn : pal.ok)
+            : (q.error && !q.balance ? pal.err : pal.ok),
+          safeAlias: this.safeAcctAlias(q),
+          badge: (() => {
+            const parts = [];
+            const safe = this.safeAcctAlias(q);
+            if (safe) parts.push(safe);
+            if (q.plan && q.plan.toLowerCase() !== safe.toLowerCase()) parts.push(titleCase(q.plan));
+            return parts.join(" · ");
+          })(),
+          who: !this.masked && q.user ? q.user : "",
+          subNameW: Math.max(64, nameW - 6),
+        };
+      });
+      return {
+        id, group, rawAccounts, accounts,
+        acctKeys: accounts.map((/** @type {any} */ a) => a.key),
+        name: provLabel(group.name || id),
+        shortName: shortName(id, group.name),
+        count: accounts.length,
+        summary,
+        rate: this.burnRateOf(id, now),
+        bars: accounts.map((/** @type {any} */ q) => accountBarsModel(q)),
+        sharedPlan, acctPlans,
+        badge: (() => {
+          const safe = this.safeAcctAlias(accounts[0] || null);
+          const parts = [];
+          if (safe) parts.push(safe);
+          const plan = accounts[0]?.plan;
+          if (plan && plan.toLowerCase() !== safe.toLowerCase()) parts.push(titleCase(plan));
+          return parts.join(" · ");
+        })(),
+        who: !this.masked && accounts[0]?.user ? accounts[0].user : "",
+      };
+    });
+    /** @type {Array<[string, any, any]>} */
+    const withMetrics = provModels.map((/** @type {any} */ p) => [p.id, p.group, p.summary]);
+    const chipIds = withMetrics
+      .filter(([, , s]) => s.allow.length || s.bestBalance)
+      .concat(withMetrics.filter(([, , s]) => !s.allow.length && !s.bestBalance && !s.allErr))
+      .concat(withMetrics.filter(([, , s]) => s.allErr))
+      .slice(0, 6)
+      .map(([id]) => id);
+    const chipNames = new Map(provModels.map((/** @type {any} */ p) => [p.id, this.fitText(p.shortName, 9, p.summary.count > 1 ? 62 : 76, false)]));
+    const cutoff = now - 60 * 60 * 1000;
+    let minTs = Infinity;
+    if (this.quotaHistory && this.quotaHistory.size) {
+      for (const [hid, pts] of this.quotaHistory) {
+        if (!pts || !pts.length) continue;
+        const fresh = pts.filter((/** @type {any} */ p) => p.ts >= cutoff);
+        if (fresh.length !== pts.length) {
+          if (fresh.length) this.quotaHistory.set(hid, fresh);
+          else this.quotaHistory.delete(hid);
+        }
+        if (fresh.length >= 2) {
+          for (let i = 0; i < fresh.length; i++) {
+            const ts = fresh[i]?.ts;
+            if (typeof ts === "number" && ts < minTs) minTs = ts;
+          }
+        }
+      }
+    }
+    ({ h1, h2 } = hashQuotaInputs(this.quotas, this.quotaHistory, this.providerOrder, this.accountOrder));
+    const nextHistoryExpiry = minTs < Infinity ? minTs + 60 * 60 * 1000 : Infinity;
+    const model = {
+      providers, provIds, provModels,
+      provById: new Map(provModels.map((/** @type {any} */ p) => [p.id, p])),
+      nameW, barW, tightFams, chipIds, chipNames,
+    };
+    this._quotaModelCache = {
+      h1, h2,
+      builtAt: now,
+      nextHistoryExpiry,
+      quotas: this.quotas,
+      quotasAt: this.quotasAt,
+      quotaOpen: this.quotaOpen,
+      masked: this.masked,
+      light: pal.light,
+      muted: t?.muted,
+      dim: t?.dim,
+      W,
+      hoveredQuotaProv: this.hoveredQuotaProv,
+      quotaBusy: this.quotaBusy,
+      quotaInFlight: this.quotaInFlight,
+      dragProv, dragAP, dragAK,
+      model,
+    };
+    return model;
+  },
+
+  orderedAccounts(provId, accounts) {
+    const list = accounts || [];
+    const order = /** @type {Record<string, any>} */ (this.accountOrder)?.[provId];
+    if (!Array.isArray(order) || !order.length) return list;
+    const rank = new Map(order.map((k, i) => [k, i]));
+    return [...list].sort((a, b) => {
+      const ra = rank.has(a.key) ? rank.get(a.key) : 1e9;
+      const rb = rank.has(b.key) ? rank.get(b.key) : 1e9;
+      return ra - rb;
+    });
+  },
+
+  clearDragState(cx) {
+    this._quotaDragTag = false;
+    if (this.dragProvider === null && this.dragAcct === null) return false;
+    this.dragProvider = null;
+    this.overProvider = null;
+    this.dragAcct = null;
+    this.overAcct = null;
+    cx?.notify?.();
+    return true;
+  },
+
+  finishProviderDrag(clickedId, provIds) {
+    this._quotaDragTag = false;
+    const from = this.dragProvider;
+    const over = this.overProvider;
+    this.dragProvider = null;
+    this.overProvider = null;
+    if (!from) return false;
+    if (over && from !== over) {
+      const list = [...provIds];
+      const fromIdx = list.indexOf(from);
+      const toIdx = list.indexOf(over);
+      if (fromIdx >= 0 && toIdx >= 0 && fromIdx !== toIdx) {
+        list.splice(fromIdx, 1);
+        list.splice(toIdx, 0, from);
+        this.providerOrder = list;
+        this.saveQuotaPrefs();
+        return true;
+      }
+    } else if (clickedId === from) {
+      if (this.expandedProviders.has(from)) this.expandedProviders.delete(from);
+      else this.expandedProviders.add(from);
+      this.saveQuotaPrefs();
+    }
+    return false;
+  },
+
+  finishAcctDrag(provId, clickedKey, acctKeys) {
+    this._quotaDragTag = false;
+    if (!this.dragAcct || this.dragAcct.prov !== provId) return false;
+    const from = this.dragAcct.key;
+    const over = this.overAcct;
+    this.dragAcct = null;
+    this.overAcct = null;
+    if (!from) return false;
+    if (over && from !== over) {
+      const list = [...acctKeys];
+      const fromIdx = list.indexOf(from);
+      const toIdx = list.indexOf(over);
+      if (fromIdx >= 0 && toIdx >= 0 && fromIdx !== toIdx) {
+        list.splice(fromIdx, 1);
+        list.splice(toIdx, 0, from);
+        this.accountOrder = { ...this.accountOrder, [provId]: list };
+        this.saveQuotaPrefs();
+        return true;
+      }
+    } else if (clickedKey === from) {
+      const foldKey = `${provId}::${from}`;
+      if (this.expandedAccounts.has(foldKey)) this.expandedAccounts.delete(foldKey);
+      else this.expandedAccounts.add(foldKey);
+      this.saveQuotaPrefs();
+    }
+    return false;
+  },
+
+  groupQuotaEntries(items, now = Date.now()) {
+    /** @type {Record<string, any>} */
+    const grouped = {};
+    /**
+     * @param {any} target
+     * @param {any} balEntry
+     */
+    const mergeBalance = (target, balEntry) => {
+      if (balEntry.balance && !target.balance) target.balance = balEntry.balance;
+      else if (balEntry.error && !target.balance && !target.balanceError) target.balanceError = balEntry.error;
+    };
+    for (const raw of items || []) {
+      if (raw?.provider && raw?.icon && !String(raw.icon).startsWith("file:")) {
+        this.providerIcons.set(String(raw.provider).toLowerCase(), String(raw.icon));
+      }
+      const entry = this.normalizeQuotaItem(raw, now);
+      const prov = entry.provider;
+      if (!grouped[prov]) {
+        grouped[prov] = { provider: prov, baseProvider: entry.baseProvider, name: entry.name, accounts: [] };
+      } else if (grouped[prov].name === prov && entry.name && entry.name !== prov) {
+        grouped[prov].name = entry.name;
+      }
+      const accounts = grouped[prov].accounts;
+      const u = entry.user.trim().toLowerCase();
+      const al = entry.alias.trim().toLowerCase();
+      const isBal = entry.kind === "balance";
+      const matchIdx = accounts.findIndex((/** @type {any} */ cur) => {
+        const curIsBal = cur.kind === "balance";
+        if (isBal === curIsBal) return false;
+        const target = isBal ? cur : entry;
+        if (target.balance || target.balanceError) return false;
+        const cu = cur.user.trim().toLowerCase();
+        const cal = cur.alias.trim().toLowerCase();
+        if ((u || al) && (cu || cal)) return u === cu && al === cal;
+        return true;
+      });
+      if (matchIdx >= 0) {
+        const cur = accounts[matchIdx];
+        if (isBal) mergeBalance(cur, entry);
+        else {
+          mergeBalance(entry, cur);
+          accounts[matchIdx] = entry;
+        }
+      } else {
+        accounts.push(entry);
+      }
+    }
+
+    for (const group of Object.values(grouped)) {
+      /** @type {any[]} */
+      const accts = group.accounts;
+      const seenKeys = new Map();
+      accts.forEach((a, i) => {
+        a.num = i + 1;
+        const u = a.user.trim().toLowerCase();
+        const al = a.alias.trim().toLowerCase();
+        const baseKey = u ? `u:${u}` : al ? `a:${al}` : `n:${a.num}`;
+        const cnt = (seenKeys.get(baseKey) || 0) + 1;
+        seenKeys.set(baseKey, cnt);
+        a.key = cnt > 1 ? `${baseKey}#${cnt}` : baseKey;
+      });
+
+      if (accts.length > 1) {
+        const hasCreditBreakdown = accts.some((a) =>
+          a.windows.some((/** @type {any} */ w) => /^extra\s+credits$/i.test(w.name)) &&
+          a.windows.some((/** @type {any} */ w) => /^total\s+credits$/i.test(w.name)));
+        if (hasCreditBreakdown) {
+          for (const a of accts) {
+            const cred = a.windows.find((/** @type {any} */ w) => /^credits$/i.test(w.name));
+            if (!cred) continue;
+            if (!a.windows.some((/** @type {any} */ w) => /^extra\s+credits$/i.test(w.name))) {
+              a.windows.push({
+                name: "Extra credits", used: 100, remaining: 0, resetsAt: "",
+                pool: "", text: false, display: "0 / 0", unit: cred.unit || "credits", unlimited: false,
+              });
+            }
+            if (!a.windows.some((/** @type {any} */ w) => /^total\s+credits$/i.test(w.name))) {
+              a.windows.push({
+                name: "Total credits", used: cred.used, remaining: cred.remaining, resetsAt: cred.resetsAt || "",
+                pool: "", text: false, display: cred.display || "", unit: cred.unit || "credits", unlimited: false,
+              });
+            }
+          }
+        }
+
+        const fiveHourByPrefix = new Map();
+        for (const a of accts) {
+          for (const w of a.windows) {
+            if (w.name.includes("·") && /5\s*h/i.test(w.name)) {
+              const prefix = w.name.split("·")[0].trim().toLowerCase();
+              if (!fiveHourByPrefix.has(prefix)) fiveHourByPrefix.set(prefix, w);
+            }
+          }
+        }
+        if (fiveHourByPrefix.size) {
+          for (const a of accts) {
+            for (const [prefix, tpl] of fiveHourByPrefix) {
+              const has5h = a.windows.some((/** @type {any} */ w) =>
+                w.name.includes("·") && w.name.split("·")[0].trim().toLowerCase() === prefix && /5\s*h/i.test(w.name));
+              if (has5h) continue;
+              const w7d = a.windows.find((/** @type {any} */ w) =>
+                w.name.includes("·") && w.name.split("·")[0].trim().toLowerCase() === prefix && /7\s*d/i.test(w.name));
+              if (w7d && this.winLeft(w7d) <= 0) {
+                a.windows.push({
+                  name: tpl.name, used: 100, remaining: 0, resetsAt: w7d.resetsAt || "",
+                  pool: w7d.pool || tpl.pool || "", text: false, display: "", unit: "", unlimited: false,
+                });
+              }
+            }
+          }
+        }
+      }
+    }
+    return grouped;
+  },
+
+  async fetchQuotas(cx) {
+    if (this.demo) return;
+    if (this.quotaInFlight) return this.quotaInFlight;
+    const mySeq = ++this.quotaFetchSeq;
+    this.quotaBusy = true;
+    cx?.notify();
+    const t0 = Date.now();
+    this.quotaInFlight = (async () => {
+      const r = await exec(
+        "curl",
+        ["-sS", "--max-time", "20", "-w", `${CURL_STATUS_MARKER}%{http_code}`, `${this.baseUrl}/v1/magpie/quotas`],
+        this.execOpts(25000),
+      );
+      const d = parseCurlJsonResponse(r);
+      if (mySeq !== this.quotaFetchSeq) return;
+      if (!Array.isArray(d?.data)) {
+        throw new Error(d?.error?.message || "invalid quota payload");
+      }
+      const qNow = Date.now();
+      this.quotas = this.groupQuotaEntries(d.data, qNow);
+      this.quotasAt = qNow;
+      this.recordQuotaTelemetry(qNow);
+      cx?.notify();
+    })().finally(async () => {
+      try {
+        const held = Date.now() - t0;
+        if (held < 800 && cx?.sleep) await cx.sleep(800 - held);
+      } finally {
+        if (mySeq === this.quotaFetchSeq) {
+          this.quotaBusy = false;
+          this.quotaInFlight = null;
+          cx?.notify();
+        }
+      }
+    });
+    return this.quotaInFlight;
+  },
+
+  async pollQuota(cx) {
+    for (;;) {
+      if (!this.wantsBackgroundPolling()) {
+        this.quotaPaused = true;
+        await this.waitForResume();
+        this.quotaPaused = false;
+        continue;
+      }
+      const fetchEpoch = this.targetEpoch;
+      try { await this.fetchQuotas(cx); } catch (_) { /* keep the last numbers */ }
+      if (this.targetEpoch !== fetchEpoch) continue;
+      let sleepBase = 0;
+      const panelVisible = this.isPanelVisible();
+      let isBg = !panelVisible;
+      let nextWait = panelVisible ? QUOTA_POLL_MS : QUOTA_POLL_BG_MS;
+      for (;;) {
+        if (nextWait <= 0 || this.targetEpoch !== fetchEpoch) break;
+        sleepBase = Date.now();
+        this._quotaSleepIsBg = isBg;
+        this._quotaSleepShortened = false;
+        try {
+          await this.sleepWithWaiters(cx, nextWait, this._quotaSleepWaiters);
+        } finally {
+          this._quotaSleepIsBg = false;
+        }
+        if (this.targetEpoch !== fetchEpoch) break;
+        if (!this.wantsBackgroundPolling()) break;
+        if (this._quotaSleepShortened && this.isPanelVisible()) {
+          nextWait = Math.max(0, sleepBase + QUOTA_POLL_MS - Date.now());
+          isBg = false;
+          continue;
+        }
+        break;
+      }
+    }
+  },
+
+  tightestQuotaLeft(group) {
+    const accts = group?.accounts || [];
+    if (!accts.length) return null;
+    const oneEach = accts.every((/** @type {any} */ a) => (a.allow || []).length <= 1);
+    const bestByPool = new Map();
+    for (const a of accts) {
+      for (const h of a.allow || []) {
+        if (typeof h?.left !== "number" || !Number.isFinite(h.left)) continue;
+        const label = oneEach ? "" : String(h.label || "");
+        const cur = bestByPool.get(label);
+        if (cur === undefined || h.left > cur) bestByPool.set(label, h.left);
+      }
+    }
+    if (!bestByPool.size) {
+      let bestDirect = null;
+      for (const a of accts) {
+        if (typeof a?.left === "number" && Number.isFinite(a.left)) {
+          bestDirect = bestDirect == null ? a.left : Math.max(bestDirect, a.left);
+        }
+      }
+      return bestDirect;
+    }
+    let maxPool = -Infinity;
+    for (const v of bestByPool.values()) {
+      if (v > maxPool) maxPool = v;
+    }
+    return Number.isFinite(maxPool) ? maxPool : null;
+  },
+
+  burnRateOf(provId, now = Date.now()) {
+    const raw = this.quotaHistory.get(provId);
+    if (!raw?.length) return null;
+    const cutoff = now - 60 * 60 * 1000;
+    const pts = raw.filter((/** @type {any} */ p) => p.ts >= cutoff);
+    if (pts.length !== raw.length) {
+      if (pts.length) this.quotaHistory.set(provId, pts);
+      else this.quotaHistory.delete(provId);
+    }
+    if (pts.length < 2) return null;
+    const first = pts[0], last = pts[pts.length - 1];
+    const dtMs = last.ts - first.ts;
+    const drop = first.left - last.left;
+    if (dtMs < 5 * 60 * 1000 || drop < 1) return null;
+    const pctPerHr = Math.round((drop / (dtMs / 3600000)) * 10) / 10;
+    if (!(pctPerHr > 0)) return null;
+    const estHoursLeft = last.left > 0 ? Math.round((last.left / pctPerHr) * 10) / 10 : 0;
+    return { pctPerHr, estHoursLeft };
+  },
+
+  recordQuotaTelemetry(now = Date.now()) {
+    const cutoff = now - 60 * 60 * 1000;
+    const quotas = this.quotas || {};
+    for (const [provId, group] of Object.entries(quotas)) {
+      const left = this.tightestQuotaLeft(group);
+      if (left == null) {
+        this.quotaHistory.delete(provId);
+        this.prevQuotaLeft.delete(provId);
+        this.prevQuotaTier.delete(provId);
+        continue;
+      }
+      let hist = (this.quotaHistory.get(provId) || []).filter((/** @type {any} */ p) => p.ts >= cutoff);
+      hist.push({ ts: now, left });
+      if (hist.length > 120) hist = hist.slice(-120);
+      this.quotaHistory.set(provId, hist);
+      const groupName = provLabel(group.name || provId);
+      const displayName = this.masked && groupName.includes("@") ? "Provider" : groupName;
+      this.maybeAlertQuota(provId, displayName, left, now);
+    }
+    const staleKeys = new Set([
+      ...this.quotaHistory.keys(),
+      ...this.prevQuotaLeft.keys(),
+      ...this.prevQuotaTier.keys(),
+    ]);
+    for (const provId of staleKeys) {
+      if (!Object.hasOwn(quotas, provId)) {
+        this.quotaHistory.delete(provId);
+        this.prevQuotaLeft.delete(provId);
+        this.prevQuotaTier.delete(provId);
+      }
+    }
+  },
+
+  rememberAlertCooldown(key, now) {
+    this.alertCooldowns.delete(key);
+    if (this.alertCooldowns.size >= 256) {
+      for (const [k, at] of this.alertCooldowns) {
+        if (now - at >= 24 * 60 * 60 * 1000) this.alertCooldowns.delete(k);
+      }
+    }
+    if (this.alertCooldowns.size >= 256) {
+      const oldest = this.alertCooldowns.entries().next();
+      if (!oldest.done) this.alertCooldowns.delete(oldest.value[0]);
+    }
+    this.alertCooldowns.set(key, now);
+  },
+
+  maybeAlertQuota(provId, label, left, now = Date.now()) {
+    const prev = this.prevQuotaLeft.get(provId);
+    const prevTier = this.prevQuotaTier.get(provId)
+      || (prev === undefined ? "ok" : prev <= 0 ? "exhausted" : prev <= 15 ? "low" : "ok");
+    const tier = left <= 0 ? "exhausted" : left <= 15 ? "low" : "ok";
+    this.prevQuotaLeft.set(provId, left);
+    this.prevQuotaTier.set(provId, tier);
+    if (!this.alertsEnabled || this.demo || tier === "ok") return;
+    if (prev !== undefined && prev <= 15 && left >= prev && tier === prevTier) return;
+    const escalated = tier === "exhausted" && prevTier !== "exhausted";
+    const key = `q:${provId}`;
+    const lastAt = this.alertCooldowns.get(key) || 0;
+    if (!escalated && now - lastAt < 15 * 60 * 1000) return;
+    this.rememberAlertCooldown(key, now);
+    const rate = this.burnRateOf(provId, now);
+    const tail = rate ? ` · ~${rate.pctPerHr}%/h` : "";
+    notify({
+      title: left <= 0 ? `Quota Exhausted: ${label}` : `Low Quota: ${label}`,
+      level: left <= 0 ? "error" : "warning",
+      timeout: 7000,
+      body: left <= 0 ? `0% remaining${tail}` : `${Math.round(left)}% remaining${tail}`,
+    });
+  },
+
+  maybeAlertError(r, now = Date.now()) {
+    if (!this.alertsEnabled || this.demo || !r?.done || !(r.status >= 400)) return;
+    if (this.notifiedErrors.has(r.id)) return;
+    this.notifiedErrors.add(r.id);
+    if (this.notifiedErrors.size > 200) {
+      const first = this.notifiedErrors.values().next().value;
+      this.notifiedErrors.delete(first);
+    }
+    const lastTry = r.tries?.length ? r.tries[r.tries.length - 1] : null;
+    const tryMeta = lastTry ? (r.order || []).find((/** @type {any} */ o) =>
+      (lastTry.id && (o.id === lastTry.id || o.who === lastTry.id)) ||
+      (!lastTry.id && lastTry.who && o.who === lastTry.who)) : null;
+    const seat = lastTry ? this.seatEntry(r, lastTry) : null;
+    const acctRow = seat?.key ? this.acctOf(seat.key) : null;
+    const safeProvider = provLabel(r.provider || lastTry?.provider || tryMeta?.provider || "");
+    const tryNameLc = String(lastTry?.name || "").toLowerCase();
+    const tryWhoLc = String(lastTry?.who || "").toLowerCase();
+    const spLc = safeProvider.toLowerCase();
+    const isAcctName = Boolean(spLc) && (spLc === tryNameLc || spLc === tryWhoLc);
+    const maskedProvider = (safeProvider.includes("@") || isAcctName)
+      ? provLabel(lastTry?.provider || tryMeta?.provider || "")
+      : safeProvider;
+    const acct = this.masked
+      ? ((maskedProvider.includes("@") ? "" : maskedProvider) || "provider")
+      : (acctRow?.name || seat?.name || safeProvider || "provider");
+    const key = `err:${seat?.key || safeProvider || "provider"}`;
+    const lastAt = this.alertCooldowns.get(key) || 0;
+    if (now - lastAt < 2 * 60 * 1000) return;
+    this.rememberAlertCooldown(key, now);
+    const reason = HTTP_REASONS[r.status] ? ` ${HTTP_REASONS[r.status]}` : "";
+    notify({
+      title: "Magpie Request Failed",
+      level: "error",
+      timeout: 6000,
+      body: `${agentLabel(r.agent || "agent")} → ${acct} (${r.status}${reason})`,
+    });
+  },
+
+  quotaPanel(t, sf = surfaceTokens(t, false)) {
+    const W = this.size.width || 336;
+    const pal = statusPalette(t);
+    const now = Date.now();
+    const M = this.quotaPanelModel(t, W, now);
+    const providers = M.providers;
+    const provIds = M.provIds;
+    const nameW = M.nameW, barW = M.barW, tightFams = M.tightFams;
+    const fromProvIdx = this.dragProvider ? provIds.indexOf(this.dragProvider) : -1;
+    const acctKeysByProv = new Map();
+    /** @param {any} cx2 */
+    const commitAnyDrag = (cx2) => {
+      this._quotaDragTag = false;
+      let hadDrag = false;
+      let reordered = false;
+      if (this.dragAcct) {
+        hadDrag = true;
+        const pId = this.dragAcct.prov;
+        reordered = this.finishAcctDrag(pId, null, acctKeysByProv.get(pId) || []) || reordered;
+      }
+      if (this.dragProvider) {
+        hadDrag = true;
+        reordered = this.finishProviderDrag(null, provIds) || reordered;
+      }
+      if (reordered) this.lastDragEndAt = Date.now();
+      if (hadDrag) cx2?.notify?.();
+      return reordered;
+    };
+    try {
+      /** @type {import("gpui-kit").Element[]} */
+      const rows = [];
+      /**
+       * @param {any} read
+       * @param {number} size
+       */
+      const readEl = (read, size) => h_flex().items_center().flex_none()
+        .children(read.segs.map((/** @type {any} */ g) => div().text_size(size).flex_none()
+          .when(Boolean(g.sep), (el) => el.px(3))
+          .text_color(g.color || (g.sep ? t.dim : t.muted))
+          .when(Boolean(g.strong), (el) => el.font_semibold())
+          .child(g.text)));
+      /**
+       * @param {string} text
+       * @param {any} color
+       * @param {number} size
+       */
+      const plainEl = (text, color, size) => div().text_size(size).font_semibold().text_color(color).flex_none().child(text);
+      /**
+       * @param {any} allow
+       * @param {any} balance
+       * @param {any} error
+       * @param {number} size
+       * @param {boolean} [compact]
+       */
+      const statusEl = (allow, balance, error, size, compact = false) => {
+        const fams = compact ? null : this.quotaFamilies(allow);
+        if (fams) {
+          const one = tightFams || fams.length > 2;
+          return h_flex().items_center().flex_none().gap(8)
+            .children(fams.map((/** @type {any} */ f) => h_flex().items_center().flex_none().gap(3)
+              .child(iconNamed(f.icon, size + 1.5, t.muted))
+              .child(h_flex().items_center().flex_none().min_w(Math.round(size * (one ? 3 : 6)))
+                .child(readEl(this.quotaRead(f.allows, one, t), size)))));
+        }
+        const read = this.quotaRead(allow, compact, t);
+        if (read) return readEl(read, size);
+        if (balance) return plainEl(String(balance), pal.ok, size);
+        if (error) return plainEl("Error", pal.err, size);
+        return plainEl("Ready", pal.ok, size);
+      };
+      /** @param {any} q */
+      const acctStatusBadge = (q) => statusEl(q.allow, q.balance, q.error, 8.5);
+      /**
+       * @param {any} q
+       * @param {number} idx
+       * @param {number} wName
+       */
+      const buildAccountBars = (q, idx, wName) => {
+        const pm = M.provModels[idx];
+        const data = pm.bars[pm.accounts.indexOf(q)];
+        const { bars, foot, nextReset } = data;
+        const barRows = bars.map((/** @type {any} */ b) => h_flex().items_center().gap(5)
+          .child(div().w(wName).text_size(8.5).text_color(t.muted).flex_none().truncate().child(b.label))
+          .child(div().w(barW).h(3).rounded(2).bg(t.border).flex_none()
+            .when(b.frac > 0, (el) => el.child(div().h_full().rounded(2).w(Math.max(2, Math.round(barW * b.frac))).bg(b.color))))
+          .child(div().text_size(8.5).text_color(b.color).flex_none().child(b.valText)));
+        if (foot) {
+          if (foot.dot) {
+            barRows.push(h_flex().items_center().gap(6)
+              .child(div().size(5).rounded(2.5).bg(foot.color).flex_none())
+              .child(div().text_size(foot.size).when(Boolean(foot.bold), (el) => el.font_semibold()).text_color(foot.color).child(foot.text)));
+          } else {
+            barRows.push(div().text_size(foot.size).text_color(foot.color).child(foot.text));
+          }
+        }
+        return { barRows, nextReset };
+      };
+      if (!this.quotaOpen && !this.dragProvider && !this.dragAcct
+        && !this._quotaDragTag) {
+        return this.renderQuotaSummary(t, pal, M, providers, provIds, statusEl, now, null, commitAnyDrag, sf);
+      }
+
+      for (let provIdx = 0; provIdx < providers.length; provIdx++) {
+        const [id, group] = providers[provIdx];
+        const pm = M.provById.get(id);
+        const rawAccounts = pm.rawAccounts;
+        if (!rawAccounts.length) continue;
+        const accounts = pm.accounts;
+        const acctKeys = pm.acctKeys;
+        acctKeysByProv.set(id, acctKeys);
+        const provFolded = !this.expandedProviders.has(id);
+        const provDragging = this.dragProvider === id && this.overProvider !== id;
+        const provDropTarget = this.dragProvider !== null && this.overProvider === id && this.dragProvider !== id;
+        const provRate = pm.rate;
+
+        if (accounts.length === 1) {
+          const q = accounts[0];
+          const { barRows, nextReset } = buildAccountBars(q, provIdx, nameW);
+          const badge = pm.badge;
+          const who = pm.who;
+          const foldedStatus = provFolded ? acctStatusBadge(q) : null;
+          rows.push(v_flex().relative().id(`quota-prov-${id}`).gap(2)
+            .when(provDragging, (el) => el.opacity(0.45))
+            .on_mouse_move((_e, cx2) => {
+              if (this.dragProvider !== null && this.overProvider !== id) {
+                this.overProvider = id;
+                cx2.notify();
+              }
+            })
+            .on_mouse_up("left", (_e, cx2) => {
+              if (this.dragProvider !== null) {
+                cx2.stop_propagation();
+                this.finishProviderDrag(id, provIds);
+                cx2.notify();
+              }
+            })
+            .child(h_flex().id(`quota-prov-hdr-${id}`).px(4).py(2).rounded(5).items_center().gap(5)
+              .cursor_pointer().hover((s) => s.bg(t.hover))
+              .on_mouse_down("left", (_e, cx2) => {
+                cx2.stop_propagation();
+                this.dragSeq = (this.dragSeq || 0) + 1;
+                this.dragProvider = id;
+                this.overProvider = id;
+                this.dragAcct = null;
+                this.overAcct = null;
+                this._quotaDragTag = true;
+              })
+              .child(div().w(8).text_size(9).text_color(t.dim).flex_none().child(provFolded ? "▸" : "▾"))
+              .child(iconEl(id, 14, t.muted, this.providerIcons))
+              .child(div().text_size(10.5).font_semibold().truncate().flex_1().min_w(0).child(provLabel(group.name || id)))
+              .when(Boolean(badge), (el) => el.child(div().text_size(8.5).text_color(t.dim).flex_none().child(`· ${badge}`)))
+              .when(Boolean(who), (el) => el.child(div().text_size(8.5).text_color(t.muted).flex_none().max_w(90).truncate().child(`· ${who}`)))
+              .when(Boolean(provRate), (el) => el.child(div().px(4).py(0.5).rounded(4).bg(sf.innerChipBg).border(1).border_color(t.border)
+                .text_size(8).text_color(provRate.estHoursLeft < 4 ? pal.warn : t.accent).flex_none().child(`~${provRate.pctPerHr}%/h`)))
+              .when(Boolean(foldedStatus), (el) => el.child(foldedStatus))
+              .child(div().text_size(9).text_color(t.dim).flex_none()
+                .child(nextReset ? `Resets ${this.fmtUntil(nextReset)}` : "")))
+            .when(!provFolded, (el) => el.child(v_flex().pl(24).pr(4).gap(2).children(barRows)))
+            .when(provDropTarget, (el) => el.child(
+              div().absolute().left(2).right(2).h(2).rounded(1).bg(t.accent)
+                .when(fromProvIdx < provIdx, (line) => line.bottom(0))
+                .when(fromProvIdx > provIdx, (line) => line.top(0))
+            )));
+          continue;
+        }
+
+        const sharedPlan = pm.sharedPlan;
+        const fromAcctIdx = this.dragAcct?.prov === id ? acctKeys.indexOf(this.dragAcct.key) : -1;
+
+        const subBlocks = accounts.map((/** @type {any} */ q, /** @type {number} */ idx) => {
+          const info = pm.acctPlans[idx];
+          const subNameW = info.subNameW;
+          const { barRows, nextReset } = buildAccountBars(q, provIdx, subNameW);
+          const acctLabel = info.acctLabel;
+          const acctPlan = info.acctPlan;
+          const dotColor = info.dotColor;
+          const acctFolded = !this.expandedAccounts.has(`${id}::${q.key}`);
+          const acctStatus = acctFolded ? acctStatusBadge(q) : null;
+          const acctDragging = this.dragAcct?.prov === id && this.dragAcct.key === q.key && this.overAcct !== q.key;
+          const acctDropTarget = this.dragAcct?.prov === id && this.overAcct === q.key && this.dragAcct.key !== q.key;
+
+          return v_flex().relative().id(`quota-acct-${id}-${q.key}`).gap(2)
+            .when(acctDragging, (el) => el.opacity(0.45))
+            .on_mouse_move((_e, cx2) => {
+              if (this.dragAcct?.prov === id && this.overAcct !== q.key) {
+                this.overAcct = q.key;
+                cx2.notify();
+              }
+            })
+            .on_mouse_up("left", (_e, cx2) => {
+              if (this.dragAcct?.prov === id) {
+                cx2.stop_propagation();
+                this.finishAcctDrag(id, q.key, acctKeys);
+                cx2.notify();
+              }
+            })
+            .child(h_flex().id(`quota-acct-hdr-${id}-${q.key}`).px(4).py(1.5).rounded(5).items_center().gap(5)
+              .cursor_pointer().hover((s) => s.bg(t.hover))
+              .on_mouse_down("left", (_e, cx2) => {
+                cx2.stop_propagation();
+                this.dragSeq = (this.dragSeq || 0) + 1;
+                this.dragAcct = { prov: id, key: q.key };
+                this.overAcct = q.key;
+                this.dragProvider = null;
+                this.overProvider = null;
+                this._quotaDragTag = true;
+              })
+              .child(div().w(7).text_size(8.5).text_color(t.dim).flex_none().child(acctFolded ? "▸" : "▾"))
+              .child(div().size(5).rounded(2.5).bg(dotColor).flex_none())
+              .child(div().text_size(9.5).font_semibold().text_color(t.foreground).truncate().flex_1().min_w(0).child(acctLabel))
+              .when(Boolean(acctPlan), (el) => el.child(div().text_size(8.5).text_color(t.dim).flex_none().child(`· ${acctPlan}`)))
+              .when(Boolean(acctStatus), (el) => el.child(acctStatus))
+              .child(div().text_size(8.5).text_color(t.dim).flex_none()
+                .child(nextReset ? `Resets ${this.fmtUntil(nextReset)}` : "")))
+            .when(!acctFolded, (el) => el.child(v_flex().pl(16).pr(4).gap(2).children(barRows)))
+            .when(acctDropTarget, (el) => el.child(
+              div().absolute().left(4).right(2).h(2).rounded(1).bg(t.accent)
+                .when(fromAcctIdx < idx, (line) => line.bottom(0))
+                .when(fromAcctIdx > idx, (line) => line.top(0))
+            ));
+        });
+
+        const grpSummary = provFolded ? pm.summary : null;
+        const grpEl = grpSummary
+          ? statusEl(grpSummary.allow, grpSummary.bestBalance, grpSummary.allErr, 8.5) : null;
+
+        rows.push(v_flex().relative().id(`quota-prov-${id}`).gap(3)
+          .when(provDragging, (el) => el.opacity(0.45))
+          .on_mouse_move((_e, cx2) => {
+            if (this.dragProvider !== null && this.overProvider !== id) {
+              this.overProvider = id;
+              cx2.notify();
+            }
+          })
+          .on_mouse_up("left", (_e, cx2) => {
+            if (this.dragAcct?.prov === id) {
+              cx2.stop_propagation();
+              this.finishAcctDrag(id, null, acctKeys);
+              cx2.notify();
+              return;
+            }
+            if (this.dragProvider !== null) {
+              cx2.stop_propagation();
+              this.finishProviderDrag(id, provIds);
+              cx2.notify();
+            }
+          })
+          .child(h_flex().id(`quota-prov-hdr-${id}`).px(4).py(2).rounded(5).items_center().gap(5)
+            .cursor_pointer().hover((s) => s.bg(t.hover))
+            .on_mouse_move((_e, cx2) => {
+              if (this.dragAcct?.prov === id && acctKeys.length && this.overAcct !== acctKeys[0]) {
+                this.overAcct = acctKeys[0];
+                cx2.notify();
+              }
+            })
+            .on_mouse_down("left", (_e, cx2) => {
+              cx2.stop_propagation();
+              this.dragSeq = (this.dragSeq || 0) + 1;
+              this.dragProvider = id;
+              this.overProvider = id;
+              this.dragAcct = null;
+              this.overAcct = null;
+              this._quotaDragTag = true;
+            })
+            .child(div().w(8).text_size(9).text_color(t.dim).flex_none().child(provFolded ? "▸" : "▾"))
+            .child(iconEl(id, 14, t.muted, this.providerIcons))
+            .child(div().text_size(10.5).font_semibold().truncate().flex_1().min_w(0).child(provLabel(group.name || id)))
+            .when(Boolean(sharedPlan), (el) => el.child(div().text_size(8.5).text_color(t.dim).flex_none().child(`· ${sharedPlan}`)))
+            .when(Boolean(provRate), (el) => el.child(div().px(4).py(0.5).rounded(4).bg(sf.innerChipBg).border(1).border_color(t.border)
+              .text_size(8).text_color(provRate.estHoursLeft < 4 ? pal.warn : t.accent).flex_none().child(`~${provRate.pctPerHr}%/h`)))
+            .when(Boolean(grpEl), (el) => el.child(grpEl))
+            .child(div().text_size(8.5).text_color(t.dim).flex_none().child(`${accounts.length} Accounts`)))
+          .when(!provFolded, (el) => el.child(v_flex().pl(14).gap(5).children(subBlocks)))
+          .when(provDropTarget, (el) => el.child(
+            div().absolute().left(2).right(2).h(2).rounded(1).bg(t.accent)
+              .when(fromProvIdx < provIdx, (line) => line.bottom(0))
+              .when(fromProvIdx > provIdx, (line) => line.top(0))
+          )));
+      }
+      if (!rows.length) rows.push(div().text_size(10).text_color(t.dim).child("No quota reported yet."));
+      const body = div().relative().max_h(360).min_h(0).flex_shrink(1)
+        .child(v_flex().id("quota-body").max_h(360).min_h(0).flex_shrink(1)
+          .overflow_y_scroll().px(6).pt(4).pb(10).gap(6)
+          .on_mouse_up("left", (_e, cx2) => { commitAnyDrag(cx2); })
+          .children(rows))
+        .child(Scrollbar.vertical("quota-body").absolute().inset_0());
+      return this.renderQuotaSummary(t, pal, M, providers, provIds, statusEl, now, body, commitAnyDrag, sf);
+
+    } catch (e) {
+      return div().mx(10).mb(6).p(8).rounded(10).bg(sf.cardBg).border(1).border_color(t.border)
+        .text_size(9).text_color(t.blocked)
+        .child(`quotaPanel: ${/** @type {any} */ (e).message}`);
+    }
+  },
+
+  renderQuotaSummary(t, pal, M, providers, provIds, statusEl, now, body = null, commitAnyDrag = null, sf = surfaceTokens(t, false)) {
+    try {
+      if (typeof commitAnyDrag !== "function") {
+        commitAnyDrag = (/** @type {any} */ cx2) => {
+          this._quotaDragTag = false;
+          let hadDrag = false;
+          let reordered = false;
+          if (this.dragAcct) {
+            hadDrag = true;
+            reordered = this.finishAcctDrag(this.dragAcct.prov, null, []) || reordered;
+          }
+          if (this.dragProvider) {
+            hadDrag = true;
+            reordered = this.finishProviderDrag(null, provIds) || reordered;
+          }
+          if (reordered) this.lastDragEndAt = Date.now();
+          if (hadDrag) cx2?.notify?.();
+          return reordered;
+        };
+      }
+      const summaryRow = body ? null : (() => {
+        const summaryChips = M.chipIds.map((/** @type {string} */ id) => {
+          const pm = M.provById.get(id);
+          const s = pm.summary;
+          const nameTxt = M.chipNames.get(id);
+          return h_flex().id(`quota-chip-${id}`).items_center().gap(4).flex_none()
+            .on_hover((isOn, cx2) => {
+              const prev = this.hoveredQuotaProv;
+              if (isOn) this.hoveredQuotaProv = id;
+              else if (prev === id) this.hoveredQuotaProv = null;
+              if (prev !== this.hoveredQuotaProv) cx2.notify();
+            })
+            .child(iconEl(id, 11, t.muted, this.providerIcons))
+            .child(div().text_size(9).text_color(t.muted).overflow_hidden().whitespace_nowrap().child(nameTxt))
+            .when(s.count > 1, (el) => el.child(div().text_size(8).text_color(t.dim).child(`×${s.count}`)))
+            .child(statusEl(s.allow, s.bestBalance, s.allErr, 9, true));
+        });
+        return h_flex().id("quota-summary").px(10).pt(4).pb(6).rounded_b(9).items_center().cursor_pointer()
+          .hover(s => s.bg(t.hover))
+          .on_click((_, cx2) => { this.quotaOpen = true; this.hoveredQuotaProv = null; this.saveQuotaPrefs(); cx2.notify(); })
+          .child(h_flex().id("quota-summary-clip").flex_1().min_w(0).gap(8).items_center().overflow_hidden()
+            .when(summaryChips.length > 0, el => el.children(summaryChips))
+            .when(!summaryChips.length, el => el.child(div().text_size(9).text_color(t.dim).child("Loading provider quotas…"))));
+      })();
+      return v_flex().id("quota-panel").mx(10).mb(8).rounded(10).bg(sf.cardBg).border(1).border_color(t.border).overflow_hidden()
+        .on_hover((isOn, cx2) => {
+          if (!isOn && this.hoveredQuotaProv !== null) {
+            this.hoveredQuotaProv = null;
+            cx2.notify();
+          }
+        })
+        .on_mouse_up("left", (_e, cx2) => { commitAnyDrag(cx2); })
+        .child(h_flex().id("quota-header").px(10).pt(6).pb(4).rounded_t(9).items_center().cursor_pointer()
+          .hover(s => s.bg(t.hover))
+          .on_mouse_down("left", (_e, cx2) => { this.clearDragState(cx2); })
+          .on_mouse_move((_e, cx2) => {
+            if (this.dragProvider !== null && provIds.length && this.overProvider !== provIds[0]) {
+              this.overProvider = provIds[0];
+              cx2.notify();
+            }
+          })
+          .on_mouse_up("left", (_e, cx2) => {
+            if (commitAnyDrag(cx2)) cx2.stop_propagation();
+          })
+          .on_click((_, cx2) => {
+            if (this.dragProvider || this.dragAcct || (Date.now() - (this.lastDragEndAt || 0) < 300)) return;
+            this.quotaOpen = !this.quotaOpen;
+            this.hoveredQuotaProv = null;
+            this.saveQuotaPrefs();
+            cx2.notify();
+          })
+          .child(div().text_size(10).text_color(t.muted).pr(5).child(this.quotaOpen ? "▾" : "▸"))
+          .child(div().text_size(11).font_semibold().child("Agent Quota"))
+          .child(div().text_size(9.5).text_color(t.dim).pl(6)
+            .child(this.quotasAt ? `Updated ${this.fmtAgo(Date.now() - this.quotasAt)}` : ""))
+          .child(div().flex_1())
+          .child(h_flex().id("quota-refresh").size(18).rounded(4).items_center().justify_center().flex_none()
+            .cursor_pointer()
+            .hover(s => s.bg(t.hover).text_color(t.foreground))
+            .tooltip(this.quotaBusy ? "Refreshing quotas…" : "Refresh quotas")
+            .on_mouse_down("left", (_e, cx2) => cx2.stop_propagation())
+            .on_click((_, cx2) => {
+              cx2.stop_propagation();
+              this.spawnAction(cx2, (/** @type {any} */ cx3) => this.fetchQuotas(cx3).catch(() => {}));
+            })
+            .child(svg("mods/routing/icons/refresh.svg").size(10.5).flex_none()
+              .text_color(this.quotaBusy ? t.accent : t.dim)
+              .when(this.quotaBusy, ic => ic.loop("opacity", { from: 0.4, to: 1.0, period: 800 })))))
+        .child(body || summaryRow);
+    } catch (e) {
+      return div().mx(10).mb(6).p(8).rounded(10).bg(sf.cardBg).border(1).border_color(t.border)
+        .text_size(9).text_color(t.blocked)
+        .child(`quotaPanel: ${/** @type {any} */ (e).message}`);
+    }
+  },
+};

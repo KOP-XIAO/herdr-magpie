@@ -1,0 +1,1020 @@
+import { div, svg, PathBuilder } from "gpui-kit";
+import { h_flex } from "gpui-base";
+import { theme } from "herdr";
+import {
+  PAD, ROW_H, MAX_AGENTS, MAX_ACCOUNTS, PNG_ICONS, MONO_SVGS,
+  provLabel, resolveIconName, iconNamed, agentLabel, resolveCliAgent,
+  shortModelName, hueOf, easeIO, rgba,
+} from "./utils.js";
+
+/**
+ * Stage layout, flight animation physics, wire geometry, and stage element builder.
+ * @type {Record<string, (...args: any[]) => any> & ThisType<import("./main.js").RoutingInstance>}
+ */
+export const stageMethods = {
+  recompute() {
+    const all = [...this.routes.values()].sort((a, b) => b.id - a.id);
+    /** @param {any} r */
+    const isLive = (r) => {
+      if (!r.done) return true;
+      const f = this.flights.get(r.id);
+      return Boolean(f && f.state !== "gone");
+    };
+    const liveRoutes = all.filter(isLive);
+    const doneRoutes = all.filter((r) => !isLive(r)).slice(0, 40);
+    const ordered = [...liveRoutes, ...doneRoutes];
+    const agents = [], seenA = new Set();
+    for (const r of ordered) {
+      const id = r.agent || "agent";
+      if (!seenA.has(id)) { seenA.add(id); agents.push({ id, color: hueOf(id) }); }
+      if (agents.length >= MAX_AGENTS) break;
+    }
+    const onStageAgents = new Set(agents.map((a) => a.id));
+    const accounts = [], seen = new Map();
+    for (const r of ordered) {
+      if (!onStageAgents.has(r.agent || "agent")) continue;
+      for (const tr of [...(r.tries || [])].reverse()) {
+        const seat = this.seatEntry(r, tr);
+        if (!seat || seen.has(seat.key)) continue;
+        seen.set(seat.key, true);
+        accounts.push(seat);
+        if (accounts.length >= MAX_ACCOUNTS) break;
+      }
+      if (accounts.length >= MAX_ACCOUNTS) break;
+    }
+    agents.reverse();
+    accounts.reverse();
+    this.agents = this.stable(this.agents, agents, "id", MAX_AGENTS);
+    this.accounts = this.stable(this.accounts, accounts, "key", MAX_ACCOUNTS);
+    this._geoCache = null;
+  },
+
+  stable(oldRows, freshRows, k, max) {
+    const byKey = new Map(freshRows.map((/** @type {any} */ r) => [r[k], r]));
+    const rows = [];
+    for (const o of oldRows) {
+      const f = byKey.get(o[k]);
+      if (f) { byKey.delete(o[k]); rows.push({ ...o, ...f }); }
+    }
+    for (const r of freshRows) if (byKey.has(r[k])) rows.push(r);
+    while (rows.length > max) rows.shift();
+    return rows;
+  },
+
+  resolveSeatIcon(a) {
+    const direct = String(a?.icon || "").trim();
+    if (direct && !direct.startsWith("file:") && (PNG_ICONS.has(direct) || MONO_SVGS.has(direct))) {
+      return direct;
+    }
+    for (const cand of [a?.provider, a?.key, a?.name]) {
+      const resolved = resolveIconName(cand, this.providerIcons);
+      if (resolved && resolved !== "generic") return resolved;
+    }
+    return "generic";
+  },
+
+  acctPillLayout(W, agentW = null) {
+    if (W === undefined) W = this.size.width || 336;
+    const ax = W < 280 ? 2 : 5;
+    if (agentW == null) {
+      const AGENT_CHROME = 29;
+      const agentNeed = (this.agents || []).reduce(
+        (m, a) => Math.max(m, AGENT_CHROME + this.estTextW(agentLabel(a?.id), 11, true)), 56);
+      const agentMax = Math.min(104, Math.max(76, Math.round(W * 0.28)));
+      agentW = Math.max(56, Math.min(agentMax, agentNeed));
+    }
+    const BORDER = 2, PAD_X = 5, SEP_GAP = 4, SEP_W = 1, DIVIDER_W = SEP_GAP * 2 + SEP_W;
+    const rows = (this.accounts || []).map((a) => {
+      const model = shortModelName(a?.model, a?.provider || a?.key, a?.name);
+      const name = this.seatDisplayName(a);
+      const nameW = this.estTextW(name, 11, true);
+      const modelW = model ? this.estTextW(model, 9.5, false) : 0;
+      const fullNeed = BORDER + PAD_X * 2 + nameW + (model ? DIVIDER_W + modelW : 0);
+      return { a, name, model, nameW, modelW, fullNeed };
+    });
+
+    const minSky = Math.max(48, Math.round(W * 0.18));
+    const maxAcctW = Math.min(280, Math.max(92, W - 2 * ax - agentW - minSky));
+    const maxFullNeed = Math.max(0, ...rows.map((r) => r.fullNeed));
+    const pillW = Math.max(64, Math.min(maxAcctW, Math.round(maxFullNeed)));
+    const sx = Math.max(ax + agentW + minSky, W - ax - pillW);
+    const acctW = Math.max(64, Math.min(pillW, W - ax - sx));
+    return {
+      BORDER, PAD_X, SEP_GAP, SEP_W, DIVIDER_W,
+      ax, agentW, minSky, maxAcctW, pillW: acctW, sx, acctW,
+      sky: sx - (ax + agentW),
+      rows,
+    };
+  },
+
+  seatProviderLabel(provider, seat) {
+    const label = provLabel(provider);
+    if (!this.masked) return label;
+    const normalized = label.trim().toLowerCase();
+    const who = provLabel(seat?.who).trim().toLowerCase();
+    const fallback = seat?.nameIsIdentity ? String(seat.name || "").trim().toLowerCase() : "";
+    if (label.includes("@") || normalized === who || normalized === fallback) return "";
+    return label;
+  },
+
+  seatDisplayName(seat, provider = seat?.provider) {
+    const name = String(seat?.name || seat?.key || provider || "");
+    if (!this.masked) return name;
+    const who = provLabel(seat?.who).trim().toLowerCase();
+    const identity = seat?.nameIsIdentity || (!seat?.name && Boolean(seat?.key)) || (who && name.trim().toLowerCase() === who);
+    return identity || name.includes("@") ? (this.seatProviderLabel(provider, seat) || "Provider") : name;
+  },
+
+  seatHoverInfo(a, pal = null) {
+    if (!a) return null;
+    const safeProv = this.seatProviderLabel(a.provider, a);
+    const safeName = this.seatDisplayName(a);
+    const showProv = Boolean(safeProv && safeProv.toLowerCase() !== safeName.toLowerCase());
+    const seatIcon = this.resolveSeatIcon(a);
+
+    const provKey = String(a.provider || "").trim().toLowerCase();
+    const quotasMap = /** @type {Record<string, any>} */ (this.quotas);
+    let qGroup = provKey ? quotasMap?.[provKey] : null;
+    if (!qGroup && provKey && quotasMap) {
+      qGroup = Object.values(quotasMap).find((g) =>
+        String(g?.provider || "").toLowerCase() === provKey ||
+        String(g?.baseProvider || "").toLowerCase() === provKey
+      ) || null;
+    }
+    const qAccounts = qGroup?.accounts || [];
+    const rawWho = String(a.who || "").trim();
+    const whoLower = rawWho.toLowerCase();
+    let qAcct = null;
+    if (qAccounts.length > 0) {
+      if (whoLower) {
+        qAcct = qAccounts.find((/** @type {any} */ q) =>
+          String(q.user || "").trim().toLowerCase() === whoLower ||
+          String(q.alias || "").trim().toLowerCase() === whoLower
+        ) || null;
+      }
+      if (!qAcct && qAccounts.length === 1) qAcct = qAccounts[0];
+    }
+
+    /** @param {string} s */
+    const titleWords = (s) => s.replace(/\b([a-z])([a-z]*)\b/g, (_, ch, rest) => ch.toUpperCase() + rest);
+    const rawPlan = String(a.plan || qAcct?.plan || "").trim();
+    const planCand = (rawPlan && !(this.masked && rawPlan.includes("@"))) ? titleWords(rawPlan) : "";
+    const planTxt = (planCand && planCand.toLowerCase() !== safeName.toLowerCase()) ? planCand : "";
+
+    const rawKind = String(a.kind || "").trim();
+    const kindKey = rawKind.toLowerCase();
+    /** @type {Record<string, string>} */
+    const KIND_LABELS = { oauth: "OAuth", api: "API key", api_key: "API key", apikey: "API key", subscription: "Subscription", local: "Local CLI", cli: "Local CLI" };
+    let kindTxt = "";
+    if (rawKind && !(this.masked && rawKind.includes("@"))) {
+      kindTxt = KIND_LABELS[kindKey] || titleWords(rawKind);
+      if (kindTxt.toLowerCase() === safeName.toLowerCase() || (planTxt && kindTxt.toLowerCase() === planTxt.toLowerCase())) {
+        kindTxt = "";
+      }
+    }
+
+    const safeAlias = qAcct ? this.safeAcctAlias(qAcct) : "";
+    const hasIdentity = Boolean(rawWho || qAcct?.user);
+    let acctDisplay = "";
+    let acctIsHidden = false;
+    if (!this.masked) {
+      acctDisplay = rawWho || String(qAcct?.user || "").trim() || safeAlias || "";
+    } else if (safeAlias) {
+      acctDisplay = safeAlias;
+    } else if (hasIdentity) {
+      acctDisplay = "Hidden (Masked)";
+      acctIsHidden = true;
+    }
+
+    const rawModel = String(a.model || "").trim();
+
+    let activeCount = 0, recentCount = 0, errCount = 0;
+    for (const r of this.routes.values()) {
+      const matched = (r.tries || []).some((/** @type {any} */ tr) => tr.id === a.key || this.seatEntry(r, tr)?.key === a.key);
+      if (!matched) continue;
+      if (!r.done) activeCount++;
+      else {
+        recentCount++;
+        if (r.status && r.status >= 400) errCount++;
+      }
+    }
+    const statParts = [];
+    if (activeCount) statParts.push(`${activeCount} active`);
+    if (recentCount) statParts.push(`${recentCount} recent`);
+    if (errCount) statParts.push(`${errCount} err`);
+    const statsTxt = statParts.join(" · ");
+
+    let quotaBadge = null;
+    if (qAcct?.balance) {
+      quotaBadge = { text: String(qAcct.balance), color: pal?.ok || "#16a34a" };
+    } else if (typeof qAcct?.left === "number" && Number.isFinite(qAcct.left)) {
+      const pct = Math.round(qAcct.left);
+      quotaBadge = {
+        text: pct <= 0 ? "Exhausted" : `${pct}% left`,
+        color: qAcct.left < 10 ? (pal?.err || "#dc2626") : qAcct.left < 30 ? (pal?.warn || "#d97706") : (pal?.ok || "#16a34a"),
+      };
+    }
+
+    return {
+      safeProv, safeName, showProv, seatIcon,
+      planTxt, kindTxt, rawModel,
+      acctDisplay, acctIsHidden, statsTxt, quotaBadge,
+    };
+  },
+
+  agentHoverInfo(a) {
+    if (!a) return null;
+    const label = agentLabel(a.id);
+    const iconName = resolveIconName(a.id, this.providerIcons);
+    let activeCount = 0, recentCount = 0, errCount = 0;
+    let latestActive = null, latestDone = null;
+    for (const r of this.routes.values()) {
+      if ((r.agent || "agent") !== a.id) continue;
+      if (!r.done) {
+        activeCount++;
+        if (!latestActive || r.id > latestActive.id) latestActive = r;
+      } else {
+        recentCount++;
+        if (r.status && r.status >= 400) errCount++;
+        if (!latestDone || r.id > latestDone.id) latestDone = r;
+      }
+    }
+    const latestRoute = latestActive || latestDone;
+    let routeTxt = "";
+    if (latestRoute) {
+      const lastTry = latestRoute.tries?.length ? latestRoute.tries[latestRoute.tries.length - 1] : null;
+      const seatKey = lastTry ? this.resolveSeatKey(latestRoute, latestRoute.tries.length - 1) : null;
+      const onStage = seatKey ? this.acctOf(seatKey) : null;
+      const seatRow = onStage || (lastTry ? this.seatEntry(latestRoute, lastTry) : null);
+      const safeSeatName = this.seatDisplayName(seatRow, seatRow?.provider || latestRoute.provider);
+      const rawModel = String(latestRoute.served || latestRoute.model || seatRow?.model || "").trim();
+      routeTxt = [safeSeatName, rawModel].filter(Boolean).join(" · ");
+    }
+    const statParts = [];
+    if (activeCount) statParts.push(`${activeCount} active`);
+    if (recentCount) statParts.push(`${recentCount} recent`);
+    if (errCount) statParts.push(`${errCount} err`);
+    const statsTxt = statParts.join(" · ");
+
+    const cliAgent = resolveCliAgent(a.id);
+    const pillCli = this.cliControlState();
+    const canCli = Boolean(cliAgent && pillCli.writable);
+    const selected = this.selectedAgent === a.id;
+    let hint;
+    if (canCli) {
+      hint = selected
+        ? "Click pill to clear filter · Right-click to switch model / effort"
+        : "Click pill to filter · Right-click to switch model / effort";
+    } else if (cliAgent && pillCli.reason) {
+      hint = selected ? `Click pill to clear filter · ${pillCli.reason}` : `Click pill to filter · ${pillCli.reason}`;
+    } else {
+      hint = selected ? "Click pill to clear filter" : "Click pill to filter requests";
+    }
+    return { id: a.id, color: a.color, label, iconName, activeCount, statsTxt, routeTxt, hint };
+  },
+
+  geometry() {
+    const W = this.size.width || 336;
+    const agents = this.agents || [];
+    const accounts = this.accounts || [];
+    const memo = this._geoCache;
+    if (memo && memo.W === W && memo.agents === agents && memo.accounts === accounts
+      && memo.agentsN === agents.length && memo.accountsN === accounts.length
+      && memo.masked === this.masked) {
+      return memo.g;
+    }
+    const n = Math.max(1, agents.length, accounts.length);
+    const H = 2 * PAD + n * ROW_H;
+    /** @param {number} i */
+    const cy = (i) => PAD + i * ROW_H + ROW_H / 2;
+    const ax = W < 280 ? 2 : 5;
+    const AGENT_CHROME = 29;
+    const agentNeed = agents.reduce(
+      (m, a) => Math.max(m, AGENT_CHROME + this.estTextW(agentLabel(a?.id), 11, true)), 56);
+    const agentMax = Math.min(104, Math.max(76, Math.round(W * 0.28)));
+    const agentW = Math.max(56, Math.min(agentMax, agentNeed));
+    const acctLayout = this.acctPillLayout(W, agentW);
+    const { acctW, sx, sky } = acctLayout;
+    const g = {
+      W, H, agentW, acctW, sky,
+      gapX: (ax + agentW + sx) / 2,
+      acctLayout,
+      agent: (/** @type {number} */ i) => ({ x1: ax, x2: ax + agentW, cy: cy(i) }),
+      acct: (/** @type {number} */ i) => ({ x1: sx, x2: sx + acctW, cy: cy(i) }),
+    };
+    this._geoCache = { W, agents, accounts, agentsN: agents.length, accountsN: accounts.length, masked: this.masked, g };
+    return g;
+  },
+
+  agentIndex(id) { return this.agents.findIndex(a => a.id === id); },
+  acctIndex(key) { return this.accounts.findIndex(a => a.key === key); },
+  acctOf(key) { return this.accounts[this.acctIndex(key)]; },
+  agentBox(id) { return this.geometry().agent(this.agentIndex(id)); },
+  acctBox(key) { return this.geometry().acct(this.acctIndex(key)); },
+
+  seatEntry(r, tr) {
+    if (!tr) return null;
+    const memo = r && this._seatMemo?.get(r);
+    if (memo && memo.tr === tr) return memo.out;
+    const out = this.seatEntryRaw(r, tr);
+    if (r) this._seatMemo.set(r, { tr, out });
+    return out;
+  },
+
+  seatEntryRaw(r, tr) {
+    const meta = (r.order || []).find((/** @type {any} */ o) =>
+      (tr.id && (o.id === tr.id || o.who === tr.id)) ||
+      (!tr.id && tr.who && o.who === tr.who));
+    const key = tr.id || meta?.id || tr.who || meta?.who ||
+      ((tr.provider || meta?.provider) ? `${tr.provider || meta?.provider}/${tr.name || meta?.name || ""}` : "");
+    if (!key) return null;
+    const label = tr.name || meta?.name || tr.provider || meta?.provider;
+    return {
+      key,
+      name: provLabel(label || tr.who || meta?.who || key),
+      nameIsIdentity: !label,
+      provider: String(tr.provider || meta?.provider || ""),
+      icon: String(tr.icon || meta?.icon || ""),
+      who: tr.who || meta?.who || "",
+      plan: String(tr.plan || meta?.plan || ""),
+      kind: String(tr.kind || meta?.kind || ""),
+      model: tr.model || meta?.model || r.served || r.model || "",
+    };
+  },
+
+  /** Pure read-only seat lookup for render paths; never mutates `this.accounts`. */
+  resolveSeatKey(r, i) {
+    const seat = this.seatEntry(r, r.tries?.[i]);
+    if (!seat) return null;
+    return this.acctIndex(seat.key) >= 0 ? seat.key : null;
+  },
+
+  /** Add-on-demand seat lookup for state update / flight advance paths only. */
+  seatOf(r, i) {
+    const seat = this.seatEntry(r, r.tries?.[i]);
+    if (!seat) return null;
+    if (this.acctIndex(seat.key) >= 0) return seat.key;
+    if (this.agentIndex(r.agent || "agent") >= 0 && this.accounts.length < MAX_ACCOUNTS) {
+      this.accounts.push(seat);
+      return seat.key;
+    }
+    return null;
+  },
+
+  curveBetween(ai, si, g) {
+    if (g === undefined) g = this.geometry();
+    const a = g.agent(ai), s = g.acct(si);
+    if (!a || !s || ai < 0 || si < 0) return null;
+    const x0 = a.x2 + 4, y0 = a.cy;
+    const x3 = s.x1 - 4, y3 = s.cy;
+    const mx = (x0 + x3) / 2;
+    return { x0, y0, mx, y3, x3, seg: [x0, y0, mx, y0, mx, y3, x3, y3] };
+  },
+
+  outSegs(f) {
+    const c = this.curveBetween(this.agentIndex(f.agent), this.acctIndex(f.seat));
+    return c ? [c.seg] : null;
+  },
+
+  backSegs(f) {
+    const c = this.curveBetween(this.agentIndex(f.agent), this.acctIndex(f.seat));
+    return c ? [[c.x3, c.y3, c.mx, c.y3, c.mx, c.y0, c.x0, c.y0]] : null;
+  },
+
+  retrySegs(f, fromSeat) {
+    const i1 = this.acctIndex(fromSeat), i2 = this.acctIndex(f.seat);
+    const g = this.geometry(), s1 = g.acct(i1), s2 = g.acct(i2);
+    if (!s1 || !s2 || i1 < 0 || i2 < 0) return null;
+    const x0 = s1.x1 + 3, y0 = s1.cy, x3 = s2.x1 + 3, y3 = s2.cy;
+    const mx = Math.min(x0, x3) - Math.min(58, 24 + Math.abs(y3 - y0) * .18);
+    return [[x0, y0, mx, y0, mx, y3, x3, y3]];
+  },
+
+  waitPos(f) {
+    const a = this.agentBox(f.agent);
+    return a ? { x: a.x2 + 12, y: a.cy } : null;
+  },
+
+  flat(segs) {
+    /** @type {number[]} */
+    const xs = [];
+    /** @type {number[]} */
+    const ys = [];
+    /** @type {number[]} */
+    const len = [];
+    /**
+     * @param {number} x
+     * @param {number} y
+     */
+    const to = (x, y) => {
+      const j = xs.length - 1;
+      len.push(j < 0 ? 0 : len[j] + Math.hypot(x - xs[j], y - ys[j]));
+      xs.push(x); ys.push(y);
+    };
+    for (const s of segs || []) {
+      if (!xs.length) to(s[0], s[1]);
+      if (s.length === 4) { to(s[2], s[3]); continue; }
+      const P = s;
+      let hull = 0;
+      for (let j = 2; j < 8; j += 2) hull += Math.hypot(P[j] - P[j - 2], P[j + 1] - P[j - 1]);
+      const steps = Math.max(1, Math.ceil(hull / 2));
+      for (let j = 1; j <= steps; j++) {
+        const t = j / steps, u = 1 - t;
+        const w = [u * u * u, 3 * u * u * t, 3 * u * t * t, t * t * t];
+        let x = 0, y = 0;
+        w.forEach((wi, q) => { x += wi * P[2 * q]; y += wi * P[2 * q + 1]; });
+        to(x, y);
+      }
+    }
+    return xs.length > 1 && len[len.length - 1] > 0 ? { xs, ys, len, L: len[len.length - 1] } : null;
+  },
+
+  pointAt(poly, s) {
+    const { xs, ys, len } = poly;
+    s = Math.max(0, Math.min(poly.L, s));
+    let lo = 0, hi = len.length - 1;
+    while (hi - lo > 1) { const mid = (lo + hi) >> 1; if (len[mid] <= s) lo = mid; else hi = mid; }
+    const f = len[hi] > len[lo] ? (s - len[lo]) / (len[hi] - len[lo]) : 0;
+    return { x: xs[lo] + (xs[hi] - xs[lo]) * f, y: ys[lo] + (ys[hi] - ys[lo]) * f };
+  },
+
+  start(r) {
+    const id = r.agent || "agent";
+    if (this.agentIndex(id) < 0 && this.agents.length < MAX_AGENTS) {
+      this.agents.push({ id, color: hueOf(id) });
+    }
+    this.flights.set(r.id, {
+      id: r.id, agent: id, color: hueOf(id),
+      state: "wait", phase: null, tryIndex: 0, seat: null,
+      segs: null, ms: 0, t0: Date.now(), pos: null, vel: null, dir: 1,
+      bird: null, birdT0: 0, awayT0: null, awayDir: 1,
+      back: false, err: false, held: false, swapped: false,
+    });
+  },
+
+  segsOf(f) { return (typeof f.segs === "function" ? f.segs() : f.segs) || []; },
+
+  flyTo(f, segs, phase, ms, { back = false, err = false, bird = "req" } = {}) {
+    const get = typeof segs === "function" ? segs : () => segs;
+    const L = this.flat(get())?.L || 200;
+    f.segs = get; f.ms = ms(L); f.t0 = Date.now();
+    f.phase = phase; f.state = "fly"; f.back = back; f.err = err;
+    f.held = false; f.swapped = false;
+    if (bird) {
+      const busy = [...this.flights.values()].some((o) =>
+        o !== f && o.bird === bird && o.agent === f.agent && o.state === "fly");
+      if (!busy) { f.bird = bird; f.birdT0 = Date.now(); f.awayT0 = null; }
+    }
+  },
+
+  advance(f, now) {
+    const r = this.routes.get(f.id);
+    if (!r) { f.state = "gone"; return; }
+    switch (f.state) {
+      case "wait": {
+        const p = this.waitPos(f); if (p) f.pos = p;
+        if (f.tryIndex < (r.tries?.length || 0)) this.beginTry(f, r);
+        else if (r.done) f.state = "gone";
+        return;
+      }
+      case "fly": {
+        const e = easeIO(Math.min(1, (now - f.t0) / f.ms));
+        this.pose(f, e);
+        if (f.phase === "retry" && !f.swapped && f.vel && f.vel.x > 0) {
+          f.swapped = true; f.back = false; f.err = false;
+        }
+        if (now - f.t0 < f.ms) return;
+        if (f.phase === "out" || f.phase === "retry") {
+          f.state = "held"; f.held = true;
+          f.awayT0 = now; f.awayDir = f.dir ?? 1;
+          f.bird = null;
+        } else if (f.phase === "back") {
+          this.ticks.set(f.agent, now);
+          f.awayT0 = now; f.awayDir = -1; f.bird = null; f.held = false;
+          f.state = "away";
+        }
+        return;
+      }
+      case "away": {
+        if (now - f.awayT0 > 450) f.state = "gone";
+        return;
+      }
+      case "held": {
+        const s = this.acctBox(f.seat);
+        if (s) f.pos = { x: s.x1 - 7, y: s.cy };
+        const tr = r.tries?.[f.tryIndex];
+        if (!tr) { f.held = false; f.state = r.done ? "gone" : "wait"; return; }
+        if (!tr.done) return;
+        f.held = false;
+        const ok = tr.status >= 200 && tr.status < 400;
+        if (ok) { f.state = "waitDone"; return; }
+        this.shakes.set(f.seat, now);
+        const last = f.tryIndex >= (r.tries?.length || 0) - 1;
+        const over = r.done || (!tr.rest && !tr.credits && (!tr.again || tr.gone)) || last;
+        const nextSeat = this.seatOf(r, f.tryIndex + 1);
+        if (!over && nextSeat && nextSeat !== f.seat) {
+          f.prevSeat = f.seat; f.seat = nextSeat; f.tryIndex++;
+          this.flyTo(f, () => this.retrySegs(f, f.prevSeat) || [], "retry",
+            (/** @type {number} */ L) => Math.max(1600, Math.min(6400, 4400 * L / 400)), { back: true, err: true, bird: "res" });
+        } else {
+          if (!this.backSegs(f)) { f.state = "gone"; return; }
+          this.flyTo(f, () => this.backSegs(f) || [], "back",
+            (/** @type {number} */ L) => Math.max(1680, Math.min(7200, 5600 * L / 900)), { back: true, err: true, bird: "res" });
+        }
+        return;
+      }
+      case "waitDone": {
+        const s = this.acctBox(f.seat);
+        if (s) f.pos = { x: s.x1 - 7, y: s.cy };
+        if (!r.done) return;
+        if (!this.backSegs(f)) { f.state = "gone"; return; }
+        this.flyTo(f, () => this.backSegs(f) || [], "back",
+          (/** @type {number} */ L) => Math.max(1680, Math.min(7200, 5600 * L / 900)), { back: true, err: false, bird: "res" });
+        return;
+      }
+    }
+  },
+
+  beginTry(f, r) {
+    if (this.agentIndex(f.agent) < 0) {
+      if (r.done) f.state = "gone";
+      return;
+    }
+    const seat = this.seatOf(r, f.tryIndex);
+    if (!seat) {
+      if (r.done) f.state = "gone";
+      else f.tryIndex++;
+      return;
+    }
+    f.seat = seat;
+    if (!this.outSegs(f)) { f.seat = null; f.tryIndex++; return; }
+    this.flyTo(f, () => this.outSegs(f) || [], "out",
+      (/** @type {number} */ L) => Math.max(1600, Math.min(7200, 5600 * L / 900)), { bird: "req" });
+  },
+
+  pose(f, e) {
+    const poly = this.flat(this.segsOf(f));
+    if (!poly) return;
+    const edge = Math.min(6, poly.L / 4);
+    const d = edge + e * (poly.L - 2 * edge);
+    const pt = this.pointAt(poly, d);
+    const p0 = this.pointAt(poly, d - 3), p1 = this.pointAt(poly, d + 3);
+    let vx = p1.x - p0.x, vy = p1.y - p0.y;
+    if (Math.abs(vx) + Math.abs(vy) < .01) { vx = f.vel?.x ?? (f.back ? -1 : 1); vy = 0; }
+    f.vel = { x: vx, y: vy };
+    f.dir = vx < 0 ? -1 : 1;
+    f.pos = pt;
+  },
+
+  flier(f, now) {
+    const left = f.dir === -1;
+    const sfx = left ? "-l" : "";
+    const W = 27.4, H = 22.3;
+    const ox = f.pos.x - (left ? 1.9 : 25.5), oy = f.pos.y - 14.3;
+    const come = Math.min(1, (now - f.birdT0) / 300);
+    const away = f.awayT0 ? Math.min(1, (now - f.awayT0) / 450) : 0;
+    const dx = -6 * (1 - come) + 14 * away * (f.awayDir || 1);
+    const dy = -10 * (1 - come) - 16 * away;
+    const op = come * (1 - away);
+    /**
+     * @param {string} name
+     * @param {any} color
+     * @param {number} opacity
+     */
+    const part = (name, color, opacity) =>
+      svg(`mods/routing/flier-${name}${sfx}.svg`).absolute().left(ox + dx).top(oy + dy)
+        .w(W).h(H).text_color(color).opacity(opacity * op);
+    const t = /** @type {Record<string, import("gpui-kit").Color>} */ (theme());
+    const body = t.foreground;
+    const u = Math.floor((now - f.birdT0) / 210) % 2 ? "down" : "up";
+    const uf = Math.floor((now - f.birdT0 - 70) / 210) % 2 ? "down" : "up";
+    return [
+      part(`far-${uf}`, body, .45),
+      part("body", body, 1),
+      part("belly", t.raised, 1),
+      part(`near-${u}`, body, 1),
+      part(`bar-${u}`, t.raised, .85),
+    ];
+  },
+
+  stageWires() {
+    const wirePairs = new Map();
+    for (const f of this.flights.values()) {
+      if (!f.seat || f.state === "gone" || f.state === "away") continue;
+      if (this.agentIndex(f.agent) < 0 || this.acctIndex(f.seat) < 0) continue;
+      const r = this.routes.get(f.id);
+      const isLive = Boolean(r && !r.done) && f.phase !== "back";
+      const pairKey = `${f.agent}\u0000${f.seat}`;
+      const prev = wirePairs.get(pairKey);
+      wirePairs.set(pairKey, {
+        agent: f.agent,
+        key: f.seat,
+        live: Boolean(prev?.live || isLive),
+        err: Boolean(prev?.err || f.err),
+      });
+    }
+    for (const r of this.routes.values()) {
+      if (r.done) continue;
+      const agent = r.agent || "agent";
+      if (this.agentIndex(agent) < 0) continue;
+      const key = this.seatEntry(r, r.tries?.[r.tries.length - 1])?.key;
+      if (!key || this.acctIndex(key) < 0) continue;
+      const pairKey = `${agent}\u0000${key}`;
+      const prev = wirePairs.get(pairKey);
+      wirePairs.set(pairKey, { agent, key, live: true, err: prev?.err || false });
+    }
+    const focusAgent = this.hoveredAgent || this.selectedAgent;
+    const focusAcct = this.hoveredAcct || this.selectedAcct;
+    if (focusAgent || focusAcct) {
+      for (const r of this.routes.values()) {
+        const agent = r.agent || "agent";
+        const key = this.seatEntry(r, r.tries?.[r.tries.length - 1])?.key;
+        if (!key || this.agentIndex(agent) < 0 || this.acctIndex(key) < 0) continue;
+        const matchFocus = (focusAgent && agent === focusAgent) ||
+          (focusAcct && key === focusAcct);
+        if (!matchFocus) continue;
+        const pairKey = `${agent}\u0000${key}`;
+        if (!wirePairs.has(pairKey)) {
+          wirePairs.set(pairKey, { agent, key, live: false, err: Boolean(r.status && r.status >= 400) });
+        }
+      }
+    }
+    return [...wirePairs.values()].sort((a, b) => Number(a.live) - Number(b.live));
+  },
+
+  renderStageChildren({ t, pal, sf, g, liveAgents, liveSeats, hasLive, hovering, focusAgent, focusAcct, animNow, now }) {
+    /** @type {import("gpui-kit").Element[]} */
+    const children = [];
+    const orderedWires = this.offline ? [] : this.stageWires();
+    this._streamFocusFlow = this.stageStyle === "stream" && !this.offline && hovering
+      && orderedWires.some((/** @type {any} */ w) =>
+        (focusAgent && w.agent === focusAgent) || (focusAcct && w.key === focusAcct));
+    if (this.stageStyle === "stream") {
+      const livePhaseKeys = new Set();
+      for (const w of orderedWires) livePhaseKeys.add(`${w.agent}\u0000${w.key}`);
+      for (const w of orderedWires) {
+        const key = `${w.agent}\u0000${w.key}`;
+        if (!this._wirePhase.has(key)) this._wirePhase.set(key, this._wirePhaseCursor++);
+      }
+      for (const key of [...this._wirePhase.keys()]) {
+        if (!livePhaseKeys.has(key)) this._wirePhase.delete(key);
+      }
+    }
+    /** @param {any} w */
+    const phaseOf = (w) => this._wirePhase.get(`${w.agent}\u0000${w.key}`) ?? 0;
+    let magpieIdx = 0;
+    const activeWireCount = orderedWires.length;
+    const portDots = new Map();
+    /** @type {import("gpui-kit").Element[]} */
+    const birds = [];
+
+    /**
+     * @param {any} c
+     * @param {number} width
+     */
+    const makeCurve = (c, width) => {
+      const cache = this._curveCache;
+      const key = cache ? `${c.x0.toFixed(1)},${c.y0.toFixed(1)},${c.x3.toFixed(1)},${c.y3.toFixed(1)},${width}` : "";
+      if (cache) {
+        const hit = cache.get(key);
+        if (hit) return hit;
+      }
+      const pb = PathBuilder.stroke(width).move_to(c.x0, c.y0);
+      const path = (Math.abs(c.y3 - c.y0) < 1
+        ? pb.line_to(c.x3, c.y3)
+        : pb.cubic_bezier_to(c.x3, c.y3, c.mx, c.y0, c.mx, c.y3)
+      ).build();
+      if (cache) {
+        if (cache.size > 64) cache.clear();
+        cache.set(key, path);
+      }
+      return path;
+    };
+
+    /** @param {any} c */
+    const getFlat = (c) => {
+      const cache = this._flatCache;
+      const key = cache ? `${c.x0.toFixed(1)},${c.y0.toFixed(1)},${c.x3.toFixed(1)},${c.y3.toFixed(1)}` : "";
+      if (cache && cache.has(key)) return cache.get(key);
+      const poly = this.flat([c.seg]);
+      if (cache) {
+        if (cache.size > 64) cache.clear();
+        cache.set(key, poly);
+      }
+      return poly;
+    };
+
+    /**
+     * @param {any} poly
+     * @param {number} s0
+     * @param {number} s1
+     * @param {number} width
+     */
+    const sliceCurvePath = (poly, s0, s1, width) => {
+      if (!poly || s1 - s0 < 0.6) return null;
+      const p0 = this.pointAt(poly, s0);
+      let pb = PathBuilder.stroke(width).move_to(p0.x, p0.y);
+      const steps = Math.max(1, Math.ceil((s1 - s0) / 4.5));
+      const { len } = poly;
+      let cursor = 0;
+      for (let step = 1; step <= steps; step++) {
+        const s = Math.max(0, Math.min(poly.L, s0 + ((s1 - s0) * step) / steps));
+        while (cursor < len.length - 2 && len[cursor + 1] <= s) cursor++;
+        const lo = cursor, hi = cursor + 1;
+        const f = len[hi] > len[lo] ? (s - len[lo]) / (len[hi] - len[lo]) : 0;
+        pb = pb.line_to(poly.xs[lo] + (poly.xs[hi] - poly.xs[lo]) * f,
+          poly.ys[lo] + (poly.ys[hi] - poly.ys[lo]) * f);
+      }
+      return pb.build();
+    };
+
+    for (const w of orderedWires) {
+      const c = this.curveBetween(this.agentIndex(w.agent), this.acctIndex(w.key), g);
+      if (!c) continue;
+      const shaking = this.shakes.has(w.key);
+      const color = shaking ? pal.err : hueOf(w.agent);
+      const matched = (focusAgent && w.agent === focusAgent) ||
+        (focusAcct && w.key === focusAcct);
+      const dimFactor = hovering ? (matched ? 1 : 0.16) : (hasLive && !w.live && !shaking ? 0.35 : 1);
+      const strokeW = matched ? 2 : (w.live ? 1.5 : 1.25);
+      const wireActive = this.stageStyle === "stream"
+        || (w.live || shaking) && (!hovering || matched);
+
+      if (wireActive) {
+        if (this.stageStyle === "stream") {
+          /** @param {number} a */
+          const dim = (a) => a * dimFactor;
+          const glowPath = makeCurve(c, 3.5);
+          children.push(div().id(`wire-glow-${w.agent}-${w.key}`).absolute().left(0).top(0).size_full()
+            .loop("opacity", { from: dim(0.04), to: dim(0.10), period: 1600 })
+            .child(window.paint_path(glowPath, color).absolute().left(0).top(0).size_full()));
+
+          const corePath = makeCurve(c, 1.25);
+          children.push(div().id(`wire-core-${w.agent}-${w.key}`).absolute().left(0).top(0).size_full()
+            .child(window.paint_path(corePath, rgba(color, dim(0.24))).absolute().left(0).top(0).size_full()));
+
+          const poly = getFlat(c);
+          if (poly && poly.L > 12) {
+            const idx = phaseOf(w);
+            const period = 1600;
+            const tailLen = Math.min(56, poly.L * 0.55);
+            const pulses = (poly.L > 115 && activeWireCount <= 3) ? [[0, 1.0], [0.5, 0.55]] : [[0, 1.0]];
+            let arrivalBloom = 0;
+
+            for (const [phaseOff, intensity] of pulses) {
+              const u = (((animNow + idx * 470) % period) / period + phaseOff) % 1;
+              const p = easeIO(u);
+              const headS = p * poly.L;
+              const tailStart = Math.max(0, headS - tailLen);
+              const env = Math.min(1, Math.sin(Math.PI * p) * 2.8);
+              const op = env * intensity;
+              if (p > 0.85) {
+                arrivalBloom = Math.max(arrivalBloom, ((p - 0.85) / 0.15) * intensity);
+              }
+              if (op <= 0.02 || headS <= tailStart + 0.6) continue;
+
+              const span = headS - tailStart;
+              if (intensity >= 0.8) {
+                const bloomStart = tailStart + span * 0.40;
+                const bloomSpan = headS - bloomStart;
+                const bloomSegs = 2;
+                for (let k = 0; k < bloomSegs; k++) {
+                  const seg0 = bloomStart + (bloomSpan * k) / bloomSegs;
+                  const seg1 = bloomStart + (bloomSpan * (k + 1)) / bloomSegs;
+                  const frac = (k + 1) / bloomSegs;
+                  const bloomPath = sliceCurvePath(poly, seg0, seg1, 3.6);
+                  if (bloomPath) {
+                    children.push(window.paint_path(bloomPath, rgba(color, dim(Math.pow(frac, 1.8) * 0.20 * op)))
+                      .absolute().left(0).top(0).size_full());
+                  }
+                }
+              }
+
+              const segs = intensity >= 0.8 ? 5 : 4;
+              for (let k = 0; k < segs; k++) {
+                const seg0 = tailStart + (span * k) / segs;
+                const seg1 = tailStart + (span * (k + 1)) / segs;
+                const frac = (k + 1) / segs;
+                const wSeg = 1.0 + 1.0 * frac;
+                const segPath = sliceCurvePath(poly, seg0, seg1, wSeg);
+                if (segPath) {
+                  children.push(window.paint_path(segPath, rgba(color, dim(Math.pow(frac, 2.0) * 0.88 * op)))
+                    .absolute().left(0).top(0).size_full());
+                }
+              }
+
+              const hp = this.pointAt(poly, headS);
+              if (intensity >= 0.8) {
+                children.push(div().absolute().left(hp.x - 5).top(hp.y - 5).size(10).rounded(5)
+                  .bg(rgba(color, dim(0.14 * op))));
+              }
+              children.push(div().absolute().left(hp.x - 2.5).top(hp.y - 2.5).size(5).rounded(2.5)
+                .bg(rgba(color, dim(0.48 * op))));
+              children.push(div().absolute().left(hp.x - 1.1).top(hp.y - 1.1).size(2.2).rounded(1.1)
+                .bg(rgba(pal.light ? color : "#ffffff", dim(0.95 * op))));
+            }
+
+            if (arrivalBloom > 0.02) {
+              const rSize = 5 + arrivalBloom * 7;
+              const fade = dim(1 - arrivalBloom * 0.72);
+              children.push(div().absolute().left(c.x3 - rSize / 2).top(c.y3 - rSize / 2)
+                .size(rSize).rounded(rSize / 2).border(1).border_color(rgba(color, 0.55 * fade)));
+            }
+          }
+        } else {
+          const glowPath = makeCurve(c, 3.5);
+          children.push(div().id(`wire-glow-${w.agent}-${w.key}`).absolute().left(0).top(0).size_full()
+            .loop("opacity", { from: 0.08, to: 0.20, period: 1400 })
+            .child(window.paint_path(glowPath, color).absolute().left(0).top(0).size_full()));
+
+          const corePath = makeCurve(c, strokeW);
+          children.push(div().id(`wire-core-${w.agent}-${w.key}`).absolute().left(0).top(0).size_full()
+            .loop("opacity", { from: 0.58, to: 0.92, period: 1400 })
+            .child(window.paint_path(corePath, color).absolute().left(0).top(0).size_full()));
+
+          if (this.stageStyle === "magpie") {
+            const poly = getFlat(c);
+            if (poly && poly.L > 12) {
+              const idx = magpieIdx++;
+              const shuttleMs = 2400;
+              const u = ((animNow + idx * 1180) % shuttleMs) / shuttleMs;
+              const goingLeft = u >= 0.5;
+              const p = easeIO(goingLeft ? (u - 0.5) * 2 : u * 2);
+              const edge = Math.min(4, poly.L * 0.10);
+              const dist = goingLeft
+                ? (poly.L - edge - p * (poly.L - 2 * edge))
+                : (edge + p * (poly.L - 2 * edge));
+              const pt = this.pointAt(poly, dist);
+              const bob = Math.sin(animNow / 115 + idx * 2.1) * 1.1;
+              const op = Math.min(1, Math.sin(Math.PI * p) * 3.2);
+              if (op > 0.02) {
+                const BIRD = 15;
+                const birdSvg = goingLeft ? "mods/routing/icons/magpie-l.svg" : "mods/routing/icons/magpie.svg";
+                const birdLeft = pt.x - (goingLeft ? 0.5 : 14.5);
+                const birdTop = pt.y - 4.2 + bob;
+                birds.push(div().absolute().left(pt.x - 3.5).top(pt.y - 3.5).size(7).rounded(3.5)
+                  .bg(color).opacity(0.28 * op));
+                birds.push(div().absolute().left(pt.x - 1.75).top(pt.y - 1.75).size(3.5).rounded(1.75)
+                  .bg(color).opacity(0.95 * op));
+                birds.push(svg(birdSvg).absolute().left(birdLeft).top(birdTop).size(BIRD)
+                  .text_color(t.foreground).opacity(0.92 * op));
+              }
+            }
+          }
+        }
+      } else {
+        const corePath = makeCurve(c, strokeW);
+        const baseOp = w.live ? 0.78 * dimFactor : (matched ? 0.62 : 0.32 * dimFactor);
+        children.push(window.paint_path(corePath, color).absolute().left(0).top(0).size_full()
+          .opacity(baseOp));
+      }
+
+      const portActive = this.stageStyle === "stream"
+        ? (w.live || shaking) && (!hovering || matched)
+        : wireActive;
+      const portOp = w.live ? 0.95 * dimFactor : (matched ? 0.75 : 0.45 * dimFactor);
+      const p0Key = `a:${w.agent}`;
+      const p1Key = `s:${w.key}`;
+      const cur0 = portDots.get(p0Key);
+      if (!cur0 || portOp > cur0.op || portActive) {
+        portDots.set(p0Key, { key: p0Key, x: c.x0, y: c.y0, color, op: portOp, live: Boolean(cur0?.live || portActive) });
+      }
+      const cur1 = portDots.get(p1Key);
+      if (!cur1 || portOp > cur1.op || portActive) {
+        portDots.set(p1Key, { key: p1Key, x: c.x3, y: c.y3, color, op: portOp, live: Boolean(cur1?.live || portActive) });
+      }
+    }
+
+    for (const p of portDots.values()) {
+      if (p.live) {
+        children.push(div().id(`port-live-${p.key}`).absolute().left(p.x - 2).top(p.y - 2).size(4).rounded(2)
+          .bg(p.color).loop("opacity", { from: 0.55, to: 1.0, period: 1100 }));
+      } else {
+        children.push(div().absolute().left(p.x - 1.75).top(p.y - 1.75).size(3.5).rounded(2)
+          .bg(p.color).opacity(p.op));
+      }
+    }
+
+    /** @param {any} key */
+    const shake = (key) => {
+      const t0 = this.shakes.get(key);
+      if (t0 === undefined) return 0;
+      const p = (now - t0) / 450;
+      return p < .2 ? -5 * p / .2 : p < .4 ? -5 + 9 * (p - .2) / .2 : p < .6 ? 4 - 6 * (p - .4) / .2 : p < .8 ? -2 + 3 * (p - .6) / .2 : 1 - (p - .8) / .2;
+    };
+
+    const pillCli = this.cliControlState();
+    for (let i = 0; i < this.agents.length; i++) {
+      const a = this.agents[i], b = g.agent(i);
+      const on = liveAgents.has(a.id), ticked = this.ticks.has(a.id);
+      const hovered = this.hoveredAgent === a.id;
+      const selected = this.selectedAgent === a.id;
+      const cliAgent = resolveCliAgent(a.id);
+      const canCli = Boolean(cliAgent && pillCli.writable);
+      const iconName = resolveIconName(a.id, this.providerIcons);
+      const leading = iconName !== "generic"
+        ? div().id(`agent-icon-${a.id}`).size(13).flex_none().flex().items_center().justify_center()
+            .rounded(3).overflow_hidden()
+            .child(iconNamed(iconName, 13, a.color))
+        : div().id(`agent-icon-${a.id}`).size(13).flex_none().flex().items_center().justify_center()
+            .child(div().size(6).rounded(3).bg(a.color));
+      const showCliHint = hovered && canCli;
+      children.push(h_flex().id(`agent-pill-${a.id}`).absolute().left(b.x1 + shake(a.id)).top(b.cy - 13).w(g.agentW).h(26)
+        .items_center().gap(4).px(5).rounded(7).overflow_hidden().cursor_pointer()
+        .bg(selected ? t.selected : on ? rgba(a.color, 0.08) : hovered ? t.raised : sf.stagePillBg)
+        .border(1).border_color(selected ? t.accent : on ? rgba(a.color, 0.85) : hovered ? t.selected : t.border)
+        .when(!on && hasLive && !hovered && !selected, el => el.opacity(0.48))
+        .on_hover((isOn, cx2) => {
+          const prev = this.hoveredAgent;
+          if (isOn) this.hoveredAgent = a.id;
+          else if (prev === a.id) this.hoveredAgent = null;
+          if (prev !== this.hoveredAgent) cx2.notify();
+        })
+        .when(canCli, el => el.on_mouse_down("right", (_e, cx2) => {
+          cx2.stop_propagation();
+          this.spawnAction(cx2, (/** @type {any} */ cx3) => this.openAgentMenu(a.id, i, cx3));
+        }))
+        .on_click((_, cx2) => {
+          this.selectedAgent = selected ? null : a.id;
+          this.selectedAcct = null;
+          this.selectedSource = null;
+          cx2.notify();
+        })
+        .child(leading)
+        .child(div().text_size(11).font_semibold().min_w(0).overflow_hidden().whitespace_nowrap()
+          .text_color(ticked ? t.accent : (on || hovered || selected) ? t.foreground : t.muted)
+          .child(this.fitText(agentLabel(a.id), 11, Math.max(12, g.agentW - 29), true)))
+        .when(showCliHint, el => el.child(div().absolute().right(3).top(4).bottom(4).px(3).rounded(4)
+          .bg((selected && t.selected) ? t.selected : t.raised).flex().items_center().text_size(10).text_color(t.muted).child("⋯"))));
+    }
+
+    const {
+      BORDER, PAD_X, SEP_GAP, SEP_W, DIVIDER_W,
+      acctW: pillW, rows: acctRows,
+    } = g.acctLayout;
+
+    for (let j = 0; j < acctRows.length; j++) {
+      const spec = acctRows[j];
+      const a = spec.a;
+      const b = g.acct(j);
+      const hot = liveSeats.get(a.key);
+      const hovered = this.hoveredAcct === a.key;
+      const selected = this.selectedAcct === a.key;
+      const errShake = this.shakes.has(a.key);
+      const hotColor = errShake ? pal.err : hot;
+
+      let rowNameMax = 0, rowModelMax = 0, nameTxt = "", modelTxt = "";
+      if (!spec.model) {
+        rowNameMax = Math.max(0, pillW - BORDER - PAD_X * 2);
+        nameTxt = this.fitText(spec.name, 11, rowNameMax, true);
+      } else {
+        const rowInnerW = Math.max(0, pillW - BORDER - PAD_X * 2 - DIVIDER_W);
+        if (spec.nameW + spec.modelW <= rowInnerW) {
+          rowNameMax = spec.nameW;
+          rowModelMax = spec.modelW;
+        } else {
+          const minNameW = Math.min(spec.nameW, Math.max(28, Math.round(rowInnerW * 0.30)));
+          rowModelMax = Math.min(spec.modelW, Math.max(0, rowInnerW - minNameW));
+          rowNameMax = Math.min(spec.nameW, Math.max(0, rowInnerW - rowModelMax));
+        }
+        nameTxt = this.fitText(spec.name, 11, rowNameMax, true);
+        modelTxt = this.fitText(spec.model, 9.5, rowModelMax, false);
+      }
+
+      children.push(h_flex().id(`acct-pill-${a.key}`).absolute().left(b.x1 + shake(a.key)).top(b.cy - 13)
+        .w(pillW).h(26).overflow_hidden()
+        .items_center().px(PAD_X).rounded(7).cursor_pointer()
+        .bg(selected ? t.selected : hot ? rgba(hotColor, 0.07) : hovered ? t.raised : sf.stagePillBg)
+        .border(1)
+        .border_color(errShake ? pal.err : selected ? t.accent : hot ? rgba(hot, 0.75) : hovered ? t.selected : t.border)
+        .when(!hot && hasLive && !hovered && !selected, el => el.opacity(0.48))
+        .on_hover((isOn, cx2) => {
+          const prev = this.hoveredAcct;
+          if (isOn) this.hoveredAcct = a.key;
+          else if (prev === a.key) this.hoveredAcct = null;
+          if (prev !== this.hoveredAcct) cx2.notify();
+        })
+        .on_click((_, cx2) => {
+          this.selectedAcct = selected ? null : a.key;
+          this.selectedAgent = null;
+          this.selectedSource = null;
+          cx2.notify();
+        })
+        .when(Boolean(nameTxt), el => el
+          .child(div().text_size(11).font_semibold().flex_none().min_w(0).max_w(rowNameMax)
+            .overflow_hidden().whitespace_nowrap()
+            .text_color((hot || hovered || selected) ? t.foreground : t.muted)
+            .child(nameTxt)))
+        .when(Boolean(nameTxt && modelTxt), el => el
+          .child(div().mx(SEP_GAP).w(SEP_W).h(10).flex_none()
+            .bg(hot ? rgba(hotColor, 0.35) : t.border)))
+        .when(Boolean(modelTxt), el => el
+          .child(div().text_size(9.5).text_color(t.dim).flex_1().min_w(0).max_w(rowModelMax)
+            .overflow_hidden().whitespace_nowrap()
+            .child(modelTxt))));
+    }
+
+    for (const b of birds) children.push(b);
+    return children;
+  },
+};

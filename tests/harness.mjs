@@ -17,7 +17,7 @@ export const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "
 export const MAIN = path.join(ROOT, "mods/routing/main.js");
 export const REPO = "dorokuma/herdr-magpie";
 
-const IMPORT = /^import\s*\{([^}]*)\}\s*from\s*"([^"]+)";[ \t]*$/gm;
+const IMPORT = /^import\s*\{([\s\S]*?)\}\s*from\s*"([^"]+)";[ \t]*$/gm;
 const HOST = ["gpui-kit", "gpui-base", "herdr"];
 let seq = 0;
 const made = [];
@@ -64,7 +64,7 @@ function recorder(label, seed) {
         // loop()'s from/to is kept too, so a beam's breathing bounds are the
         // ones the frame actually asked for, and border_color the ring's.
         if (["opacity", "cursor_pointer", "text_color", "bg", "tooltip", "on_hover", "on_click",
-          "on_mouse_down", "on_mouse_up", "on_window_mouse_up",
+          "on_mouse_down", "on_mouse_up", "on_window_mouse_up", "on_size_change",
           "pt", "pb", "ml", "track_scroll", "flex_none", "overflow_y_scroll", "font_semibold",
           "text_size", "font_medium",
           "size", "left", "right", "top", "bottom", "h", "w", "min_w", "max_w", "border_color", "loop", "transition"].includes(k)) {
@@ -238,8 +238,8 @@ export function realExec(cmd, args = [], opts = {}) {
 //   home    what appHome() answers: the folder holding mods/ and layouts/.
 //   window  what herdr's window() answers: a function returning the window's
 //           metadata, or null as it does during `herdr-app check`.
-export async function loadMod({ source, home, exec, store, window: windowFn, theme: themeOverride, checking: checkingFn, layout: layoutFn, props: propsFn, layoutOptions: layoutOptionsFn } = {}) {
-  const src = source ?? fs.readFileSync(MAIN, "utf8");
+export async function loadMod({ source, files, home, exec, store, window: windowFn, theme: themeOverride, checking: checkingFn, layout: layoutFn, props: propsFn, layoutOptions: layoutOptionsFn } = {}) {
+  const modDir = path.dirname(MAIN);
   const notes = [];
   const env = {
     home: home ?? tmpdir("home"),
@@ -282,27 +282,64 @@ export async function loadMod({ source, home, exec, store, window: windowFn, the
   });
   (globalThis.__herdrMagpie ??= {})[id] = { mods: hostModules(env, pathBuilds, shared, themeOverride), localStorage: st, window: windowProxy };
 
-  const swapped = [];
-  let body = src.replace(IMPORT, (_all, names, from) => {
-    swapped.push(from);
-    // `import { a, b as c }` becomes destructuring `const { a, b: c }`: the
-    // `as` form is not valid inside braces, only the colon one is
-    const destructured = names.split(",").map((n) => {
-      const m = /^\s*([A-Za-z_$][\w$]*)\s+as\s+([A-Za-z_$][\w$]*)\s*$/.exec(n);
-      return m ? `${m[1]}: ${m[2]}` : n;
-    }).join(",");
-    return `const {${destructured}} = __host.mods[${JSON.stringify(from)}];`;
-  });
-  const unknown = swapped.filter((m) => !HOST.includes(m));
-  if (unknown.length) throw new Error(`main.js imports a module the harness has no stand-in for: ${unknown.join(", ")}`);
-  if (/^\s*import\s/m.test(body)) throw new Error("main.js has an import the harness could not rewrite (not `import { a, b } from \"x\";` on one line)");
-  if (!swapped.includes("herdr")) throw new Error("main.js no longer imports from \"herdr\": the harness would be testing nothing");
-  body = `const __host = globalThis.__herdrMagpie[${JSON.stringify(id)}];\n`
-    + "const localStorage = __host.localStorage;\nconst window = __host.window;\n" + body;
+  const readModFile = (rel) => {
+    if (files && Object.hasOwn(files, rel)) return files[rel];
+    if (rel === "main.js" && source != null) return source;
+    if (source == null && files == null) return fs.readFileSync(path.join(modDir, rel), "utf8");
+    throw new Error(`mod file missing from loadMod inputs: ${rel}`);
+  };
 
-  const file = path.join(tmpdir("mod"), "main.mjs");
-  fs.writeFileSync(file, body);
-  const Routing = (await import(pathToFileURL(file).href)).default;
+  const mainSwapped = [];
+  const queue = ["main.js"];
+  const visited = new Set();
+  const outFiles = new Map();
+  while (queue.length) {
+    const rel = queue.shift();
+    if (visited.has(rel)) continue;
+    visited.add(rel);
+    const raw = readModFile(rel);
+    const relImports = [];
+    const body = raw.replace(IMPORT, (all, names, from) => {
+      if (from.startsWith("./")) {
+        const target = path.posix.normalize(path.posix.join(path.posix.dirname(rel), from));
+        if (target.startsWith("../")) throw new Error(`${rel} imports outside mod folder: ${from}`);
+        if (!visited.has(target)) queue.push(target);
+        relImports.push(all.trim());
+        return "";
+      }
+      if (!HOST.includes(from)) {
+        throw new Error(`${rel} imports a module the harness has no stand-in for: ${from}`);
+      }
+      if (rel === "main.js") mainSwapped.push(from);
+      // `import { a, b as c }` becomes destructuring `const { a, b: c }`: the
+      // `as` form is not valid inside braces, only the colon one is
+      const destructured = names.split(",").map((n) => {
+        const m = /^\s*([A-Za-z_$][\w$]*)\s+as\s+([A-Za-z_$][\w$]*)\s*$/.exec(n);
+        return m ? `${m[1]}: ${m[2]}` : n;
+      }).join(",");
+      return `const {${destructured}} = __host.mods[${JSON.stringify(from)}];`;
+    });
+    if (/^\s*import\s/m.test(body)) {
+      throw new Error(`${rel} has an import the harness could not rewrite (not \`import { a, b } from "x";\`)`);
+    }
+    const header = [
+      ...relImports,
+      `const __host = globalThis.__herdrMagpie[${JSON.stringify(id)}];`,
+      "const localStorage = __host.localStorage;",
+      "const window = __host.window;",
+    ].join("\n") + "\n";
+    outFiles.set(rel, header + body);
+  }
+  if (!mainSwapped.includes("herdr")) throw new Error("main.js no longer imports from \"herdr\": the harness would be testing nothing");
+
+  const dir = tmpdir("mod");
+  fs.writeFileSync(path.join(dir, "package.json"), '{"type":"module"}\n');
+  for (const [rel, text] of outFiles) {
+    const dest = path.join(dir, rel);
+    fs.mkdirSync(path.dirname(dest), { recursive: true });
+    fs.writeFileSync(dest, text);
+  }
+  const Routing = (await import(pathToFileURL(path.join(dir, "main.js")).href)).default;
   if (typeof Routing !== "function") throw new Error("main.js has no default export class");
 
   // Background tasks are queued for tests to run with their own context.
@@ -417,8 +454,28 @@ export async function loadTabsMod({ spaces: spacesFn, panes: panesFn, checking: 
   fs.writeFileSync(path.join(dir, "main.mjs"), rewrite(source.main));
   const Tabs = (await import(pathToFileURL(path.join(dir, "main.mjs")).href)).default;
   const sidebar = await import(pathToFileURL(path.join(dir, "sidebar.mjs")).href);
-  const cx = { redraws: 0, stops: 0, notify() { this.redraws++; }, stop_propagation() { this.stops++; } };
-  cx.timer = { after: () => ({ cancel() {} }) };
+  const cx = { redraws: 0, stops: 0, timers: [], notify() { this.redraws++; }, stop_propagation() { this.stops++; } };
+  let now = 0;
+  const pending = new Set();
+  cx.timer = {
+    every: (ms, fn) => { cx.timers.push({ ms, fn }); },
+    after: (ms, fn) => {
+      const task = { at: now + ms, fn };
+      pending.add(task);
+      return { cancel: () => pending.delete(task) };
+    },
+  };
+  cx.advance = (ms) => {
+    const until = now + ms;
+    for (;;) {
+      const next = [...pending].sort((a, b) => a.at - b.at)[0];
+      if (!next || next.at > until) break;
+      pending.delete(next);
+      now = next.at;
+      next.fn(cx);
+    }
+    now = until;
+  };
   return { Tabs, sidebar, cx, shared, store: st, runs };
 }
 
@@ -548,7 +605,19 @@ export function releasedMods() {
     .sort((a, b) => { const x = num(a.version), y = num(b.version); return x[0] - y[0] || x[1] - y[1] || x[2] - y[2]; })
     .map((t) => {
       const s = spawnSync("git", ["-C", ROOT, "show", `${t.tag}:mods/routing/main.js`], { encoding: "utf8", maxBuffer: 64 << 20 });
-      return { ...t, source: s.status === 0 ? s.stdout : "" };
+      const source = s.status === 0 ? s.stdout : "";
+      if (!source) return { ...t, source: "" };
+      const ls = spawnSync("git", ["-C", ROOT, "ls-tree", "-r", "--name-only", `${t.tag}:mods/routing`], { encoding: "utf8" });
+      const jsFiles = ls.status === 0 ? ls.stdout.split("\n").filter((f) => f.endsWith(".js") && f !== "main.js") : [];
+      let files = null;
+      if (jsFiles.length) {
+        files = { "main.js": source };
+        for (const rel of jsFiles) {
+          const fsRes = spawnSync("git", ["-C", ROOT, "show", `${t.tag}:mods/routing/${rel}`], { encoding: "utf8", maxBuffer: 64 << 20 });
+          if (fsRes.status === 0) files[rel] = fsRes.stdout;
+        }
+      }
+      return { ...t, source, files };
     })
     .filter((t) => t.source);
 }

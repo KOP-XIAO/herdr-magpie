@@ -83,11 +83,15 @@ function assertRedirectScript(body, asset, label) {
 const num = (v) => v.split(".").map(Number);
 const older = (a, b) => { const x = num(a), y = num(b); return (x[0] - y[0] || x[1] - y[1] || x[2] - y[2]) < 0; };
 const released = V ? spawnSync("git", ["-C", ROOT, "show", `v${V}:mods/routing/main.js`], { encoding: "utf8", maxBuffer: 64 << 20 }) : null;
+const ROUTING_MODULES = ["main.js", "utils.js", "updater.js", "popovers.js", "gateway.js", "quota.js", "stage.js"];
 
 test(`the pill takes the previous release to ${V}, over the network`, { skip }, async () => {
   assert.equal(released.status, 0, `tag v${V} is not in this checkout`);
   // the install most people are on when a release lands: the one before it
-  const prev = releasedMods().filter((t) => /^ {2}updateScript\(/m.test(t.source) && older(t.version, V)).pop();
+  const prev = releasedMods().filter((t) => {
+    const all = [t.source, ...Object.values(t.files || {})].join("\n");
+    return /^ {2}updateScript\(/m.test(all) && older(t.version, V);
+  }).pop();
   assert.ok(prev, `no release older than ${V} with an updater in this checkout (git fetch --tags)`);
 
   const home = tmpdir("home");
@@ -96,7 +100,7 @@ test(`the pill takes the previous release to ${V}, over the network`, { skip }, 
   // environment the one-line install test uses
   const stripped = cleanEnv();
   const exec = (cmd, args = [], opts = {}) => realExec(cmd, args, { ...opts, env: stripped });
-  const m = await loadMod({ source: prev.source, home, exec });
+  const m = await loadMod({ source: prev.source, files: prev.files, home, exec });
   const o = m.make({ configReady: true });
   await o.readModVersion();
   o.announceVersion();
@@ -112,6 +116,9 @@ test(`the pill takes the previous release to ${V}, over the network`, { skip }, 
   assert.equal(o.updateError, "", "installed without an error");
   assert.equal(fs.readFileSync(path.join(r, "VERSION"), "utf8").trim(), V);
   assert.equal(fs.readFileSync(path.join(r, "main.js"), "utf8"), released.stdout, `main.js is the one tagged v${V}`);
+  for (const f of ROUTING_MODULES) {
+    assert.ok(fs.existsSync(path.join(r, f)), `mods/routing/${f} laid down`);
+  }
   assert.equal(fs.readFileSync(path.join(r, "config.json"), "utf8"), '{"remote":"my-box","mine":true}', "config.json kept");
   assert.ok(fs.existsSync(path.join(home, "mods/tabs-routing/main.js"))
     && fs.existsSync(path.join(home, "mods/tabs-routing/sidebar.js"))
@@ -201,4 +208,7 @@ test(`the one-line installer's verified installer bytes install ${V}`, { skip },
   assert.equal(r.status, 0, r.stderr);
   assert.equal(fs.readFileSync(path.join(home, "mods/routing/VERSION"), "utf8").trim(), V);
   assert.equal(fs.readFileSync(path.join(home, "mods/routing/main.js"), "utf8"), released.stdout, `main.js is the one tagged v${V}`);
+  for (const f of ROUTING_MODULES) {
+    assert.ok(fs.existsSync(path.join(home, "mods/routing", f)), `mods/routing/${f} laid down`);
+  }
 });

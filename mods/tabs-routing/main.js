@@ -5,11 +5,16 @@ import { SIDEBAR, DEFAULT_SIDEBAR_WIDTH, expanded, findNode, railWidth, sidebarM
 
 
 // Same as the agents mod: drops a status glyph, keeps a leading bracket or quote.
+/** @param {string | null | undefined} s */
 const clean = (s) => (s ?? "").replace(/^[^\p{L}\p{N}\p{Ps}\p{Pi}]+/u, "").replace(/^\[ [!.] \] /, "").trim();
 const TAB_HEIGHT = 35;
 
 // A tab Herdr named (unnamed, or after its program) follows its agent's live
 // title, as the agents list does; a name the person gave stays.
+/**
+ * @param {any} tab
+ * @param {any} lead
+ */
 function label(tab, lead) {
   const prog = lead?.program?.name;
   const base = tab.named ? tab.name : prog ?? "Terminal";
@@ -21,26 +26,64 @@ function label(tab, lead) {
   return (tab.name === prog || !tab.named) && telling ? live : base;
 }
 
+// Parse #rgb, #rgba, #rrggbb, or #rrggbbaa hex colours; returns [r, g, b] or null.
+/** @param {unknown} hex */
+function parseHexRgb(hex) {
+  const m = /^#([0-9a-f]{3}|[0-9a-f]{4}|[0-9a-f]{6}|[0-9a-f]{8})$/i.exec(String(hex || "").trim());
+  if (!m) return null;
+  let h = m[1];
+  if (h.length === 3 || h.length === 4) {
+    h = [...h].map(c => c + c).join("");
+  }
+  if (h.length === 8) {
+    const a = parseInt(h.slice(6, 8), 16) / 255;
+    if (a < 0.5) return null;
+  }
+  return [
+    parseInt(h.slice(0, 2), 16),
+    parseInt(h.slice(2, 4), 16),
+    parseInt(h.slice(4, 6), 16),
+  ];
+}
+
 // Black or white text, whichever reads better on a program's background.
+/**
+ * @param {string} hex
+ * @returns {import("gpui-kit").Color | null}
+ */
 function inkOn(hex) {
+  const rgb = parseHexRgb(hex);
+  if (!rgb) return null;
+  /** @param {number} v */
   const lin = v => (v /= 255) <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4;
-  const [r, g, b] = [1, 3, 5].map(i => lin(parseInt(hex.slice(i, i + 2), 16)));
+  const [r, g, b] = rgb.map(lin);
   const light = 0.2126 * r + 0.7152 * g + 0.0722 * b;
   return (light + 0.05) / 0.05 >= 1.05 / (light + 0.05) ? "#000000" : "#ffffff";
 }
 
+/**
+ * @param {string} background
+ * @param {string} foreground
+ * @param {number} weight
+ * @returns {import("gpui-kit").Color | null}
+ */
 function mix(background, foreground, weight) {
-  return "#" + [1, 3, 5].map(i => {
-    const base = parseInt(background.slice(i, i + 2), 16);
-    const ink = parseInt(foreground.slice(i, i + 2), 16);
-    return Math.round(base + (ink - base) * weight).toString(16).padStart(2, "0");
-  }).join("");
+  const bg = parseHexRgb(background);
+  const fg = parseHexRgb(foreground);
+  if (!bg || !fg) return null;
+  return /** @type {import("gpui-kit").Color} */ ("#" + bg.map((base, i) =>
+    Math.round(base + (fg[i] - base) * weight).toString(16).padStart(2, "0")).join(""));
 }
 
+/**
+ * @param {any} panel
+ * @param {any} body
+ */
 function shownPanel(panel, body) {
   return panel && !panel.hidden ? body?.active ?? null : null;
 }
 
+/** @returns {Record<string, any>} */
 function savedPanels() {
   try {
     const panels = JSON.parse(localStorage.getItem("panels") ?? "{}");
@@ -51,22 +94,51 @@ function savedPanels() {
 
 export default class Tabs extends View {
   init() {
+    /** @type {string | null} */
     this.pressed = null;
     this.scroll = ScrollHandle.new();
     this.swipe = { acc: 0, steps: 0, at: 0, last: 0 };
+    /** @type {{ wantHidden: boolean } | null} */
+    this.pendingMargin = null;
+    /** @type {{ want: string | null } | null} */
+    this.pending = null;
+    /** @type {string | undefined} */
+    this.selected = undefined;
+    /** @type {number | undefined} */
+    this.selectedIndex = undefined;
+    /** @type {string | undefined} */
+    this.space = undefined;
+    /** @type {string | undefined} */
+    this.sidebarMode = undefined;
+    /** @type {number | undefined} */
+    this.rowWidth = undefined;
+    this.tabWidths = new Map();
+    /** @type {number | null} */
+    this.scrollWidth = null;
+    this._renderGen = 0;
+    /** @type {number} */
+    this._scrollNotifyGen = 0;
   }
 
+  /**
+   * @param {string} space
+   * @param {string | null} value
+   */
   savePanel(space, value) {
     const panels = savedPanels();
     if (checking() || panels[space] === value) return;
     localStorage.setItem("panels", JSON.stringify({ ...panels, [space]: value }));
   }
 
+  /**
+   * @param {string | null} value
+   * @param {any} cx
+   */
   showPanel(value, cx) {
     const pending = { want: value };
     this.pending = pending;
     // The commands and a reset can both land before the next paint.
-    cx?.timer?.after?.(1000, cx => {
+    cx?.timer?.after?.(1000, (/** @type {any} */ cx) => {
       if (this.pending !== pending) return;
       this.pending = null;
       cx.notify();
@@ -79,11 +151,17 @@ export default class Tabs extends View {
     }
   }
 
+  /**
+   * @param {any} space
+   * @param {string | null} value
+   * @param {any} cx
+   */
   choosePanel(space, value, cx) {
     if (space) this.savePanel(space.id, value);
     this.showPanel(value, cx);
   }
 
+  /** @param {any} sidebar */
   syncSidebar(sidebar) {
     const previous = this.sidebarMode;
     const mode = this.sidebarMode = sidebarMode();
@@ -106,6 +184,7 @@ export default class Tabs extends View {
   // small events per gesture: a short swipe or one smoothed notch (about
   // 25 px) switches one tab, a longer swipe keeps going a tab per 60 px, at
   // most one every 100 ms so each shows.
+  /** @param {any} e */
   wheel(e) {
     if (e.delta_lines) {
       if (e.delta_lines.y) run(e.delta_lines.y > 0 ? "tab.prev" : "tab.next");
@@ -127,6 +206,13 @@ export default class Tabs extends View {
 
   // The first space follows the saved layout clicks. Only a space switch
   // restores a panel from the tab row's own store.
+  /**
+   * @param {any} space
+   * @param {any} panel
+   * @param {any} body
+   * @param {string[]} enabled
+   * @param {any} cx
+   */
   syncPanel(space, panel, body, enabled, cx) {
     if (!space || !panel) return;
     const now = shownPanel(panel, body);
@@ -149,12 +235,20 @@ export default class Tabs extends View {
     }
   }
 
+  /** @param {any} cx */
   render(cx) {
-    const t = theme();
+    this._renderGen += 1;
+    const renderGen = this._renderGen;
+    const t = /** @type {Record<string, import("gpui-kit").Color>} */ (theme());
     const space = spaces().find(p => p.active);
     const shown = space?.tabs ?? [];
     const active = shown.findIndex(tab => tab.active);
     const selected = shown[active]?.id;
+    // Prune width entries for tabs no longer shown in the active space.
+    const shownIds = new Set(shown.map(tab => tab.id));
+    for (const id of this.tabWidths.keys()) {
+      if (!shownIds.has(id)) this.tabWidths.delete(id);
+    }
     // One host query and one pass over the panes per frame. The same pass
     // indexes the agent-backed lead for each tab (for the live title) and the
     // active tab's program background (the sheet colour), which used to cost
@@ -170,19 +264,41 @@ export default class Tabs extends View {
         if (!activeZoomed && p.zoomed) activeZoomed = p;
       }
     }
-    const sheetColor = (activeZoomed ?? activeSingle)?.program_background ?? null;
-    const sheetInk = sheetColor && inkOn(sheetColor);
-    const closeInk = sheetColor && mix(sheetColor, sheetInk, 0.78);
-    const root = layout(), sidebar = findNode(root, SIDEBAR.id), w = window();
+    const rawSheetColor = /** @type {any} */ (activeZoomed ?? activeSingle)?.program_background ?? null;
+    const trimmedSheetColor = typeof rawSheetColor === "string" ? rawSheetColor.trim() : "";
+    const sheetColor = trimmedSheetColor && parseHexRgb(trimmedSheetColor)
+      ? /** @type {import("gpui-kit").Color} */ (trimmedSheetColor)
+      : null;
+    const sheetInk = sheetColor ? inkOn(sheetColor) : null;
+    const closeInk = sheetColor && sheetInk ? mix(sheetColor, sheetInk, 0.78) : null;
+    const root = /** @type {any} */ (layout()), sidebar = findNode(root, SIDEBAR.id), w = window();
     rememberWidth(root, sidebar);
     this.syncSidebar(sidebar);
     // With the sidebar gone the sheet would touch the window's edge: give it the same margin as on the right.
+    // Deduplicate layout.show/hide across repeated frames until the host layout reflects the requested visibility.
     const leftMargin = findNode(root, "sheet-left-margin");
-    if (leftMargin && Boolean(leftMargin.hidden) === Boolean(sidebar?.hidden))
-      run(sidebar?.hidden ? "layout.show" : "layout.hide", { id: "sheet-left-margin" });
+    if (leftMargin) {
+      const wantHidden = !sidebar?.hidden;
+      const actualHidden = Boolean(leftMargin.hidden);
+      if (this.pendingMargin && this.pendingMargin.wantHidden === actualHidden) {
+        this.pendingMargin = null;
+      }
+      if (actualHidden !== wantHidden && this.pendingMargin?.wantHidden !== wantHidden) {
+        /** @type {{ wantHidden: boolean }} */
+        const pendingMargin = { wantHidden };
+        this.pendingMargin = pendingMargin;
+        cx?.timer?.after?.(1000, (/** @type {any} */ cx2) => {
+          if (this.pendingMargin !== pendingMargin) return;
+          this.pendingMargin = null;
+          cx2.notify();
+        });
+        run(wantHidden ? "layout.hide" : "layout.show", { id: "sheet-left-margin" });
+      }
+    }
+    const zoom = /** @type {number} */ (settings().zoom) || 1;
     // Old saved rails and a dragged-narrow sidebar can be smaller than the window buttons.
     const lightsPadding = w?.platform === "macos" && w.titlebar === "none" && !w.fullscreen && root?.traffic_lights
-      ? Math.max(0, (root.traffic_lights[0] + 64) / settings().zoom - (sidebar?.hidden ? 0 : sidebar?.size?.px ?? 0))
+      ? Math.max(0, (root.traffic_lights[0] + 64) / zoom - (sidebar?.hidden ? 0 : sidebar?.size?.px ?? 0))
       : 0;
     if (selected !== this.selected || active !== this.selectedIndex) {
       this.selected = selected;
@@ -193,7 +309,7 @@ export default class Tabs extends View {
     const basePanels = Array.isArray(rawPanels) ? rawPanels : ["files", "changes"];
     const enabled = basePanels.includes("routing") ? basePanels : [...basePanels, "routing"];
     const windows = w?.platform === "windows";
-    const rowWidth = (this.rowWidth ?? Infinity) / settings().zoom;
+    const rowWidth = (this.rowWidth ?? Infinity) / zoom;
     const captions = w?.buttons ? 3 * (windows ? 28 : 22) + 2 * 8 + 16 : 0;
     const restore = sidebar?.hidden ? 28 : 0;
     const compact = rowWidth - Math.max(11, lightsPadding) - 12 - captions - restore - 28 < 90;
@@ -213,11 +329,35 @@ export default class Tabs extends View {
     const tabWidth = tabRoom - usedPanels;
     const narrowTab = tabWidth < 145;
 
+    /**
+     * @param {any} _e
+     * @param {any} cx
+     */
     const stop = (_e, cx) => cx.stop_propagation();
+    /**
+     * @param {string} id
+     * @param {any} icon
+     * @param {string} label
+     * @param {any} action
+     */
     const button = (id, icon, label, action, round = false, size = round ? 22 : 28) => div().id(id).size(size).flex_none().flex().items_center().justify_center()
       .rounded(round ? size / 2 : 6).when(round, el => el.bg(t.raised)).text_color(t.muted).hover(s => s.bg(t.hover).text_color(t.foreground))
       .accessibility_label(label).tooltip(label).on_mouse_down("left", stop).on_click(action).child(icon);
+    /** @param {string} side */
     const foot = side => svg(`mods/tabs-routing/foot-${side}.svg`).size(9).absolute().bottom(0).text_color(sheetColor ?? t.background);
+    /** @param {any} cx2 */
+    const scrollToActive = (cx2) => {
+      if (active < 0) return;
+      this.scroll.scroll_to_item(active);
+      if (this._scrollNotifyGen !== renderGen) {
+        this._scrollNotifyGen = renderGen;
+        cx2.notify();
+      }
+    };
+    /**
+     * @param {import("herdr").TabInfo} c
+     * @param {number} i
+     */
     const item = (c, i) => {
       const lead = leadByTab.get(c.id);
       const program = lead?.program;
@@ -248,14 +388,25 @@ export default class Tabs extends View {
           .on_mouse_down("left", stop).on_click((_e, cx) => { cx.stop_propagation(); run("tab.close", { id: c.id }); }).child(svg("mods/pane/close.svg").size(12))));
       return h_flex().id(`tab-slot-${c.id}`).relative().h(TAB_HEIGHT).items_start().flex_none()
         .when(c.active && !compact, el => el.px(9))
-        // A rename or status dot on this or an earlier tab can push the active one out.
-        .when(i <= active, el => el.on_size_change((_size, cx) => { this.scroll.scroll_to_item(active); cx.notify(); }))
+        // A rename or status dot on this or an earlier tab can push the active one out;
+        // ignore unchanged widths and coalesce notifications within one render frame.
+        .when(i <= active, el => el.on_size_change((size, cx2) => {
+          const width = size?.width;
+          if (width !== undefined && this.tabWidths.get(c.id) === width) return;
+          if (width !== undefined) this.tabWidths.set(c.id, width);
+          scrollToActive(cx2);
+        }))
         .child(tab)
         .when(c.active && !compact, el => el.child(foot("left").left(0)))
         .when(c.active && !compact, el => el.child(foot("right").right(0)));
     };
     const panel = findNode(root, "panel"), body = findNode(root, "panel-body");
     this.syncPanel(space, panel, body, enabled, cx);
+    /**
+     * @param {string} id
+     * @param {string} label
+     * @param {string} icon
+     */
     const panelButton = (id, label, icon) => {
       const on = panel && !panel.hidden && body?.active === id;
       return h_flex().id(`panel-${id}`).h(28).px(9).gap(6).flex_none().items_center().rounded(7)
@@ -264,10 +415,11 @@ export default class Tabs extends View {
         .hover(s => s.bg(t.hover)).on_mouse_down("left", stop)
         .on_click((_e, cx) => this.choosePanel(space, on ? null : id, cx)).child(svg(icon).size(14)).when(panelLabels, el => el.child(label));
     };
+    /** @param {string} name */
     const windowIcon = name => svg(`mods/tabs-routing/win-${name}.svg`).size(windows && !compact ? 16 : 14);
     const captionSize = compact ? 20 : windows ? 28 : 22;
     return h_flex().id("sheet-tab-row").relative().size_full().min_w(0).pl(left).pr(right)
-      .on_size_change(({ width }, cx) => {
+      .on_size_change((/** @type {{ width: number }} */ { width }, cx) => {
         if (width === this.rowWidth) return;
         this.rowWidth = width;
         cx.notify();
@@ -282,7 +434,12 @@ export default class Tabs extends View {
           .on_click(toggleSidebar).child(svg("mods/workspace-chrome/sidebar.svg").size(15)))))
       .child(div().relative().flex_initial().min_w(0).h_full()
         .child(h_flex().id("tab-scroll").h_full().items_end().overflow_x_scroll().track_scroll(this.scroll)
-          .on_size_change((_size, cx) => { if (active >= 0) { this.scroll.scroll_to_item(active); cx.notify(); } })
+          .on_size_change((size, cx2) => {
+            const width = size?.width;
+            if (width !== undefined && this.scrollWidth === width) return;
+            if (width !== undefined) this.scrollWidth = width;
+            scrollToActive(cx2);
+          })
           .children(shown.map(item)))
         .when(shown.length > 0, el => el.child(Scrollbar.horizontal("tab-scroll").viewport_from_layout().absolute().top(6).left(0).right(0).h(9))))
       .child(div().h(TAB_HEIGHT).self_end().flex_none().flex().items_center()
