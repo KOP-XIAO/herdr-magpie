@@ -18,6 +18,17 @@ else
   HERDR_HOME="$HOME/.config/herdr-app"
 fi
 
+NO_SWITCH=false
+case "${HERDR_MAGPIE_NO_SWITCH:-}" in
+  1|[Tt][Rr][Uu][Ee]) NO_SWITCH=true ;;
+esac
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --no-switch) NO_SWITCH=true ;;
+  esac
+  shift
+done
+
 # Where the files to install come from. Two modes:
 #
 #   local   run from a clone or an unpacked release archive: the script sits
@@ -82,7 +93,7 @@ if [ -z "$SRC_DIR" ]; then
     exit 1
   fi
 
-  WANT="$(cut -d' ' -f1 < "$TMP_DIR/pkg.sha256" | tr -d '[:space:]')"
+  WANT="$(awk '{print $1; exit}' "$TMP_DIR/pkg.sha256" | tr -d '[:space:]')"
   if command -v sha256sum >/dev/null 2>&1; then
     GOT="$(sha256sum "$TMP_DIR/pkg.tgz" | cut -d' ' -f1)"
   else
@@ -117,23 +128,39 @@ if [ -z "${HERDR_APP_HOME:-}" ] && { [ -n "${WSL_DISTRO_NAME:-}" ] || grep -qi m
   echo "(Continuing: this install is what a Herdr running inside WSL reads.)" >&2
 fi
 
-mkdir -p "$HERDR_HOME/layouts" "$HERDR_HOME/mods"
+# Switch to Magpie automatically only on first install; upgrades preserve active/custom layouts.
+FIRST_INSTALL=true
+if [ -f "$HERDR_HOME/layouts/Magpie.json" ] || [ -f "$HERDR_HOME/mods/routing/VERSION" ]; then
+  FIRST_INSTALL=false
+fi
 
-# Copy the contents of each folder over the install rather than the folders
-# themselves, so what the release does not ship (a configured
-# mods/routing/config.json, notes, other personal files) survives every
-# install and re-install. mods/routing/config.json in the source is never
-# copied: it is the untracked private configuration of whoever cloned the
-# installer runs from (git-ignored, never in a release archive), and copying
-# it would overwrite the installed one.
+mkdir -p "$HERDR_HOME/layouts" "$HERDR_HOME/mods/routing" "$HERDR_HOME/mods/tabs-routing"
+
+# Copy non-entry siblings first, prune removed .js files, then swap both main.js atomically last
+# so a running Herdr instance never hot-reloads an incomplete set of modules, while keeping
+# any user-configured mods/routing/config.json or other personal files intact.
 cp -r "$SRC_DIR/layouts/"* "$HERDR_HOME/layouts/"
-mkdir -p "$HERDR_HOME/mods/routing"
+for src in "$SRC_DIR/mods/tabs-routing/"*; do
+  [ "$(basename "$src")" = "main.js" ] && continue
+  cp -r "$src" "$HERDR_HOME/mods/tabs-routing/"
+done
 for src in "$SRC_DIR/mods/routing/"*; do
-  [ "$(basename "$src")" = "config.json" ] && continue
+  base="$(basename "$src")"
+  if [ "$base" = "config.json" ] || [ "$base" = "main.js" ]; then continue; fi
   cp -r "$src" "$HERDR_HOME/mods/routing/"
 done
-mkdir -p "$HERDR_HOME/mods/tabs-routing"
-cp -r "$SRC_DIR/mods/tabs-routing/"* "$HERDR_HOME/mods/tabs-routing/"
+for mod in routing tabs-routing; do
+  for dst in "$HERDR_HOME/mods/$mod/"*.js; do
+    [ -e "$dst" ] || continue
+    base="$(basename "$dst")"
+    [ "$base" = "main.js" ] && continue
+    [ -e "$SRC_DIR/mods/$mod/$base" ] || rm -f "$dst"
+  done
+done
+cp "$SRC_DIR/mods/tabs-routing/main.js" "$HERDR_HOME/mods/tabs-routing/.main.js.new"
+mv -f "$HERDR_HOME/mods/tabs-routing/.main.js.new" "$HERDR_HOME/mods/tabs-routing/main.js"
+cp "$SRC_DIR/mods/routing/main.js" "$HERDR_HOME/mods/routing/.main.js.new"
+mv -f "$HERDR_HOME/mods/routing/.main.js.new" "$HERDR_HOME/mods/routing/main.js"
 
 # The herdr-app binary, by PATH first (so a stand-in or a fresh install is
 # honoured), then the spots the installers for Linux and macOS put it.
@@ -151,7 +178,9 @@ fi
 if [ -n "$HERDR_APP_BIN" ]; then
   "$HERDR_APP_BIN" check "$HERDR_HOME/mods/routing"
   "$HERDR_APP_BIN" check "$HERDR_HOME/mods/tabs-routing"
-  "$HERDR_APP_BIN" do layout.switch '{"name":"Magpie"}' >/dev/null 2>&1 || true
+  if [ "$FIRST_INSTALL" = true ] && [ "$NO_SWITCH" != true ]; then
+    "$HERDR_APP_BIN" do layout.switch '{"name":"Magpie"}' >/dev/null 2>&1 || true
+  fi
 fi
 
 echo "Installed herdr-magpie into $HERDR_HOME"

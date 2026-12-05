@@ -23,8 +23,10 @@ export const SEMVER = /^\d+\.\d+\.\d+$/;
 export const FRAME = 33;          // ms between animation frames (~30 FPS) when focused & animating
 export const BG_FRAME = 100;      // ms between animation frames (~10 FPS) when window is unfocused
 export const VIS_POLL_MS = 250;   // min interval between fallback layout() visibility probes
+export const IDLE_VIS_MS = 500;   // slow heartbeat interval to resume frame timer when idle/hidden
 export const QUOTA_POLL_MS = 60000;
 export const QUOTA_POLL_BG_MS = 300000;
+export const BACKGROUND_POLL_MODES = ["all", "quota", "off"];
 export const MAX_AGENTS = 4;      // the stage's four, as in magpie
 export const MAX_ACCOUNTS = 6;
 export const STAGE_STYLES = ["minimal", "stream", "magpie"];
@@ -320,7 +322,9 @@ export function redactDiagnosticText(raw) {
     .replace(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g, "[redacted]")
     .replace(/\bBearer\s+\S+/gi, "Bearer [redacted]")
     .replace(/([?&](?:key|token|auth)[A-Za-z0-9_-]*=)[^&\s]+/gi, "$1[redacted]")
-    .replace(/\b(?:s[k]-[A-Za-z0-9._-]{4,}|tok_[A-Za-z0-9._-]{4,}|gh[pousr]_[A-Za-z0-9_]{6,}|github_pat_[A-Za-z0-9_]{6,}|xox[baprs]-[A-Za-z0-9-]+|AKIA[0-9A-Z]{8,}|ya29\.[A-Za-z0-9._-]+|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{4,})\b/g, "[redacted]");
+    .replace(/\b(?:s[k]-[A-Za-z0-9._-]{4,}|tok_[A-Za-z0-9._-]{4,}|gh[pousr]_[A-Za-z0-9_]{6,}|github_pat_[A-Za-z0-9_]{6,}|xox[baprs]-[A-Za-z0-9-]+|AKIA[0-9A-Z]{8,}|ya29\.[A-Za-z0-9._-]+|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{4,})\b/g, "[redacted]")
+    .replace(/(\/(?:Users|home)\/)[^/\s]+/g, "$1[redacted]")
+    .replace(/([A-Za-z]:\\Users\\)[^\\\s]+/g, "$1[redacted]");
 }
 
 /** @type {Array<[RegExp, string]>} */
@@ -1066,4 +1070,63 @@ export function cacheHitValue(r) {
   }
   if (!prompt) return null;
   return Math.round((read / prompt) * 100);
+}
+
+/**
+ * Format an ISO timestamp safely as HH:MM:SS, returning "" for invalid timestamps.
+ * @param {any} iso
+ * @returns {string}
+ */
+export function fmtRouteTime(iso) {
+  if (!iso) return "";
+  const d = new Date(iso);
+  if (!Number.isFinite(d.getTime())) return "";
+  return [d.getHours(), d.getMinutes(), d.getSeconds()].map(n => String(n).padStart(2, "0")).join(":");
+}
+
+/**
+ * Compute non-negative elapsed milliseconds from an ISO timestamp safely.
+ * @param {number} now
+ * @param {any} iso
+ * @returns {number}
+ */
+export function elapsedSinceIso(now, iso) {
+  const ts = iso ? Date.parse(iso) : NaN;
+  if (!Number.isFinite(ts)) return 0;
+  return Math.max(0, now - ts);
+}
+
+/**
+ * Validate CLI tokens passed to `magpie` so empty, control-char, whitespace, `-` flag, or shell/cmd metacharacter strings are rejected.
+ * @param {unknown} v
+ * @returns {v is string}
+ */
+export function isSafeCliToken(v) {
+  return typeof v === "string" && v.length > 0 && !/^-|[\x00-\x1f\x7f\s;&|`$<>"']/.test(v);
+}
+
+/**
+ * Compute remaining percentage [0..100] for one quota window object.
+ * @param {any} w
+ * @returns {number}
+ */
+export function winLeftValue(w) {
+  if (w?.unlimited) return 100;
+  if (w?.remaining != null) return w.remaining;
+  if (w?.used != null) return Math.max(0, 100 - w.used);
+  return 100;
+}
+
+/**
+ * Build unified progress-bar visuals for both the expanded quota panel and collapsed hover card.
+ * @param {any} w
+ * @param {{ ok: import("gpui-kit").Color, warn: import("gpui-kit").Color, err: import("gpui-kit").Color }} pal
+ */
+export function quotaWindowBarSpec(w, pal) {
+  const left = winLeftValue(w);
+  const frac = w?.unlimited ? 1 : Math.max(0, Math.min(1, left / 100));
+  const exhausted = !w?.unlimited && Math.round(left) <= 0;
+  const color = w?.unlimited ? pal.ok : left < 10 ? pal.err : left < 30 ? pal.warn : pal.ok;
+  const valText = w?.unlimited ? "Unlimited" : exhausted ? "Exhausted" : `${Math.round(left)}%`;
+  return { left, frac, exhausted, color, valText };
 }

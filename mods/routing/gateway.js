@@ -1,9 +1,9 @@
 import { exec, appHome, readTextFile, notify } from "herdr";
 import {
-  DEFAULT_BASE_URL, STAGE_STYLES, CURL_STATUS_MARKER, HTTP_REASONS,
+  DEFAULT_BASE_URL, STAGE_STYLES, BACKGROUND_POLL_MODES, CURL_STATUS_MARKER, HTTP_REASONS,
   VersionedIconMap, parseGatewayInfo, loopbackBaseAliases, parseCurlJsonResponse,
   redactDiagnosticText, resolveCliAgent, agentLabel, stripAnsi, shellQuote,
-  parseAgentStatus, parseAgentModels, parseProfiles, hueOf,
+  isSafeCliToken, parseAgentStatus, parseAgentModels, parseProfiles, hueOf,
 } from "./utils.js";
 
 /**
@@ -71,6 +71,9 @@ export const gatewayMethods = {
               this.remoteLabel = `${this.remote} · ${this.baseUrl.replace(/^https?:\/\//, "")}`;
             }
             if (cfg.stageStyle && STAGE_STYLES.includes(cfg.stageStyle)) this.stageStyle = cfg.stageStyle;
+            if (cfg.backgroundPolling && BACKGROUND_POLL_MODES.includes(cfg.backgroundPolling)) {
+              this.backgroundPolling = cfg.backgroundPolling;
+            }
           }
         } catch (_) {
           this.configError = true;
@@ -79,6 +82,11 @@ export const gatewayMethods = {
     }
     if (cfg?.demo) {
       this.demo = true;
+      this.stopFrameTimer();
+      if (typeof this._idleTimer?.cancel === "function") {
+        try { this._idleTimer.cancel(); } catch (_) {}
+      }
+      this._idleTimer = null;
       await this.loadDemo(cx);
       if (cfg.stageStyle && STAGE_STYLES.includes(cfg.stageStyle)) this.stageStyle = cfg.stageStyle;
       cx.notify();
@@ -246,6 +254,8 @@ export const gatewayMethods = {
     this.totals = { requests: 0, rerouted: 0, errors: 0 };
     this.agents = [];
     this.accounts = [];
+    this._agentIdxCache = null;
+    this._acctIdxCache = null;
     this.hoveredAgent = null;
     this.hoveredAcct = null;
     this.selectedAgent = null;
@@ -388,14 +398,17 @@ export const gatewayMethods = {
     if (panelVisible || reconnected || snapshotMoved || !this.profilesLoaded) {
       cx?.notify();
     }
+    if (panelVisible && this.needsFrameLoop?.()) {
+      this.ensureFrameTimer?.(this._asyncCx);
+    }
     return true;
   },
 
   async poll(cx) {
     for (;;) {
-      if (!this.wantsBackgroundPolling()) {
+      if (!this.wantsTracePolling()) {
         this.pollPaused = true;
-        await this.waitForResume();
+        await this.waitForTraceResume();
         this.pollPaused = false;
         continue;
       }
@@ -417,7 +430,7 @@ export const gatewayMethods = {
         if (sentGen !== this.traceGen || sentOkSeq !== this.traceOkSeq) continue;
         // If polling was paused while a long-poll request was in flight,
         // park immediately without counting that interruption as a trace fault.
-        if (!this.wantsBackgroundPolling()) continue;
+        if (!this.wantsTracePolling()) continue;
         this.failCount = (this.failCount || 0) + 1;
         if (this.failCount >= 3 && this.failCount % 3 === 0 && !this.explicitBaseUrl && !this.configError) {
           const moved = await this.discoverGateway({
@@ -507,6 +520,9 @@ export const gatewayMethods = {
     const i = STAGE_STYLES.indexOf(this.stageStyle);
     this.stageStyle = STAGE_STYLES[(i + 1) % STAGE_STYLES.length];
     this.saveStagePrefs();
+    if (this.stageStyle !== "minimal" && this.isPanelVisible()) {
+      this.ensureFrameTimer(cx);
+    }
     cx.notify();
   },
 
@@ -528,7 +544,7 @@ export const gatewayMethods = {
   toggleAlerts(cx) {
     this.alertsEnabled = !this.alertsEnabled;
     this.saveAlertPrefs();
-    if (this.alertsEnabled && this.wantsBackgroundPolling()) {
+    if (this.alertsEnabled) {
       this.wakePausedLoops();
     }
     cx.notify();
@@ -561,6 +577,24 @@ export const gatewayMethods = {
       if (this.recoveryIntentStale(epoch, okSeq)) return false;
       if (!this.hasRecoverableFault({ local })) return false;
       return fn(cx2);
+    });
+  },
+
+  recoverFromRenderError(cx2) {
+    this.clearRenderErrorState();
+    if (this.demo) {
+      cx2?.notify?.();
+      this.spawnAction(cx2, (/** @type {any} */ cx3) => this.loadDemo(cx3));
+      return;
+    }
+    if (this.offline) {
+      cx2?.notify?.();
+      this.spawnRecovery(cx2, (/** @type {any} */ cx3) => this.retryGateway(cx3));
+      return;
+    }
+    cx2?.notify?.();
+    this.spawnAction(cx2, async (/** @type {any} */ cx3) => {
+      await Promise.allSettled([this.refreshAll(cx3), this.fetchQuotas(cx3)]);
     });
   },
 
@@ -602,6 +636,7 @@ export const gatewayMethods = {
   },
 
   async applyProfile(name, cx) {
+    if (!isSafeCliToken(name)) return;
     if (!this.cliControlState().writable || this.profileBusy || this.agentWrites.size > 0) return;
     const startEpoch = this.targetEpoch;
     this.profileBusy = name;
@@ -681,7 +716,7 @@ export const gatewayMethods = {
     }
     const activeEpoch = this.targetEpoch;
     const activeOkSeq = moved ? this.traceOkSeq : startOkSeq;
-    if (this.wantsBackgroundPolling()) this.wakePausedLoops();
+    this.wakePausedLoops();
     this.wakeBackoff();
     await this.refreshAll(cx);
     if (this.targetEpoch !== activeEpoch) {
@@ -745,7 +780,7 @@ export const gatewayMethods = {
       }
       const postDiscoveryEpoch = this.targetEpoch;
       const postDiscoveryOkSeq = this.traceOkSeq;
-      if (this.wantsBackgroundPolling()) this.wakePausedLoops();
+      this.wakePausedLoops();
       this.wakeBackoff();
       await this.refreshAll(cx);
       if (this.targetEpoch !== postDiscoveryEpoch || this.traceOkSeq !== postDiscoveryOkSeq) {
@@ -795,6 +830,11 @@ export const gatewayMethods = {
       models: [],
     };
     cx?.notify();
+    cx?.timer?.after?.(0, () => {
+      if (this.agentMenu || this.profileMenuOpen) {
+        try { this._menuFocus?.focus?.(); } catch (_) {}
+      }
+    });
     try {
       const [statusRes, modelsRes] = await Promise.all([
         this.runMagpieCli([cliAgent], 10000),
@@ -830,6 +870,7 @@ export const gatewayMethods = {
   },
 
   async setAgentModel(agentId, modelId, cx) {
+    if (!isSafeCliToken(modelId)) return;
     if (!this.cliControlState().writable) return;
     const cliAgent = resolveCliAgent(agentId);
     if (!cliAgent || this.profileBusy || this.agentWrites.has(cliAgent)) return;
@@ -880,6 +921,7 @@ export const gatewayMethods = {
   },
 
   async setAgentEffort(agentId, effort, cx) {
+    if (!isSafeCliToken(effort)) return;
     if (!this.cliControlState().writable) return;
     const cliAgent = resolveCliAgent(agentId);
     if (!cliAgent || this.profileBusy || this.agentWrites.has(cliAgent)) return;

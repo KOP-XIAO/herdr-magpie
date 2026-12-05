@@ -14,21 +14,23 @@ import { theme, settings, window as herdrWindow, checking, layout, props } from 
 
 import {
   DEFAULT_BASE_URL, HEADER_GUTTER, HEADER_TOP,
-  FRAME, BG_FRAME, VIS_POLL_MS,
-  STAGE_STYLE_LABELS, HTTP_REASONS, PROMPT_PART_COLORS, PROMPT_PART_NAMES,
+  FRAME, BG_FRAME, VIS_POLL_MS, IDLE_VIS_MS,
+  STAGE_STYLE_LABELS,
   LruMap, VersionedMap, VersionedIconMap,
   hashCreate, hashNum, hashStr,
   fmtCheckAgo, fmtUntilText, isModVisibleInLayout,
-  provLabel, iconEl, agentLabel, shortModelName,
-  computeTimingPhases, hueOf, rgba, statusPalette, surfaceTokens,
-  effortTone, normalizeSourceId, routeSourceInfo,
+  agentLabel,
+  hueOf, rgba, statusPalette, surfaceTokens,
+  normalizeSourceId,
   fmtTokValue, fmtMsValue, fmtElapsedValue, toksPerSValue, cacheHitValue,
+  redactDiagnosticText,
 } from "./utils.js";
 import { gatewayMethods } from "./gateway.js";
 import { quotaMethods } from "./quota.js";
 import { stageMethods } from "./stage.js";
 import { updaterMethods } from "./updater.js";
 import { popoverMethods } from "./popovers.js";
+import { requestMethods } from "./requests.js";
 
 /**
  * @typedef {Routing & Record<string, any>} RoutingInstance
@@ -54,7 +56,10 @@ export default class Routing extends View {
     this.gatewayMeta = null;
     this.startingGateway = false;
     this.startGatewayError = null;
-    this._pauseWaiters = new Set();
+    this._tracePauseWaiters = new Set();
+    this._quotaPauseWaiters = new Set();
+    /** @type {"trace" | "quota" | null} */
+    this._pendingResumeKind = null;
     this._backoffWaiters = new Set();
     this._quotaSleepWaiters = new Set();
     this.pollPaused = false;
@@ -157,6 +162,9 @@ export default class Routing extends View {
     this.quotaFetchSeq = 0;
     this.quotaInFlight = null;
     this.profilesLoadSeq = 0;
+    this._asyncCx = cx;
+    this._menuFocus = typeof cx?.focus_handle === "function" ? cx.focus_handle() : null;
+    this.backgroundPolling = "all";
     this._lastPanelVisible = null;
     this._visCache = { at: 0, winVisible: null, panelVisible: null };
     this._lastAnimDrawAt = 0;
@@ -172,8 +180,10 @@ export default class Routing extends View {
     this.demo = false;
     this._estWCache = new LruMap(1024);
     this._fitCache = new LruMap(1024);
-    this._flatCache = new Map();
-    this._curveCache = new Map();
+    this._flatCache = new LruMap(96);
+    this._curveCache = new LruMap(96);
+    this._agentIdxCache = null;
+    this._acctIdxCache = null;
     this._geoCache = null;
     this._derived = null;
     this._rowModelCache = new WeakMap();
@@ -182,6 +192,11 @@ export default class Routing extends View {
     this._wirePhase = new Map();
     this._wirePhaseCursor = 0;
     this._streamFocusFlow = false;
+    /** @type {any} */
+    this._frameTimer = null;
+    this._frameTimerActive = false;
+    /** @type {any} */
+    this._idleTimer = null;
 
     if (checking?.()) return;
 
@@ -194,50 +209,121 @@ export default class Routing extends View {
     cx.timer.every(60000, (/** @type {any} */ cx2) => {
       this.maybeCheckUpdate(cx2, "routine");
     });
-    cx.timer.every(FRAME, (/** @type {any} */ cx2) => {
-      if (this.demo) return;
-      const { winVisible, panelVisible } = this.readVisibility(false);
-      this.syncVisibility(winVisible, panelVisible);
-      if (!panelVisible) return;
-      const now = Date.now();
-      let changed = false;
-      let goneAny = false;
-      for (const [id, f] of this.flights) {
-        const prevState = f.state;
-        const prevPhase = f.phase;
-        this.advance(f, now);
-        if (f.state !== prevState || f.phase !== prevPhase) changed = true;
-        if (f.state === "gone") { this.flights.delete(id); changed = true; goneAny = true; }
-      }
-      if (goneAny) {
-        this.trimRoutes();
-        this.recompute();
-      }
-      for (const [k, t0] of this.shakes) if (now - t0 > 450) { this.shakes.delete(k); changed = true; }
-      for (const [k, t0] of this.ticks) if (now - t0 > 400) { this.ticks.delete(k); changed = true; }
-      let inFlightAny = false;
-      for (const r of this.routes.values()) { if (!r.done) { inFlightAny = true; break; } }
-      const stageMounted = !this.offline;
-      const needsFlow = this.stageStyle === "stream"
-        ? (inFlightAny || this._streamFocusFlow)
-        : (inFlightAny && this.stageStyle !== "minimal");
-      let needsFly = false;
-      if (this.stageStyle !== "minimal") {
-        for (const f of this.flights.values()) { if (f.state === "fly") { needsFly = true; break; } }
-      }
-      const animating = stageMounted && (needsFlow || needsFly || this.shakes.size > 0 || this.ticks.size > 0);
-      const secTick = inFlightAny && (now < this.lastSecTick || now - this.lastSecTick >= 1000);
-      if (secTick) this.lastSecTick = now;
-      if (changed || secTick) {
+    try {
+      const task = cx.timer.every(FRAME, (/** @type {any} */ cx2) => {
+        this.onFrameTick(cx2);
+      });
+      this._frameTimer = task;
+      this._frameTimerActive = true;
+    } catch (_) {
+      this._frameTimer = null;
+      this._frameTimerActive = false;
+    }
+    this._idleTimer = cx.timer.every(IDLE_VIS_MS, (/** @type {any} */ cx2) => {
+      this.onIdleHeartbeat(cx2);
+    });
+  }
+
+  needsFrameLoop() {
+    if (this.demo || this.offline) return false;
+    if (this.flights.size > 0 || this.shakes.size > 0 || this.ticks.size > 0) return true;
+    for (const r of this.routes.values()) {
+      if (!r.done) return true;
+    }
+    if (this.stageStyle === "stream" && this._streamFocusFlow) return true;
+    return false;
+  }
+
+  /** @param {any} [cx] */
+  ensureFrameTimer(cx) {
+    const hostCx = cx || this._asyncCx;
+    if (this.demo || this.offline || !hostCx?.timer?.every || this._frameTimerActive) return;
+    try {
+      const task = hostCx.timer.every(FRAME, (/** @type {any} */ cx2) => {
+        this.onFrameTick(cx2);
+      });
+      this._frameTimer = task;
+      this._frameTimerActive = true;
+    } catch (_) {
+      this._frameTimer = null;
+      this._frameTimerActive = false;
+    }
+  }
+
+  stopFrameTimer() {
+    if (typeof this._frameTimer?.cancel === "function") {
+      try { this._frameTimer.cancel(); } catch (_) {}
+    }
+    this._frameTimer = null;
+    this._frameTimerActive = false;
+  }
+
+  /** @param {any} cx2 */
+  onIdleHeartbeat(cx2) {
+    if (this.demo) return;
+    const prevVisible = this._lastPanelVisible;
+    const { winVisible, panelVisible } = this.readVisibility(true);
+    this.syncVisibility(winVisible, panelVisible);
+    if (prevVisible === false && panelVisible === true) {
+      cx2?.notify?.();
+    }
+    if (panelVisible && this.needsFrameLoop()) {
+      this.ensureFrameTimer(cx2 || this._asyncCx);
+    }
+  }
+
+  /** @param {any} cx2 */
+  onFrameTick(cx2) {
+    if (this.demo) {
+      this.stopFrameTimer();
+      return;
+    }
+    const { winVisible, panelVisible } = this.readVisibility(false);
+    this.syncVisibility(winVisible, panelVisible);
+    if (!panelVisible) {
+      this.stopFrameTimer();
+      return;
+    }
+    const now = Date.now();
+    let changed = false;
+    let goneAny = false;
+    for (const [id, f] of this.flights) {
+      const prevState = f.state;
+      const prevPhase = f.phase;
+      this.advance(f, now);
+      if (f.state !== prevState || f.phase !== prevPhase) changed = true;
+      if (f.state === "gone") { this.flights.delete(id); changed = true; goneAny = true; }
+    }
+    if (goneAny) {
+      this.trimRoutes();
+      this.recompute();
+    }
+    for (const [k, t0] of this.shakes) if (now - t0 > 450) { this.shakes.delete(k); changed = true; }
+    for (const [k, t0] of this.ticks) if (now - t0 > 400) { this.ticks.delete(k); changed = true; }
+    let inFlightAny = false;
+    for (const r of this.routes.values()) { if (!r.done) { inFlightAny = true; break; } }
+    const stageMounted = !this.offline;
+    const needsFlow = this.stageStyle === "stream"
+      ? (inFlightAny || this._streamFocusFlow)
+      : (inFlightAny && this.stageStyle !== "minimal");
+    let needsFly = false;
+    if (this.stageStyle !== "minimal") {
+      for (const f of this.flights.values()) { if (f.state === "fly") { needsFly = true; break; } }
+    }
+    const animating = stageMounted && (needsFlow || needsFly || this.shakes.size > 0 || this.ticks.size > 0);
+    const secTick = inFlightAny && (now < this.lastSecTick || now - this.lastSecTick >= 1000);
+    if (secTick) this.lastSecTick = now;
+    if (changed || secTick) {
+      this._lastAnimDrawAt = now;
+      cx2.notify();
+    } else if (animating) {
+      if (this.isWindowActive() || now < this._lastAnimDrawAt || now - this._lastAnimDrawAt >= BG_FRAME) {
         this._lastAnimDrawAt = now;
         cx2.notify();
-      } else if (animating) {
-        if (this.isWindowActive() || now < this._lastAnimDrawAt || now - this._lastAnimDrawAt >= BG_FRAME) {
-          this._lastAnimDrawAt = now;
-          cx2.notify();
-        }
       }
-    });
+    } else if (!this.needsFrameLoop()) {
+      this.stopFrameTimer();
+    }
   }
 
   /** @param {any} _props */
@@ -302,15 +388,13 @@ export default class Routing extends View {
   syncVisibility(winVisible, panelVisible) {
     const prevVisible = this._lastPanelVisible;
     this._lastPanelVisible = panelVisible;
-    const wantsPolling = winVisible && (panelVisible || this.alertsEnabled);
-    if (this._pauseWaiters.size && wantsPolling) {
-      this.wakePausedLoops();
-    }
+    this.wakePausedLoops({ winVisible, panelVisible });
     if (panelVisible === true && this._quotaSleepIsBg) {
       this._quotaSleepShortened = true;
       this.wakeQuotaSleep();
     }
     if (prevVisible !== false && panelVisible === false) {
+      this.stopFrameTimer();
       if (this.retireHiddenFlights()) {
         this.trimRoutes();
         this.recompute();
@@ -318,13 +402,49 @@ export default class Routing extends View {
     }
   }
 
-  wantsBackgroundPolling() {
-    const { winVisible, panelVisible } = this.readVisibility(true);
-    return winVisible && (panelVisible || this.alertsEnabled);
+  /** @param {{ winVisible: boolean, panelVisible: boolean } | null} [vis] */
+  wantsTracePolling(vis = null) {
+    const { winVisible, panelVisible } = vis || this.readVisibility(true);
+    return winVisible && (panelVisible || (this.alertsEnabled && this.backgroundPolling === "all"));
   }
 
-  waitForResume() {
-    return new Promise((resolve) => { this._pauseWaiters.add(resolve); });
+  /** @param {{ winVisible: boolean, panelVisible: boolean } | null} [vis] */
+  wantsQuotaPolling(vis = null) {
+    const { winVisible, panelVisible } = vis || this.readVisibility(true);
+    return winVisible && (panelVisible || (this.alertsEnabled && (this.backgroundPolling === "all" || this.backgroundPolling === "quota")));
+  }
+
+  wantsBackgroundPolling() {
+    const vis = this.readVisibility(true);
+    return this.wantsTracePolling(vis) || this.wantsQuotaPolling(vis);
+  }
+
+  /** @param {"trace" | "quota"} [kind] */
+  waitForResume(kind) {
+    const target = (kind ?? this._pendingResumeKind) === "quota"
+      ? this._quotaPauseWaiters
+      : this._tracePauseWaiters;
+    return new Promise((resolve) => { target.add(resolve); });
+  }
+
+  waitForTraceResume() {
+    const prev = this._pendingResumeKind;
+    this._pendingResumeKind = "trace";
+    try {
+      return this.waitForResume("trace");
+    } finally {
+      this._pendingResumeKind = prev;
+    }
+  }
+
+  waitForQuotaResume() {
+    const prev = this._pendingResumeKind;
+    this._pendingResumeKind = "quota";
+    try {
+      return this.waitForResume("quota");
+    } finally {
+      this._pendingResumeKind = prev;
+    }
   }
 
   /**
@@ -353,7 +473,17 @@ export default class Routing extends View {
     for (const resolve of list) resolve();
   }
 
-  wakePausedLoops() { this.drainWaiters(this._pauseWaiters); }
+  /** @param {{ winVisible: boolean, panelVisible: boolean } | null} [vis] */
+  wakePausedLoops(vis = null) {
+    if (!this._tracePauseWaiters.size && !this._quotaPauseWaiters.size) return;
+    const cur = vis || this.readVisibility(true);
+    if (this._tracePauseWaiters.size && this.wantsTracePolling(cur)) {
+      this.drainWaiters(this._tracePauseWaiters);
+    }
+    if (this._quotaPauseWaiters.size && this.wantsQuotaPolling(cur)) {
+      this.drainWaiters(this._quotaPauseWaiters);
+    }
+  }
   wakeBackoff() { this.drainWaiters(this._backoffWaiters); }
   wakeQuotaSleep() { this.drainWaiters(this._quotaSleepWaiters); }
 
@@ -532,160 +662,7 @@ export default class Routing extends View {
     return out;
   }
 
-  /**
-   * @param {any} r
-   * @param {any} acctRow
-   * @param {number} gW
-   * @param {number} rowInnerW
-   * @param {boolean} showRowSourceBar
-   */
-  doneRowModel(r, acctRow, gW, rowInnerW, showRowSourceBar) {
-    const masked = this.masked;
-    const cache = this._rowModelCache;
-    const hit = cache.get(r);
-    if (hit
-      && hit.rowInnerW === rowInnerW
-      && hit.gW === gW
-      && hit.masked === masked
-      && hit.srcBar === showRowSourceBar
-      && hit.selectedSource === this.selectedSource
-      && hit.expanded === (this.expandedRouteId === r.id)
-      && hit.acctRow === acctRow
-      && hit.status === r.status
-      && hit.ms === r.ms
-      && hit.out === r.out
-      && hit.in === r.in
-      && hit.cached === r.cached
-      && hit.tokens === r.tokens
-      && hit.ttft === r.ttft
-      && hit.routeTime === r.time
-      && hit.routeAgent === r.agent
-      && hit.provider === r.provider
-      && hit.routeModel === r.model
-      && hit.served === r.served
-      && hit.routeGroup === r.group
-      && hit.routeTries === r.tries
-      && hit.usage === r.usage
-      && hit.rule === r.rule
-      && hit.ruleN === r.rule?.n
-      && hit.ruleIntent === r.rule?.classified?.intent
-      && hit.srcSession === r.session
-      && hit.srcConv === r.conv
-      && hit.srcKind === r.kind
-      && hit.srcTier === r.tier
-      && hit.srcTurn === r.affinity?.turn
-      && hit.routeOrder === r.order
-      && hit.routeOrderLen === (r.order ? r.order.length : 0)
-      && hit.triesLen === (r.tries ? r.tries.length : 0)
-      && hit.usageLen === (r.usage ? r.usage.length : 0)) {
-      return hit;
-    }
-
-    const agent = r.agent || "?";
-    const agentDisp = agentLabel(agent);
-    const group = r.group?.ref || r.group?.id || "";
-    const seat = acctRow || this.seatEntry(r, r.tries?.at(-1));
-    const acct = seat ? this.seatDisplayName(seat) : this.seatDisplayName(null, r.provider || "?");
-    const rawModel = r.served || r.model || "";
-    const displayModel = (rawModel && rawModel !== group) ? rawModel : ((acctRow || seat)?.model || "");
-    const model = displayModel || rawModel || "?";
-    const cleanModel = shortModelName(displayModel, r.provider, (acctRow || seat)?.name || r.provider);
-    const badgeRaw = (group && cleanModel && group !== cleanModel)
-      ? `${group} · ${cleanModel}`
-      : (cleanModel || group || "");
-    const d = r.time ? new Date(r.time) : null;
-    const time = d ? [d.getHours(), d.getMinutes(), d.getSeconds()].map(n => String(n).padStart(2, "0")).join(":") : "";
-    const tries = r.tries?.length || 0;
-    const retry = tries > 1 ? `${tries} try · ` : "";
-    const tps = this.toksPerS(r);
-    const cacheHit = this.cacheHit(r);
-    const src = routeSourceInfo(r);
-    const failed = r.status && r.status >= 400;
-    const errLabel = failed
-      ? `${r.status}${HTTP_REASONS[r.status] ? ` ${HTTP_REASONS[r.status]}` : ""}`
-      : "";
-    const statOk = `${retry}${this.fmtTok(r.tokens)} tok · ${this.fmtMs(r.ms)}${tps && tps !== "—" ? ` · ${tps}` : ""}${cacheHit != null ? ` · ${cacheHit}% cached` : ""}`;
-    const statFail = failed
-      ? `${retry}${errLabel}${r.tokens ? ` · ${this.fmtTok(r.tokens)} tok` : ""} · ${this.fmtMs(r.ms)}`
-      : statOk;
-    const stat = statFail;
-    const whoSrc = acctRow || seat;
-    const shown = !masked && whoSrc?.who && whoSrc.who !== whoSrc.name
-      ? whoSrc.who : null;
-    const expanded = this.expandedRouteId === r.id;
-    const modelDiff = r.model && r.served && r.served !== r.model && !r.model.endsWith(`/${r.served}`);
-    const modelLabel = modelDiff ? `${r.model} → ${r.served}` : model;
-    const metrics = [
-      r.ttft != null ? `TTFT ${this.fmtMs(r.ttft)}` : null,
-      r.in ? `in ${this.fmtTok(r.in)}` : null,
-      r.out ? `out ${this.fmtTok(r.out)}` : null,
-      cacheHit != null ? `cache hit ${cacheHit}%` : null,
-    ].filter(Boolean).join(" · ");
-    const ruleIntent = r.rule?.classified?.intent ? String(r.rule.classified.intent).trim() : "";
-    const ruleNum = (r.rule && r.rule.n != null && r.rule.n !== "" && Number.isFinite(Number(r.rule.n)))
-      ? Number(r.rule.n)
-      : null;
-    const detailRuleText = (!masked && ruleIntent)
-      ? `Rule: ${ruleIntent}`
-      : ((masked && ruleIntent && ruleNum != null) ? `Rule #${ruleNum}` : "");
-    const detailRuleTooltip = (!masked && ruleIntent) ? ruleIntent : "";
-
-    const timeW = this.estTextW(time, 10, false);
-    const topAvail = Math.max(80, rowInnerW - 48 - timeW);
-    const agentMax = Math.min(84, Math.max(32, Math.floor(topAvail * 0.34)));
-    const agentTxt = this.fitText(agentDisp, 11.5, agentMax, true);
-    const afterAgent = Math.max(24, topAvail - this.estTextW(agentTxt, 11.5, true));
-    const acctNeed = this.estTextW(acct, 11, true);
-    const minBadgeTotal = badgeRaw ? 64 : 0;
-    const acctMax = acctNeed + minBadgeTotal <= afterAgent
-      ? acctNeed
-      : Math.max(28, Math.min(110, afterAgent - minBadgeTotal));
-    const acctTxt = this.fitText(acct, 11, acctMax, true);
-    const badgeRem = afterAgent - this.estTextW(acctTxt, 11, true) - 13;
-    const groupPrefixW = (group && cleanModel && group !== cleanModel) ? this.estTextW(`${group} · `, 9.5, false) : 0;
-    const preferModelOnly = Boolean(group && cleanModel && group !== cleanModel
-      && badgeRem - groupPrefixW < Math.min(this.estTextW(cleanModel, 9.5, false), 26));
-    const badgeChosen = preferModelOnly ? cleanModel : badgeRaw;
-    const badgeTxt = (badgeChosen && badgeRem >= 20) ? this.fitText(badgeChosen, 9.5, badgeRem, false) : "";
-
-    const plW = gW < 270 ? 15 : 17;
-    const srcFilteredRow = Boolean(src.rawId && this.selectedSource === src.rawId);
-    const showSrcBar = showRowSourceBar && Boolean(src.rawId);
-    const srcTagW = (showSrcBar ? 8 : 0)
-      + (src.kindLabel ? (this.estTextW(src.kindLabel, 8, false) + 12) : 0);
-    const line2AvailW = Math.max(76, Math.max(100, rowInnerW - plW) - srcTagW);
-    const statW = this.estTextW(stat, 10, false);
-    const remShown = (!masked && shown) ? (line2AvailW - statW - 8) : 0;
-    const shownDoneTxt = remShown >= 28 ? this.fitText(shown, 10, Math.min(120, remShown), false) : "";
-    const rowSrcTip = masked
-      ? `${src.isSession ? "Session" : "Conversation"} (${srcFilteredRow ? "click to clear filter" : "click to filter"})`
-      : `${src.isSession ? "Session" : "Conv"}: ${src.rawId} (${srcFilteredRow ? "click to clear filter" : "click to filter"})`;
-
-    const out2 = {
-      rowInnerW, gW, masked, srcBar: showRowSourceBar, expanded, acctRow,
-      selectedSource: this.selectedSource,
-      status: r.status, ms: r.ms, out: r.out, in: r.in, cached: r.cached,
-      tokens: r.tokens, ttft: r.ttft, routeTime: r.time,
-      agent: r.agent || "?", routeAgent: r.agent,
-      provider: r.provider, routeModel: r.model, served: r.served,
-      routeGroup: r.group, routeTries: r.tries, usage: r.usage,
-      rule: r.rule, ruleN: r.rule?.n, ruleIntent: r.rule?.classified?.intent,
-      srcSession: r.session, srcConv: r.conv, srcKind: r.kind, srcTier: r.tier,
-      srcTurn: r.affinity?.turn, routeOrder: r.order,
-      routeOrderLen: r.order ? r.order.length : 0,
-      triesLen: r.tries ? r.tries.length : 0,
-      usageLen: r.usage ? r.usage.length : 0,
-      agentDisp, group, acct, model, cleanModel, badgeRaw, time, tries,
-      retry, src, failed, stat, shown, modelLabel, metrics,
-      detailRuleText, detailRuleTooltip, plW,
-      agentTxt, acctTxt, badgeTxt, shownDoneTxt,
-      rowSrcTip, srcFilteredRow, showSrcBar,
-    };
-    cache.set(r, out2);
-    return out2;
-  }
-
-  render() {
+  renderBody() {
     const { winVisible, panelVisible } = this.readVisibility(true);
     if (!this.demo) this.syncVisibility(winVisible, panelVisible);
     const t = /** @type {Record<string, import("gpui-kit").Color>} */ (theme());
@@ -751,393 +728,7 @@ export default class Routing extends View {
     const activeFilter = this.statusFilter;
     const inFlight = activeFilter === "error" ? [] : inFlightAll;
     const recent = activeFilter === "active" ? [] : (activeFilter === "error" ? errorRoutes : recentAll);
-
-    /** @param {any} r */
-    const rowFor = (r) => {
-      const seatKey = r.tries?.length ? this.resolveSeatKey(r, r.tries.length - 1) : null;
-      const acctRow = seatKey ? this.acctOf(seatKey) : null;
-      const expanded = this.expandedRouteId === r.id;
-      const rowInnerW = Math.max(160, (g.W + 14) - 4);
-      const doneModel = r.done ? this.doneRowModel(r, acctRow, g.W, rowInnerW, showRowSourceBar) : null;
-      const agent = doneModel ? doneModel.agent : (r.agent || "?");
-      const group = doneModel ? doneModel.group : (r.group?.ref || r.group?.id || "");
-      const seat = doneModel ? null : (acctRow || this.seatEntry(r, r.tries?.at(-1)));
-      const acct = doneModel ? doneModel.acct
-        : (seat ? this.seatDisplayName(seat) : this.seatDisplayName(null, r.provider || "?"));
-      const rawModel = (!doneModel && (r.served || r.model)) ? (r.served || r.model) : "";
-      const displayModel = (rawModel && rawModel !== group) ? rawModel : (!doneModel ? ((acctRow || seat)?.model || "") : "");
-      const model = doneModel ? doneModel.model : (displayModel || rawModel || "?");
-      const cleanModel = doneModel ? doneModel.cleanModel : shortModelName(displayModel, r.provider, (acctRow || seat)?.name || r.provider);
-      const badgeRaw = doneModel ? doneModel.badgeRaw
-        : ((group && cleanModel && group !== cleanModel) ? `${group} · ${cleanModel}` : (cleanModel || group || ""));
-      const time = doneModel ? doneModel.time
-        : (() => {
-          const d = r.time ? new Date(r.time) : null;
-          return d ? [d.getHours(), d.getMinutes(), d.getSeconds()].map(n => String(n).padStart(2, "0")).join(":") : "";
-        })();
-      const tries = r.tries?.length || 0;
-      const retry = tries > 1 ? `${tries} try · ` : "";
-      const tps = (r.done && !doneModel) ? this.toksPerS(r) : "";
-      const cache = (r.done && !doneModel) ? this.cacheHit(r) : null;
-      const src = doneModel ? doneModel.src : routeSourceInfo(r);
-      const failed = doneModel ? doneModel.failed : (r.done && r.status && r.status >= 400);
-      const errLabel = (!doneModel && failed)
-        ? `${r.status}${HTTP_REASONS[r.status] ? ` ${HTTP_REASONS[r.status]}` : ""}`
-        : "";
-      const stat = doneModel ? doneModel.stat
-        : (r.done
-          ? (failed
-            ? `${retry}${errLabel}${r.tokens ? ` · ${this.fmtTok(r.tokens)} tok` : ""} · ${this.fmtMs(r.ms)}`
-            : `${retry}${this.fmtTok(r.tokens)} tok · ${this.fmtMs(r.ms)}${tps && tps !== "—" ? ` · ${tps}` : ""}${cache != null ? ` · ${cache}% cached` : ""}`)
-          : `${retry}${this.fmtElapsed(now - new Date(r.time).getTime())}`);
-      const whoColor = !r.done ? pal.warn : failed ? pal.err : pal.ok;
-      const dotColor = !r.done ? pal.pulse : failed ? pal.err : pal.ok;
-      const whoSrc = acctRow || seat;
-      const shown = doneModel ? doneModel.shown
-        : (!this.masked && whoSrc?.who && whoSrc.who !== whoSrc.name ? whoSrc.who : null);
-      const modelDiff = (!doneModel && r.model && r.served && r.served !== r.model && !r.model.endsWith(`/${r.served}`));
-      const modelLabel = doneModel ? doneModel.modelLabel : (modelDiff ? `${r.model} → ${r.served}` : model);
-      const metrics = doneModel ? doneModel.metrics : [
-        r.ttft != null ? `TTFT ${this.fmtMs(r.ttft)}` : null,
-        r.in ? `in ${this.fmtTok(r.in)}` : null,
-        r.out ? `out ${this.fmtTok(r.out)}` : null,
-        cache != null ? `cache hit ${cache}%` : null,
-      ].filter(Boolean).join(" · ");
-      const ruleIntent = (!doneModel && r.rule?.classified?.intent) ? String(r.rule.classified.intent).trim() : "";
-      const ruleNum = (r.rule && r.rule.n != null && r.rule.n !== "" && Number.isFinite(Number(r.rule.n)))
-        ? Number(r.rule.n)
-        : null;
-      const detailRuleText = doneModel ? doneModel.detailRuleText
-        : ((!this.masked && ruleIntent)
-          ? `Rule: ${ruleIntent}`
-          : ((this.masked && ruleIntent && ruleNum != null) ? `Rule #${ruleNum}` : ""));
-      const detailRuleTooltip = doneModel ? doneModel.detailRuleTooltip : ((!this.masked && ruleIntent) ? ruleIntent : "");
-
-      const detailBarW = Math.max(120, Math.round(rowInnerW - 22));
-      /**
-       * @param {any[]} segs
-       * @param {number} totalVal
-       * @param {number} hPx
-       */
-      const buildSegBar = (segs, totalVal, hPx) => {
-        if (!segs.length || totalVal <= 0) return null;
-        const segSum = segs.reduce((s, x) => s + x.val, 0);
-        if (segSum <= 0) return null;
-        const targetFillW = segSum >= totalVal
-          ? detailBarW
-          : Math.min(detailBarW, Math.max(segs.length * 2, Math.round((segSum / totalVal) * detailBarW)));
-        let usedW = 0;
-        const bars = segs.map((seg, idx) => {
-          const remaining = Math.max(0, targetFillW - usedW);
-          const minReserve = (segs.length - 1 - idx) * 2;
-          let wPx;
-          if (idx === segs.length - 1) {
-            wPx = remaining;
-          } else {
-            const rawW = Math.max(2, Math.round((seg.val / totalVal) * detailBarW));
-            wPx = Math.min(rawW, Math.max(2, remaining - minReserve));
-          }
-          usedW += wPx;
-          return div().w(wPx).h(hPx).bg(seg.color).flex_none();
-        });
-        return h_flex().w(detailBarW).h(hPx).rounded(hPx / 2).overflow_hidden().bg(t.border).children(bars);
-      };
-
-      /** @type {any} */
-      let ctxBlock = null;
-      /** @type {any} */
-      let timingBlock = null;
-      /** @type {any} */
-      let diagBadges = null;
-      /** @type {any} */
-      let diagFooter = null;
-      if (expanded) {
-        if (r.prompt?.tokens > 0) {
-          const pTok = r.prompt.tokens;
-          const pWin = r.prompt.window || 0;
-          const pPct = pWin > 0 ? Math.min(100, Math.round((pTok / pWin) * 100)) : null;
-          const pCol = pPct == null ? t.muted : pPct >= 85 ? pal.err : pPct >= 60 ? pal.warn : pal.ok;
-          const parts = (r.prompt.parts || []).filter((/** @type {any} */ p) => p?.tokens > 0);
-          const partSum = parts.reduce((/** @type {number} */ s, /** @type {any} */ p) => s + p.tokens, 0);
-          const ctxDenom = Math.max(pTok, partSum);
-          const partSegs = parts.map((/** @type {any} */ p) => ({
-            val: p.tokens,
-            color: PROMPT_PART_COLORS[p.kind] || "#94a3b8",
-            kind: PROMPT_PART_NAMES[p.kind] || p.kind,
-            pct: Math.max(1, Math.round((p.tokens / ctxDenom) * 100)),
-          }));
-          const topLegend = [...partSegs].sort((a, b) => b.val - a.val).slice(0, 3);
-          const barEl = buildSegBar(partSegs, ctxDenom, 5);
-          const showTurns = Boolean(r.prompt.turns) && detailBarW >= 150;
-          ctxBlock = v_flex().gap(4).mt(2).pt(5).border_t(1).border_color(t.border)
-            .child(h_flex().items_center().justify_between().text_size(9.5).min_w(0).gap(6)
-              .child(div().font_semibold().text_color(t.foreground).flex_none().child(pWin > 0 ? "Context" : "Prompt"))
-              .child(h_flex().items_center().justify_end().flex_1().min_w(0).overflow_hidden()
-                .child(div().text_color(t.dim).min_w(0).truncate().child(pWin > 0
-                  ? `${this.fmtTok(pTok)} / ${this.fmtTok(pWin)}`
-                  : this.fmtTok(pTok)))
-                .when(pPct != null, el => el
-                  .child(div().text_color(t.dim).flex_none().child(" · "))
-                  .child(div().text_color(pCol).font_semibold().flex_none().child(`${pPct}%`)))
-                .when(showTurns, el => el
-                  .child(div().text_color(t.dim).flex_none().child(` · ${r.prompt.turns}t`)))))
-            .when(Boolean(barEl), (el) => el.child(barEl))
-            .when(topLegend.length > 0, (el) => el.child(h_flex().gap(8).items_center().flex_wrap()
-              .children(topLegend.map((lg) => h_flex().gap(3).items_center().text_size(8.5).text_color(t.dim)
-                .child(div().size(5).rounded(2.5).bg(lg.color).flex_none())
-                .child(`${lg.kind} ${lg.pct}%`)))));
-        }
-        const phases = computeTimingPhases(r, pal.light);
-        if (phases.length > 0) {
-          const pSegs = phases.map((p) => ({ val: p.ms, color: p.color, label: p.label, ms: p.ms }));
-          const tDenom = Math.max(Math.round(r.ms || 0), pSegs.reduce((s, x) => s + x.val, 0));
-          const tBar = buildSegBar(pSegs, tDenom, 5);
-          timingBlock = v_flex().gap(4).mt(2).pt(5).border_t(1).border_color(t.border)
-            .child(h_flex().items_center().justify_between().text_size(9.5).min_w(0).gap(6)
-              .child(div().font_semibold().text_color(t.foreground).flex_none().child("Timing"))
-              .child(div().text_color(t.dim).flex_none().child(`${this.fmtMs(Math.round(r.ms))} total`)))
-            .when(Boolean(tBar), (el) => el.child(tBar))
-            .child(h_flex().gap(8).items_center().flex_wrap()
-              .children(phases.map((p) => h_flex().gap(3).items_center().text_size(8.5).text_color(t.dim)
-                .child(div().size(5).rounded(2.5).bg(p.color).flex_none())
-                .child(`${p.label} ${this.fmtMs(p.ms)}`))));
-        }
-        const bList = [];
-        if (r.affinity) {
-          const affText = r.affinity.kept
-            ? `Affinity kept${r.affinity.cacheRead > 0 ? ` (${this.fmtTok(r.affinity.cacheRead)})` : ""}`
-            : `Affinity: ${r.affinity.why || "rerouted"}`;
-          bList.push(div().px(5).py(1).rounded(4).text_size(8.5)
-            .bg(sf.innerChipBg).border(1).border_color(t.border)
-            .text_color(r.affinity.kept ? pal.ok : pal.warn)
-            .child(affText));
-        }
-        if (r.masked?.n > 0) {
-          const kinds = Object.entries(r.masked.kinds || {})
-            .sort((a, b) => b[1] - a[1]).slice(0, 2)
-            .map(([k, v]) => `${v} ${k}`).join(" · ");
-          bList.push(div().px(5).py(1).rounded(4).text_size(8.5)
-            .bg(sf.innerChipBg).border(1).border_color(t.border)
-            .text_color(t.accent)
-            .child(`${r.masked.n} masked${kinds ? ` (${kinds})` : ""}`));
-        }
-        if (r.effort) {
-          const eff = effortTone(r.effort, pal.light);
-          bList.push(div().id(`detail-effort-${r.id}`).px(5).py(1).rounded(4).text_size(8.5)
-            .bg(rgba(eff.color, pal.light ? 0.08 : 0.14))
-            .border(1).border_color(rgba(eff.color, pal.light ? 0.34 : 0.44))
-            .text_color(eff.color)
-            .when(eff.bold, el => el.font_semibold())
-            .child(`effort ${r.effort}`));
-        }
-        if (src.isFast) {
-          /** @type {import("gpui-kit").Color} */
-          const fastCol = pal.light ? "#0891B2" : "#22D3EE";
-          bList.push(div().px(5).py(1).rounded(4).text_size(8.5).font_semibold()
-            .bg(rgba(fastCol, pal.light ? 0.08 : 0.14))
-            .border(1).border_color(rgba(fastCol, pal.light ? 0.34 : 0.44))
-            .text_color(fastCol)
-            .child("Fast"));
-        }
-        if (src.kind) {
-          bList.push(div().px(5).py(1).rounded(4).text_size(8.5)
-            .bg(sf.innerChipBg).border(1).border_color(t.border)
-            .text_color(t.muted)
-            .child(src.kind));
-        }
-        if (src.rawId) {
-          const srcFiltered = this.selectedSource === src.rawId;
-          const srcTxt = `${src.isSession ? "session" : "conv"}${src.turn > 1 ? ` · T${src.turn}` : ""}`;
-          const detailSrcTip = this.masked
-            ? `${src.isSession ? "Session" : "Conv"} (${srcFiltered ? "click to clear filter" : "click to filter"})`
-            : `${src.rawId} (${srcFiltered ? "click to clear filter" : "click to filter"})`;
-          bList.push(h_flex().id(`detail-src-${r.id}`).gap(4).items_center().px(5).py(1).rounded(4).text_size(8.5).cursor_pointer()
-            .bg(rgba(src.color, srcFiltered ? 0.20 : 0.08))
-            .border(1).border_color(rgba(src.color, srcFiltered ? 0.85 : 0.35))
-            .text_color(src.color)
-            .when(srcFiltered, el => el.font_semibold())
-            .hover(s => s.opacity(0.85))
-            .tooltip(detailSrcTip)
-            .on_click((_e, cx2) => {
-              cx2.stop_propagation();
-              this.selectedSource = srcFiltered ? null : src.rawId;
-              this.selectedAgent = null;
-              this.selectedAcct = null;
-              cx2.notify();
-            })
-            .child(div().w(3).h(9).rounded(2).bg(src.color).flex_none())
-            .child(srcTxt));
-        }
-        if (bList.length) diagBadges = h_flex().gap(4).items_center().flex_wrap().pt(1).children(bList);
-        const tryRows = (r.tries || []).map((/** @type {any} */ tr, /** @type {number} */ idx) => {
-          const entry = this.seatEntry(r, tr);
-          const tSeat = (entry?.key ? this.acctOf(entry.key) : this.acctOf(tr.id)) || entry;
-          const tName = tSeat ? this.seatDisplayName(tSeat) : this.seatDisplayName(null, provLabel(tr.name || tr.id || "?"));
-          const tFail = tr.done && tr.status && tr.status >= 400;
-          const tCol = !tr.done ? pal.pulse : tFail ? pal.err : pal.ok;
-          const tStat = !tr.done ? "active" : `${tr.status || "ok"}${tr.ms ? ` · ${this.fmtMs(tr.ms)}` : ""}`;
-          return h_flex().gap(6).items_center().text_size(9.5).min_w(0)
-            .child(div().text_color(t.dim).flex_none().child(`#${idx + 1}`))
-            .child(div().size(4).rounded(2).bg(tCol).flex_none())
-            .child(div().text_color(t.foreground).truncate().flex_1().min_w(0).child(tName))
-            .child(div().text_color(tFail ? pal.err : t.dim).flex_none().child(tStat));
-        });
-        if (diagBadges || tryRows.length) {
-          diagFooter = v_flex().gap(3)
-            .when(Boolean(ctxBlock || timingBlock), el => el.mt(2).pt(5).border_t(1).border_color(t.border))
-            .when(Boolean(diagBadges), el => el.child(diagBadges))
-            .children(tryRows);
-        }
-      }
-
-      const detailBlock = expanded ? v_flex().id(`req-detail-${r.id}`).mt(5).px(8).py(6).gap(3).rounded(6).min_w(0).overflow_hidden()
-        .bg(sf.cardBg).border(1).border_color(t.border)
-        .child(div().text_size(9.5).text_color(t.muted).min_w(0).truncate().child(modelLabel))
-        .when(Boolean(metrics), el => el.child(div().text_size(9.5).text_color(t.dim).min_w(0).truncate().child(metrics)))
-        .when(Boolean(detailRuleText), el => el.child(div().id(`detail-rule-${r.id}`).text_size(8.5).text_color(t.dim).min_w(0).truncate()
-          .when(Boolean(detailRuleTooltip), rEl => rEl.tooltip(detailRuleTooltip))
-          .child(detailRuleText)))
-        .when(Boolean(ctxBlock), el => el.child(ctxBlock))
-        .when(Boolean(timingBlock), el => el.child(timingBlock))
-        .when(Boolean(diagFooter), el => el.child(diagFooter)) : null;
-
-      let agentTxt = "", acctTxt = "", badgeTxt = "", shownDoneTxt = "", plW = 0, rowSrcTip = "", srcFilteredRow = false, showSrcBar = false;
-      let fallbackBadge = "", showPhase = false, activePhase = "", activeMetaTxt = "";
-      if (doneModel) {
-        agentTxt = doneModel.agentTxt;
-        acctTxt = doneModel.acctTxt;
-        badgeTxt = doneModel.badgeTxt;
-        shownDoneTxt = doneModel.shownDoneTxt;
-        plW = doneModel.plW;
-        rowSrcTip = doneModel.rowSrcTip;
-        srcFilteredRow = doneModel.srcFilteredRow;
-        showSrcBar = doneModel.showSrcBar;
-      } else {
-        const timeW = this.estTextW(time, 10, false);
-        const topAvail = Math.max(80, rowInnerW - 48 - timeW);
-        const agentMax = Math.min(84, Math.max(32, Math.floor(topAvail * 0.34)));
-        agentTxt = this.fitText(agentLabel(agent), 11.5, agentMax, true);
-        const afterAgent = Math.max(24, topAvail - this.estTextW(agentTxt, 11.5, true));
-        const acctNeed = this.estTextW(acct, 11, true);
-        const minBadgeTotal = badgeRaw ? 64 : 0;
-        const acctMax = acctNeed + minBadgeTotal <= afterAgent
-          ? acctNeed
-          : Math.max(28, Math.min(110, afterAgent - minBadgeTotal));
-        acctTxt = this.fitText(acct, 11, acctMax, true);
-        const badgeRem = afterAgent - this.estTextW(acctTxt, 11, true) - 13;
-        const groupPrefixW = (group && cleanModel && group !== cleanModel) ? this.estTextW(`${group} · `, 9.5, false) : 0;
-        const preferModelOnly = Boolean(group && cleanModel && group !== cleanModel
-          && badgeRem - groupPrefixW < Math.min(this.estTextW(cleanModel, 9.5, false), 26));
-        const badgeChosen = preferModelOnly ? cleanModel : badgeRaw;
-        badgeTxt = (badgeChosen && badgeRem >= 20) ? this.fitText(badgeChosen, 9.5, badgeRem, false) : "";
-
-        plW = g.W < 270 ? 15 : 17;
-        const line2W = Math.max(100, rowInnerW - plW);
-        srcFilteredRow = Boolean(src.rawId && this.selectedSource === src.rawId);
-        showSrcBar = showRowSourceBar && Boolean(src.rawId);
-        const srcTagW = (showSrcBar ? 8 : 0)
-          + (src.kindLabel ? (this.estTextW(src.kindLabel, 8, false) + 12) : 0);
-        const line2AvailW = Math.max(76, line2W - srcTagW);
-        const statW = this.estTextW(stat, 10, false);
-        const fbRem = line2AvailW - statW - 14;
-        const fbPreferModelOnly = Boolean(group && cleanModel && group !== cleanModel
-          && fbRem - groupPrefixW < Math.min(this.estTextW(cleanModel, 9.5, false), 26));
-        const fbChosen = fbPreferModelOnly ? cleanModel : badgeRaw;
-        fallbackBadge = (!badgeTxt && fbChosen && fbRem >= 20)
-          ? this.fitText(fbChosen, 9.5, Math.max(20, fbRem), false) : "";
-
-        activePhase = (r.firstReasoning && !r.firstText)
-          ? "Thinking"
-          : ((r.estTok > 0 || r.firstText || r.bytes > 0) ? "Streaming" : "Waiting");
-        const promptTok = r.prompt?.tokens || r.in || 0;
-        const estOut = r.estTok || r.out || 0;
-        /** @param {number} n */
-        const fmtEstOut = (n) => n >= 10000 ? `${Math.round(n / 1000)}k` : n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n);
-        const activeMetaParts = [];
-        if (promptTok > 0) activeMetaParts.push(`${this.fmtTok(promptTok)} in`);
-        if (estOut > 0) activeMetaParts.push(`~${fmtEstOut(estOut)} out`);
-        if (!this.masked && shown) activeMetaParts.push(shown);
-        const activeMetaRaw = activeMetaParts.length ? `· ${activeMetaParts.join(" · ")}` : "";
-
-        const activeLeftW = Math.max(0, line2AvailW - statW - 10);
-        const phaseW = activePhase ? this.estTextW(activePhase, 10, true) : 0;
-        showPhase = !fallbackBadge && activeLeftW >= phaseW;
-        const activeMetaBudget = showPhase ? (activeLeftW - phaseW - 4) : 0;
-        activeMetaTxt = (activeMetaRaw && activeMetaBudget >= 24)
-          ? this.fitText(activeMetaRaw, 10, activeMetaBudget, false) : "";
-
-        rowSrcTip = this.masked
-          ? `${src.isSession ? "Session" : "Conversation"} (${srcFilteredRow ? "click to clear filter" : "click to filter"})`
-          : `${src.isSession ? "Session" : "Conv"}: ${src.rawId} (${srcFilteredRow ? "click to clear filter" : "click to filter"})`;
-      }
-
-      const rowSrcBadges = (showSrcBar || src.kindLabel)
-        ? h_flex().gap(3).items_center().flex_none()
-          .when(showSrcBar, el => el.child(
-            div().id(`req-src-${r.id}`).px(2).py(1).cursor_pointer().flex_none()
-              .hover(s => s.opacity(0.8))
-              .tooltip(rowSrcTip)
-              .on_click((_e, cx2) => {
-                cx2.stop_propagation();
-                this.selectedSource = srcFilteredRow ? null : src.rawId;
-                this.selectedAgent = null;
-                this.selectedAcct = null;
-                cx2.notify();
-              })
-              .child(div().w(srcFilteredRow ? 4 : 3).h(10).rounded(2).bg(src.color).flex_none())))
-          .when(Boolean(src.kindLabel), el => el.child(
-            div().px(4).py(0.5).rounded(3).text_size(8).flex_none()
-              .bg(sf.chipBg).border(1).border_color(t.border)
-              .text_color(t.muted)
-              .child(src.kindLabel)))
-        : null;
-
-      return v_flex().id(`req-row-${r.id}`).flex_none().w_full().gap(3).px(2).py(7).min_w(0).overflow_hidden().border_b(1).border_color(t.border)
-        .cursor_pointer().hover(s => s.bg(t.hover))
-        .on_click((_, cx2) => {
-          this.expandedRouteId = expanded ? null : r.id;
-          cx2.notify();
-        })
-        .child(h_flex().items_center().gap(3).min_w(0).overflow_hidden()
-          .child(iconEl(agent, 13, t.muted, this.providerIcons))
-          .child(div().text_size(11.5).font_semibold().text_color(t.foreground).flex_none().whitespace_nowrap().child(agentTxt))
-          .child(div().text_size(10).text_color(t.dim).flex_none().child("→"))
-          .when(Boolean(acctTxt), row => row.child(
-            div().text_size(11).font_semibold().text_color(whoColor).flex_none().whitespace_nowrap().child(acctTxt)))
-          .when(Boolean(badgeTxt), row => row.child(
-            div().px(4).py(1).rounded(5).flex_none()
-              .bg(sf.chipBg).border(1).border_color(t.border)
-              .text_size(9.5).text_color(t.foreground)
-              .overflow_hidden().whitespace_nowrap()
-              .when(badgeTxt !== badgeRaw, el => el.tooltip(badgeRaw))
-              .child(badgeTxt)))
-          .child(div().flex_1().min_w(2))
-          .child(div().id(`req-dot-${r.id}`).size(5).rounded(3).bg(dotColor).flex_none()
-            .when(!r.done, el => el.loop("opacity", { from: 1, to: .35, period: 1100 })))
-          .child(div().text_size(10).text_color(t.dim).flex_none().whitespace_nowrap().child(time)))
-        .when(r.done, el => el.child(h_flex().items_center().gap(5).pl(plW).min_w(0).overflow_hidden()
-          .when(Boolean(rowSrcBadges), row => row.child(rowSrcBadges))
-          .child(div().text_size(10).text_color(failed ? pal.err : t.dim).min_w(0).overflow_hidden().whitespace_nowrap().child(stat))
-          .when(Boolean(shownDoneTxt), row => row
-            .child(div().flex_1().min_w(4))
-            .child(div().text_size(10).text_color(t.dim).flex_none().whitespace_nowrap().child(shownDoneTxt)))))
-        .when(!r.done, el => el.child(h_flex().items_center().gap(5).pl(plW).min_w(0).overflow_hidden()
-          .when(Boolean(rowSrcBadges), row => row.child(rowSrcBadges))
-          .when(Boolean(fallbackBadge), row => row.child(
-            div().px(4).py(1).rounded(5).flex_none()
-              .bg(sf.chipBg).border(1).border_color(t.border)
-              .text_size(9.5).text_color(t.foreground)
-              .overflow_hidden().whitespace_nowrap()
-              .when(fallbackBadge !== badgeRaw, el => el.tooltip(badgeRaw))
-              .child(fallbackBadge)))
-          .when(showPhase, row => row.child(h_flex().items_center().gap(4).min_w(0).overflow_hidden()
-            .child(div().text_size(10).font_medium().text_color(pal.warn).flex_none().whitespace_nowrap().child(activePhase))
-            .when(Boolean(activeMetaTxt), meta => meta.child(
-              div().text_size(10).text_color(t.dim).flex_none().whitespace_nowrap().child(activeMetaTxt)))))
-          .child(div().flex_1().min_w(6))
-          .child(div().text_size(10).text_color(t.dim).flex_none().whitespace_nowrap().child(stat))))
-        .when(Boolean(detailBlock), el => el.child(detailBlock));
-    };
+    const rowCtx = { t, pal, sf, g, now, showRowSourceBar };
 
     const filterLabel = this.selectedAgent ? agentLabel(this.selectedAgent) : (this.selectedAcct
       ? this.seatDisplayName(this.acctOf(this.selectedAcct) || { key: this.selectedAcct })
@@ -1146,8 +737,8 @@ export default class Routing extends View {
     const hasFilter = Boolean(filterLabel) || sourceOnlyFilter;
     /** @type {import("gpui-kit").Element[]} */
     const listRows = [];
-    for (const r of inFlight) listRows.push(rowFor(r));
-    for (const r of recent) listRows.push(rowFor(r));
+    for (const r of inFlight) listRows.push(this.renderRequestRow(r, rowCtx));
+    for (const r of recent) listRows.push(this.renderRequestRow(r, rowCtx));
     if (!inFlight.length && !recent.length) {
       listRows.push(div().flex_none().px(2).py(12).text_size(11).text_color(t.dim).child((hasFilter || activeFilter) ? "No matching requests." : "No request yet."));
     }
@@ -1240,8 +831,17 @@ export default class Routing extends View {
                   this.hoveredAgent = null;
                   const nextOpen = !this.profileMenuOpen;
                   this.profileMenuOpen = nextOpen;
-                  if (nextOpen) this.spawnAction(cx2, (/** @type {any} */ cx3) => this.loadProfiles(cx3));
+                  if (nextOpen) {
+                    this.spawnAction(cx2, (/** @type {any} */ cx3) => this.loadProfiles(cx3));
+                  }
                   cx2.notify();
+                  if (nextOpen) {
+                    cx2?.timer?.after?.(0, () => {
+                      if (this.agentMenu || this.profileMenuOpen) {
+                        try { this._menuFocus?.focus?.(); } catch (_) {}
+                      }
+                    });
+                  }
                 })
                 .child(div().text_size(9).font_medium().text_color(t.muted).max_w(g.W <= 280 ? 84 : 120).truncate().child(this.activeProfile || "Profile"))
                 .child(div().text_size(8.5).text_color(t.dim).flex_none().child("▾"))))))
@@ -1371,6 +971,73 @@ export default class Routing extends View {
       .when(showBrandNotes, el => el.child(this.renderBrandNotesCard(t, g, this.brandHasUpdate(), bare, sf)))
       .children(popoverChildren);
   }
+
+  clearRenderErrorState() {
+    this.selectedAgent = null;
+    this.selectedAcct = null;
+    this.selectedSource = null;
+    this.statusFilter = null;
+    this.expandedRouteId = null;
+    this.quotaOpen = false;
+    this.clearDragState(null);
+    this.overProvider = null;
+    this.overAcct = null;
+    this.agentMenuGen += 1;
+    this.agentMenu = null;
+    this.profileMenuOpen = false;
+    this.stageHovered = false;
+    this.hoveredAgent = null;
+    this.hoveredAcct = null;
+    this.hoveredQuotaProv = null;
+    this.resetBrandZone();
+    this._derived = null;
+    this._geoCache = null;
+    this._quotaModelCache = null;
+    this._rowModelCache = new WeakMap();
+    this._agentIdxCache = null;
+    this._acctIdxCache = null;
+  }
+
+  /** @param {any} err */
+  renderErrorFallback(err) {
+    const t = /** @type {Record<string, import("gpui-kit").Color>} */ (theme());
+    const pal = statusPalette(t);
+    const bare = this.isBare();
+    const sf = surfaceTokens(t, bare);
+    const msg = redactDiagnosticText(err?.message || err || "Unknown render error") || "Unknown render error";
+    return div().id("routing-error-boundary").relative().size_full().min_h(0).overflow_hidden()
+      .text_color(t.foreground)
+      .when(!bare, el => el.bg(t.surface))
+      .child(v_flex().p(14).gap(8)
+        .child(div().text_size(12).font_semibold().text_color(pal.err).child("Routing view failed to render"))
+        .child(div().id("error-boundary-message").text_size(10.5).text_color(t.muted).child(msg))
+        .child(h_flex().gap(6).items_center().pt(2)
+          .child(div().id("error-boundary-reset").px(8).py(3).rounded(5).text_size(10.5).font_medium()
+            .bg(sf.chipBg).border(1).border_color(t.border).text_color(t.foreground)
+            .cursor_pointer().hover(s => s.bg(t.hover).border_color(t.selected))
+            .on_click((_, cx2) => {
+              cx2?.stop_propagation?.();
+              this.clearRenderErrorState();
+              cx2?.notify?.();
+            })
+            .child("Reset filters"))
+          .child(div().id("error-boundary-retry").px(8).py(3).rounded(5).text_size(10.5).font_medium()
+            .bg(t.accent).text_color(t.canvas)
+            .cursor_pointer().hover(s => s.opacity(0.85))
+            .on_click((_, cx2) => {
+              cx2?.stop_propagation?.();
+              this.recoverFromRenderError(cx2);
+            })
+            .child("Retry"))));
+  }
+
+  render() {
+    try {
+      return this.renderBody();
+    } catch (err) {
+      return this.renderErrorFallback(err);
+    }
+  }
 }
 
 Object.assign(
@@ -1380,4 +1047,5 @@ Object.assign(
   stageMethods,
   updaterMethods,
   popoverMethods,
+  requestMethods,
 );

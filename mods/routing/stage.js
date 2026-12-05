@@ -46,6 +46,8 @@ export const stageMethods = {
     accounts.reverse();
     this.agents = this.stable(this.agents, agents, "id", MAX_AGENTS);
     this.accounts = this.stable(this.accounts, accounts, "key", MAX_ACCOUNTS);
+    this._agentIdxCache = null;
+    this._acctIdxCache = null;
     this._geoCache = null;
   },
 
@@ -306,9 +308,41 @@ export const stageMethods = {
     return g;
   },
 
-  agentIndex(id) { return this.agents.findIndex(a => a.id === id); },
-  acctIndex(key) { return this.accounts.findIndex(a => a.key === key); },
-  acctOf(key) { return this.accounts[this.acctIndex(key)]; },
+  agentIndex(id) {
+    const arr = this.agents;
+    let c = this._agentIdxCache;
+    if (!c || c.arr !== arr || c.len !== arr.length) {
+      const map = new Map();
+      for (let i = 0; i < arr.length; i++) if (arr[i]?.id !== undefined) map.set(arr[i].id, i);
+      c = { arr, len: arr.length, map };
+      this._agentIdxCache = c;
+    }
+    const idx = c.map.get(id);
+    if (idx !== undefined) {
+      if (arr[idx]?.id === id) return idx;
+      this._agentIdxCache = null;
+      return arr.findIndex(a => a.id === id);
+    }
+    return -1;
+  },
+  acctIndex(key) {
+    const arr = this.accounts;
+    let c = this._acctIdxCache;
+    if (!c || c.arr !== arr || c.len !== arr.length) {
+      const map = new Map();
+      for (let i = 0; i < arr.length; i++) if (arr[i]?.key !== undefined) map.set(arr[i].key, i);
+      c = { arr, len: arr.length, map };
+      this._acctIdxCache = c;
+    }
+    const idx = c.map.get(key);
+    if (idx !== undefined) {
+      if (arr[idx]?.key === key) return idx;
+      this._acctIdxCache = null;
+      return arr.findIndex(a => a.key === key);
+    }
+    return -1;
+  },
+  acctOf(key) { const i = this.acctIndex(key); return i >= 0 ? this.accounts[i] : undefined; },
   agentBox(id) { return this.geometry().agent(this.agentIndex(id)); },
   acctBox(key) { return this.geometry().acct(this.acctIndex(key)); },
 
@@ -438,10 +472,34 @@ export const stageMethods = {
     return { x: xs[lo] + (xs[hi] - xs[lo]) * f, y: ys[lo] + (ys[hi] - ys[lo]) * f };
   },
 
+  /**
+   * Cache single-segment flattened Bezier/line polylines in `_flatCache` so
+   * `flyTo()` and `pose()` reuse pre-sampled curves without per-frame tessellation.
+   * @param {any[]} segs
+   */
+  flatCached(segs) {
+    if (segs && segs.length === 1 && Array.isArray(segs[0]) && (segs[0].length === 4 || segs[0].length === 8)) {
+      const s = segs[0];
+      const cache = this._flatCache;
+      const key = s.length === 4
+        ? `L:${s[0].toFixed(1)},${s[1].toFixed(1)},${s[2].toFixed(1)},${s[3].toFixed(1)}`
+        : `C:${s[0].toFixed(1)},${s[1].toFixed(1)},${s[2].toFixed(1)},${s[3].toFixed(1)},${s[4].toFixed(1)},${s[5].toFixed(1)},${s[6].toFixed(1)},${s[7].toFixed(1)}`;
+      if (cache) {
+        const hit = cache.get(key);
+        if (hit) return hit;
+      }
+      const poly = this.flat(segs);
+      if (cache && poly) cache.put(key, poly);
+      return poly;
+    }
+    return this.flat(segs);
+  },
+
   start(r) {
     const id = r.agent || "agent";
     if (this.agentIndex(id) < 0 && this.agents.length < MAX_AGENTS) {
       this.agents.push({ id, color: hueOf(id) });
+      this._agentIdxCache = null;
     }
     this.flights.set(r.id, {
       id: r.id, agent: id, color: hueOf(id),
@@ -450,13 +508,14 @@ export const stageMethods = {
       bird: null, birdT0: 0, awayT0: null, awayDir: 1,
       back: false, err: false, held: false, swapped: false,
     });
+    if (this.isPanelVisible()) this.ensureFrameTimer?.(this._asyncCx);
   },
 
   segsOf(f) { return (typeof f.segs === "function" ? f.segs() : f.segs) || []; },
 
   flyTo(f, segs, phase, ms, { back = false, err = false, bird = "req" } = {}) {
     const get = typeof segs === "function" ? segs : () => segs;
-    const L = this.flat(get())?.L || 200;
+    const L = this.flatCached(get())?.L || 200;
     f.segs = get; f.ms = ms(L); f.t0 = Date.now();
     f.phase = phase; f.state = "fly"; f.back = back; f.err = err;
     f.held = false; f.swapped = false;
@@ -465,6 +524,7 @@ export const stageMethods = {
         o !== f && o.bird === bird && o.agent === f.agent && o.state === "fly");
       if (!busy) { f.bird = bird; f.birdT0 = Date.now(); f.awayT0 = null; }
     }
+    if (this.isPanelVisible()) this.ensureFrameTimer?.(this._asyncCx);
   },
 
   advance(f, now) {
@@ -553,7 +613,7 @@ export const stageMethods = {
   },
 
   pose(f, e) {
-    const poly = this.flat(this.segsOf(f));
+    const poly = this.flatCached(this.segsOf(f));
     if (!poly) return;
     const edge = Math.min(6, poly.L / 4);
     const d = edge + e * (poly.L - 2 * edge);
@@ -684,10 +744,7 @@ export const stageMethods = {
         ? pb.line_to(c.x3, c.y3)
         : pb.cubic_bezier_to(c.x3, c.y3, c.mx, c.y0, c.mx, c.y3)
       ).build();
-      if (cache) {
-        if (cache.size > 64) cache.clear();
-        cache.set(key, path);
-      }
+      if (cache) cache.put(key, path);
       return path;
     };
 
@@ -695,12 +752,12 @@ export const stageMethods = {
     const getFlat = (c) => {
       const cache = this._flatCache;
       const key = cache ? `${c.x0.toFixed(1)},${c.y0.toFixed(1)},${c.x3.toFixed(1)},${c.y3.toFixed(1)}` : "";
-      if (cache && cache.has(key)) return cache.get(key);
-      const poly = this.flat([c.seg]);
       if (cache) {
-        if (cache.size > 64) cache.clear();
-        cache.set(key, poly);
+        const hit = cache.get(key);
+        if (hit) return hit;
       }
+      const poly = this.flat([c.seg]);
+      if (cache && poly) cache.put(key, poly);
       return poly;
     };
 
@@ -928,16 +985,22 @@ export const stageMethods = {
           const prev = this.hoveredAgent;
           if (isOn) this.hoveredAgent = a.id;
           else if (prev === a.id) this.hoveredAgent = null;
-          if (prev !== this.hoveredAgent) cx2.notify();
+          if (prev !== this.hoveredAgent) {
+            if (this.stageStyle === "stream" && this.isPanelVisible()) this.ensureFrameTimer(cx2);
+            cx2.notify();
+          }
         })
         .when(canCli, el => el.on_mouse_down("right", (_e, cx2) => {
           cx2.stop_propagation();
           this.spawnAction(cx2, (/** @type {any} */ cx3) => this.openAgentMenu(a.id, i, cx3));
         }))
         .on_click((_, cx2) => {
-          this.selectedAgent = selected ? null : a.id;
+          const next = selected ? null : a.id;
+          const changed = next !== this.selectedAgent || this.selectedAcct !== null || this.selectedSource !== null;
+          this.selectedAgent = next;
           this.selectedAcct = null;
           this.selectedSource = null;
+          if (changed && this.stageStyle === "stream" && this.isPanelVisible()) this.ensureFrameTimer(cx2);
           cx2.notify();
         })
         .child(leading)
@@ -992,12 +1055,18 @@ export const stageMethods = {
           const prev = this.hoveredAcct;
           if (isOn) this.hoveredAcct = a.key;
           else if (prev === a.key) this.hoveredAcct = null;
-          if (prev !== this.hoveredAcct) cx2.notify();
+          if (prev !== this.hoveredAcct) {
+            if (this.stageStyle === "stream" && this.isPanelVisible()) this.ensureFrameTimer(cx2);
+            cx2.notify();
+          }
         })
         .on_click((_, cx2) => {
-          this.selectedAcct = selected ? null : a.key;
+          const next = selected ? null : a.key;
+          const changed = next !== this.selectedAcct || this.selectedAgent !== null || this.selectedSource !== null;
+          this.selectedAcct = next;
           this.selectedAgent = null;
           this.selectedSource = null;
+          if (changed && this.stageStyle === "stream" && this.isPanelVisible()) this.ensureFrameTimer(cx2);
           cx2.notify();
         })
         .when(Boolean(nameTxt), el => el

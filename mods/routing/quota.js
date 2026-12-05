@@ -4,9 +4,30 @@ import { exec, notify } from "herdr";
 import {
   QUOTA_POLL_MS, QUOTA_POLL_BG_MS, CURL_STATUS_MARKER, ICON_PATTERNS, HTTP_REASONS,
   hashCreate, hashNum, hashStr, hashVal, parseCurlJsonResponse,
+  winLeftValue, quotaWindowBarSpec,
   iconNamed, iconEl, provLabel, titleCase, agentLabel, shortQuotaError,
   statusPalette, surfaceTokens,
 } from "./utils.js";
+
+/**
+ * Pure side-effect-free burn-rate computation over a provider's sample array.
+ * @param {any[] | undefined} raw
+ * @param {number} now
+ */
+export function computeBurnRate(raw, now) {
+  if (!raw?.length) return null;
+  const cutoff = now - 60 * 60 * 1000;
+  const pts = raw.filter((/** @type {any} */ p) => p.ts >= cutoff);
+  if (pts.length < 2) return null;
+  const first = pts[0], last = pts[pts.length - 1];
+  const dtMs = last.ts - first.ts;
+  const drop = first.left - last.left;
+  if (dtMs < 5 * 60 * 1000 || drop < 1) return null;
+  const pctPerHr = Math.round((drop / (dtMs / 3600000)) * 10) / 10;
+  if (!(pctPerHr > 0)) return null;
+  const estHoursLeft = last.left > 0 ? Math.round((last.left / pctPerHr) * 10) / 10 : 0;
+  return { pctPerHr, estHoursLeft };
+}
 
 /**
  * Compute a zero-allocation dual-32bit signature over all mutable quota inputs.
@@ -116,10 +137,7 @@ export const quotaMethods = {
   },
 
   winLeft(w) {
-    if (w?.unlimited) return 100;
-    if (w?.remaining != null) return w.remaining;
-    if (w?.used != null) return Math.max(0, 100 - w.used);
-    return 100;
+    return winLeftValue(w);
   },
 
   winSpan(name) {
@@ -426,11 +444,7 @@ export const quotaMethods = {
       const nextReset = q.leftResetsAt || wins.map((/** @type {any} */ x) => x.w.resetsAt).filter(Boolean).sort()[0];
       const bars = wins.map((/** @type {any} */ { w }) => {
         const label = titleCase(w.name);
-        const left = this.winLeft(w);
-        const frac = w.unlimited ? 1 : Math.max(0, Math.min(1, left / 100));
-        const exhausted = !w.unlimited && Math.round(left) <= 0;
-        const color = w.unlimited ? pal.ok : left < 10 ? pal.err : left < 30 ? pal.warn : pal.ok;
-        const valText = w.unlimited ? "Unlimited" : exhausted ? "Exhausted" : `${Math.round(left)}%`;
+        const { frac, color, valText } = quotaWindowBarSpec(w, pal);
         return { label, frac, color, valText };
       });
       let foot = null;
@@ -486,7 +500,7 @@ export const quotaMethods = {
         shortName: shortName(id, group.name),
         count: accounts.length,
         summary,
-        rate: this.burnRateOf(id, now),
+        rate: computeBurnRate(this.quotaHistory.get(id), now),
         bars: accounts.map((/** @type {any} */ q) => accountBarsModel(q)),
         sharedPlan, acctPlans,
         badge: (() => {
@@ -500,25 +514,50 @@ export const quotaMethods = {
         who: !this.masked && accounts[0]?.user ? accounts[0].user : "",
       };
     });
+    const chipNames = new Map(provModels.map((/** @type {any} */ p) => [p.id, this.fitText(p.shortName, 9, p.summary.count > 1 ? 62 : 76, false)]));
     /** @type {Array<[string, any, any]>} */
     const withMetrics = provModels.map((/** @type {any} */ p) => [p.id, p.group, p.summary]);
-    const chipIds = withMetrics
+    const orderedWithMetrics = withMetrics
       .filter(([, , s]) => s.allow.length || s.bestBalance)
       .concat(withMetrics.filter(([, , s]) => !s.allow.length && !s.bestBalance && !s.allErr))
-      .concat(withMetrics.filter(([, , s]) => s.allErr))
-      .slice(0, 6)
-      .map(([id]) => id);
-    const chipNames = new Map(provModels.map((/** @type {any} */ p) => [p.id, this.fitText(p.shortName, 9, p.summary.count > 1 ? 62 : 76, false)]));
+      .concat(withMetrics.filter(([, , s]) => s.allErr));
+    const availW = Math.max(96, (W || 336) - 8);
+    const estChipW = orderedWithMetrics.map(([id, , s]) => {
+      const nameTxt = chipNames.get(id) || "";
+      const read = this.quotaRead(s.allow, true, t);
+      const statusTxt = read ? read.segs.map((/** @type {any} */ g) => g.text).join("") : (s.bestBalance ? String(s.bestBalance) : (s.allErr ? "Error" : "Ready"));
+      return 11 + 4 + Math.round(this.estTextW(nameTxt, 9, false) * 0.74)
+        + (s.count > 1 ? 4 + Math.round(this.estTextW("×" + s.count, 8, false) * 0.74) : 0)
+        + 4 + Math.round(this.estTextW(statusTxt, 9, true) * 0.74);
+    });
+    const totalChipsW = estChipW.reduce((acc, w, i) => acc + (i > 0 ? 8 : 0) + w, 0);
+    /** @type {string[]} */
+    let chipIds;
+    if (totalChipsW <= availW) {
+      chipIds = orderedWithMetrics.map(([id]) => id);
+    } else {
+      const badgeReserve = Math.ceil(this.estTextW("+" + orderedWithMetrics.length, 8, false) + 16);
+      const picked = [];
+      let usedW = 0;
+      for (let i = 0; i < orderedWithMetrics.length; i++) {
+        const add = (picked.length > 0 ? 8 : 0) + estChipW[i];
+        if (picked.length === 0 || usedW + add <= availW - badgeReserve) {
+          picked.push(orderedWithMetrics[i][0]);
+          usedW += add;
+        } else {
+          break;
+        }
+      }
+      chipIds = picked;
+    }
+    const overflowCount = Math.max(0, orderedWithMetrics.length - chipIds.length);
+    // Compute the earliest active 60m sample expiry read-only without mutating `quotaHistory` during render.
     const cutoff = now - 60 * 60 * 1000;
     let minTs = Infinity;
     if (this.quotaHistory && this.quotaHistory.size) {
-      for (const [hid, pts] of this.quotaHistory) {
+      for (const pts of this.quotaHistory.values()) {
         if (!pts || !pts.length) continue;
         const fresh = pts.filter((/** @type {any} */ p) => p.ts >= cutoff);
-        if (fresh.length !== pts.length) {
-          if (fresh.length) this.quotaHistory.set(hid, fresh);
-          else this.quotaHistory.delete(hid);
-        }
         if (fresh.length >= 2) {
           for (let i = 0; i < fresh.length; i++) {
             const ts = fresh[i]?.ts;
@@ -527,12 +566,11 @@ export const quotaMethods = {
         }
       }
     }
-    ({ h1, h2 } = hashQuotaInputs(this.quotas, this.quotaHistory, this.providerOrder, this.accountOrder));
     const nextHistoryExpiry = minTs < Infinity ? minTs + 60 * 60 * 1000 : Infinity;
     const model = {
       providers, provIds, provModels,
       provById: new Map(provModels.map((/** @type {any} */ p) => [p.id, p])),
-      nameW, barW, tightFams, chipIds, chipNames,
+      nameW, barW, tightFams, chipIds, overflowCount, chipNames,
     };
     this._quotaModelCache = {
       h1, h2,
@@ -788,9 +826,9 @@ export const quotaMethods = {
 
   async pollQuota(cx) {
     for (;;) {
-      if (!this.wantsBackgroundPolling()) {
+      if (!this.wantsQuotaPolling()) {
         this.quotaPaused = true;
-        await this.waitForResume();
+        await this.waitForQuotaResume();
         this.quotaPaused = false;
         continue;
       }
@@ -812,7 +850,7 @@ export const quotaMethods = {
           this._quotaSleepIsBg = false;
         }
         if (this.targetEpoch !== fetchEpoch) break;
-        if (!this.wantsBackgroundPolling()) break;
+        if (!this.wantsQuotaPolling()) break;
         if (this._quotaSleepShortened && this.isPanelVisible()) {
           nextWait = Math.max(0, sleepBase + QUOTA_POLL_MS - Date.now());
           isBg = false;
@@ -852,6 +890,7 @@ export const quotaMethods = {
     return Number.isFinite(maxPool) ? maxPool : null;
   },
 
+  /** Compute burn rate for a provider and prune expired samples from `quotaHistory`. */
   burnRateOf(provId, now = Date.now()) {
     const raw = this.quotaHistory.get(provId);
     if (!raw?.length) return null;
@@ -861,15 +900,7 @@ export const quotaMethods = {
       if (pts.length) this.quotaHistory.set(provId, pts);
       else this.quotaHistory.delete(provId);
     }
-    if (pts.length < 2) return null;
-    const first = pts[0], last = pts[pts.length - 1];
-    const dtMs = last.ts - first.ts;
-    const drop = first.left - last.left;
-    if (dtMs < 5 * 60 * 1000 || drop < 1) return null;
-    const pctPerHr = Math.round((drop / (dtMs / 3600000)) * 10) / 10;
-    if (!(pctPerHr > 0)) return null;
-    const estHoursLeft = last.left > 0 ? Math.round((last.left / pctPerHr) * 10) / 10 : 0;
-    return { pctPerHr, estHoursLeft };
+    return computeBurnRate(pts, now);
   },
 
   recordQuotaTelemetry(now = Date.now()) {
@@ -981,6 +1012,31 @@ export const quotaMethods = {
     });
   },
 
+  /**
+   * Commit any active provider or account reorder drag gesture.
+   * @param {string[]} provIds
+   * @param {Map<string, string[]> | null} acctKeysByProv
+   * @param {any} cx2
+   */
+  commitQuotaDrag(provIds, acctKeysByProv, cx2) {
+    this._quotaDragTag = false;
+    let hadDrag = false;
+    let reordered = false;
+    if (this.dragAcct) {
+      hadDrag = true;
+      const pId = this.dragAcct.prov;
+      const keys = acctKeysByProv?.get(pId) || [];
+      reordered = this.finishAcctDrag(pId, null, keys) || reordered;
+    }
+    if (this.dragProvider) {
+      hadDrag = true;
+      reordered = this.finishProviderDrag(null, provIds) || reordered;
+    }
+    if (reordered) this.lastDragEndAt = Date.now();
+    if (hadDrag) cx2?.notify?.();
+    return reordered;
+  },
+
   quotaPanel(t, sf = surfaceTokens(t, false)) {
     const W = this.size.width || 336;
     const pal = statusPalette(t);
@@ -992,23 +1048,7 @@ export const quotaMethods = {
     const fromProvIdx = this.dragProvider ? provIds.indexOf(this.dragProvider) : -1;
     const acctKeysByProv = new Map();
     /** @param {any} cx2 */
-    const commitAnyDrag = (cx2) => {
-      this._quotaDragTag = false;
-      let hadDrag = false;
-      let reordered = false;
-      if (this.dragAcct) {
-        hadDrag = true;
-        const pId = this.dragAcct.prov;
-        reordered = this.finishAcctDrag(pId, null, acctKeysByProv.get(pId) || []) || reordered;
-      }
-      if (this.dragProvider) {
-        hadDrag = true;
-        reordered = this.finishProviderDrag(null, provIds) || reordered;
-      }
-      if (reordered) this.lastDragEndAt = Date.now();
-      if (hadDrag) cx2?.notify?.();
-      return reordered;
-    };
+    const commitAnyDrag = (cx2) => this.commitQuotaDrag(provIds, acctKeysByProv, cx2);
     try {
       /** @type {import("gpui-kit").Element[]} */
       const rows = [];
@@ -1278,24 +1318,9 @@ export const quotaMethods = {
 
   renderQuotaSummary(t, pal, M, providers, provIds, statusEl, now, body = null, commitAnyDrag = null, sf = surfaceTokens(t, false)) {
     try {
-      if (typeof commitAnyDrag !== "function") {
-        commitAnyDrag = (/** @type {any} */ cx2) => {
-          this._quotaDragTag = false;
-          let hadDrag = false;
-          let reordered = false;
-          if (this.dragAcct) {
-            hadDrag = true;
-            reordered = this.finishAcctDrag(this.dragAcct.prov, null, []) || reordered;
-          }
-          if (this.dragProvider) {
-            hadDrag = true;
-            reordered = this.finishProviderDrag(null, provIds) || reordered;
-          }
-          if (reordered) this.lastDragEndAt = Date.now();
-          if (hadDrag) cx2?.notify?.();
-          return reordered;
-        };
-      }
+      const commitDrag = typeof commitAnyDrag === "function"
+        ? commitAnyDrag
+        : (/** @type {any} */ cx2) => this.commitQuotaDrag(provIds, null, cx2);
       const summaryRow = body ? null : (() => {
         const summaryChips = M.chipIds.map((/** @type {string} */ id) => {
           const pm = M.provById.get(id);
@@ -1313,12 +1338,16 @@ export const quotaMethods = {
             .when(s.count > 1, (el) => el.child(div().text_size(8).text_color(t.dim).child(`×${s.count}`)))
             .child(statusEl(s.allow, s.bestBalance, s.allErr, 9, true));
         });
-        return h_flex().id("quota-summary").px(10).pt(4).pb(6).rounded_b(9).items_center().cursor_pointer()
+        return h_flex().id("quota-summary").px(10).pt(4).pb(6).gap(6).rounded_b(9).items_center().cursor_pointer()
           .hover(s => s.bg(t.hover))
           .on_click((_, cx2) => { this.quotaOpen = true; this.hoveredQuotaProv = null; this.saveQuotaPrefs(); cx2.notify(); })
           .child(h_flex().id("quota-summary-clip").flex_1().min_w(0).gap(8).items_center().overflow_hidden()
             .when(summaryChips.length > 0, el => el.children(summaryChips))
-            .when(!summaryChips.length, el => el.child(div().text_size(9).text_color(t.dim).child("Loading provider quotas…"))));
+            .when(!summaryChips.length, el => el.child(div().text_size(9).text_color(t.dim).child("Loading provider quotas…"))))
+          .when(M.overflowCount > 0, el => el.child(div().id("quota-summary-more")
+            .px(4).py(0.5).rounded(4).bg(sf.innerChipBg).border(1).border_color(t.border)
+            .text_size(8).text_color(t.dim).flex_none()
+            .child(`+${M.overflowCount}`)));
       })();
       return v_flex().id("quota-panel").mx(10).mb(8).rounded(10).bg(sf.cardBg).border(1).border_color(t.border).overflow_hidden()
         .on_hover((isOn, cx2) => {
@@ -1327,7 +1356,7 @@ export const quotaMethods = {
             cx2.notify();
           }
         })
-        .on_mouse_up("left", (_e, cx2) => { commitAnyDrag(cx2); })
+        .on_mouse_up("left", (_e, cx2) => { commitDrag(cx2); })
         .child(h_flex().id("quota-header").px(10).pt(6).pb(4).rounded_t(9).items_center().cursor_pointer()
           .hover(s => s.bg(t.hover))
           .on_mouse_down("left", (_e, cx2) => { this.clearDragState(cx2); })
@@ -1338,7 +1367,7 @@ export const quotaMethods = {
             }
           })
           .on_mouse_up("left", (_e, cx2) => {
-            if (commitAnyDrag(cx2)) cx2.stop_propagation();
+            if (commitDrag(cx2)) cx2.stop_propagation();
           })
           .on_click((_, cx2) => {
             if (this.dragProvider || this.dragAcct || (Date.now() - (this.lastDragEndAt || 0) < 300)) return;
@@ -1350,7 +1379,7 @@ export const quotaMethods = {
           .child(div().text_size(10).text_color(t.muted).pr(5).child(this.quotaOpen ? "▾" : "▸"))
           .child(div().text_size(11).font_semibold().child("Agent Quota"))
           .child(div().text_size(9.5).text_color(t.dim).pl(6)
-            .child(this.quotasAt ? `Updated ${this.fmtAgo(Date.now() - this.quotasAt)}` : ""))
+            .child(this.quotasAt ? `Updated ${this.fmtAgo(now - this.quotasAt)}` : ""))
           .child(div().flex_1())
           .child(h_flex().id("quota-refresh").size(18).rounded(4).items_center().justify_center().flex_none()
             .cursor_pointer()

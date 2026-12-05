@@ -83,7 +83,7 @@ function assertRedirectScript(body, asset, label) {
 const num = (v) => v.split(".").map(Number);
 const older = (a, b) => { const x = num(a), y = num(b); return (x[0] - y[0] || x[1] - y[1] || x[2] - y[2]) < 0; };
 const released = V ? spawnSync("git", ["-C", ROOT, "show", `v${V}:mods/routing/main.js`], { encoding: "utf8", maxBuffer: 64 << 20 }) : null;
-const ROUTING_MODULES = ["main.js", "utils.js", "updater.js", "popovers.js", "gateway.js", "quota.js", "stage.js"];
+const ROUTING_MODULES = ["main.js", "utils.js", "updater.js", "popovers.js", "gateway.js", "quota.js", "stage.js", "requests.js"];
 
 test(`the pill takes the previous release to ${V}, over the network`, { skip }, async () => {
   assert.equal(released.status, 0, `tag v${V} is not in this checkout`);
