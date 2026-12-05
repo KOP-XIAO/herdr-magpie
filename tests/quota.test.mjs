@@ -619,3 +619,39 @@ test("P1-5: quotaPanelModel memo survives advancing seconds, expires 60m burnRat
   const mPace = p.quotaPanelModel(t, 380, t0 + 61 * 60_000);
   assert.notEqual(mPace, mExpired, "in-place allow[0].pace.left mutation invalidates quotaPanelModel");
 });
+
+test("quotaPanelModel never mutates quotaHistory during render and renders +N overflow chip", async () => {
+  const { p, cx } = await panel({ quotaOpen: false });
+  const t = { surface: "#101010", canvas: "#101010", muted: "#888", dim: "#666", border: "#333", hover: "#222", selected: "#444", accent: "#38bdf8", foreground: "#fff" };
+  const t0 = 1_700_000_000_000;
+  p.quotaHistory.set("agy-cli", [
+    { ts: t0 - 70 * 60_000, left: 90 },
+    { ts: t0 - 65 * 60_000, left: 80 },
+  ]);
+  const model = p.quotaPanelModel(t, 380, t0);
+  assert.equal(model.provById.get("agy-cli").rate, null, "expired samples do not compute active rate");
+  assert.equal(p.quotaHistory.get("agy-cli").length, 2, "quotaPanelModel never mutates quotaHistory during render");
+
+  // Populate 8 providers and verify width-adaptive chip budgeting and unclipped +N badge placement.
+  p.quotas = {};
+  for (let i = 0; i < 8; i++) {
+    p.quotas[`prov-${i}`] = { name: `Provider ${i}`, accounts: [{ key: `k-${i}`, allow: [{ label: "5h", left: 80 }] }] };
+  }
+  const mNarrow = p.quotaPanelModel(t, 200, t0);
+  const mDefault = p.quotaPanelModel(t, 336, t0);
+  const mWide = p.quotaPanelModel(t, 620, t0);
+  assert.equal(mNarrow.chipIds.length + mNarrow.overflowCount, 8);
+  assert.equal(mDefault.chipIds.length + mDefault.overflowCount, 8);
+  assert.equal(mWide.chipIds.length + mWide.overflowCount, 8);
+  assert.ok(mNarrow.chipIds.length < mDefault.chipIds.length, "narrow width budgets fewer chips than default width");
+  assert.equal(mWide.overflowCount, 0, "wide panel fits all 8 provider chips without overflow");
+
+  p.size = { width: 336, height: 600 };
+  const tree = p.quotaPanel(t, { panelBg: "#111", chipBg: "#222", innerChipBg: "#222", pillBg: "#222", cardBg: "#111" }, cx);
+  const summaryEl = find(tree, "quota-summary");
+  const clipEl = find(tree, "quota-summary-clip");
+  const moreChip = find(summaryEl, "quota-summary-more");
+  assert.ok(moreChip, "summary strip renders quota-summary-more under quota-summary");
+  assert.equal(find(clipEl, "quota-summary-more"), null, "quota-summary-more sits outside overflow_hidden clip container");
+  assert.equal(texts(moreChip).join(""), `+${mDefault.overflowCount}`);
+});

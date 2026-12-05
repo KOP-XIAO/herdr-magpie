@@ -17,14 +17,25 @@
 # into an interactive PowerShell session the script leaves the person's own
 # session exactly as it found it, whether it succeeds or throws.
 
-# $PSScriptRoot -- the script's own folder, empty inside the block -- is
-# handed in as a parameter, so the local-mode probe answers the same either
-# way the script is started.
-& { param($InstallerScriptRoot)
+# $PSScriptRoot -- the script's own folder, empty inside the block -- and any
+# CLI arguments (such as --no-switch) are handed in as parameters, so both a
+# local invocation and a no-arg irm | iex pipeline behave identically.
+& { param($InstallerScriptRoot, [string[]]$CliArgs)
   # Inside the block, never at the caller's scope: strict mode and the error
   # preference rule this install only.
   Set-StrictMode -Version Latest
   $ErrorActionPreference = 'Stop'
+
+  $NoSwitch = $false
+  $EnvNoSwitch = [string]$env:HERDR_MAGPIE_NO_SWITCH
+  if (($EnvNoSwitch -ieq '1') -or ($EnvNoSwitch -ieq 'true')) {
+    $NoSwitch = $true
+  }
+  if ($null -ne $CliArgs) {
+    foreach ($arg in $CliArgs) {
+      if ($arg -ieq '--no-switch') { $NoSwitch = $true }
+    }
+  }
 
   # Where herdr-app looks for mods, in the order its own src/mods.rs resolves it:
   #   1. a non-empty HERDR_APP_HOME
@@ -94,11 +105,10 @@
 
       # the checksum gates everything below: a mismatch stops the install
       # before the archive is unpacked and long before the install directory
-      # is touched. An empty checksum file reads back as $null; the cast
-      # keeps it a string, so the comparison below -- not a null-method
-      # error -- is what reports the mismatch.
-      $Want = (([string](Get-Content -Raw -LiteralPath (Join-Path $Tmp 'pkg.sha256'))) -split '\s+')[0]
-      if ($null -ne $Want) { $Want = $Want.ToLowerInvariant() }
+      # is touched. An empty checksum file reads back as $null; the cast and
+      # Trim() keep it a normalized string, so the comparison below -- not a
+      # null-method error -- is what reports the mismatch.
+      $Want = (([string](Get-Content -Raw -LiteralPath (Join-Path $Tmp 'pkg.sha256'))).Trim() -split '\s+')[0].ToLowerInvariant()
       $Got = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $Tmp 'pkg.tgz')).Hash.ToLowerInvariant()
       if ([string]::IsNullOrEmpty($Want) -or $Want -ne $Got) {
         throw "install.ps1: checksum mismatch for herdr-magpie-$V.tar.gz (published: $Want, actual: $Got). Nothing was installed."
@@ -114,18 +124,16 @@
       }
     }
 
-    # Overlay the release's files onto the install: contents are copied into
-    # the target folders rather than the folders replaced, so what the
-    # release does not ship (a configured mods\routing\config.json, notes,
-    # other personal files) survives every install and re-install.
-    #
-    # Everything is addressed by -LiteralPath and the copy walks the source
-    # children itself (no \* wildcard tails), so a path holding [ or ], a
-    # curly apostrophe, $ or a backtick -- all legal in a user name or a clone
-    # path -- is copied as the plain text it is. mods\routing\config.json in
-    # the source (it can sit in a clone the installer runs from) is never
-    # copied: it is the untracked private configuration of whoever cloned
-    # there, and copying it would overwrite the installed one.
+    # Pick Magpie automatically only on first install; upgrades keep the active/custom layout.
+    $FirstInstall = -not (
+      (Test-Path -LiteralPath (Join-Path $HerdrHome 'layouts\Magpie.json') -PathType Leaf) -or
+      (Test-Path -LiteralPath (Join-Path $HerdrHome 'mods\routing\VERSION') -PathType Leaf)
+    )
+
+    # Overlay the release's files onto the install: non-entry files are copied
+    # first, stale *.js files removed from both mods, and both main.js files
+    # swapped in atomically last, keeping any mods\routing\config.json or
+    # personal files untouched. Everything uses -LiteralPath (no \* wildcards).
     foreach ($d in @('layouts', 'mods\routing', 'mods\tabs-routing')) {
       New-Item -ItemType Directory -Force -Path (Join-Path $HerdrHome $d) | Out-Null
     }
@@ -133,10 +141,36 @@
       Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $HerdrHome 'layouts') -Recurse -Force
     }
     Get-ChildItem -LiteralPath (Join-Path $SrcDir 'mods\routing') -Force | Where-Object { $_.Name -ne 'config.json' } | ForEach-Object {
-      Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $HerdrHome 'mods\routing') -Recurse -Force
+      if ($_.Name -ne 'main.js') {
+        Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $HerdrHome 'mods\routing') -Recurse -Force
+      }
     }
-    Get-ChildItem -LiteralPath (Join-Path $SrcDir 'mods\tabs-routing') -Force | ForEach-Object {
+    Get-ChildItem -LiteralPath (Join-Path $SrcDir 'mods\tabs-routing') -Force | Where-Object { $_.Name -ne 'main.js' } | ForEach-Object {
       Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $HerdrHome 'mods\tabs-routing') -Recurse -Force
+    }
+    foreach ($mod in @('mods\routing', 'mods\tabs-routing')) {
+      Get-ChildItem -LiteralPath (Join-Path $HerdrHome $mod) -Filter '*.js' -Force -ErrorAction SilentlyContinue | Where-Object {
+        ($_.Name -ne 'main.js') -and -not (Test-Path -LiteralPath (Join-Path (Join-Path $SrcDir $mod) $_.Name))
+      } | ForEach-Object {
+        Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue
+      }
+    }
+
+    $TmpTabs = Join-Path $HerdrHome 'mods\tabs-routing\.main.js.new'
+    $DstTabs = Join-Path $HerdrHome 'mods\tabs-routing\main.js'
+    Copy-Item -Force -LiteralPath (Join-Path $SrcDir 'mods\tabs-routing\main.js') -Destination $TmpTabs
+    if ([IO.File]::Exists($DstTabs)) {
+      [IO.File]::Replace($TmpTabs, $DstTabs, [System.Management.Automation.Language.NullString]::Value)
+    } else {
+      [IO.File]::Move($TmpTabs, $DstTabs)
+    }
+    $TmpMain = Join-Path $HerdrHome 'mods\routing\.main.js.new'
+    $DstMain = Join-Path $HerdrHome 'mods\routing\main.js'
+    Copy-Item -Force -LiteralPath (Join-Path $SrcDir 'mods\routing\main.js') -Destination $TmpMain
+    if ([IO.File]::Exists($DstMain)) {
+      [IO.File]::Replace($TmpMain, $DstMain, [System.Management.Automation.Language.NullString]::Value)
+    } else {
+      [IO.File]::Move($TmpMain, $DstMain)
     }
 
     # The herdr-app binary: on PATH first, then the folder the Windows
@@ -159,21 +193,23 @@
       & $HerdrAppBin check (Join-Path $HerdrHome 'mods\tabs-routing')
       if ($LASTEXITCODE -ne 0) { throw "herdr-app check failed for mods\tabs-routing (exit $LASTEXITCODE)" }
       # switching the layout is a nicety, never a reason to fail an install
-      try {
-        # PowerShell 5.1 (and 7.x in Legacy argument passing) strips the
-        # double quotes out of a bare JSON argument; escaping them as \" is
-        # what the JSON survives as there, and only there. The
-        # PSNativeCommandArgumentPassing variable does not exist before 7.3,
-        # and a missing variable is exactly the Legacy behaviour 7.0-7.2
-        # ship, so absence is Legacy too.
-        $argPassVar = Get-Variable -Name PSNativeCommandArgumentPassing -ErrorAction SilentlyContinue
-        $legacy = ($null -eq $argPassVar) -or ($argPassVar.Value -eq 'Legacy')
-        if ($legacy) {
-          & $HerdrAppBin do layout.switch '{\"name\":\"Magpie\"}' *>$null
-        } else {
-          & $HerdrAppBin do layout.switch '{"name":"Magpie"}' *>$null
-        }
-      } catch { }
+      if ($FirstInstall -and -not $NoSwitch) {
+        try {
+          # PowerShell 5.1 (and 7.x in Legacy argument passing) strips the
+          # double quotes out of a bare JSON argument; escaping them as \" is
+          # what the JSON survives as there, and only there. The
+          # PSNativeCommandArgumentPassing variable does not exist before 7.3,
+          # and a missing variable is exactly the Legacy behaviour 7.0-7.2
+          # ship, so absence is Legacy too.
+          $argPassVar = Get-Variable -Name PSNativeCommandArgumentPassing -ErrorAction SilentlyContinue
+          $legacy = ($null -eq $argPassVar) -or ($argPassVar.Value -eq 'Legacy')
+          if ($legacy) {
+            & $HerdrAppBin do layout.switch '{\"name\":\"Magpie\"}' *>$null
+          } else {
+            & $HerdrAppBin do layout.switch '{"name":"Magpie"}' *>$null
+          }
+        } catch { }
+      }
     }
 
     Write-Output "Installed herdr-magpie into $HerdrHome"
@@ -191,4 +227,4 @@
   # shell itself.
   $global:LASTEXITCODE = 0
   return
-} $PSScriptRoot
+} $PSScriptRoot $args

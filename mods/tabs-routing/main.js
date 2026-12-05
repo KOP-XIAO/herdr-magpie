@@ -100,6 +100,8 @@ export default class Tabs extends View {
     this.swipe = { acc: 0, steps: 0, at: 0, last: 0 };
     /** @type {{ wantHidden: boolean } | null} */
     this.pendingMargin = null;
+    /** @type {{ key: string, mode: "hide" | "rail", targetPx: number } | null} */
+    this.pendingSidebar = null;
     /** @type {{ want: string | null } | null} */
     this.pending = null;
     /** @type {string | undefined} */
@@ -161,21 +163,57 @@ export default class Tabs extends View {
     this.showPanel(value, cx);
   }
 
-  /** @param {any} sidebar */
-  syncSidebar(sidebar) {
+  /**
+   * @param {any} sidebar
+   * @param {any} [cx]
+   */
+  syncSidebar(sidebar, cx = null) {
     const previous = this.sidebarMode;
     const mode = this.sidebarMode = sidebarMode();
     if (!sidebar) return;
 
     const width = sidebar.size?.px ?? DEFAULT_SIDEBAR_WIDTH;
+    if (this.pendingSidebar) {
+      const p = this.pendingSidebar;
+      const converged = p.mode === "hide"
+        ? (Boolean(sidebar.hidden) && width === p.targetPx)
+        : (!sidebar.hidden && width === p.targetPx);
+      if (p.mode !== mode || converged) {
+        this.pendingSidebar = null;
+      }
+    }
+
+    /**
+     * @param {"hide" | "rail"} pendMode
+     * @param {number} targetPx
+     */
+    const beginPending = (pendMode, targetPx) => {
+      const wantKey = `${pendMode}:${targetPx}`;
+      if (this.pendingSidebar?.key === wantKey) return false;
+      /** @type {{ key: string, mode: "hide" | "rail", targetPx: number }} */
+      const pendingSidebar = { key: wantKey, mode: pendMode, targetPx };
+      this.pendingSidebar = pendingSidebar;
+      cx?.timer?.after?.(1000, (/** @type {any} */ cx2) => {
+        if (this.pendingSidebar !== pendingSidebar) return;
+        this.pendingSidebar = null;
+        cx2.notify();
+      });
+      return true;
+    };
+
     // Only on a switch from rail, or while hidden: a visible sidebar being dragged narrow is the user's.
     if (mode === "hide" && !expanded(width) && (previous === "rail" || sidebar.hidden)) {
-      if (previous === "rail" && !sidebar.hidden) hideSidebar();
+      const needHide = previous === "rail" && !sidebar.hidden;
       const remembered = shared(sidebarWidthKey());
-      resizeSidebar(expanded(remembered) ? remembered : DEFAULT_SIDEBAR_WIDTH);
+      const targetPx = expanded(remembered) ? remembered : DEFAULT_SIDEBAR_WIDTH;
+      if (!beginPending("hide", targetPx)) return;
+      if (needHide) hideSidebar();
+      resizeSidebar(targetPx);
     } else if (mode === "rail" && previous === "hide" && sidebar.hidden) {
+      const targetPx = railWidth();
+      if (!beginPending("rail", targetPx)) return;
       if (expanded(width)) setShared(sidebarWidthKey(), width);
-      resizeSidebar(railWidth());
+      resizeSidebar(targetPx);
       showSidebar();
     }
   }
@@ -244,10 +282,12 @@ export default class Tabs extends View {
     const shown = space?.tabs ?? [];
     const active = shown.findIndex(tab => tab.active);
     const selected = shown[active]?.id;
-    // Prune width entries for tabs no longer shown in the active space.
-    const shownIds = new Set(shown.map(tab => tab.id));
-    for (const id of this.tabWidths.keys()) {
-      if (!shownIds.has(id)) this.tabWidths.delete(id);
+    // Prune width entries only when tabs were closed or active selection moved.
+    if (this.tabWidths.size > shown.length || (this.tabWidths.size > 0 && (selected !== this.selected || active !== this.selectedIndex))) {
+      const shownIds = new Set(shown.map(tab => tab.id));
+      for (const id of this.tabWidths.keys()) {
+        if (!shownIds.has(id)) this.tabWidths.delete(id);
+      }
     }
     // One host query and one pass over the panes per frame. The same pass
     // indexes the agent-backed lead for each tab (for the live title) and the
@@ -273,7 +313,7 @@ export default class Tabs extends View {
     const closeInk = sheetColor && sheetInk ? mix(sheetColor, sheetInk, 0.78) : null;
     const root = /** @type {any} */ (layout()), sidebar = findNode(root, SIDEBAR.id), w = window();
     rememberWidth(root, sidebar);
-    this.syncSidebar(sidebar);
+    this.syncSidebar(sidebar, cx);
     // With the sidebar gone the sheet would touch the window's edge: give it the same margin as on the right.
     // Deduplicate layout.show/hide across repeated frames until the host layout reflects the requested visibility.
     const leftMargin = findNode(root, "sheet-left-margin");

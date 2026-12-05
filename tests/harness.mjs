@@ -64,7 +64,7 @@ function recorder(label, seed) {
         // loop()'s from/to is kept too, so a beam's breathing bounds are the
         // ones the frame actually asked for, and border_color the ring's.
         if (["opacity", "cursor_pointer", "text_color", "bg", "tooltip", "on_hover", "on_click",
-          "on_mouse_down", "on_mouse_up", "on_window_mouse_up", "on_size_change",
+          "on_mouse_down", "on_mouse_up", "on_window_mouse_up", "on_size_change", "on_key_down", "track_focus",
           "pt", "pb", "ml", "track_scroll", "flex_none", "overflow_y_scroll", "font_semibold",
           "text_size", "font_medium",
           "size", "left", "right", "top", "bottom", "h", "w", "min_w", "max_w", "border_color", "loop", "transition"].includes(k)) {
@@ -350,10 +350,19 @@ export async function loadMod({ source, files, home, exec, store, window: window
   cx.sleep = async () => {};
   cx.stop_propagation = () => { cx.stops++; };
   cx.open_url = (url) => { cx.openedUrls.push(url); };
+  cx.focus_handle = () => {
+    const h = { calls: 0, focused: false, focus: () => { h.calls++; h.focused = true; }, is_focused: () => h.focused };
+    return h;
+  };
   let now = 0;
   const pending = new Set();
   cx.timer = {
-    every: (ms, fn) => { cx.timers.push({ ms, fn }); },
+    every: (ms, fn) => {
+      const entry = { ms, fn, canceled: false };
+      entry.cancel = () => { entry.canceled = true; };
+      cx.timers.push(entry);
+      return { cancel: entry.cancel };
+    },
     after: (ms, fn) => {
       const task = { at: now + ms, fn };
       pending.add(task);

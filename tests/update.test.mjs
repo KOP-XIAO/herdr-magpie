@@ -171,7 +171,8 @@ function assertInstalled({ home, r, m, o }, from, to) {
   for (const f of [
     "mods/routing/main.js", "mods/routing/utils.js", "mods/routing/updater.js",
     "mods/routing/popovers.js", "mods/routing/gateway.js", "mods/routing/quota.js",
-    "mods/routing/stage.js", "mods/routing/icons/update.svg", "mods/routing/demo.json",
+    "mods/routing/stage.js", "mods/routing/requests.js",
+    "mods/routing/icons/update.svg", "mods/routing/demo.json",
     "mods/tabs-routing/main.js", "mods/tabs-routing/sidebar.js",
     "mods/tabs-routing/foot-left.svg", "mods/tabs-routing/foot-right.svg",
     "mods/tabs-routing/mod.json", "layouts/Magpie.json",
@@ -807,15 +808,15 @@ test("install.ps1, the Windows installer, never poisons a successful install's e
   // that resets the leftover exit code and returns instead: no line of the
   // script may call exit at all
   assert.ok(!/^\s*exit\b/m.test(ps1), "no bare exit anywhere: inside irm | iex it would close the host PowerShell window");
-  assert.ok(/^& \{ param\(\$InstallerScriptRoot\)\s*$/m.test(ps1),
-    "the body is a single script block taking the script root as a parameter, so a throw inside iex stays in iex");
-  assert.ok(/Write-Output "Installed herdr-magpie into \$HerdrHome"[\s\S]*\$global:LASTEXITCODE = 0\s*\n\s*return\s*\n\}\s*\$PSScriptRoot\s*$/.test(ps1),
-    "the script ends by resetting the leftover native exit code and returning, not by exiting; \$PSScriptRoot is passed into the block");
+  assert.ok(/^& \{ param\(\$InstallerScriptRoot, \[string\[\]\]\$CliArgs\)\s*$/m.test(ps1),
+    "the body is a single script block taking the script root and optional CLI args as parameters, so a throw inside iex stays in iex");
+  assert.ok(/Write-Output "Installed herdr-magpie into \$HerdrHome"[\s\S]*\$global:LASTEXITCODE = 0\s*\n\s*return\s*\n\}\s*\$PSScriptRoot \$args\s*$/.test(ps1),
+    "the script ends by resetting the leftover native exit code and returning, not by exiting; $PSScriptRoot and $args are passed into the block");
   // nothing but comments and #requires may stand outside the block: piped
   // into a person's interactive PowerShell session, a strict mode, an error
   // preference or a variable set at file scope would stay behind in that
   // session after the script ends or throws
-  const outside = ps1.slice(0, ps1.indexOf("& { param($InstallerScriptRoot)"));
+  const outside = ps1.slice(0, ps1.indexOf("& { param($InstallerScriptRoot"));
   assert.ok(!/^\s*Set-StrictMode\b/m.test(outside), "no Set-StrictMode outside the block: it would poison the caller's session");
   assert.ok(!/^\s*\$ErrorActionPreference\s*=/m.test(outside), "no $ErrorActionPreference assignment outside the block");
   assert.ok(!/^\s*\$InstallerScriptRoot\s*=/m.test(outside), "no $InstallerScriptRoot variable outside the block: it is a parameter");
@@ -823,7 +824,7 @@ test("install.ps1, the Windows installer, never poisons a successful install's e
   // ($InstallerScriptRoot, captured from $PSScriptRoot before the wrapper);
   // piped into iex it downloads the release itself, verifies it and unpacks
   // it with the System32 curl.exe and tar.exe the updater also uses
-  assert.ok(/\}\s*\$PSScriptRoot\s*$/.test(ps1), "\$PSScriptRoot is captured by the invocation, outside the block where it is still set");
+  assert.ok(/\}\s*\$PSScriptRoot \$args\s*$/.test(ps1), "$PSScriptRoot and $args are captured by the invocation, outside the block where they are still set");
   assert.ok(ps1.includes("Join-Path $InstallerScriptRoot 'mods\\routing'"), "local mode probes the tree beside the script");
   assert.ok(ps1.includes("$env:HERDR_MAGPIE_RELEASE_BASE"), "the release server can be overridden");
   assert.ok(ps1.includes("$env:HERDR_MAGPIE_VERSION"), "the version can be pinned");
@@ -1309,4 +1310,77 @@ test("P0-4: Unix updater strips rogue config.json from archive and protects user
   assert.equal(o2.updateError, "");
   assert.equal(fs.existsSync(path.join(r2, "config.json")), false,
     "rogue config.json is actively removed from unpacked archive rather than laid down");
+});
+
+test("install.sh switches layout only on first install unless --no-switch or HERDR_MAGPIE_NO_SWITCH is set, and prunes stale js in both mods", () => {
+  const src = unpack(packTree(), V);
+  const run = (homeDir, args = [], extraEnv = {}) => {
+    const stub = stubHerdrApp();
+    const res = spawnSync(
+      path.join(src, "install.sh"),
+      args,
+      { encoding: "utf8", env: { ...process.env, PATH: stub.PATH, HERDR_APP_HOME: homeDir, ...extraEnv } },
+    );
+    return { ...res, stub };
+  };
+
+  // 1. Fresh install switches layout once; subsequent upgrade skips layout.switch, prunes stale *.js in both mods, and keeps config.json.
+  const home1 = tmpdir("home");
+  let r = run(home1);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.stub.calls().some((c) => c.includes("layout.switch")), true, "first install switches to Magpie layout");
+
+  fs.writeFileSync(path.join(home1, "mods/routing/stale-obsolete.js"), "// stale\n");
+  fs.writeFileSync(path.join(home1, "mods/tabs-routing/stale-tab.js"), "// stale tab\n");
+  fs.writeFileSync(path.join(home1, "mods/routing/config.json"), '{"keep":"user"}\n');
+  r = run(home1);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(fs.existsSync(path.join(home1, "mods/routing/stale-obsolete.js")), false, "install.sh prunes stale routing *.js");
+  assert.equal(fs.existsSync(path.join(home1, "mods/tabs-routing/stale-tab.js")), false, "install.sh prunes stale tabs-routing *.js");
+  assert.equal(fs.readFileSync(path.join(home1, "mods/routing/config.json"), "utf8"), '{"keep":"user"}\n');
+  assert.equal(r.stub.calls().some((c) => c.includes("layout.switch")), false, "upgrade install skips layout.switch");
+
+  // 2. --no-switch and case-insensitive HERDR_MAGPIE_NO_SWITCH skip layout.switch on first install.
+  const rFlag = run(tmpdir("home"), ["--no-switch"]);
+  assert.equal(rFlag.status, 0, rFlag.stderr);
+  assert.equal(rFlag.stub.calls().some((c) => c.includes("layout.switch")), false, "--no-switch skips layout.switch");
+
+  const rEnv = run(tmpdir("home"), [], { HERDR_MAGPIE_NO_SWITCH: "TRUE" });
+  assert.equal(rEnv.status, 0, rEnv.stderr);
+  assert.equal(rEnv.stub.calls().some((c) => c.includes("layout.switch")), false, "HERDR_MAGPIE_NO_SWITCH=TRUE skips layout.switch");
+});
+
+test("install.ps1 and updater.js support --no-switch, prune stale js in both mods, trim leading sha256 whitespace, and omit bak/minHerdrVersion", async () => {
+  const ps1 = fs.readFileSync(path.join(ROOT, "install.ps1"), "utf8");
+  const shSrc = fs.readFileSync(path.join(ROOT, "install.sh"), "utf8");
+  assert.ok(ps1.includes("$FirstInstall") && ps1.includes("$NoSwitch") && ps1.includes("$CliArgs"), "install.ps1 supports --no-switch and first-install gating");
+  assert.ok(ps1.includes(".Trim() -split"), "install.ps1 trims leading/trailing whitespace before splitting sha256");
+  assert.ok(ps1.includes("[IO.File]::Replace"), "install.ps1 performs two-phase atomic main.js swap");
+  assert.equal(ps1.includes("$Bak") || ps1.includes("minHerdrVersion"), false, "install.ps1 omits $Bak rollback and minHerdrVersion");
+  assert.equal(shSrc.includes("STAGE_TMP") || shSrc.includes("minHerdrVersion"), false, "install.sh omits STAGE_TMP/bak rollback and minHerdrVersion");
+
+  // Verify Unix updater handles leading whitespace + CRLF in .sha256 and prunes stale *.js in both mods.
+  const dir = packTree();
+  const tgz = path.join(dir, `herdr-magpie-${V}.tar.gz`);
+  const padDir = tmpdir("relpad");
+  fs.copyFileSync(tgz, path.join(padDir, `herdr-magpie-9.9.9.tar.gz`));
+  fs.writeFileSync(path.join(padDir, `herdr-magpie-9.9.9.tar.gz.sha256`), `  ${sha256(tgz)}  herdr-magpie-9.9.9.tar.gz\r\n`);
+  const home = tmpdir("home");
+  const rDir = oldInstall(home, "0.0.1");
+  fs.mkdirSync(path.join(home, "mods/tabs-routing"), { recursive: true });
+  fs.writeFileSync(path.join(rDir, "stale-old.js"), "// stale\n");
+  fs.writeFileSync(path.join(home, "mods/tabs-routing/stale-tab.js"), "// stale\n");
+  const m = await loadMod({ home, exec: offlineExec({ dir: padDir, latest: "9.9.9" }) });
+  const o = m.make({ configReady: true });
+  await o.readModVersion();
+  await o.updateMod(m.cx);
+  assert.equal(o.updateError, "", "Unix updater accepts leading-space CRLF .sha256");
+  assert.equal(fs.existsSync(path.join(rDir, "stale-old.js")), false, "Unix updater prunes stale routing *.js");
+  assert.equal(fs.existsSync(path.join(home, "mods/tabs-routing/stale-tab.js")), false, "Unix updater prunes stale tabs-routing *.js");
+
+  const sh = o.updateScript("9.9.9");
+  const winPs = o.updateScriptWindows("9.9.9");
+  assert.equal(sh.includes("/bak") || sh.includes("minHerdrVersion"), false, "Unix updater omits /bak and minHerdrVersion");
+  assert.equal(winPs.includes("'bak'") || winPs.includes("minHerdrVersion"), false, "Windows updater omits bak and minHerdrVersion");
+  assert.ok(winPs.includes(".Trim() -split"), "Windows updater trims leading/trailing whitespace before splitting sha256");
 });

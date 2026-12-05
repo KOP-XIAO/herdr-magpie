@@ -2,10 +2,11 @@ import { div, svg } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import {
   UPDATE_REPO, HEADER_GUTTER, HEADER_TOP, BRAND_HEIGHT, RELEASE_NOTES_BULLETS,
-  resolveCliAgent, shortQuotaError, shortModelName, agentLabel,
+  resolveCliAgent, shortQuotaError, shortModelName, agentLabel, quotaWindowBarSpec,
   provLabel, resolveIconName, iconNamed, iconEl, hueOf, rgba,
   isLightTheme, statusPalette, surfaceTokens, effortTone,
 } from "./utils.js";
+import { computeBurnRate } from "./quota.js";
 
 /**
  * Brand version capsule, release notes card, and interactive popover overlays.
@@ -263,6 +264,13 @@ export const popoverMethods = {
       const popTop = Math.min(240, 88 + dy + (m.rowIndex || 0) * 28);
       out.push(v_flex().id("agent-menu-popover").absolute().left(10).right(10).max_w(312).top(popTop).overflow_hidden()
         .p(8).gap(6).rounded(8).bg(sf.popBg).border(1).border_color(t.accent)
+        .when(Boolean(this._menuFocus), el => el.track_focus(this._menuFocus))
+        .on_key_down((e, cx2) => {
+          if (e?.key === "escape" || e?.keystroke === "escape") {
+            cx2.stop_propagation();
+            this.closeMenus(cx2);
+          }
+        })
         .on_mouse_down("left", (_e, cx2) => cx2.stop_propagation())
         .child(h_flex().items_center().gap(6)
           .child(iconEl(m.agent, 13, hueOf(m.agent), this.providerIcons))
@@ -314,6 +322,13 @@ export const popoverMethods = {
       const popW = Math.min(264, Math.max(200, g.W - 20));
       out.push(v_flex().id("profile-menu-popover").absolute().right(10).top(34 + dy).w(popW).overflow_hidden()
         .p(8).gap(4).rounded(8).bg(sf.popBg).border(1).border_color(t.accent)
+        .when(Boolean(this._menuFocus), el => el.track_focus(this._menuFocus))
+        .on_key_down((e, cx2) => {
+          if (e?.key === "escape" || e?.keystroke === "escape") {
+            cx2.stop_propagation();
+            this.closeMenus(cx2);
+          }
+        })
         .on_mouse_down("left", (_e, cx2) => cx2.stop_propagation())
         .child(h_flex().items_center().justify_between()
           .child(div().text_size(10.5).font_semibold().child("Switch Profile"))
@@ -339,7 +354,7 @@ export const popoverMethods = {
       const provId = /** @type {string} */ (this.hoveredQuotaProv);
       const group = quotasMap[provId];
       const accts = this.orderedAccounts(provId, group.accounts || []);
-      const rate = this.burnRateOf(provId);
+      const rate = computeBurnRate(this.quotaHistory.get(provId), Date.now());
       const acctCards = accts.slice(0, 4).map((/** @type {any} */ q, /** @type {number} */ idx) => {
         const lbl = this.safeAcctAlias(q) || (!this.masked && q.user ? q.user : (accts.length > 1 ? `Account ${q.num || idx + 1}` : "Account"));
         const planTxt = q.plan ? String(q.plan).replace(/\b([a-z])([a-z]*)\b/g, (_, a, b) => a.toUpperCase() + b) : "";
@@ -349,11 +364,7 @@ export const popoverMethods = {
           : (q.error && !q.balance ? pal.err : pal.ok);
         const wins = (q.windows || []).filter((/** @type {any} */ w) => !w.text).slice(0, 4);
         const winRows = wins.map((/** @type {any} */ w) => {
-          const left = this.winLeft(w);
-          const frac = w.unlimited ? 1 : Math.max(0, Math.min(1, left / 100));
-          const exhausted = !w.unlimited && Math.round(left) <= 0;
-          const col = w.unlimited ? pal.ok : left < 10 ? pal.err : left < 30 ? pal.warn : pal.ok;
-          const valTxt = w.unlimited ? "Unlimited" : exhausted ? "Exhausted" : `${Math.round(left)}%`;
+          const { frac, color: col, valText: valTxt } = quotaWindowBarSpec(w, pal);
           const resetTxt = w.resetsAt ? this.fmtUntil(w.resetsAt) : "";
           return h_flex().items_center().gap(5)
             .child(div().w(68).text_size(8.5).text_color(t.muted).flex_none().truncate().child(w.name || "Window"))

@@ -292,8 +292,8 @@ export const updaterMethods = {
 
   /**
    * Generate Unix shell self-updater script.
-   * Downloads, verifies SHA-256, strips any stray config.json, overlays files,
-   * and swaps both entry points atomically last.
+   * Downloads, verifies SHA-256, strips stray config.json, prunes removed
+   * module files, and swaps both entry points atomically last.
    */
   updateScript(version) {
     /** @param {any} v */
@@ -311,7 +311,7 @@ export const updaterMethods = {
         + ' n=$((n+1)); [ "$n" -lt 3 ] || return 1; sleep 2; done; }',
       'get 120 "$T/pkg.tgz" "$U"',
       'get 20 "$T/pkg.sha256" "$U.sha256"',
-      'WANT=$(cut -d" " -f1 < "$T/pkg.sha256")',
+      'WANT=$(awk \'{print $1; exit}\' "$T/pkg.sha256" | tr -d \'[:space:]\')',
       'if command -v sha256sum >/dev/null 2>&1; then GOT=$(sha256sum "$T/pkg.tgz" | cut -d" " -f1);'
         + ' else GOT=$(shasum -a 256 "$T/pkg.tgz" | cut -d" " -f1); fi',
       '[ -n "$WANT" ] && [ "$WANT" = "$GOT" ] || { echo "checksum mismatch" >&2; exit 1; }',
@@ -332,6 +332,14 @@ export const updaterMethods = {
       'cp -R "$X/mods/tabs-routing/." "$H/mods/tabs-routing/"',
       'if [ -d "$X/layouts" ]; then cp -R "$X/layouts/." "$H/layouts/"; fi',
       'cp -R "$X/mods/routing/." "$H/mods/routing/"',
+      'for m in routing tabs-routing; do',
+      '  for dst in "$H/mods/$m/"*.js; do',
+      '    [ -e "$dst" ] || continue',
+      '    b=$(basename "$dst")',
+      '    [ "$b" = "main.js" ] && continue',
+      '    [ -e "$X/mods/$m/$b" ] || rm -f "$dst"',
+      '  done',
+      'done',
       'cp "$T/tabs-main.js" "$H/mods/tabs-routing/.main.js.new"',
       'mv -f "$H/mods/tabs-routing/.main.js.new" "$H/mods/tabs-routing/main.js"',
       'cp "$T/main.js" "$H/mods/routing/.main.js.new"',
@@ -339,7 +347,7 @@ export const updaterMethods = {
     ].join("\n");
   },
 
-  /** Generate Windows PowerShell self-updater script with config.json exclusion and atomic swap. */
+  /** Generate Windows PowerShell self-updater script with config.json exclusion, stale module cleanup, and atomic swap. */
   updateScriptWindows(version) {
     const home64 = utf8ToBase64(appHome());
     return [
@@ -362,7 +370,7 @@ export const updaterMethods = {
       "  }",
       "  Get-File 120 (Join-Path $T 'pkg.tgz') $U",
       "  Get-File 20 (Join-Path $T 'pkg.sha256') ($U + '.sha256')",
-      "  $Want = (([string](Get-Content -Raw -LiteralPath (Join-Path $T 'pkg.sha256'))) -split '\\s+')[0].ToLowerInvariant()",
+      "  $Want = (([string](Get-Content -Raw -LiteralPath (Join-Path $T 'pkg.sha256'))).Trim() -split '\\s+')[0].ToLowerInvariant()",
       "  $Got = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $T 'pkg.tgz')).Hash.ToLowerInvariant()",
       "  if (-not $Want -or $Want -ne $Got) { [Console]::Error.WriteLine('checksum mismatch'); exit 1 }",
       "  $X = Join-Path $T 'x'",
@@ -373,6 +381,7 @@ export const updaterMethods = {
       "    [Console]::Error.WriteLine('the release is missing its mods'); exit 1",
       "  }",
       "  if (-not (Test-Path -LiteralPath (Join-Path $X 'mods\\routing\\VERSION'))) { Set-Content -NoNewline -LiteralPath (Join-Path $X 'mods\\routing\\VERSION') -Value (\"$V`n\") }",
+      "  Remove-Item -LiteralPath (Join-Path $X 'mods\\routing\\config.json') -Force -ErrorAction SilentlyContinue",
       "  Move-Item -Force -LiteralPath (Join-Path $X 'mods\\routing\\main.js') -Destination (Join-Path $T 'main.js')",
       "  Move-Item -Force -LiteralPath (Join-Path $X 'mods\\tabs-routing\\main.js') -Destination (Join-Path $T 'tabs-main.js')",
       "  foreach ($d in @('mods\\routing', 'mods\\tabs-routing', 'layouts')) {",
@@ -381,6 +390,9 @@ export const updaterMethods = {
       "  Get-ChildItem -LiteralPath (Join-Path $X 'mods\\tabs-routing') -Force | ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $H 'mods\\tabs-routing') -Recurse -Force }",
       "  if (Test-Path -LiteralPath (Join-Path $X 'layouts')) { Get-ChildItem -LiteralPath (Join-Path $X 'layouts') -Force | ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $H 'layouts') -Recurse -Force } }",
       "  Get-ChildItem -LiteralPath (Join-Path $X 'mods\\routing') -Force | Where-Object { $_.Name -ne 'config.json' } | ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $H 'mods\\routing') -Recurse -Force }",
+      "  foreach ($m in @('mods\\routing', 'mods\\tabs-routing')) {",
+      "    Get-ChildItem -LiteralPath (Join-Path $H $m) -Filter '*.js' -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -ne 'main.js' -and -not (Test-Path -LiteralPath (Join-Path (Join-Path $X $m) $_.Name)) } | ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue }",
+      "  }",
       "  Copy-Item -Force -LiteralPath (Join-Path $T 'tabs-main.js') -Destination (Join-Path $H 'mods\\tabs-routing\\.main.js.new')",
       "  $TmpTabs = Join-Path $H 'mods\\tabs-routing\\.main.js.new'",
       "  $DstTabs = Join-Path $H 'mods\\tabs-routing\\main.js'",

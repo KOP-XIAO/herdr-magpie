@@ -5752,3 +5752,314 @@ test("P1-7: LruMap refreshes recency on get() and set() instead of behaving as F
   assert.equal(lru.get("a"), 10, "overwriting 'a' also refreshes its recency");
   assert.equal(lru.get("c"), undefined, "cold 'c' is evicted");
 });
+
+test("render error boundary catches render exceptions, redacts secrets/paths, clears caches on reset, and refreshes online state on retry", async () => {
+  let traceCalls = 0, quotaCalls = 0;
+  const m = await loadMod({
+    home: ROOT,
+    exec: async (_cmd, args = []) => {
+      const joined = (args || []).join(" ");
+      if (joined.includes("/v1/magpie/trace")) {
+        traceCalls += 1;
+        return { code: 0, stdout: `${JSON.stringify({ object: "trace", pid: 1, seq: 2, totals: { requests: 2, rerouted: 0, errors: 0 }, routes: [] })}\n__HM_HTTP_STATUS__:200` };
+      }
+      if (joined.includes("/v1/magpie/quotas")) {
+        quotaCalls += 1;
+        return { code: 0, stdout: `${JSON.stringify({ data: [] })}\n__HM_HTTP_STATUS__:200` };
+      }
+      return { code: 0, stdout: "", stderr: "" };
+    },
+  });
+  const o = m.make({ loaded: true, configReady: true, offline: "", size: { width: 340, height: 600 } });
+
+  // Malformed timestamps on live and completed routes never render NaN.
+  o.routes.set(1, { id: 1, agent: "codex", done: false, time: "not-a-date", tries: [{ id: "codex", done: false }] });
+  o.routes.set(2, { id: 2, agent: "claude", done: true, status: 200, ms: 120, tokens: 50, time: "invalid", tries: [{ id: "anthropic", done: true, status: 200 }] });
+  const okTree = o.render(m.cx);
+  const okTxt = texts(okTree).join(" ");
+  assert.equal(/\bNaN\b/.test(okTxt), false, "malformed route timestamps never emit NaN");
+  assert.ok(o._derived && o._geoCache && o._quotaModelCache, "derived caches populated by normal render");
+
+  // Throwing inside renderBody falls back to routing-error-boundary with redaction.
+  o.selectedAgent = "codex";
+  o.selectedSource = "sess-1";
+  o.statusFilter = "error";
+  o.expandedRouteId = 2;
+  o.quotaOpen = true;
+  o.dragProvider = "codex";
+  o.agentMenu = { agentId: "codex", cliAgent: "codex", loading: false, busy: "", models: [], error: "" };
+  const origRenderBody = o.renderBody.bind(o);
+  o.renderBody = () => {
+    throw new Error("boom reading /Users/alice/secret with Bearer topsecret_token_value");
+  };
+  const errTree = o.render(m.cx);
+  const boundary = find(errTree, "routing-error-boundary");
+  assert.ok(boundary, "renders routing-error-boundary instead of crashing");
+  const msgTxt = texts(find(errTree, "error-boundary-message")).join(" ");
+  assert.match(msgTxt, /\/Users\/\[redacted\]/);
+  assert.match(msgTxt, /Bearer \[redacted\]/);
+  assert.equal(msgTxt.includes("alice"), false);
+  assert.equal(msgTxt.includes("topsecret_token_value"), false);
+
+  // Clicking error-boundary-reset clears transient UI/filter state and derived caches.
+  o.renderBody = origRenderBody;
+  const resetBtn = find(errTree, "error-boundary-reset");
+  resetBtn.__node.args.on_click({}, m.cx);
+  assert.equal(o.selectedAgent, null);
+  assert.equal(o.selectedSource, null);
+  assert.equal(o.statusFilter, null);
+  assert.equal(o.expandedRouteId, null);
+  assert.equal(o.quotaOpen, false);
+  assert.equal(o.dragProvider, null);
+  assert.equal(o.agentMenu, null);
+  assert.equal(o._derived, null, "reset clears _derived cache");
+  assert.equal(o._geoCache, null, "reset clears _geoCache");
+  assert.equal(o._quotaModelCache, null, "reset clears _quotaModelCache");
+  assert.equal(find(o.render(m.cx), "routing-error-boundary"), null, "recovered render draws normal stage");
+
+  // Online render crash + clicking error-boundary-retry clears caches, keeps offline === "", and refreshes trace + quotas.
+  o.selectedAgent = "claude";
+  o.renderBody = () => { throw new Error("transient render fault"); };
+  const errTree2 = o.render(m.cx);
+  o.renderBody = origRenderBody;
+  const redrawsBefore = m.cx.redraws;
+  m.cx.spawns.length = 0;
+  find(errTree2, "error-boundary-retry").__node.args.on_click({}, m.cx);
+  assert.equal(o.selectedAgent, null, "retry clears transient filter state");
+  assert.equal(o.offline, "", "online retry never traps panel in Connecting to Magpie…");
+  assert.ok(m.cx.redraws > redrawsBefore, "online retry notifies immediately");
+  while (m.cx.spawns.length) await m.cx.spawns.shift()(m.cx);
+  assert.equal(traceCalls, 1, "online retry refreshes trace");
+  assert.equal(quotaCalls, 1, "online retry refreshes quotas");
+});
+
+test("adaptive frame timer cancels when idle/hidden/demo, guards hidden start, and survives timer.every errors", async () => {
+  let panelVisible = true;
+  const m = await loadMod({
+    home: ROOT,
+    layout: () => ({ id: "root", children: [{ id: "routing", hidden: !panelVisible, content: { mod: "routing" } }] }),
+  });
+  const o = m.make({ loaded: true, offline: "", size: { width: 340, height: 600 } });
+  const initialFrame = m.cx.timers.find((t) => t.ms === 33);
+  const idleTimer = m.cx.timers.find((t) => t.ms === 500);
+  assert.ok(initialFrame && idleTimer, "registers 33ms frame timer and 500ms idle heartbeat");
+  assert.equal(initialFrame.canceled, false);
+
+  // With nothing animating, ticking the frame timer cancels it; synchronous renderBody never restarts it.
+  initialFrame.fn(m.cx);
+  assert.equal(initialFrame.canceled, true, "cancels 33ms timer when stage is completely idle");
+  assert.equal(o._frameTimerActive, false);
+  o.routes.set(1, { id: 1, agent: "codex", done: false, time: new Date().toISOString(), tries: [{ id: "codex", done: false }] });
+  o.render(m.cx);
+  assert.equal(o._frameTimerActive, false, "renderBody never starts frame timer synchronously during render");
+
+  // 500ms heartbeat restarts the 33ms timer when visible with live work.
+  idleTimer.fn(m.cx);
+  assert.equal(o._frameTimerActive, true, "idle heartbeat restarts 33ms loop for live route");
+  const restarted = m.cx.timers.filter((t) => t.ms === 33).at(-1);
+  assert.ok(restarted && restarted !== initialFrame && restarted.canceled === false);
+
+  // Hiding the panel stops the active frame timer, and start(r) while hidden does not restart it.
+  panelVisible = false;
+  idleTimer.fn(m.cx);
+  assert.equal(restarted.canceled, true, "hiding panel cancels active frame timer");
+  assert.equal(o._frameTimerActive, false);
+  o.start({ id: 2, agent: "codex", done: false, tries: [] });
+  assert.equal(o._frameTimerActive, false, "start(r) while panel is hidden does not start 33ms timer");
+
+  // Revealing the panel on heartbeat notifies immediately to repaint and restarts frame loop.
+  panelVisible = true;
+  const redrawsBeforeReveal = m.cx.redraws;
+  idleTimer.fn(m.cx);
+  assert.equal(m.cx.redraws, redrawsBeforeReveal + 1, "onIdleHeartbeat notifies immediately on hidden->visible transition");
+  assert.equal(o._frameTimerActive, true);
+  o.stopFrameTimer();
+
+  // timer.every throwing never deadlocks _frameTimerActive, and stopFrameTimer clears non-cancellable handles.
+  const origEvery = m.cx.timer.every;
+  m.cx.timer.every = () => { throw new Error("timer unavailable"); };
+  o.ensureFrameTimer(m.cx);
+  assert.equal(o._frameTimerActive, false, "failed timer.every leaves _frameTimerActive false");
+  m.cx.timer.every = (_ms, _fn) => ({});
+  o.ensureFrameTimer(m.cx);
+  assert.equal(o._frameTimerActive, true);
+  o.stopFrameTimer();
+  assert.equal(o._frameTimerActive, false, "stopFrameTimer clears _frameTimerActive even without cancel()");
+  m.cx.timer.every = origEvery;
+
+  // Demo mode via initTarget stops both _frameTimer and _idleTimer immediately.
+  const demoHome = tmpdir("demohome");
+  fs.mkdirSync(path.join(demoHome, "mods/routing"), { recursive: true });
+  fs.writeFileSync(path.join(demoHome, "mods/routing/config.json"), '{"demo":true}\n');
+  fs.copyFileSync(path.join(ROOT, "mods/routing/demo.json"), path.join(demoHome, "mods/routing/demo.json"));
+  const mDemo = await loadMod({ home: demoHome });
+  const oDemo = mDemo.make();
+  await oDemo.initTarget(mDemo.cx);
+  assert.equal(oDemo.demo, true);
+  assert.equal(oDemo._frameTimerActive, false, "initTarget demo=true stops frame timer");
+  assert.equal(oDemo._idleTimer, null, "initTarget demo=true clears idle timer");
+});
+
+test("backgroundPolling policy (all, quota, off) governs hidden-panel polling scopes without waking paused trace loop in quota mode", async () => {
+  let traceCalls = 0;
+  const m = await loadMod({
+    home: ROOT,
+    layout: () => ({ id: "root", children: [{ id: "routing", hidden: true, content: { mod: "routing" } }] }),
+    exec: async (_cmd, args = []) => {
+      if ((args || []).join(" ").includes("/v1/magpie/trace")) traceCalls += 1;
+      return { code: 0, stdout: "", stderr: "" };
+    },
+  });
+  const o = m.make({ loaded: true, configReady: true, offline: "", alertsEnabled: true });
+
+  o.backgroundPolling = "all";
+  assert.equal(o.wantsTracePolling(), true);
+  assert.equal(o.wantsQuotaPolling(), true);
+
+  o.backgroundPolling = "quota";
+  assert.equal(o.wantsTracePolling(), false);
+  assert.equal(o.wantsQuotaPolling(), true);
+
+  let parks = 0;
+  const origWait = o.waitForResume.bind(o);
+  o.waitForResume = (...args) => { parks += 1; return origWait(...args); };
+  void o.poll(m.cx);
+  await flushMicrotasks();
+  assert.equal(o.pollPaused, true, "trace poll parks in backgroundPolling='quota' mode while hidden");
+  assert.equal(parks, 1);
+  o.onIdleHeartbeat(m.cx);
+  await flushMicrotasks();
+  assert.equal(parks, 1, "500ms idle heartbeat never wakes or spins paused trace poll in quota-only mode");
+  assert.equal(traceCalls, 0, "zero trace HTTP requests issued while hidden in quota-only mode");
+
+  o.backgroundPolling = "off";
+  assert.equal(o.wantsTracePolling(), false);
+  assert.equal(o.wantsQuotaPolling(), false);
+});
+
+test("menus defer focus until mount, tolerate focus errors, and quota-hover-card reads burn rate without mutating quotaHistory", async () => {
+  const m = await loadMod({
+    home: ROOT,
+    exec: async () => ({ code: 0, stdout: "", stderr: "" }),
+  });
+  const o = m.make({ loaded: true, configReady: true, offline: "", remote: "", size: { width: 340, height: 600 } });
+  o.profiles = [{ name: "work" }];
+
+  // 1. openAgentMenu defers _menuFocus.focus() via timer.after(0) and survives focus() throwing.
+  const openP = o.openAgentMenu("codex", 0, m.cx);
+  assert.ok(o.agentMenu, "agentMenu opens synchronously before CLI status resolves");
+  assert.equal(o._menuFocus.calls, 0, "focus() is deferred until popover mounts");
+  m.cx.advance(0);
+  assert.equal(o._menuFocus.calls, 1, "focus() runs on 0ms post-mount tick");
+  await openP;
+
+  let tree = o.render(m.cx);
+  const agentPop = find(tree, "agent-menu-popover");
+  assert.ok(agentPop?.__node?.methods?.has("track_focus"), "agent-menu-popover tracks focus");
+  agentPop.__node.args.on_key_down({ key: "escape", keystroke: "escape" }, m.cx);
+  assert.equal(o.agentMenu, null, "Escape dismisses agent-menu-popover");
+
+  o._menuFocus.focus = () => { throw new Error("unmounted handle"); };
+  await o.openAgentMenu("codex", 0, m.cx);
+  m.cx.advance(0);
+  assert.ok(o.agentMenu, "throwing _menuFocus.focus() never swallows openAgentMenu");
+  o.closeMenus(m.cx);
+
+  // 2. #profile-toggle also defers focus and dismisses on Escape.
+  let focusAfterToggle = 0;
+  o._menuFocus.focus = () => { focusAfterToggle += 1; };
+  find(o.render(m.cx), "profile-toggle").__node.args.on_click({}, m.cx);
+  assert.equal(o.profileMenuOpen, true);
+  assert.equal(focusAfterToggle, 0, "profile-toggle defers focus until mount");
+  m.cx.advance(0);
+  assert.equal(focusAfterToggle, 1, "profile-toggle focuses after 0ms tick");
+  tree = o.render(m.cx);
+  const profPop = find(tree, "profile-menu-popover");
+  assert.ok(profPop?.__node?.methods?.has("track_focus"), "profile-menu-popover tracks focus");
+  profPop.__node.args.on_key_down({ key: "Escape", keystroke: "escape" }, m.cx);
+  assert.equal(o.profileMenuOpen, false, "Escape dismisses profile-menu-popover");
+
+  // 3. Hovering a quota summary chip never mutates quotaHistory during render.
+  const oldTs = Date.now() - 90 * 60_000;
+  o.quotas = { codex: { name: "Codex", accounts: [{ key: "k1", allow: [{ label: "5h", left: 75 }] }] } };
+  o.quotaHistory.set("codex", [{ ts: oldTs, left: 90 }, { ts: oldTs + 60_000, left: 80 }]);
+  o.quotaOpen = false;
+  o.hoveredQuotaProv = "codex";
+  const hoverTree = o.render(m.cx);
+  assert.ok(find(hoverTree, "quota-hover-card"), "renders quota-hover-card");
+  assert.equal(o.quotaHistory.get("codex")?.length, 2, "rendering quota-hover-card never prunes or mutates quotaHistory");
+});
+
+test("isSafeCliToken rejects empty, dash-prefixed, control-char, whitespace, and shell/cmd metacharacter tokens while allowing valid model ids", async () => {
+  const execCalls = [];
+  const m = await loadMod({
+    home: ROOT,
+    exec: async (cmd, args = []) => {
+      execCalls.push([cmd, ...(args || [])]);
+      return { code: 0, stdout: "", stderr: "" };
+    },
+  });
+  const o = m.make({ loaded: true, configReady: true, offline: "", remote: "" });
+  for (const bad of ["-evil", "", "--inject", "bad\nval", "has space", "foo&calc", "foo|bar", "foo;bar", "foo`id`", "foo$bar", "foo<bar", "foo>bar", 'foo"bar', "foo'bar"]) {
+    await o.applyProfile(bad, m.cx);
+    await o.setAgentModel("codex", bad, m.cx);
+  }
+  assert.equal(execCalls.length, 0, "unsafe CLI tokens never invoke magpie exec");
+
+  for (const good of ["anthropic/claude-sonnet-4", "qwen3:32b", "openrouter/model:free", "~keys/openai", "claude+thinking"]) {
+    execCalls.length = 0;
+    await o.setAgentModel("codex", good, m.cx);
+    assert.ok(execCalls.length >= 1, `valid model token ${good} is allowed`);
+  }
+});
+
+test("tabs-routing deduplicates syncSidebar across pre-apply and partial-apply frames, self-heals after 1000ms, and clears on convergence", async () => {
+  let mode = "rail";
+  const mDedup = await loadTabsMod({
+    spaces: () => [{ id: "sp1", active: true, tabs: [{ id: "t1", name: "Tab 1", active: true }] }],
+    layoutOptions: () => ({ sidebar_button: mode }),
+  });
+  const tDedup = new mDedup.Tabs();
+  tDedup.init({}, mDedup.cx);
+  const hideRuns = () => mDedup.runs.filter(([cmd, p]) => cmd === "layout.hide" && p?.id === "sidebar");
+  const resizeRuns = () => mDedup.runs.filter(([cmd, p]) => cmd === "layout.resize" && p?.id === "sidebar");
+  const showRuns = () => mDedup.runs.filter(([cmd, p]) => cmd === "layout.show" && p?.id === "sidebar");
+
+  // 1. Initial rail frame records previous mode without layout mutations.
+  tDedup.syncSidebar({ size: { px: 76 }, hidden: false }, mDedup.cx);
+  assert.equal(mDedup.runs.length, 0);
+
+  // 2. Switch to hide: frame 1 emits layout.hide and layout.resize(268).
+  mode = "hide";
+  tDedup.syncSidebar({ size: { px: 76 }, hidden: false }, mDedup.cx);
+  assert.equal(hideRuns().length, 1);
+  assert.deepEqual(resizeRuns(), [["layout.resize", { id: "sidebar", px: 268 }]]);
+
+  // 3. Pre-apply frame (host has not applied hide or resize yet) keeps pendingSidebar alive.
+  tDedup.syncSidebar({ size: { px: 76 }, hidden: false }, mDedup.cx);
+  assert.notEqual(tDedup.pendingSidebar, null, "pre-apply frame preserves pendingSidebar");
+
+  // 4. Partial-apply frame (layout.hide applied -> hidden:true, layout.resize still pending -> px:76)
+  //    does not emit a duplicate layout.resize(268).
+  tDedup.syncSidebar({ size: { px: 76 }, hidden: true }, mDedup.cx);
+  assert.equal(hideRuns().length, 1, "layout.hide remains at 1 call");
+  assert.equal(resizeRuns().length, 1, "layout.resize remains at 1 call across partial-apply frame");
+  assert.deepEqual(tDedup.pendingSidebar, { key: "hide:268", mode: "hide", targetPx: 268 });
+
+  // 5. 1000ms self-heal timeout clears pendingSidebar when host has not converged.
+  mDedup.cx.advance(1000);
+  assert.equal(tDedup.pendingSidebar, null, "pendingSidebar clears after 1000ms self-heal timeout");
+
+  // 6. Switch back to rail: holds pendingSidebar on trigger and clears immediately upon converged frame.
+  mode = "rail";
+  const targetRailPx = mDedup.sidebar.railWidth();
+  assert.equal(targetRailPx, 44);
+  tDedup.syncSidebar({ size: { px: 268 }, hidden: true }, mDedup.cx);
+  assert.notEqual(tDedup.pendingSidebar, null, "rail transition sets pendingSidebar");
+  assert.deepEqual(tDedup.pendingSidebar, { key: "rail:44", mode: "rail", targetPx: 44 });
+  assert.equal(showRuns().length, 1);
+  assert.equal(resizeRuns().at(-1)?.[1]?.px, 44);
+
+  tDedup.syncSidebar({ size: { px: 44 }, hidden: false }, mDedup.cx);
+  assert.equal(tDedup.pendingSidebar, null, "converged rail frame clears pendingSidebar immediately");
+});
