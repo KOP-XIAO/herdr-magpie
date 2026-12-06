@@ -2172,8 +2172,22 @@ test("gateway switcher covers hc machine ls quick-add, InputState contract/focus
   const openGw = find(openTree, "gateway-toggle").__node;
   pop = find(openTree, "gateway-menu-popover");
   assert.deepEqual(
-    [localGw.args.text_color, localGw.kids[0].__node.args.text_color, restGw.args.text_color, restGw.kids[0].__node.args.text_color, restGw.kids[1].__node.args.text_color, errColor, openGw.args.bg, openGw.args.text_color, openGw.methods.has("border"), find(pop, "open-add-gateway").__node.args.text_color],
-    ["#6e7781", undefined, "#57606a", undefined, undefined, "#e26a6a", "#eaeef2", "#1f2328", false, "#57606a"],
+    [
+      localGw.args.text_color,
+      localGw.kids[0].__node.args.bg,
+      localGw.kids[1].__node.args.text_color,
+      restGw.args.text_color,
+      restGw.kids[0].__node.args.bg,
+      restGw.kids[1].__node.args.text_color,
+      restGw.kids[2].__node.args.text_color,
+      errColor,
+      openGw.args.bg,
+      openGw.args.text_color,
+      openGw.kids[2].__node.args.text_color,
+      openGw.methods.has("border"),
+      find(pop, "open-add-gateway").__node.args.text_color,
+    ],
+    ["#6e7781", "#34d399", "#6e7781", "#1f2328", "#6e7781", undefined, "#6e7781", "#e26a6a", "#eaeef2", "#1f2328", "#1f2328", false, "#57606a"],
   );
   assert.equal(find(pop, "quick-add-machine-columbus"), null, "already-added machine hidden from quick-add");
   find(pop, "open-add-gateway").__node.args.on_click({}, m.cx);

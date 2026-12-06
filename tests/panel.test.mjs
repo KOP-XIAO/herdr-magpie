@@ -212,8 +212,13 @@ test("the brand zone: at rest only the title, and the version only while hovered
   assert.equal(find(o.render(cx), "brand-version-slot"), null, "unknown version leaves no hit area");
   o.modVersion = "1.2.3";
   o.demo = true;
-  assert.equal(find(o.render(cx), "brand-notes-card"), null, "demo mode: no notes card");
-  assert.ok(!find(o.render(cx), "brand-pill").__node.methods.has("cursor_pointer"), "demo mode: the pill is not clickable");
+  const demoTree = o.render(cx);
+  assert.equal(find(demoTree, "brand-notes-card"), null, "demo mode: no notes card");
+  assert.ok(!find(demoTree, "brand-pill").__node.methods.has("cursor_pointer"), "demo mode: the pill is not clickable");
+  assert.ok(find(demoTree, "header-control-group"), "demo mode wraps refresh-all in the split control frame");
+  assert.equal(find(demoTree, "gateway-toggle"), null, "demo mode omits gateway-toggle");
+  assert.equal(find(demoTree, "header-control-divider"), null, "demo mode renders no divider for single control");
+  assert.ok(find(demoTree, "refresh-all"), "demo mode keeps refresh-all");
 });
 
 test("the resting blue dot only shows while a newer release is known and the zone is closed", async () => {
@@ -318,20 +323,37 @@ test("the brand zone's pill is inert until the config is ready and stays inside 
 
   o.configReady = true;
   o.offline = "Gateway unreachable";
-  assert.ok(find(o.render(cx), "brand-pill"), "the pill is drawn even while the gateway is offline");
-  assert.equal(find(o.render(cx), "refresh-all"), null, "the sync button yields while offline");
-  assert.ok(find(o.render(cx), "gateway-toggle"), "the gateway switcher stays reachable while offline");
+  const offlineHeader = o.render(cx);
+  assert.ok(find(offlineHeader, "brand-pill"), "the pill is drawn even while the gateway is offline");
+  assert.equal(find(offlineHeader, "refresh-all"), null, "the sync button yields while offline");
+  assert.ok(find(offlineHeader, "gateway-toggle"), "the gateway switcher stays reachable while offline");
+  assert.ok(find(offlineHeader, "header-control-group"), "offline single control stays inside header-control-group");
+  assert.equal(find(offlineHeader, "header-control-divider"), null, "no divider when offline hides refresh-all");
+  assert.equal(find(offlineHeader, "gateway-toggle-dot").__node.args.bg, "#808080", "offline status dot dims");
+  o.configError = true;
+  assert.equal(find(o.render(cx), "gateway-toggle-dot").__node.args.bg, "#e26a6a", "configError dot uses err color");
+  o.configError = false;
   o.offline = "";
 
-  // Default localhost draws a compact 20x20 server icon to the left of sync-all.
+  // Default localhost draws a compact split-control left segment (dot + chevron) to the left of sync-all.
   const localHeader = o.render(cx);
+  const localGroup = find(localHeader, "header-control-group").__node;
+  const localGw = find(localHeader, "gateway-toggle").__node;
+  const localDot = find(localHeader, "gateway-toggle-dot").__node;
+  const localDivider = find(localHeader, "header-control-divider").__node;
   const localActionsTxt = texts(find(localHeader, "header-actions"));
-  assert.deepEqual(localActionsTxt, ["mods/routing/icons/server.svg", "mods/routing/icons/sync.svg"]);
-  assert.equal(find(localHeader, "gateway-toggle").__node.args.size, 20);
+  assert.deepEqual(localActionsTxt, ["mods/routing/icons/chevron-down.svg", "mods/routing/icons/sync.svg"]);
+  assert.equal(localGroup.args.h, 22);
+  assert.ok(localGroup.methods.has("border") && localGroup.methods.has("overflow_hidden") && localGroup.args.min_w === 0);
+  assert.equal(localDivider.args.w, 1);
+  assert.ok(localDivider.methods.has("h_full") && localDivider.methods.has("flex_none"));
+  assert.equal(localDot.args.size, 5);
+  assert.equal(localDot.args.bg, "#34d399");
+  assert.ok(localGw.methods.has("h_full") && localGw.methods.has("flex_none") && !localGw.methods.has("border"));
   assert.equal(find(localHeader, "gateway-toggle-label"), null);
 
   // A remote/custom gateway expands #gateway-toggle-label at rest, and collapses back
-  // to the 20x20 icon on <=280px panels while the brand version capsule is hovered.
+  // to the compact segment on <=280px panels while the brand version capsule is hovered.
   o.gateways = [
     { id: "local", kind: "local", name: "Localhost", remote: null, baseUrl: "http://127.0.0.1:3425" },
     { id: "remote-prod", kind: "remote", name: "Work-Production-US", remote: "prod-us", baseUrl: "http://127.0.0.1:3425" },
@@ -353,13 +375,14 @@ test("the brand zone's pill is inert until the config is ready and stays inside 
   const sync = find(resting, "refresh-all").__node;
   assert.equal(actions.args.min_w, 0);
   assert.ok(!actions.methods.has("flex_none"), "expanded gateway action group can shrink");
-  assert.ok(sync.methods.has("flex_none") && sync.args.size === 20);
+  assert.ok(find(resting, "header-control-divider"), "divider renders when both gateway-toggle and refresh-all exist");
+  assert.ok(sync.methods.has("flex_none") && sync.methods.has("h_full") && sync.args.w === 22);
 
   hover(o, cx, "open-magpie");
   hover(o, cx, "brand-version-slot");
   const narrowTree = o.render(cx);
-  assert.equal(find(narrowTree, "gateway-toggle-label"), null, "<=280px brand hover collapses gateway toggle to icon");
-  assert.equal(find(narrowTree, "gateway-toggle").__node.args.size, 20);
+  assert.equal(find(narrowTree, "gateway-toggle-label"), null, "<=280px brand hover collapses gateway toggle to compact segment");
+  assert.ok(find(narrowTree, "gateway-toggle").__node.methods.has("flex_none"));
   assert.ok(find(narrowTree, "brand-pill"));
   const slot = find(narrowTree, "brand-version-slot").__node;
   assert.ok(slot.methods.has("absolute") && !slot.methods.has("relative"),
