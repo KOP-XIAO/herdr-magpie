@@ -32,7 +32,7 @@ English · [简体中文](README.zh-CN.md)
 | | |
 | --- | --- |
 | **Adaptive Topology & Flow Themes**<br>Adaptive stage card height, client icons on agent pills, active-route spotlighting, and 3 switchable flow themes (`Minimal` default, `Stream`, `Magpie`). | **Multi-Account Quotas**<br>87 bundled brand icons, green/gold/red remaining-% bars, folded `71% · 96%` short·long readings (or one icon-led pair per model family), every account listed and drag-to-reorder kept. |
-| **Cache Hit & Smart `tok/s`**<br>One `Requests` header counts `active · recent`, `· 99% cached` prompt-cache rate, post-completion `tok/s` excluding TTFT (falling back to end-to-end on short tails), per-try HTTP status cards. | **Interactive Focus & Privacy**<br>Hover to spotlight connections, click to lock and filter the request feed, one-click `Masked` / `Shown` account privacy. |
+| **Cache Hit & Smart `tok/s`**<br>One `Requests` header counts `active · recent`, `· 99% cached` prompt-cache rate, post-completion `tok/s` excluding TTFT (falling back to end-to-end on short tails), per-try HTTP status cards, and minimal 3px textless conversation color bars (auto-hidden for a single conversation) across concurrent threads. | **Interactive Focus & Privacy**<br>Hover to spotlight connections, click stage pills or conversation color bars to lock and filter the request feed, one-click `Masked` / `Shown` account privacy. |
 | **Space-Aware Herdr Sheet Layout**<br>First-class `Magpie` layout card in Settings → Look, built on Herdr's `v0.1.20` Sheet (rounded `sheet`, `sheet-side` / `sheet-pane`, `bare: true` panels). `tabs-routing` remembers the sidebar per Space, folds or hides it, and adapts to narrow windows. | **Zero-Dep & Self-Updating**<br>Pure ESM, no `node_modules`; in-panel one-click update with `sha256` verify; zero-network offline Demo mode. |
 
 ## Switchable Flow Themes
@@ -129,10 +129,10 @@ Older installs without the update pill can run the two install lines above once.
 
 By default, `herdr-magpie` connects to `http://127.0.0.1:3425` on your local machine and reads `~/.config/magpie/providers.json` to discover your installed providers.
 
-Click the **server icon** to the left of the top-bar sync button at any time (even while offline or when `config.json` needs repair) to switch or add gateways directly in the panel:
+Click the gateway switcher in the top-bar **22px native split control** (status dot + active hostname + `chevron-down` integrated seamlessly with the circular dual-arrow `sync` button; dot is green when online, gray when offline, red on config error, with no redundant `:port` suffix) at any time (even while offline or when `config.json` needs repair) to switch or add gateways directly in the panel:
 
 - **Localhost** (`127.0.0.1:3425`, built-in) — connects to the local Magpie gateway and auto-discovers non-default loopback ports from `gateway.json`.
-- **Herdr Host** (`herdr-core`) — forwards gateway polling, quota queries, and `gateway.json` / `providers.json` discovery through `herdr-core` to a registered remote machine without exposing port `3425`. Registered hosts from `hc machine ls --json` appear as one-click quick-add chips inside the menu.
+- **Herdr Host** (`herdr-core`) — forwards gateway polling, quota queries, and `gateway.json` / `providers.json` discovery through `herdr-core` to a registered remote machine without exposing port `3425`. Inside the compact, focus-highlighted **Herdr Host** add form, an optional `Port / URL` field lets you leave it blank to auto-discover remote `gateway.json` or enter a port (e.g. `4525` / `:4525`) or full URL to manage multiple Magpie instances on the same remote machine; registered hosts from `hc machine ls --json` also appear as one-click quick-add chips.
 - **Direct URL** (`http://` or `https://`) — connects directly to a LAN or tunnel Magpie endpoint (`host:port` or full URL). Non-loopback URLs and hostnames are automatically redacted while `Masked` privacy is enabled.
 
 Changes made in the switcher are saved atomically to `mods/routing/config.json` while preserving other top-level settings (`stageStyle`, `backgroundPolling`, `demo`). Legacy single-target configs (`"remote"` / `"baseUrl"` without `"gateways"`) migrate automatically while keeping `Localhost` selectable.
@@ -199,14 +199,24 @@ herdr-magpie/
 │   └── Magpie.png                  # Raster layout preview thumbnail for Settings -> Look
 ├── mods/
 │   ├── routing/
-│   │   ├── main.js                 # Live topology stage, quota monitor, and request inspector
+│   │   ├── main.js                 # Root View, top-bar 22px split control, and request list shell
+│   │   ├── gateway.js              # Multi-gateway config, discovery, hc forwarding, and demo loader
+│   │   ├── popovers.js             # Gateway switcher, focus-highlighted add form, agent & hover popovers
+│   │   ├── quota.js                # Agent Quota panel, model-family pairs, fold/drag persistence
+│   │   ├── requests.js             # Request rows, 3px conversation bars, expanded trace & Copy summary
+│   │   ├── stage.js                # Adaptive topology stage, Bézier wires, and flight animations
+│   │   ├── updater.js              # GitHub release check, release-notes cache, and sha256 self-update
+│   │   ├── utils.js                # Shared constants, palette/source helpers, URL validation, redaction
+│   │   ├── mod.json                # Herdr mod manifest
+│   │   ├── VERSION                 # Shipped mod version metadata
 │   │   ├── route.svg               # Routing node-split icon
 │   │   ├── config.example.json     # Optional local/remote Magpie gateway configuration
 │   │   ├── demo.json               # Synthetic fixture for offline previews and screenshots
-│   │   └── icons/                  # 87 bundled agent & provider icons (SVG + 64x64 PNG)
+│   │   └── icons/                  # 87 bundled brand icons (SVG + 64x64 PNG) and UI SVGs (sync, chevron-down, server, etc.)
 │   └── tabs-routing/
 │       ├── main.js                 # Sheet tab bar with per-space panel toggles & narrow-window budget
 │       ├── sidebar.js              # Sidebar rail/hide modes, width memory & left-margin linkage
+│       ├── mod.json                # Herdr tabs-routing mod manifest
 │       ├── foot-left.svg           # Active tab's lower-left inverse-corner foot
 │       ├── foot-right.svg          # Active tab's lower-right inverse-corner foot
 │       └── win-*.svg               # Self-contained window control icons

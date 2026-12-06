@@ -72,6 +72,7 @@
     {
       "id": 106,
       "agent": "claude",
+      "session": "0194b8c0-c3d4-4e5f-8a9b-aabbccddeeff",
       "group": {
         "ref": "group/coding"
       },
@@ -92,6 +93,7 @@
     {
       "id": 105,
       "agent": "codex",
+      "conv": "magpie-7e8f9a",
       "group": {
         "ref": "group/review"
       },
@@ -112,6 +114,7 @@
     {
       "id": 104,
       "agent": "pi",
+      "conv": "magpie-f1e2d3",
       "group": {
         "ref": "group/fast"
       },
@@ -157,6 +160,7 @@
     {
       "id": 103,
       "agent": "claude",
+      "session": "0194b8c0-c3d4-4e5f-8a9b-aabbccddeeff",
       "group": {
         "ref": "group/coding"
       },
@@ -225,6 +229,7 @@
     {
       "id": 101,
       "agent": "codex",
+      "conv": "magpie-7e8f9a",
       "group": {
         "ref": "group/review"
       },

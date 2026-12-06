@@ -32,7 +32,7 @@
 | | |
 | --- | --- |
 | **自适应拓扑与可切换动效**<br>随行数自适应高度、左侧客户端图标、活跃路由聚光高亮，以及三套可切换连线动效（`Minimal` 默认 / `Stream` / `Magpie`）。 | **多账号配额监控**<br>内置 87 个品牌图标、绿/金/红剩余百分比条，折叠时 `71% · 96%` 短·长窗口读数（多模型系订阅按系别图标分列展示）；多账号全量列举，拖拽重排自动持久化。 |
-| **缓存命中与智能 `tok/s`**<br>单行 `Requests` 计数头（`active · recent`）、`· 99% cached` 提示词缓存命中率、完成后按生成时长估算 `tok/s`（短尾自动回退端到端速率）、逐次尝试 HTTP 状态展开卡。 | **交互聚焦与隐私保护**<br>悬停聚光连线、点击锁定并过滤请求流、一键 `Masked` / `Shown` 账号脱敏。 |
+| **缓存命中与智能 `tok/s`**<br>单行 `Requests` 计数头（`active · recent`）、`· 99% cached` 提示词缓存命中率、完成后按生成时长估算 `tok/s`（短尾自动回退端到端速率）、逐次尝试 HTTP 状态展开卡，并在多对话并发时以极简 3px 无字颜色条区分不同对话（单对话自动隐藏）。 | **交互聚焦与隐私保护**<br>悬停聚光连线、点击胶囊或 3px 对话颜色条锁定并过滤请求流、一键 `Masked` / `Shown` 账号脱敏。 |
 | **感知 Space 的 Herdr Sheet 布局**<br>一等公民 `Magpie` 布局卡（Settings → Look），基于 Herdr `v0.1.20` Sheet 构建（圆角 `sheet`、`sheet-side` / `sheet-pane`、`bare: true` 面板）；`tabs-routing` 按 Space 记忆侧栏状态、可折叠/隐藏，并自适应窄窗口。 | **零依赖与自更新**<br>纯 ESM、零 `node_modules`；面板内 `sha256` 校验一键更新；零网络离线演示模式。 |
 
 ## 动效主题切换
@@ -123,10 +123,10 @@ flowchart LR
 
 默认连接本机 `http://127.0.0.1:3425`，并读取 `~/.config/magpie/providers.json` 来发现已安装的供应商。
 
-随时点击顶栏同步按钮左侧的**服务器图标**（离线或 `config.json` 异常时同样可用），即可直接在面板内切换或新增网关目标：
+随时点击顶栏右上角**一体化 22px 原生组合控件**中的网关切换区（状态圆点 + 主机名 + 下拉箭头 `chevron-down` 与圆形双箭头刷新按钮 `sync` 融为同一控件；圆点在线为绿、离线为灰、配置报错为红，不附带多余端口号后缀；离线或 `config.json` 异常时同样可用），即可直接在面板内切换或新增网关目标：
 
 - **Localhost**（`127.0.0.1:3425`，内置常驻）—— 连接本机 Magpie 网关，并支持从 `gateway.json` 自动发现非默认回环端口。
-- **Herdr Host**（经 `herdr-core` 转发）—— 将网关轮询、配额查询及 `gateway.json` / `providers.json` 发现转发至 `herdr-core` 已注册的远端主机执行，无需暴露 `3425` 端口；菜单打开时会自动读取 `hc machine ls --json` 提供一键快加标签。
+- **Herdr Host**（经 `herdr-core` 转发）—— 将网关轮询、配额查询及 `gateway.json` / `providers.json` 发现转发至 `herdr-core` 已注册的远端主机执行，无需暴露 `3425` 端口。紧凑且带聚焦高亮的 **Herdr Host** 添加表单提供可选 `Port / URL` 输入框——留空继续自动发现远端 `gateway.json`，填入端口号（如 `4525` 或 `:4525`）或完整 URL 即可在同一台远程机上同时管理多个 Magpie 实例；菜单打开时也会读取 `hc machine ls --json` 提供一键快捷添加标签。
 - **Direct URL**（`http://` 或 `https://` 直连）—— 直接连接局域网或隧道暴露的 Magpie 地址（支持 `host:port` 或完整 URL）；开启 `Masked` 隐私脱敏时自动隐藏非回环域名与 IP。
 
 面板内的切换与增删会原子写回 `mods/routing/config.json`，并保留 `stageStyle`、`backgroundPolling`、`demo` 等既有字段；旧版单目标配置（仅含顶层 `"remote"` 或 `"baseUrl"`）会自动无损迁移并保留 `Localhost` 项。
@@ -193,14 +193,24 @@ herdr-magpie/
 │   └── Magpie.png                  # Settings -> Look 的位图预览缩略图
 ├── mods/
 │   ├── routing/
-│   │   ├── main.js                 # 实时拓扑舞台、配额监控与请求追踪
+│   │   ├── main.js                 # 根视图、顶栏 22px 组合控件与请求列表框架
+│   │   ├── gateway.js              # 多网关配置、自动发现、hc 转发与演示数据加载
+│   │   ├── popovers.js             # 网关切换菜单、聚焦高亮添加表单、Agent 与悬停浮层
+│   │   ├── quota.js                # Agent Quota 面板、多模型系双窗读数与折叠/拖拽持久化
+│   │   ├── requests.js             # 请求行渲染、3px 无字对话颜色条、展开详情与诊断复制
+│   │   ├── stage.js                # 自适应拓扑舞台、贝塞尔连线与飞鸟/流光动效
+│   │   ├── updater.js              # GitHub 版本检测、更新日志缓存与 sha256 原子自更新
+│   │   ├── utils.js                # 常量、配色与对话源解析、URL 校验与脱敏工具
+│   │   ├── mod.json                # Herdr mod 清单
+│   │   ├── VERSION                 # 随包分发版本号元数据
 │   │   ├── route.svg               # 路由节点分叉图标
 │   │   ├── config.example.json     # 可选的本机/远端 Magpie 网关配置
 │   │   ├── demo.json               # 离线预览与截图用的虚构数据
-│   │   └── icons/                  # 87 个内置 Agent 与供应商图标（SVG + 64x64 PNG）
+│   │   └── icons/                  # 87 个内置品牌图标（SVG + 64x64 PNG）及界面 SVG（sync、chevron-down、server 等）
 │   └── tabs-routing/
 │       ├── main.js                 # Sheet 标签栏：按 Space 记忆面板切换与窄窗口宽度预算
 │       ├── sidebar.js              # 侧栏轨道/隐藏模式、宽度记忆与左边距联动
+│       ├── mod.json                # Herdr tabs-routing mod 清单
 │       ├── foot-left.svg           # 激活标签左下角反圆角贴底件
 │       ├── foot-right.svg          # 激活标签右下角反圆角贴底件
 │       └── win-*.svg               # 自包含的窗口控制图标

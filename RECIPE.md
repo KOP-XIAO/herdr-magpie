@@ -10,16 +10,16 @@ A Herdr workspace layout and side-panel mod that visualizes Magpie's live LLM ro
 - **Top tab bar (`46px`, `window_drag`)**: `tabs-routing` built from Herdr's `sheet-tabs`, with `35px` active tabs that sit flush on the `11px` rounded `sheet` via `foot-left.svg` / `foot-right.svg`. A **Routing** toggle (node-split icon `mods/routing/route.svg`) leads `Files` and `Changes`, shrinking from labels to icons to just Routing as the window narrows.
 - **Center workspace (`sheet`, `background`, `11px` corners)**: The active tab's terminals in `sheet-pane` headers (`height: 32`, `program_background: true`) over a `1px` border; `pane_gaps` can split the sheet into gap-separated rounded panes.
 - **Right Routing panel (`368px`, `bare: true`, `padding: [1,0]`)**:
-  - **Header (`32px`, `12.5px medium`)**: Aligned pixel-for-pixel with the `sheet-pane` header; the root drops its own background so the sheet shows through, and every card/pill keeps a visible layer over `t.background` in light and dark themes. A blue dot on **Magpie** signals a known update. Hover over the title to reveal the installed version, then move onto the version to reveal the `↑ vX.Y.Z` pill. Click it to install a known update or check for a release. Pause on it to open recent release notes. The right side holds the multi-gateway switcher (`Localhost`, `Herdr Host`, or `Direct URL`, expanding with a short label when off default localhost) to the left of the trace-and-quota sync button.
+  - **Header (`32px`, `12.5px medium`)**: Aligned pixel-for-pixel with the `sheet-pane` header; the root drops its own background so the sheet shows through, and every card/pill keeps a visible layer over `t.background` in light and dark themes. A blue dot on **Magpie** signals a known update. Hover over the title to reveal the installed version, then move onto the version to reveal the `↑ vX.Y.Z` pill. Click it to install a known update or check for a release. Pause on it to open recent release notes. The right side holds an integrated `22px` native split control (`#header-control-group`) pairing the multi-gateway switcher (`5px` status dot — green online, gray `offline`, red `configError` — plus the active hostname without a redundant `:port` suffix and `mods/routing/icons/chevron-down.svg`) with the circular dual-arrow `mods/routing/icons/sync.svg` trace-and-quota refresh button (hiding `#header-control-divider` when only one side is shown in `offline` or `demo` state). Opening the popover supports `Localhost`, `Herdr Host` (compact focus-highlighted form with an optional `Port / URL` field — leave blank for remote `gateway.json` auto-discovery or enter a port like `4525` / `:4525` or full URL to target multiple Magpie instances on the same host — plus one-click `hc machine ls --json` quick-add chips), and `Direct URL`.
   - **Topology stage (`canvas` card)**: Agent pills on the left (`72–88px`) and tried provider/account pills on the right (`156–240px`, keeping active streams on stage ahead of finished history and omitting untried fallback candidates), linked by smooth cubic Bézier S-curves with `4px` port spacing, `3.5px` anchor dots, breathing glow on active routes, and traveling light pulses.
   - **Agent Quota (`canvas` card)**: Collapsible provider allowance monitor listing every account each provider reports, not one per provider. When collapsed, shows a 4-provider summary strip with brand icons, remaining percentages and `×N` for a multi-account provider; when expanded (`max_h: 360px` with `Scrollbar.vertical("quota-body")`), shows Title-Case remaining-% bars (`#34d399` >= 30%, `#d4b06a` < 30%, `#e26a6a` < 10% or `Exhausted`) and `● Plenty Of Juice — Build On.` when a plugin provider has zero active cooldowns. Providers and their accounts fold on a click and reorder on a drag, both remembered in browser storage; a folded row keeps its balance or its remaining share and `Resets in …`. The share is read short window first, long window after (`71% · 96%`), each in its own colour; it is `Exhausted` once the long window is empty, and an account holding distinct model families (such as Gemini alongside Claude & GPT) renders one icon-led pair per family aligned in columns. Accounts of one provider show the same rows, so a credits breakdown or a paired `5 hours` / `7 days` window is not missing where another account has it.
-  - **Requests feed**: One `Requests` header carrying the counts (`2 active · 40 recent`), an active filter chip and the `Masked` / `Shown` privacy toggle, followed by one scrollable list with active requests first (`#facc15` active, `#34d399` answered, `#e26a6a` failed). An answered row ends with its cache hit rate (`· 99% cached`), and its expanded card lists `cache hit 99%` beside TTFT and the token counts.
+  - **Requests feed**: One `Requests` header carrying the counts (`2 active · 40 recent`), an active filter chip (named pill or conversation color swatch) and the `Masked` / `Shown` privacy toggle, followed by one scrollable list with active requests first (`#facc15` active, `#34d399` answered, `#e26a6a` failed). When multiple conversations run concurrently (`distinctSources.size > 1`), rows and expanded detail cards draw a minimal `3px` textless conversation color bar (auto-hidden when one conversation owns the list) that filters the feed on click. An answered row ends with its cache hit rate (`· 99% cached`), and its expanded card lists `cache hit 99%` beside TTFT, token counts, prompt context/timing breakdown bars, and a `Copy` diagnostic summary button.
   - **Footer** — Total calls, retry count when positive, and a notification toggle.
 
 ## How it behaves
 
 - **Live S-curve flights**: When `/v1/magpie/trace` reports a new try on an upstream account, an outbound pulse glides along the cubic Bézier curve (`out`), holds at the account while generating (`held` / `waitDone`), shakes and flashes `#e26a6a` on retry (`retry`), and glides back to the agent when `r.done` completes (`back`).
-- **Hover and click-to-filter**: Hovering any agent or account pill highlights its active and recent wires (`stroke: 2px`) while dimming unrelated wires (`0.16` opacity). Clicking a pill locks the selection and filters the `Requests` list below.
+- **Hover and click-to-filter**: Hovering any agent or account pill highlights its active and recent wires (`stroke: 2px`) while dimming unrelated wires (`0.16` opacity). Clicking an agent/account pill or a `3px` conversation color bar locks the selection and filters the `Requests` list below.
 - **Expandable request trace**: Clicking any request row expands an inset card showing requested-vs-served model swaps, TTFT, input/output token counts, and every try's account, HTTP status, and duration.
 - **Dynamic provider discovery**: Reads `~/.config/magpie/providers.json` and `/v1/magpie/trace` order metadata to resolve each user's installed providers and icons automatically.
 - **Quota refresh** — The single-arrow button in **Agent Quota** fetches fresh quotas and updates their timestamp.
@@ -30,9 +30,46 @@ A Herdr workspace layout and side-panel mod that visualizes Magpie's live LLM ro
 
 - **Layout**: `layouts/Magpie.json` (`preview`: `layouts/Magpie.png`, `cloned_from: main@0.1.20`), a Herdr `>= 0.1.19` Sheet with `sheet-side` / `sheet-pane`, a rounded `sheet`, four layout options (`pane_gaps`, `sidebar_button`, `space_marks`, `helpers`) and `files`, `changes`, `routing` stacked inside `panel-body`, each with `bare: true`.
 - **Mods**:
-  - `mods/routing/main.js` — `View` using `PathBuilder.stroke().cubic_bezier_to()`, `window.paint_path()`, `Scrollbar.vertical("quota-body")`, `.loop("opacity", ...)`, `exec("curl", ...)`, and `readTextFile()`; reads the `bare` prop and picks `surfaceTokens()` so cards, pills and popovers stay layered over `t.background`.
-  - `mods/tabs-routing/main.js` — Sheet tab bar built from `sheet-tabs@0.1.20`, indexing `panes()` once per frame, budgeting narrow-window panel widths, and remembering the open side panel per space in `localStorage`.
-  - `mods/tabs-routing/sidebar.js` — Sidebar rail/hide modes, width memory and `sheet-left-margin` linkage; `mods/tabs-routing/foot-*.svg` and `win-*.svg` are self-contained.
+  - `mods/routing/` — modular pure-ESM `View` (`main.js` root view, `#header-control-group`, `derivedViews()`, `surfaceTokens()` for `bare: true`; `stage.js` retained `StageView`, Bézier geometry, `PathBuilder.stroke().cubic_bezier_to()`, `window.paint_path()`, `.loop("opacity", ...)`; `requests.js` row caching, `3px` conversation color bars, expanded context/timing/try drawer & `Copy` summary; `quota.js` `Scrollbar.vertical("quota-body")`, multi-account/family bars, fold & drag persistence; `popovers.js` `#gateway-toggle`, `#gateway-menu-popover` with `hc machine ls` chips and focus-highlighted `Herdr Host` (`Port / URL`) / `Direct URL` form, `#agent-menu-popover`, hover cards, brand zone; `gateway.js` config normalization, atomic CAS `writeTextFile()`, `exec("curl", ...)`, `readTextFile()`, `hc` forwarding, `demo.json` loader; `updater.js` release check, release notes, `sha256`-verified atomic self-update; `utils.js` constants, `routeSourceInfo`, URL validation, diagnostic redaction, formatting). Includes `mod.json`, `VERSION`, `route.svg`, `config.example.json`, `demo.json`, `jsconfig.json`, `types.d.ts`, and `icons/` (87 bundled brand icons in SVG + `64×64` PNG plus UI SVGs such as `chevron-down.svg`, `server.svg`, `sync.svg`, `bell.svg`, `bell-off.svg`, `eye.svg`, `eye-off.svg`, `refresh.svg`, `update.svg`, `magpie.svg`, and `magpie-l.svg`).
+  - `mods/tabs-routing/` — Sheet tab bar (`main.js` built from `sheet-tabs@0.1.20`, indexing `panes()` once per frame, budgeting narrow-window panel widths, and remembering the open side panel per space in `localStorage`; `sidebar.js` sidebar rail/hide modes, width memory & `sheet-left-margin` linkage), plus `mod.json`, `jsconfig.json`, `types.d.ts`, `foot-left.svg`, `foot-right.svg`, and `win-*.svg` (`win-close.svg`, `win-max.svg`, `win-min.svg`, `win-restore.svg`).
+
+```text
+herdr-magpie/
+├── layouts/
+│   ├── Magpie.json
+│   ├── Magpie.png
+│   └── Magpie.svg
+└── mods/
+    ├── routing/
+    │   ├── VERSION
+    │   ├── config.example.json
+    │   ├── demo.json
+    │   ├── gateway.js
+    │   ├── jsconfig.json
+    │   ├── main.js
+    │   ├── mod.json
+    │   ├── popovers.js
+    │   ├── quota.js
+    │   ├── requests.js
+    │   ├── route.svg
+    │   ├── stage.js
+    │   ├── types.d.ts
+    │   ├── updater.js
+    │   ├── utils.js
+    │   └── icons/                  # Brand SVG/PNGs + UI SVGs (chevron-down.svg, server.svg, sync.svg, ...)
+    └── tabs-routing/
+        ├── foot-left.svg
+        ├── foot-right.svg
+        ├── jsconfig.json
+        ├── main.js
+        ├── mod.json
+        ├── sidebar.js
+        ├── types.d.ts
+        ├── win-close.svg
+        ├── win-max.svg
+        ├── win-min.svg
+        └── win-restore.svg
+```
 
 ## Watch out
 
