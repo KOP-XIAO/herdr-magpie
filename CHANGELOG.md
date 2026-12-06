@@ -9,6 +9,16 @@ together at one version.
 
 ## [Unreleased]
 
+## [0.15.4] - 2026-12-06
+
+### Fixed
+
+- **Removed `:port` suffix from Herdr Host top-bar label**: updated `gatewayToggleSpec()` in `mods/routing/popovers.js` so `#gateway-toggle-label` displays only the plain hostname (or custom gateway name) instead of appending `:port` for explicit loopback ports on Herdr Host gateways, while preserving the full port and masked address details in the hover tooltip and expanded `#gateway-menu-popover` list.
+
+### Upgrade
+
+- The `Magpie` layout and `tabs-routing` mod ship unchanged at `0.15.4` alongside the updated `routing` mod. Upgrade in-panel via the one-click version capsule (`↑ v0.15.3` → `0.15.4`), or run `curl -fsSL https://dorokuma.github.io/hm | bash` (macOS/Linux/WSL) or `irm https://dorokuma.github.io/hm.ps1 | iex` (Windows PowerShell). Existing layouts and `mods/routing/config.json` are preserved automatically.
+
 ## [0.15.3] - 2026-12-06
 
 ### Fixed
