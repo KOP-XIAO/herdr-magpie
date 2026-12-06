@@ -43,7 +43,8 @@ afterEach(() => {
 });
 
 export function tmpdir(tag = "t") {
-  const d = fs.mkdtempSync(path.join(os.tmpdir(), `herdr-magpie-${tag}-`));
+  const base = typeof fs.realpathSync.native === "function" ? fs.realpathSync.native(os.tmpdir()) : os.tmpdir();
+  const d = fs.mkdtempSync(path.join(base, `herdr-magpie-${tag}-`));
   made.add(d);
   return d;
 }

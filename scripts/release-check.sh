@@ -132,7 +132,7 @@ if [ "$MODE" = published ]; then
     WANT=$(cut -d' ' -f1 < "$WORK/$A.sha256")
     if [ -n "$WANT" ] && [ "$WANT" = "$(sha "$WORK/$A")" ]; then ok "the archive matches its .sha256"; else bad "the archive matches its .sha256" "published $WANT" "actual    $(sha "$WORK/$A")"; fi
     mkdir -p "$WORK/got" "$WORK/want"
-    if tar xzf "$WORK/$A" -C "$WORK/got" 2>/dev/null && git archive --prefix="herdr-magpie-$V/" "v$V" | tar x -C "$WORK/want" && diff -r "$WORK/got" "$WORK/want" >"$WORK/diff" 2>&1; then
+    if tar xzf "$WORK/$A" -C "$WORK/got" 2>/dev/null && git -c core.autocrlf=false archive --prefix="herdr-magpie-$V/" "v$V" | tar x -C "$WORK/want" && diff -r "$WORK/got" "$WORK/want" >"$WORK/diff" 2>&1; then
       ok "the archive unpacks to herdr-magpie-$V/ holding exactly the files tagged v$V"
     else
       bad "the archive unpacks to herdr-magpie-$V/ holding exactly the files tagged v$V" "$(head -5 "$WORK/diff" 2>/dev/null)"
@@ -230,7 +230,7 @@ fi
 
 section "Archive"
 A="herdr-magpie-$V.tar.gz"
-if git archive --format=tar.gz --prefix="herdr-magpie-$V/" -o "$WORK/$A" HEAD 2>"$WORK/err"; then
+if git -c core.autocrlf=false archive --format=tar.gz --prefix="herdr-magpie-$V/" -o "$WORK/$A" HEAD 2>"$WORK/err"; then
   printf '%s  %s\n' "$(sha "$WORK/$A")" "$A" > "$WORK/$A.sha256"
   ok "packed HEAD as $A, the way a release is packed ($(sha "$WORK/$A" | cut -c1-12)…)"
   INV=$(tar xzOf "$WORK/$A" "herdr-magpie-$V/mods/routing/VERSION" 2>/dev/null | tr -d '[:space:]')
