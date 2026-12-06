@@ -286,7 +286,7 @@ export function isDefaultLocalLoopback(url) {
 
 /** @param {unknown} url */
 export function isLoopbackOrigin(url) {
-  const m = /^(https?):\/\/(127\.0\.0\.1|localhost|\[::1\])(?::(\d{1,5}))?\/?$/i.exec(String(url ?? "").trim());
+  const m = /^(https?):\/\/(127\.0\.0\.1|localhost|\[::1\])(?::(\d{1,5}))?(?:\/.*)?$/i.exec(String(url ?? "").trim());
   if (!m) return false;
   if (!m[3]) return true;
   const p = Number(m[3]);
@@ -351,7 +351,7 @@ export function validateHerdrHost(raw) {
   if (host.length > 128 || /\.\./.test(host) || !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(host)) {
     return { ok: false, host: "", error: "Invalid Herdr machine name." };
   }
-  if (host === "127.0.0.1") {
+  if (isValidIpv4(host)) {
     return { ok: false, host: "", error: "Use Direct URL or Localhost for IP addresses." };
   }
   return { ok: true, host, error: "" };
@@ -434,6 +434,29 @@ export function parseDirectGatewayUrl(raw) {
   };
 }
 
+/**
+ * Parse an optional remote Magpie endpoint for a Herdr Host gateway.
+ * Blank => auto-discover via remote `gateway.json`.
+ * Accepts a bare port (`4525` or `:4525` => `http://127.0.0.1:<port>`) or any valid Direct Gateway URL.
+ * @param {unknown} raw
+ * @returns {{ ok: boolean, explicit: boolean, baseUrl: string, port: number | null, error: string }}
+ */
+export function parseRemoteGatewayEndpoint(raw) {
+  const s = String(raw ?? "").trim();
+  if (!s) return { ok: true, explicit: false, baseUrl: DEFAULT_BASE_URL, port: null, error: "" };
+  const portMatch = /^:?(\d+)$/.exec(s);
+  if (portMatch) {
+    const p = Number(portMatch[1]);
+    if (!Number.isInteger(p) || p < 1 || p > 65535) {
+      return { ok: false, explicit: true, baseUrl: "", port: null, error: "Port must be between 1 and 65535." };
+    }
+    return { ok: true, explicit: true, baseUrl: `http://127.0.0.1:${p}`, port: p, error: "" };
+  }
+  const uv = parseDirectGatewayUrl(s);
+  if (!uv.ok) return { ok: false, explicit: true, baseUrl: "", port: null, error: uv.error };
+  return { ok: true, explicit: true, baseUrl: uv.baseUrl, port: uv.port, error: "" };
+}
+
 export function createLocalGateway() {
   return { id: "local", kind: "local", name: "Localhost", remote: /** @type {string | null} */ (null), baseUrl: DEFAULT_BASE_URL, explicitBaseUrl: false };
 }
@@ -491,9 +514,11 @@ function normalizeGatewayArrayEntry(item, seenIds, allocId) {
   if (item.baseUrl !== undefined && item.baseUrl !== null && typeof item.baseUrl !== "string") {
     return { skip: true, invalid: true, gw: null };
   }
+  const trimmedRemote = typeof item.remote === "string" ? item.remote.trim() : "";
+  const hasItemRemote = trimmedRemote !== "";
   if (item.id === "local" || item.kind === "local") {
     if (item.kind !== undefined && item.kind !== "local") return { skip: true, invalid: true, gw: null };
-    if (item.remote !== undefined && item.remote !== null && item.remote.toLowerCase() !== "localhost") {
+    if (hasItemRemote && trimmedRemote.toLowerCase() !== "localhost") {
       return { skip: true, invalid: true, gw: null };
     }
     if (item.baseUrl !== undefined && item.baseUrl !== null) {
@@ -505,7 +530,7 @@ function normalizeGatewayArrayEntry(item, seenIds, allocId) {
     return { skip: true, invalid: false, gw: null };
   }
   const customName = typeof item.name === "string" ? item.name.trim().slice(0, 64) : "";
-  if (item.kind === "remote" || (!item.kind && item.remote !== undefined && item.remote !== null)) {
+  if (item.kind === "remote" || (!item.kind && hasItemRemote)) {
     const hv = validateHerdrHost(item.remote);
     if (!hv.ok) return { skip: true, invalid: true, gw: null };
     let baseUrl = DEFAULT_BASE_URL;
@@ -531,7 +556,7 @@ function normalizeGatewayArrayEntry(item, seenIds, allocId) {
     return { skip: false, invalid: false, gw: { id, kind: "remote", name: customName, remote: hv.host, baseUrl, explicitBaseUrl } };
   }
   if (item.kind === "url" || (!item.kind && item.baseUrl !== undefined && item.baseUrl !== null)) {
-    if (item.remote !== undefined && item.remote !== null) return { skip: true, invalid: true, gw: null };
+    if (hasItemRemote) return { skip: true, invalid: true, gw: null };
     const uv = parseDirectGatewayUrl(item.baseUrl);
     if (!uv.ok) return { skip: true, invalid: true, gw: null };
     if (uv.isDefaultLocal) return { skip: true, invalid: false, gw: null };
@@ -608,7 +633,7 @@ export function normalizeGatewaysConfig(cfg) {
     if (cfg.baseUrl !== undefined && cfg.baseUrl !== null && typeof cfg.baseUrl !== "string") {
       return failClosed();
     }
-    const hasTopRemote = cfg.remote !== undefined && cfg.remote !== null;
+    const hasTopRemote = typeof cfg.remote === "string" && cfg.remote.trim() !== "";
     const hasTopBase = cfg.baseUrl !== undefined && cfg.baseUrl !== null;
     if (hasTopRemote && !validateHerdrHost(cfg.remote).ok) return failClosed();
     if (hasTopBase && !parseDirectGatewayUrl(cfg.baseUrl).ok) return failClosed();
@@ -651,7 +676,7 @@ export function normalizeGatewaysConfig(cfg) {
   const hasExplicitBase = cfg.baseUrl !== undefined && cfg.baseUrl !== null;
   const rawBase = hasExplicitBase ? cfg.baseUrl.trim().replace(/\/+$/, "") : "";
   const rawLabel = typeof cfg.label === "string" ? cfg.label.trim() : "";
-  const hasRemote = cfg.remote !== undefined && cfg.remote !== null;
+  const hasRemote = typeof cfg.remote === "string" && cfg.remote.trim() !== "";
   const forceLocalActive = typeof cfg.activeGateway === "string" && cfg.activeGateway.trim() === "local";
   if (hasRemote) {
     const hv = validateHerdrHost(cfg.remote);
@@ -777,9 +802,15 @@ export function redactDiagnosticText(raw, extraHost = "") {
   const rawExtra = String(extraHost ?? "").trim();
   const bareExtra = rawExtra.replace(/^\[|\]$/g, "");
   if (bareExtra && !/^(?:127\.0\.0\.1|localhost|::1?)$/i.test(bareExtra)) {
-    for (const tok of rawExtra !== bareExtra ? [rawExtra, bareExtra] : [bareExtra]) {
+    const tokens = rawExtra !== bareExtra ? [rawExtra, bareExtra] : [bareExtra];
+    for (const tok of tokens) {
       const esc = tok.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-      out = out.replace(new RegExp(`\\[redacted(?:-host|-url)?\\]|(${esc})`, "gi"), (full, hit) => (hit ? "[redacted-host]" : full));
+      const pattern = tok.startsWith("[") && tok.endsWith("]")
+        ? `\\[redacted(?:-host|-url)?\\]|(${esc})`
+        : tok.includes(":")
+          ? `\\[redacted(?:-host|-url)?\\]|(?<![A-Za-z0-9:])(${esc})(?![A-Za-z0-9:])`
+          : `\\[redacted(?:-host|-url)?\\]|(?<![A-Za-z0-9._-])(${esc})(?![A-Za-z0-9._-])`;
+      out = out.replace(new RegExp(pattern, "gi"), (full, hit) => (hit ? "[redacted-host]" : full));
     }
   }
   return out;
