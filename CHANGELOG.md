@@ -9,6 +9,16 @@ together at one version.
 
 ## [Unreleased]
 
+## [0.15.3] - 2026-12-06
+
+### Fixed
+
+- **Neutralized default `#gateway-toggle` and `#open-add-gateway` styling**: switched `#gateway-toggle` at rest from `t.accent` blue to neutral gray (`t.dim` when compact icon-only, `t.muted` when expanded with `#gateway-toggle-label`) across both `Localhost` and remote/custom gateways, let the child `server.svg` and `#gateway-toggle-label` inherit parent `text_color` so `.hover` brightens icon and label together to `t.foreground`, aligned the open-popover state (`gatewayMenuOpen`) with `#panel-routing` (`bg(t.selected)` + `text_color(t.foreground)` without the `1px` `t.accent` border shift) while keeping `pal.err` on `configError`, and softened `#open-add-gateway` (`+ Add remote gateway`) from `t.accent` to `t.muted` with neutral `.hover(s => s.bg(t.hover).border_color(t.selected).text_color(t.foreground))` styling.
+
+### Upgrade
+
+- The `Magpie` layout and `tabs-routing` mod ship unchanged at `0.15.3` alongside the updated `routing` mod. Upgrade in-panel via the one-click version capsule (`↑ v0.15.2` → `0.15.3`), or run `curl -fsSL https://dorokuma.github.io/hm | bash` (macOS/Linux/WSL) or `irm https://dorokuma.github.io/hm.ps1 | iex` (Windows PowerShell). Existing layouts and `mods/routing/config.json` are preserved automatically.
+
 ## [0.15.2] - 2026-12-06
 
 ### Added
