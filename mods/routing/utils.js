@@ -473,6 +473,23 @@ export function isSafeGatewayId(v) {
   return typeof v === "string" && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,95}$/.test(v);
 }
 
+/**
+ * Return true when `label` matches `remote` or starts with `<remote> ·`
+ * (allowing optional whitespace around `·`, case-insensitive on `remote`).
+ * @param {unknown} label
+ * @param {unknown} remote
+ */
+export function isAutoRemoteLabel(label, remote) {
+  const lbl = typeof label === "string" ? label.trim() : "";
+  const host = typeof remote === "string" ? remote.trim() : "";
+  if (!lbl || !host) return false;
+  const lblLc = lbl.toLowerCase();
+  const hostLc = host.toLowerCase();
+  if (lblLc === hostLc) return true;
+  if (!lblLc.startsWith(hostLc)) return false;
+  return /^\s*·/.test(lblLc.slice(hostLc.length));
+}
+
 /** @param {any} raw */
 export function parseHcMachines(raw) {
   let d = raw;
@@ -530,7 +547,7 @@ function normalizeGatewayArrayEntry(item, seenIds, allocId) {
     }
     return { skip: true, invalid: false, gw: null };
   }
-  const customName = typeof item.name === "string" ? item.name.trim().slice(0, 64) : "";
+  const rawName = typeof item.name === "string" ? item.name.trim().slice(0, 64) : "";
   if (item.kind === "remote" || (!item.kind && hasItemRemote)) {
     const hv = validateHerdrHost(item.remote);
     if (!hv.ok) return { skip: true, invalid: true, gw: null };
@@ -543,6 +560,7 @@ function normalizeGatewayArrayEntry(item, seenIds, allocId) {
       baseUrl = uv.baseUrl;
       explicitBaseUrl = Boolean(item.explicitBaseUrl) || !uv.isDefaultLocal;
     }
+    const customName = isAutoRemoteLabel(rawName, hv.host) ? "" : rawName;
     if (hv.host.toLowerCase() === "localhost") {
       if (explicitBaseUrl && !isDefaultLocalLoopback(baseUrl)) {
         const uv = parseDirectGatewayUrl(baseUrl);
@@ -563,7 +581,7 @@ function normalizeGatewayArrayEntry(item, seenIds, allocId) {
     if (uv.isDefaultLocal) return { skip: true, invalid: false, gw: null };
     const id = isSafeGatewayId(item.id) && !seenIds.has(item.id) ? item.id : allocId("url", `${uv.host}-${uv.port || uv.scheme}`);
     seenIds.add(id);
-    return { skip: false, invalid: false, gw: { id, kind: "url", name: customName, remote: null, baseUrl: uv.baseUrl, explicitBaseUrl: true } };
+    return { skip: false, invalid: false, gw: { id, kind: "url", name: rawName, remote: null, baseUrl: uv.baseUrl, explicitBaseUrl: true } };
   }
   return { skip: true, invalid: true, gw: null };
 }
@@ -693,8 +711,7 @@ export function normalizeGatewaysConfig(cfg) {
         }
         baseUrl = uv.baseUrl;
       }
-      const defLbl = `${hv.host} · ${baseUrl.replace(/^https?:\/\//i, "")}`;
-      const customName = (rawLabel && rawLabel !== defLbl && rawLabel !== hv.host) ? rawLabel : "";
+      const customName = (rawLabel && !isAutoRemoteLabel(rawLabel, hv.host)) ? rawLabel : "";
       const id = allocId("remote", hv.host);
       const gw = { id, kind: "remote", name: customName, remote: hv.host, baseUrl, explicitBaseUrl: hasExplicitBase, legacyLabel: rawLabel };
       gateways.push(gw);
