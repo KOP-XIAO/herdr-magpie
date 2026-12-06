@@ -220,9 +220,8 @@ herdr-magpie/
 │       ├── foot-left.svg           # Active tab's lower-left inverse-corner foot
 │       ├── foot-right.svg          # Active tab's lower-right inverse-corner foot
 │       └── win-*.svg               # Self-contained window control icons
-├── tests/                          # node --test tests/*.test.mjs (see tests/README.md)
+├── tests/                          # node --test tests/*.test.mjs
 ├── scripts/release-check.sh        # Release gate
-├── RECIPE.md                       # Herdr layout & mod build specification
 ├── install.sh                      # One-step installer & verifier (Linux & macOS)
 └── install.ps1                     # One-step installer & verifier (Windows)
 ```
@@ -244,7 +243,7 @@ cd herdr-magpie
 .\install.ps1
 ```
 
-Run the offline test suite with `node --test tests/*.test.mjs` (see `tests/README.md`), and read `RECIPE.md` for the Herdr layout & mod build specification.
+Run the offline test suite with `node --test tests/*.test.mjs`.
 
 </details>
 

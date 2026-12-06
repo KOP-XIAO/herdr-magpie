@@ -209,14 +209,121 @@ if [ "$STATE" = candidate ] || [ "$STATE" = tagged ]; then
 fi
 
 section "Docs"
-PINNED=$(grep -nE 'releases/download/v[0-9]|img\.shields\.io/badge/release-|herdr-magpie-[0-9]+\.[0-9]+\.[0-9]+' README.md README.zh-CN.md RECIPE.md || true)
-if [ -z "$PINNED" ]; then ok "README and RECIPE name no release version (badge and install lines read releases/latest)"
-else bad "README and RECIPE name no release version" "these would go stale at the next release:" $(cut -d: -f1,2 <<<"$PINNED"); fi
+DOC_FILES=()
+for d in README.md README.zh-CN.md RECIPE.md; do
+  [ -f "$d" ] && DOC_FILES+=("$d")
+done
+if [ "${#DOC_FILES[@]}" -eq 0 ]; then
+  ok "no README or RECIPE files present to pin a release version"
+else
+  PINNED=$(grep -nE 'releases/download/v[0-9]|img\.shields\.io/badge/release-|herdr-magpie-[0-9]+\.[0-9]+\.[0-9]+' "${DOC_FILES[@]}" || true)
+  if [ -z "$PINNED" ]; then ok "README and RECIPE name no release version (badge and install lines read releases/latest)"
+  else bad "README and RECIPE name no release version" "these would go stale at the next release:" $(cut -d: -f1,2 <<<"$PINNED"); fi
+fi
 
 section "Sources"
 for f in mods/routing/*.js mods/tabs-routing/*.js; do
   if ERR=$(node --check "$f" 2>&1); then ok "$f parses"; else bad "$f parses" "$(head -3 <<<"$ERR")"; fi
 done
+if PURITY_HITS=$(node -e '
+const fs = require("fs"), path = require("path");
+function stripComments(src) {
+  let out = "", i = 0, n = src.length, canRegex = true;
+  const tplStack = [];
+  const prevWord = () => { const m = out.slice(-32).match(/([A-Za-z0-9_$]+)\s*$/); return m ? m[1] : ""; };
+  while (i < n) {
+    const ch = src[i], nx = src[i + 1];
+    if (tplStack.length > 0 && ch === "}" && tplStack[tplStack.length - 1] === 0) {
+      tplStack.pop(); out += "}"; i++;
+      while (i < n) {
+        const tc = src[i];
+        if (tc === "\\") { out += src.slice(i, i + 2); i += 2; continue; }
+        if (tc === "`") { out += "`"; i++; canRegex = false; break; }
+        if (tc === "$" && src[i + 1] === "{") { out += "${"; i += 2; tplStack.push(0); canRegex = true; break; }
+        out += tc; i++;
+      }
+      continue;
+    }
+    if (ch === "/" && nx === "/") { out += "  "; i += 2; while (i < n && src[i] !== "\n") { out += " "; i++; } continue; }
+    if (ch === "/" && nx === "*") {
+      out += "  "; i += 2;
+      while (i < n && !(src[i] === "*" && src[i + 1] === "/")) { out += src[i] === "\n" ? "\n" : " "; i++; }
+      if (i < n) { out += "  "; i += 2; }
+      continue;
+    }
+    if (ch === "\x27" || ch === "\"") {
+      const q = ch; out += ch; i++;
+      while (i < n) {
+        if (src[i] === "\\") { out += src.slice(i, i + 2); i += 2; continue; }
+        if (src[i] === q) { out += q; i++; break; }
+        out += src[i]; i++;
+      }
+      canRegex = false; continue;
+    }
+    if (ch === "`") {
+      out += "`"; i++;
+      while (i < n) {
+        const tc = src[i];
+        if (tc === "\\") { out += src.slice(i, i + 2); i += 2; continue; }
+        if (tc === "`") { out += "`"; i++; canRegex = false; break; }
+        if (tc === "$" && src[i + 1] === "{") { out += "${"; i += 2; tplStack.push(0); canRegex = true; break; }
+        out += tc; i++;
+      }
+      continue;
+    }
+    if (ch === "/" && canRegex) {
+      out += "/"; i++; let inClass = false;
+      while (i < n) {
+        const rc = src[i];
+        if (rc === "\\") { out += src.slice(i, i + 2); i += 2; continue; }
+        if (rc === "[") inClass = true;
+        else if (rc === "]" && inClass) inClass = false;
+        else if (rc === "/" && !inClass) { out += "/"; i++; break; }
+        else if (rc === "\n") break;
+        out += rc; i++;
+      }
+      while (i < n && /[a-z]/i.test(src[i])) { out += src[i]; i++; }
+      canRegex = false; continue;
+    }
+    if (tplStack.length > 0) {
+      if (ch === "{") tplStack[tplStack.length - 1]++;
+      else if (ch === "}") tplStack[tplStack.length - 1]--;
+    }
+    out += ch;
+    if (!/\s/.test(ch)) {
+      if (/[A-Za-z0-9_$\])]/.test(ch)) {
+        canRegex = /^(return|throw|case|default|typeof|void|delete|in|instanceof|of|await|yield|else|do|new)$/.test(prevWord());
+      } else { canRegex = true; }
+    }
+    i++;
+  }
+  return out;
+}
+function walk(dir, res = []) {
+  for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+    const p = path.join(dir, ent.name);
+    if (ent.isDirectory()) walk(p, res);
+    else if (ent.isFile() && ent.name.endsWith(".js")) res.push(p);
+  }
+  return res.sort();
+}
+const re = /\bfrom\s*["\x27]node:|(?<![.\w$])import\s*(?:\(\s*["\x27`]|["\x27])node:|(?<![.\w$])require\s*\(|\bBuffer\b/g;
+const hits = [];
+for (const f of walk("mods")) {
+  const clean = stripComments(fs.readFileSync(f, "utf8"));
+  for (const m of clean.matchAll(re)) {
+    const ln = clean.slice(0, m.index).split("\n").length;
+    hits.push(`${f}:${ln}: ${m[0].replace(/\s+/g, " ")}`);
+  }
+}
+if (hits.length) { console.log(hits.join("\n")); process.exit(1); }
+' 2>&1); then
+  ok "mods/*.js stay pure QuickJS ESM (no node:, require(), or Buffer)"
+else
+  PURITY_LINES=()
+  while IFS= read -r l; do [ -n "$l" ] && PURITY_LINES+=("$l"); done <<<"$PURITY_HITS"
+  bad "mods/*.js stay pure QuickJS ESM (no node:, require(), or Buffer)" "${PURITY_LINES[@]}"
+fi
 for f in layouts/Magpie.json mods/routing/mod.json mods/tabs-routing/mod.json mods/routing/demo.json mods/routing/config.example.json; do
   check "$f is valid JSON" node -e 'JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"))' "$f"
 done
