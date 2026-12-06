@@ -1351,3 +1351,48 @@ test("demo mode renders read-only virtual gateway switcher and switches purely i
   assert.equal(hcCalls, 0);
   assert.equal(writeCalls, 0);
 });
+
+test("pack 4 masked: updateMod redacts error state/toast and popovers re-redact updateError when switched back to masked", async () => {
+  const m = await loadMod({
+    home: ROOT,
+    exec: async () => ({
+      code: 7,
+      stdout: "",
+      stderr: "curl: (7) Failed to connect to https://proxyuser:proxypass@internal.corp.net:8080 from /Users/John Doe/.config",
+    }),
+  });
+  const o = m.make({ configReady: true, modVersion: "0.1.0", masked: true });
+  o.upd.latest = "9.9.9";
+  await o.updateMod(m.cx);
+
+  assert.ok(o.updateError.length > 0);
+  assert.doesNotMatch(o.updateError, /proxyuser|proxypass|internal\.corp\.net|John Doe/);
+  assert.ok(o.updateError.includes("[redacted-url]") && o.updateError.includes("/Users/[redacted]/.config"), o.updateError);
+  assert.equal(m.notes.length, 1);
+  assert.doesNotMatch(m.notes[0].body, /proxyuser|proxypass|internal\.corp\.net|John Doe/);
+
+  // Open brand pill + brand notes card and verify tooltip & card render redacted text
+  hover(o, m.cx, "open-magpie");
+  hover(o, m.cx, "brand-version-slot");
+  m.cx.advance(250);
+  let tree = o.render(m.cx);
+  const pillTip = find(tree, "brand-pill").__node.args.tooltip;
+  const cardTxt = texts(find(tree, "brand-notes-card")).join(" ");
+  assert.doesNotMatch(pillTip, /proxyuser|proxypass|internal\.corp\.net|John Doe/);
+  assert.doesNotMatch(cardTxt, /proxyuser|proxypass|internal\.corp\.net|John Doe/);
+  assert.ok(cardTxt.includes("Last try failed:"), cardTxt);
+
+  // Fallback redaction when error was captured while unmasked and user later toggles masked=true
+  o.masked = false;
+  m.notes.length = 0;
+  await o.updateMod(m.cx);
+  assert.match(o.updateError, /internal\.corp\.net/);
+  o.masked = true;
+  tree = o.render(m.cx);
+  const maskedTip = find(tree, "brand-pill").__node.args.tooltip;
+  const maskedCard = texts(find(tree, "brand-notes-card")).join(" ");
+  assert.doesNotMatch(maskedTip, /proxyuser|proxypass|internal\.corp\.net|John Doe/);
+  assert.doesNotMatch(maskedCard, /proxyuser|proxypass|internal\.corp\.net|John Doe/);
+  assert.ok(maskedTip.includes("[redacted-url]") && maskedCard.includes("/Users/[redacted]/.config"));
+  o.close();
+});

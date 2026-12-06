@@ -4,7 +4,7 @@ import {
   DEFAULT_BASE_URL, UPDATE_REPO, HEADER_GUTTER, HEADER_TOP, BRAND_HEIGHT, RELEASE_NOTES_BULLETS,
   isDefaultLocalLoopback, isLoopbackOrigin, urlSchemeOf, createLocalGateway, isAutoRemoteLabel,
   resolveCliAgent, shortQuotaError, shortModelName, agentLabel, quotaWindowBarSpec,
-  provLabel, iconNamed, iconEl, hueOf, rgba,
+  redactDiagnosticText, safeProviderName, iconNamed, iconEl, hueOf, rgba,
   isLightTheme, statusPalette, surfaceTokens, effortTone,
 } from "./utils.js";
 import { computeBurnRate } from "./quota.js";
@@ -265,6 +265,9 @@ export const popoverMethods = {
   renderBrandCapsule(t, hasUpdate, sf = surfaceTokens(t, false)) {
     const { label, tooltip, interactive, opacity } = this.brandCapsuleState(hasUpdate);
     const intent = hasUpdate ? "install" : "check";
+    const safeErr = this.updateError
+      ? (this.masked ? redactDiagnosticText(this.updateError) : this.updateError)
+      : "";
     return this.brandVersionNode("brand-pill", opacity).px(6).rounded_full()
       .text_size(10.5).font_semibold()
       .bg(hasUpdate ? rgba(t.accent, 0.14) : sf.chipBg)
@@ -277,13 +280,16 @@ export const popoverMethods = {
           cx2.stop_propagation();
           this.spawnAction(cx2, (/** @type {any} */ cx3) => this.brandPillAction(cx3, intent));
         }))
-      .tooltip(this.updateError ? `${tooltip}\nLast try failed: ${this.updateError}` : tooltip)
+      .tooltip(safeErr ? `${tooltip}\nLast try failed: ${safeErr}` : tooltip)
       .child(label);
   },
 
   // Read-only release notes. The capsule above owns the install action.
   renderBrandNotesCard(t, g, hasUpdate, bare, sf) {
     const headerTop = bare ? 6 : HEADER_TOP;
+    const safeErr = this.updateError
+      ? (this.masked ? redactDiagnosticText(this.updateError) : this.updateError)
+      : "";
     const items = (this.relNotes.items || []).slice(0, RELEASE_NOTES_BULLETS);
     const notesRows = items.map((it) => {
       const first = (it.notes || [])[0] || "";
@@ -315,8 +321,8 @@ export const popoverMethods = {
             cx2.open_url(`https://github.com/${UPDATE_REPO}/releases`);
           })
           .child("Release notes ↗")))
-      .when(Boolean(this.updateError), el => el.child(div().text_size(9)
-        .text_color(statusPalette(t).err).child(`Last try failed: ${this.updateError}`)));
+      .when(Boolean(safeErr), el => el.child(div().text_size(9)
+        .text_color(statusPalette(t).err).child(`Last try failed: ${safeErr}`)));
     return v_flex().id("brand-notes-zone").absolute().left(HEADER_GUTTER).top(headerTop + BRAND_HEIGHT)
       .w(cardW).gap(0)
       .on_mouse_down("left", (_e, cx2) => cx2.stop_propagation())
@@ -771,7 +777,7 @@ export const popoverMethods = {
           .p(8).gap(6).rounded(8).bg(sf.popBg).border(1).border_color(t.border)
           .child(h_flex().items_center().gap(6)
             .child(iconEl(provId, 13, t.muted, this.providerIcons))
-            .child(div().text_size(11).font_semibold().truncate().flex_1().min_w(0).child(provLabel(group.name || provId)))
+            .child(div().text_size(11).font_semibold().truncate().flex_1().min_w(0).child(safeProviderName(provId, group.name, this.masked)))
             .when(accts.length > 1, (el) => el.child(div().text_size(8.5).text_color(t.dim).flex_none().child(`×${accts.length}`)))
             .when(Boolean(rate), (el) => el.child(div().px(5).py(1).rounded(4).bg(sf.popWellBg).border(1).border_color(t.border)
               .text_size(8.5).text_color(rate.estHoursLeft < 4 ? pal.warn : t.accent).flex_none()

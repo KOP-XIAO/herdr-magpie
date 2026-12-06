@@ -6438,7 +6438,7 @@ test("isSafeCliToken rejects empty, dash-prefixed, control-char, whitespace, and
     },
   });
   const o = m.make({ loaded: true, configReady: true, offline: "", remote: "" });
-  for (const bad of ["-evil", "", "--inject", "bad\nval", "has space", "foo&calc", "foo|bar", "foo;bar", "foo`id`", "foo$bar", "foo<bar", "foo>bar", 'foo"bar', "foo'bar"]) {
+  for (const bad of ["-evil", "", "--inject", "bad\nval", "has space", "foo&calc", "foo|bar", "foo;bar", "foo`id`", "foo$bar", "foo<bar", "foo>bar", 'foo"bar', "foo'bar", "foo%PATH%", "foo(bar)", "foo\\bar", "~/etc/passwd", "../evil", "~"]) {
     await o.setAgentModel("codex", bad, m.cx);
     await o.setAgentEffort("codex", bad, m.cx);
   }
@@ -8290,4 +8290,88 @@ test("pack 3 audit regressions: boot switch race, poll self-healing, corrupt bac
   const redrawsAtClose = mTabs.cx.redraws;
   mTabs.cx.advance(1000);
   assert.equal(mTabs.cx.redraws, redrawsAtClose, "tabs-routing timer.after callback skips notify after close()");
+});
+
+test("pack 4 security regressions: extended redactDiagnosticText, remote scrubbing, isLoopbackOrigin query rejection, loadDemo redaction, and readMagpieConfigFile traversal guard", async () => {
+  // 1. poll() catch redacts query params, extended URL schemes, lookup/connect hosts, spaced user paths, and this.remote
+  const qKeys = ["API_KEY", "access_token", "X-Api-Key", "Secret", "Password"];
+  const qVals = qKeys.map((_, i) => `val${i}_sec`);
+  const diagCases = [
+    {
+      msg: `http://127.0.0.1:3425/v1?${qKeys.map((k, i) => `${k}=${qVals[i]}`).join("&")} socks5://u:p@px.internal:1080 socks5h://px2.internal:1080 wss://ws.internal/s ws://ws2.internal/s file:///Users/alice/k`,
+      check: (off) => {
+        for (const v of qVals) assert.equal(off.includes(v), false, `query value ${v} redacted`);
+        assert.doesNotMatch(off, /px\.internal|px2\.internal|ws\.internal|ws2\.internal|alice/);
+        assert.ok(off.includes(qKeys.map((k) => `${k}=[redacted]`).join("&")), off);
+        assert.ok(off.includes("[redacted-url]"), off);
+      },
+    },
+    {
+      msg: "lookup db.internal.corp: no such host; connect to gw.internal.corp:8443 refused; lookup localhost: ok; connect to 127.0.0.1:3425 ok; connect to [::1]:3425 ok",
+      check: (off) => {
+        assert.doesNotMatch(off, /db\.internal\.corp|gw\.internal\.corp/);
+        assert.ok(off.includes("lookup [redacted-host]: no such host"), off);
+        assert.ok(off.includes("connect to [redacted-host]:8443 refused"), off);
+        assert.ok(off.includes("lookup localhost: ok") && off.includes("connect to 127.0.0.1:3425 ok") && off.includes("connect to [::1]:3425 ok"), off);
+      },
+    },
+    {
+      msg: "open /Users/John Doe/.config and /home/Jane Roe/.ssh and C:\\Users\\John Doe\\AppData\\Local\\tmp; split /Users/alice and /home/bob/key; ssh prod-bastion failed",
+      check: (off) => {
+        assert.doesNotMatch(off, /John Doe|Jane Roe|alice|bob|prod-bastion/);
+        assert.ok(off.includes("/Users/[redacted]/.config") && off.includes("/home/[redacted]/.ssh") && off.includes("C:\\Users\\[redacted]\\AppData\\Local\\tmp"), off);
+        assert.ok(off.includes("split /Users/[redacted] and /home/[redacted]/key"), off);
+        assert.ok(off.includes("ssh [redacted-host] failed"), off);
+      },
+    },
+  ];
+  for (const tc of diagCases) {
+    const m = await loadMod({ exec: async () => ({ code: 7, stdout: "", stderr: tc.msg }) });
+    m.cx.sleep = (ms) => (ms >= 4000 ? new Promise(() => {}) : Promise.resolve());
+    const o = m.make({
+      configReady: true,
+      remote: "prod-bastion",
+      baseUrl: "http://127.0.0.1:3425",
+      explicitBaseUrl: true,
+      masked: true,
+    });
+    const pollP = o.poll(m.cx);
+    await flushMicrotasks(6);
+    tc.check(o.offline);
+    o.close();
+    await pollP;
+  }
+
+  // 2. isLoopbackOrigin rejects query/fragment suffixes so masked surfaces never leak ?token=
+  const mLoopQ = await loadMod({ exec: async () => ({ code: 7, stdout: "", stderr: "refused" }) });
+  for (const dirtyUrl of ["http://127.0.0.1:3425/v1?token=secret_tok", "http://localhost:3425/v1#frag"]) {
+    const oQ = mLoopQ.make({ configReady: true, remote: "box", baseUrl: dirtyUrl, explicitBaseUrl: true, masked: true, offline: "Connecting to Magpie…", failCount: 0 });
+    assert.equal(oQ.safeHeaderTargetLabel(), "box · http://•••", `${dirtyUrl} is masked in header label`);
+    await oQ.retryGateway(mLoopQ.cx);
+    assert.doesNotMatch(oQ.offline, /secret_tok|#frag|127\.0\.0\.1|localhost/, `${dirtyUrl} never leaks query/fragment in retryGateway`);
+    oQ.close();
+  }
+
+  // 3. loadDemo() catch error redacts paths/credentials when masked=true
+  const mDemoErr = await loadMod({ home: ROOT });
+  mDemoErr.env.readTextFile = async () => {
+    throw new Error("EACCES opening C:\\Users\\John Doe\\demo.json via https://u:p@proxy.corp:8080");
+  };
+  const oDemoErr = mDemoErr.make({ demo: true, masked: true });
+  await oDemoErr.loadDemo(mDemoErr.cx);
+  assert.match(oDemoErr.offline, /^demo\.json: /);
+  assert.doesNotMatch(oDemoErr.offline, /John Doe|proxy\.corp|u:p/);
+  assert.ok(oDemoErr.offline.includes("C:\\Users\\[redacted]\\demo.json") && oDemoErr.offline.includes("[redacted-url]"), oDemoErr.offline);
+  oDemoErr.close();
+
+  // 4. readMagpieConfigFile rejects '..' traversal segments without invoking exec
+  let cfgExecCount = 0;
+  const mCfg = await loadMod({
+    exec: async () => { cfgExecCount += 1; return { code: 0, stdout: "" }; },
+  });
+  const oCfg = mCfg.make({ configReady: true });
+  const badCfg = await oCfg.readMagpieConfigFile("foo..bar");
+  assert.deepEqual(badCfg, { status: "error", content: "" });
+  assert.equal(cfgExecCount, 0);
+  oCfg.close();
 });

@@ -287,7 +287,7 @@ export function isDefaultLocalLoopback(url) {
 
 /** @param {unknown} url */
 export function isLoopbackOrigin(url) {
-  const m = /^(https?):\/\/(127\.0\.0\.1|localhost|\[::1\])(?::(\d{1,5}))?(?:\/.*)?$/i.exec(String(url ?? "").trim());
+  const m = /^(https?):\/\/(127\.0\.0\.1|localhost|\[::1\])(?::(\d{1,5}))?(?:\/[^?#\s]*)?$/i.exec(String(url ?? "").trim());
   if (!m) return false;
   if (!m[3]) return true;
   const p = Number(m[3]);
@@ -788,10 +788,10 @@ export function redactDiagnosticText(raw, extraHost = "") {
     .replace(/(:\/\/)[^/\s@]+@/g, "$1***@")
     .replace(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g, "[redacted]")
     .replace(/\bBearer\s+\S+/gi, "Bearer [redacted]")
-    .replace(/([?&](?:key|token|auth)[A-Za-z0-9_-]*=)[^&\s]+/gi, "$1[redacted]")
+    .replace(/([?&](?:key|token|auth|api[_-]?key|access[_-]?token|x[-_]?api[-_]?key|secret|password)[A-Za-z0-9_-]*=)[^&\s"'<>)]+/gi, "$1[redacted]")
     .replace(/\b(?:s[k]-[A-Za-z0-9._-]{4,}|tok_[A-Za-z0-9._-]{4,}|gh[pousr]_[A-Za-z0-9_]{6,}|github_pat_[A-Za-z0-9_]{6,}|xox[baprs]-[A-Za-z0-9-]+|AKIA[0-9A-Z]{8,}|ya29\.[A-Za-z0-9._-]+|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{4,})\b/g, "[redacted]")
-    .replace(/https?:\/\/[^\s"'<>)]+/gi, (url) => {
-      const m = /^https?:\/\/(?:\*\*\*@)?(127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(?:\/[^\s"'<>)]*)?$/i.exec(url);
+    .replace(/(?:https?|socks5h?|wss?|file):\/\/[^\s"'<>)]+/gi, (url) => {
+      const m = /^(?:https?|wss?):\/\/(?:\*\*\*@)?(127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(?:\/[^\s"'<>)]*)?$/i.exec(url);
       return m ? url : "[redacted-url]";
     })
     .replace(/\[(?!(?:::1|::)\])[0-9a-fA-F:]{2,}(?:%[A-Za-z0-9._-]+)?\]/g, "[redacted-host]")
@@ -806,6 +806,7 @@ export function redactDiagnosticText(raw, extraHost = "") {
     })
     .replace(/\b(?!127\.0\.0\.1\b)(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\b/g, "[redacted-host]")
     .replace(/\b(Could not resolve(?:\s+(?:host|proxy))?:\s+)(['"]?)(?!127\.0\.0\.1\b|localhost\b|(?:\[::1\]|::1)(?![0-9a-fA-F:])|\[redacted)(?:\[[0-9a-fA-F:%._-]+\]|[A-Za-z0-9.*_-]+)\2/gi, "$1[redacted-host]")
+    .replace(/\b(lookup\s+)(['"]?)(?!127\.0\.0\.1\b|localhost\b|(?:\[::1\]|::1)(?![0-9a-fA-F:])|\[redacted)(?:\[[0-9a-fA-F:%._-]+\]|[A-Za-z0-9._-]+)\2(:)/gi, "$1[redacted-host]$3")
     .replace(/\b((?:subject|common|target|peer|server|proxy)\s+name:?\s+)(['"]?)(\[[0-9a-fA-F:%._-]+\]|[A-Za-z0-9.*_-]+)\2/gi, (full, pfx, q, cand) => {
       if (!q && CERT_NAME_STOP_RE.test(cand)) return full;
       if (/^(?:127\.0\.0\.1|localhost|\[?::1\]?)$/i.test(cand) || /^\[redacted/i.test(cand)) return full;
@@ -813,22 +814,25 @@ export function redactDiagnosticText(raw, extraHost = "") {
     })
     .replace(/\b(host(?:name|\s+name)?:?\s+)(['"]?)(?!127\.0\.0\.1\b|localhost\b|(?:\[::1\]|::1)(?![0-9a-fA-F:])|\[redacted)(?:\[[0-9a-fA-F:%._-]+\]|[A-Za-z0-9.*_-]+)\2/gi, "$1[redacted-host]")
     .replace(/\b(Immediate connect fail for\s+)(['"]?)(?!127\.0\.0\.1\b|localhost\b|(?:\[::1\]|::1)(?![0-9a-fA-F:])|\[redacted)(?:\[[0-9a-fA-F:%._-]+\]|[A-Za-z0-9._-]+)\2/gi, "$1[redacted-host]")
-    .replace(/\b(connect to\s+)(?!127\.0\.0\.1\b|localhost\b|(?:\[::1\]|::1)(?=\s+port\b)|\[redacted)(?:\[[0-9a-fA-F:%._-]+\]|[0-9a-fA-F:]+(?:%[A-Za-z0-9._-]+)?|[A-Za-z0-9._-]+)(\s+port\b)/gi, "$1[redacted-host]$2")
-    .replace(/(\/(?:Users|home)\/)[^/\s]+/g, "$1[redacted]")
-    .replace(/([A-Za-z]:[\\/]+Users[\\/]+)[^\\/\s]+/gi, "$1[redacted]");
+    .replace(/\b(connect to\s+)(?!127\.0\.0\.1\b|localhost\b|(?:\[::1\]|::1)(?=\s+port\b|:\d+\b)|\[redacted)(?:\[[0-9a-fA-F:%._-]+\]|[0-9a-fA-F:]+(?:%[A-Za-z0-9._-]+)?|[A-Za-z0-9._-]+)(\s+port\b|:\d+\b)/gi, "$1[redacted-host]$2")
+    .replace(/(\/(?:Users|home)\/)(?:(?:[^\s/\\"'<>:;\r\n]+(?:[ \t]+(?!\/|[A-Za-z]:[\\/])[^\s/\\"'<>:;\r\n]+)*)(?=\/)|[^/\s"'<>)]+)/g, "$1[redacted]")
+    .replace(/([A-Za-z]:[\\/]+Users[\\/]+)(?:(?:[^\s\\/"'<>:;\r\n]+(?:[ \t]+(?!\/|[A-Za-z]:[\\/])[^\s\\/"'<>:;\r\n]+)*)(?=[\\/])|[^\\/\s"'<>)]+)/gi, "$1[redacted]");
 
-  const rawExtra = String(extraHost ?? "").trim();
-  const bareExtra = rawExtra.replace(/^\[|\]$/g, "");
-  if (bareExtra && !/^(?:127\.0\.0\.1|localhost|::1?)$/i.test(bareExtra)) {
-    const tokens = rawExtra !== bareExtra ? [rawExtra, bareExtra] : [bareExtra];
-    for (const tok of tokens) {
-      const esc = tok.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-      const pattern = tok.startsWith("[") && tok.endsWith("]")
-        ? `\\[redacted(?:-host|-url)?\\]|(${esc})`
-        : tok.includes(":")
-          ? `\\[redacted(?:-host|-url)?\\]|(?<![A-Za-z0-9:])(${esc})(?![A-Za-z0-9:])`
-          : `\\[redacted(?:-host|-url)?\\]|(?<![A-Za-z0-9._-])(${esc})(?![A-Za-z0-9._-])`;
-      out = out.replace(new RegExp(pattern, "gi"), (full, hit) => (hit ? "[redacted-host]" : full));
+  const extraHosts = Array.isArray(extraHost) ? extraHost : [extraHost];
+  for (const h of extraHosts) {
+    const rawExtra = String(h ?? "").trim();
+    const bareExtra = rawExtra.replace(/^\[|\]$/g, "");
+    if (bareExtra && !/^(?:127\.0\.0\.1|localhost|::1?)$/i.test(bareExtra)) {
+      const tokens = rawExtra !== bareExtra ? [rawExtra, bareExtra] : [bareExtra];
+      for (const tok of tokens) {
+        const esc = tok.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        const pattern = tok.startsWith("[") && tok.endsWith("]")
+          ? `\\[redacted(?:-host|-url)?\\]|(${esc})`
+          : tok.includes(":")
+            ? `\\[redacted(?:-host|-url)?\\]|(?<![A-Za-z0-9:])(${esc})(?![A-Za-z0-9:])`
+            : `\\[redacted(?:-host|-url)?\\]|(?<![A-Za-z0-9._-])(${esc})(?![A-Za-z0-9._-])`;
+        out = out.replace(new RegExp(pattern, "gi"), (full, hit) => (hit ? "[redacted-host]" : full));
+      }
     }
   }
   return out;
@@ -1105,6 +1109,17 @@ export const iconEl = (id, size, color, customMap) => iconNamed(resolveIconName(
 
 /** @param {any} name */
 export const provLabel = (name) => String(name ?? "").replace(/\s*\(local\b[^)]*\)\s*$/i, "") || String(name ?? "");
+
+/**
+ * Return a safe provider display name, masking email-shaped group names when `masked` is enabled.
+ * @param {any} id
+ * @param {any} [name]
+ * @param {boolean} [masked]
+ */
+export const safeProviderName = (id, name, masked = false) => {
+  const label = provLabel(name || id);
+  return masked && label.includes("@") ? "Provider" : label;
+};
 
 const TITLE_MEMO = new LruMap(512);
 /** @param {any} s */
@@ -1612,7 +1627,7 @@ export function elapsedSinceIso(now, iso) {
  * @returns {v is string}
  */
 export function isSafeCliToken(v) {
-  return typeof v === "string" && v.length > 0 && !/^-|[\x00-\x1f\x7f\s;&|`$<>"']/.test(v);
+  return typeof v === "string" && /^(?:~[A-Za-z0-9._-]+\/)?[A-Za-z0-9][A-Za-z0-9._:@/+-]*$/.test(v);
 }
 
 /**

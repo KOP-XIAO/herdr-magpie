@@ -740,7 +740,10 @@ export function offline(script, dir) {
   const from = `https://github.com/${REPO}/releases/download/v$V/`;
   const n = script.split(from).length - 1;
   if (n !== 1) throw new Error(`expected the updater to name its download address once, found it ${n} times: the release URL shape changed`);
-  return script.replace(from, `${pathToFileURL(dir).href}/`);
+  return script
+    .replace(from, `${pathToFileURL(dir).href}/`)
+    .replace(/--proto\s+=https/g, "--proto =file")
+    .replace(/--proto-redir\s+=https/g, "--proto-redir =file");
 }
 
 // exec() for a mod whose "GitHub" is a folder: the look for the latest release

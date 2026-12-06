@@ -4,10 +4,25 @@ import { exec, notify } from "herdr";
 import {
   QUOTA_POLL_MS, QUOTA_POLL_BG_MS, CURL_STATUS_MARKER, ICON_PATTERNS, HTTP_REASONS,
   hashCreate, hashNum, hashStr, hashVal, parseCurlJsonResponse, parseDirectGatewayUrl,
-  winLeftValue, quotaWindowBarSpec,
-  iconNamed, iconEl, provLabel, titleCase, agentLabel, shortQuotaError,
+  winLeftValue, quotaWindowBarSpec, nonLoopbackGatewayHost, redactDiagnosticText,
+  iconNamed, iconEl, provLabel, safeProviderName, titleCase, agentLabel, shortQuotaError,
   statusPalette, surfaceTokens,
 } from "./utils.js";
+
+/**
+ * Format an unexpected quotaPanel render error safely under `masked`.
+ * @param {import("./main.js").RoutingInstance} app
+ * @param {any} e
+ */
+function formatQuotaPanelError(app, e) {
+  const rawMsg = e?.message ?? String(e);
+  if (!app.masked) return rawMsg;
+  const extraHost = [
+    nonLoopbackGatewayHost(app.effectiveGatewayBaseUrl?.() || app.baseUrl),
+    app.remote,
+  ];
+  return redactDiagnosticText(rawMsg, extraHost);
+}
 
 /**
  * Pure side-effect-free burn-rate computation over a provider's sample array.
@@ -420,11 +435,12 @@ export const quotaMethods = {
      * @param {string} [name]
      */
     const shortName = (id, name) => {
-      const clean = provLabel(name || id)
+      const base = safeProviderName(id, name, this.masked);
+      const clean = base
         .replace(/\s*·\s*Remote magpie$/i, "")
         .replace(/\s*\((China|International)\)$/i, "")
         .replace(/^Google\s+/i, "");
-      return clean || String(id);
+      return clean || base || (this.masked && String(id || "").includes("@") ? "Provider" : String(id));
     };
     /** @param {any} q */
     const accountBarsModel = (q) => {
@@ -496,7 +512,7 @@ export const quotaMethods = {
       return {
         id, group, rawAccounts, accounts,
         acctKeys: accounts.map((/** @type {any} */ a) => a.key),
-        name: provLabel(group.name || id),
+        name: safeProviderName(id, group.name, this.masked),
         shortName: shortName(id, group.name),
         count: accounts.length,
         summary,
@@ -957,8 +973,7 @@ export const quotaMethods = {
       hist.push({ ts: now, left });
       if (hist.length > 120) hist = hist.slice(-120);
       this.quotaHistory.set(provId, hist);
-      const groupName = provLabel(group.name || provId);
-      const displayName = this.masked && groupName.includes("@") ? "Provider" : groupName;
+      const displayName = safeProviderName(provId, group.name, this.masked);
       this.maybeAlertQuota(provId, displayName, left, now);
     }
     const staleKeys = new Set([
@@ -1209,7 +1224,7 @@ export const quotaMethods = {
               })
               .child(div().w(8).text_size(9).text_color(t.dim).flex_none().child(provFolded ? "▸" : "▾"))
               .child(iconEl(id, 14, t.muted, this.providerIcons))
-              .child(div().text_size(10.5).font_semibold().truncate().flex_1().min_w(0).child(provLabel(group.name || id)))
+              .child(div().text_size(10.5).font_semibold().truncate().flex_1().min_w(0).child(pm.name))
               .when(Boolean(badge), (el) => el.child(div().text_size(8.5).text_color(t.dim).flex_none().child(`· ${badge}`)))
               .when(Boolean(who), (el) => el.child(div().text_size(8.5).text_color(t.muted).flex_none().max_w(90).truncate().child(`· ${who}`)))
               .when(Boolean(provRate), (el) => el.child(div().px(4).py(0.5).rounded(4).bg(sf.innerChipBg).border(1).border_color(t.border)
@@ -1326,7 +1341,7 @@ export const quotaMethods = {
             })
             .child(div().w(8).text_size(9).text_color(t.dim).flex_none().child(provFolded ? "▸" : "▾"))
             .child(iconEl(id, 14, t.muted, this.providerIcons))
-            .child(div().text_size(10.5).font_semibold().truncate().flex_1().min_w(0).child(provLabel(group.name || id)))
+            .child(div().text_size(10.5).font_semibold().truncate().flex_1().min_w(0).child(pm.name))
             .when(Boolean(sharedPlan), (el) => el.child(div().text_size(8.5).text_color(t.dim).flex_none().child(`· ${sharedPlan}`)))
             .when(Boolean(provRate), (el) => el.child(div().px(4).py(0.5).rounded(4).bg(sf.innerChipBg).border(1).border_color(t.border)
               .text_size(8).text_color(provRate.estHoursLeft < 4 ? pal.warn : t.accent).flex_none().child(`~${provRate.pctPerHr}%/h`)))
@@ -1356,7 +1371,7 @@ export const quotaMethods = {
     } catch (e) {
       return div().mx(10).mb(6).p(8).rounded(10).bg(sf.cardBg).border(1).border_color(t.border)
         .text_size(9).text_color(t.blocked)
-        .child(`quotaPanel: ${/** @type {any} */ (e).message}`);
+        .child(`quotaPanel: ${formatQuotaPanelError(this, e)}`);
     }
   },
 
@@ -1441,7 +1456,7 @@ export const quotaMethods = {
     } catch (e) {
       return div().mx(10).mb(6).p(8).rounded(10).bg(sf.cardBg).border(1).border_color(t.border)
         .text_size(9).text_color(t.blocked)
-        .child(`quotaPanel: ${/** @type {any} */ (e).message}`);
+        .child(`quotaPanel: ${formatQuotaPanelError(this, e)}`);
     }
   },
 };

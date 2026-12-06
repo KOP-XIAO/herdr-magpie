@@ -695,7 +695,7 @@ test("on Windows the updater is the PowerShell one, checksummed and atomic", asy
   // curl and tar are native commands that never raise: the failure branch of
   // each must read the exit code right where the command ran, not somewhere
   // downstream of it
-  assert.ok(/& \$Curl -fsSL --max-time \$Timeout -o "\$Out" \$Url\n\s+if \(\$LASTEXITCODE -eq 0\) \{ return \}/.test(script),
+  assert.ok(/& \$Curl -fsSL --proto =https --proto-redir =https --max-time \$Timeout -o "\$Out" '--' \$Url\n\s+if \(\$LASTEXITCODE -eq 0\) \{ return \}/.test(script),
     "curl's exit code decides the download retry loop");
   assert.ok(/for \(\$n = 0; \$n -lt 3; \$n\+\+\) \{[\s\S]*?\n    \}\n    \[Console\]::Error\.WriteLine\("download failed: \$Url"\); exit 1/.test(script),
     "three failed tries end the script in exit 1, right after the retry loop");
@@ -824,8 +824,8 @@ test("install.ps1, the Windows installer, never poisons a successful install's e
   // while the layout switch stays best-effort inside its try/catch
   assert.ok(ps1.includes("foreach ($mod in @('mods\\routing', 'mods\\tabs-routing'))"),
     "install.ps1 validates both mods\\routing and mods\\tabs-routing");
-  assert.ok(ps1.includes("Start-Process -FilePath $HerdrAppBin -ArgumentList @('check', $target) -Wait -NoNewWindow -PassThru"),
-    "herdr-app check uses Start-Process -Wait -PassThru for reliable GUI-subsystem exit codes");
+  assert.ok(ps1.includes('Start-Process -FilePath $HerdrAppBin -ArgumentList @(\'check\', "`"$target`"") -Wait -NoNewWindow -PassThru'),
+    "herdr-app check uses Start-Process -Wait -PassThru with quoted $target for spaced paths and reliable exit codes");
   assert.ok(ps1.includes('if ($proc.ExitCode -ne 0) { throw "herdr-app check failed for $mod (exit $($proc.ExitCode))" }'),
     "non-zero herdr-app check exit code throws");
   assert.ok(/try \{[\s\S]*layout\.switch[\s\S]*\} catch \{ \}/.test(ps1), "layout.switch is best-effort");
@@ -868,7 +868,7 @@ test("install.ps1, the Windows installer, never poisons a successful install's e
   // proof of a refusal on Windows.
   const checksumThrow = ps1.indexOf('throw "install.ps1: checksum mismatch');
   const unpackTar = ps1.indexOf("& $Tar xzf");
-  const preCheck = ps1.indexOf("Start-Process -FilePath $HerdrAppBin -ArgumentList @('check', $target)");
+  const preCheck = ps1.indexOf('Start-Process -FilePath $HerdrAppBin -ArgumentList @(\'check\', "`"$target`"")');
   const firstCopy = ps1.indexOf("Copy-Item -LiteralPath");
   assert.ok(checksumThrow >= 0, "the checksum-mismatch throw exists");
   assert.ok(unpackTar > checksumThrow, "the tar unpack never precedes the checksum gate: a mismatch throws before the archive is unpacked");
@@ -973,7 +973,7 @@ test("release notes fetch cleans markdown, skips drafts/prereleases, keeps 2 ver
 
   assert.equal(exec.calls.length, 1, "one releases API fetch on hover");
   assert.deepEqual(exec.calls[0], [
-    "curl", "-fsSL", "--max-time", "10", `https://api.github.com/repos/${REPO}/releases?per_page=10`,
+    "curl", "-fsSL", "--proto", "=https", "--proto-redir", "=https", "--max-time", "10", "--", `https://api.github.com/repos/${REPO}/releases?per_page=10`,
   ], "uses minimal curl flags without -H headers");
   assert.ok(!exec.calls[0].includes("-H") && !exec.calls[0].includes("--header"), "never passes custom headers");
 
@@ -1420,7 +1420,8 @@ test("install.ps1 and updater.js support --no-switch, prune stale js in both mod
   assert.ok(winPs.includes(".Trim() -split"), "Windows updater trims leading/trailing whitespace before splitting sha256");
 
   // Delayed atomic VERSION swap ordering in Unix updater & install.sh, plus uppercase sha256 normalization & signal traps.
-  assert.ok(sh.includes("trap 'rm -rf \"$T\"' EXIT INT TERM"), "Unix updater cleans temp dir on EXIT INT TERM");
+  assert.ok(sh.includes('trap \'rm -rf "$T"; rm -f "$H/mods/tabs-routing/.main.js.new" "$H/mods/routing/.main.js.new" "$H/mods/routing/.VERSION.new"\' EXIT INT TERM'),
+    "Unix updater cleans temp dir and staged .new files on EXIT INT TERM");
   assert.ok(sh.includes("tr 'A-F' 'a-f'"), "Unix updater normalizes uppercase sha256 digests");
   assert.ok(sh.indexOf('mv -f "$H/mods/routing/.VERSION.new" "$H/mods/routing/VERSION"')
     > sh.indexOf('mv -f "$H/mods/routing/.main.js.new" "$H/mods/routing/main.js"'),
@@ -1445,4 +1446,53 @@ test("updateMod surfaces offline/network error from checkLatestResult instead of
   assert.match(o.updateError, /Could not resolve host|exit 6|failed/i);
   assert.ok(m.notes.some((n) => n?.level === "error" && /update/i.test(String(n?.title || n?.message || ""))),
     "offline updateMod emits an error notification toast");
+});
+
+test("pack 4 hardening: installers and updaters lock HTTPS curl with --, quote Windows check path, and clean staged .new files in Unix trap", async () => {
+  const ps1 = fs.readFileSync(path.join(ROOT, "install.ps1"), "utf8").replace(/\r\n/g, "\n");
+  const shSrc = fs.readFileSync(path.join(ROOT, "install.sh"), "utf8").replace(/\r\n/g, "\n");
+  const m = await loadMod({ home: tmpdir("home"), exec: offlineExec({ dir: tmpdir("empty"), latest: "9.9.9" }) });
+  const o = m.make({ configReady: true });
+  const shUpd = o.updateScript("9.9.9");
+  const psUpd = o.updateScriptWindows("9.9.9");
+
+  // 1. Windows Start-Process quotes $target so paths with spaces (e.g. C:\Users\John Doe\...) stay intact.
+  assert.ok(ps1.includes("ArgumentList @('check', \"`\"$target`\"\")"),
+    "install.ps1 wraps $target in escaped double quotes for Start-Process");
+
+  // 2. curl HTTPS protocol pinning and `--` option terminator across installers and updaters.
+  assert.ok(shSrc.includes('CURL_PROTO_ARGS=(--proto =https --proto-redir =https)'),
+    "install.sh locks curl to HTTPS when using default/HTTPS release base");
+  assert.ok(shSrc.includes('-- "$RELEASE_BASE/latest"') && shSrc.includes('-- "$3"'),
+    "install.sh terminates curl options with -- before URLs");
+  assert.ok(ps1.includes("@('--proto', '=https', '--proto-redir', '=https')") && ps1.includes("@CurlProtoArgs"),
+    "install.ps1 locks curl to HTTPS for HTTPS release bases");
+  assert.ok(ps1.includes("'--' \"$ReleaseBase/latest\"") && ps1.includes("'--' $Url"),
+    "install.ps1 terminates curl options with '--' before URLs");
+  assert.ok(shUpd.includes('curl -fsSL --proto =https --proto-redir =https --max-time "$1" -o "$2" -- "$3"'),
+    "Unix updater pins HTTPS and passes -- before URL");
+  assert.ok(psUpd.includes("& $Curl -fsSL --proto =https --proto-redir =https --max-time $Timeout -o \"$Out\" '--' $Url"),
+    "Windows updater pins HTTPS and passes '--' before URL");
+
+  // Verify latestRelease() passes --proto =https --proto-redir =https -- as well.
+  const latestCalls = [];
+  const mLatest = await loadMod({
+    home: tmpdir("home"),
+    exec: async (cmd, args = []) => {
+      latestCalls.push([cmd, ...args]);
+      return { code: 0, stdout: `https://github.com/${REPO}/releases/tag/v9.9.9`, stderr: "" };
+    },
+  });
+  await mLatest.make({ configReady: true }).latestRelease();
+  assert.deepEqual(latestCalls[0], [
+    "curl", "-fsSLI", "--proto", "=https", "--proto-redir", "=https", "--max-time", "10", "-o", "/dev/null", "-w", "%{url_effective}", "--",
+    `https://github.com/${REPO}/releases/latest`,
+  ]);
+
+  // 3. Unix EXIT trap cleans all three staged .new files in both install.sh and updater.js.
+  for (const staged of ["mods/tabs-routing/.main.js.new", "mods/routing/.main.js.new", "mods/routing/.VERSION.new"]) {
+    assert.ok(shSrc.includes(staged) && shSrc.indexOf(staged) < shSrc.indexOf("trap cleanup_install EXIT INT TERM"),
+      `install.sh cleanup_install trap removes ${staged}`);
+    assert.ok(shUpd.includes(staged), `Unix updater trap removes ${staged}`);
+  }
 });
