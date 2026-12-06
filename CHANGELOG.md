@@ -9,6 +9,21 @@ together at one version.
 
 ## [Unreleased]
 
+## [0.15.6] - 2026-12-06
+
+### Added
+
+- **Read-only virtual gateway switcher preview in offline Demo mode (`{"demo": true}`)**: wired `#gateway-toggle` and `#gateway-menu-popover` into Demo mode with pure in-memory, zero-network, zero-disk-write switching across virtual gateways seeded in `mods/routing/demo.json` (`Localhost`, `studio`, and same-host multi-instance `Studio Canary`), displaying a `Demo mode · read-only preview` hint inside the popover while hiding delete controls and the add-gateway form.
+- **Multi-conversation demo color bars (`mods/routing/demo.json`)**: added 3 distinct-color virtual `session` / `conv` identifiers across demo request rows so the default preview showcases `3px` text-free conversation color bars alongside expanded detail card filter pills.
+
+### Changed
+
+- **Refreshed `README.md`, `README.zh-CN.md`, and `RECIPE.md`**: updated documentation to reflect the unified top-bar split control (`#header-control-group`), optional `Port / URL` same-host multi-instance Herdr Host support, text-free conversation color bars, and the complete module file tree.
+
+### Upgrade
+
+- The `Magpie` layout and `tabs-routing` mod ship unchanged at `0.15.6` alongside the updated `routing` mod. Upgrade in-panel via the one-click version capsule (`↑ v0.15.5` → `0.15.6`), or run `curl -fsSL https://dorokuma.github.io/hm | bash` (macOS/Linux/WSL) or `irm https://dorokuma.github.io/hm.ps1 | iex` (Windows PowerShell). Existing layouts and `mods/routing/config.json` are preserved automatically.
+
 ## [0.15.5] - 2026-12-06
 
 ### Changed
