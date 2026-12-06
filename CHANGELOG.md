@@ -9,6 +9,23 @@ together at one version.
 
 ## [Unreleased]
 
+## [0.15.7] - 2026-12-06
+
+### Fixed
+
+- **Windows installer GUI-subsystem `herdr-app check` & pre-overwrite validation (`install.ps1`, `install.sh`)**: fixed `install.ps1` invoking the Windows GUI-subsystem `herdr-app.exe` via `&` under `Set-StrictMode` (which crashed local installs on unset `$LASTEXITCODE` and silently bypassed failed checks during `irm | iex`), switching to `Start-Process -Wait -NoNewWindow -PassThru` with explicit `.ExitCode` checking; moved `herdr-app check` ahead of overwriting `$HERDR_HOME` in both installers so broken mods never clobber a working install.
+- **Atomic `VERSION` swap & offline update error surfacing (`mods/routing/updater.js`, `install.sh`, `install.ps1`)**: delayed writing `mods/routing/VERSION` until after both `tabs-routing/main.js` and `routing/main.js` atomically swap into place (with retry + temp cleanup on Windows and `EXIT INT TERM` trap + lowercase SHA-256 normalization on Unix), preventing half-failed updates from permanently locking the self-updater; surfaced network errors from `checkLatestResult()` inside `updateMod()` instead of silently returning.
+- **Gateway polling, config recovery & multi-window persistence (`mods/routing/gateway.js`, `mods/routing/main.js`, `mods/routing/quota.js`, `mods/routing/popovers.js`)**:
+  - Merged PR #13: isolated `pollQuota()` across gateway switches via `quotaPollEpoch`, hot-reloaded repaired/deleted `config.json` and restarted hung `poll()` on `retryGateway()`, and fixed short-viewport `#gateway-menu-popover` bottom clipping without nested scrollbars.
+  - Preserved externally/multi-window added `gateways` during `persistGatewaysConfig` after hydration instead of overwriting them with stale memory state.
+  - Bumped `pollEpoch`/`quotaPollEpoch` and drained waiters when `retryGateway()` transitions from `configError` into Demo mode, isolated live update/release-note state in `loadDemo()`, restored `_menuFocus` in `cancelAddGateway()` so `Escape` dismisses the menu, guarded `startMagpie()` lock release with `_startGatewaySeq` and Windows `Start-Process -ErrorAction Stop`, and enabled right-click dismissal on `#popover-backdrop`.
+- **Formatting, redaction & sidebar safety (`mods/routing/utils.js`, `mods/tabs-routing/main.js`)**: guarded `fmtUntilText` against invalid timestamps (`in NaNd`), validated finite non-negative bounds in `toksPerSValue`/`cacheHitValue`, redacted forward-slash Windows user paths in `redactDiagnosticText`, and wrapped `tabs-routing` `savePanel()` `localStorage.setItem` in `try/catch`.
+- **Windows test suite, CI gate & line endings (`.gitattributes`, `.github/workflows/release-gate.yml`, `tests/*`)**: enforced LF for `*.sh` and `VERSION` files, added a `windows-latest` CI gate, replaced `sha256sum` with Node `crypto` in `tests/harness.mjs`, cleaned up `globalThis.__herdrMagpie` and unclosed poll loops to eliminate the 1.12 GB test memory spike, and fixed Windows path-separator deadlocks and CRLF/MSYS2 test issues.
+
+### Upgrade
+
+- The `Magpie` layout ships unchanged at `0.15.7` alongside the updated `routing` and `tabs-routing` mods. Upgrade in-panel via the one-click version capsule (`↑ v0.15.6` → `0.15.7`), or run `curl -fsSL https://dorokuma.github.io/hm | bash` (macOS/Linux/WSL) or `irm https://dorokuma.github.io/hm.ps1 | iex` (Windows PowerShell). Existing layouts and `mods/routing/config.json` are preserved automatically.
+
 ## [0.15.6] - 2026-12-06
 
 ### Added
