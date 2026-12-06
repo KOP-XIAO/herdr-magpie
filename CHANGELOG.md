@@ -9,6 +9,16 @@ together at one version.
 
 ## [Unreleased]
 
+## [0.15.9] - 2026-12-06
+
+### Fixed
+
+- **Compact top-bar gateway label & auto-generated host-address filtering (`mods/routing/utils.js`, `mods/routing/popovers.js`)**: fixed migrated single-target `config.json` and persisted gateway entries whose auto-generated `<host> · <domain>:<port>` labels were treated as custom names, overflowing the unified top-bar split control (`#header-control-group`) and potentially bypassing `Masked` redaction; added `isAutoRemoteLabel()` to strip auto-generated labels during both config normalization and top-bar/menu rendering (`gatewayToggleSpec()`, `gatewayItemDisplay()`), restoring the compact `[● <host> ⌄ | ↻]` capsule while preserving genuine hand-written aliases (e.g. `Studio Canary`).
+
+### Upgrade
+
+- The `Magpie` layout and `tabs-routing` mod ship unchanged at `0.15.9` alongside the updated `routing` mod. Upgrade in-panel via the one-click version capsule (`↑ v0.15.8` → `0.15.9`), or run `curl -fsSL https://dorokuma.github.io/hm | bash` (macOS/Linux/WSL) or `irm https://dorokuma.github.io/hm.ps1 | iex` (Windows PowerShell). Existing layouts and `mods/routing/config.json` are preserved automatically.
+
 ## [0.15.8] - 2026-12-06
 
 ### Fixed
