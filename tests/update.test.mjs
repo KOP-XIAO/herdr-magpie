@@ -14,6 +14,7 @@ import { pathToFileURL } from "node:url";
 import {
   loadMod, storage, offlineExec, fakeRelease, packTree, treeVersion, oldInstall,
   releasedMods, stubHerdrApp, sha256, tmpdir, find, texts, hover, MAIN, REPO, ROOT,
+  TAR, POSIX_BASH, withPosixPath,
 } from "./harness.mjs";
 
 const V = treeVersion();
@@ -390,7 +391,7 @@ test("every released updater can install this checkout", { skip: updaters.length
 
 function unpack(dir, version) {
   const to = tmpdir("unpacked");
-  const r = spawnSync("tar", ["xzf", path.join(dir, `herdr-magpie-${version}.tar.gz`), "-C", to], { encoding: "utf8" });
+  const r = spawnSync(TAR, ["xzf", path.join(dir, `herdr-magpie-${version}.tar.gz`), "-C", to], { encoding: "utf8" });
   assert.equal(r.status, 0, r.stderr);
   return path.join(to, `herdr-magpie-${version}`);
 }
@@ -399,7 +400,7 @@ test("install.sh, run from an unpacked release, lays the mods and the layout dow
   const src = unpack(packTree(), V);
   const home = tmpdir("home");
   const stub = stubHerdrApp();
-  const run = () => spawnSync(path.join(src, "install.sh"), [], { encoding: "utf8", env: { ...process.env, PATH: stub.PATH, HERDR_APP_HOME: home } });
+  const run = () => spawnSync(POSIX_BASH, [path.join(src, "install.sh")], { encoding: "utf8", env: { ...process.env, PATH: stub.PATH, HERDR_APP_HOME: home } });
 
   let r = run();
   assert.equal(r.status, 0, r.stderr);
@@ -408,9 +409,11 @@ test("install.sh, run from an unpacked release, lays the mods and the layout dow
   for (const f of ["mods/tabs-routing/main.js", "mods/tabs-routing/sidebar.js", "mods/tabs-routing/foot-left.svg", "mods/tabs-routing/foot-right.svg", "layouts/Magpie.json", "layouts/Magpie.png", "mods/routing/icons/magpie.svg"]) {
     assert.ok(fs.existsSync(path.join(home, f)), `${f} laid down`);
   }
-  assert.deepEqual(stub.calls(), [
-    `check ${home}/mods/routing`, `check ${home}/mods/tabs-routing`, 'do layout.switch {"name":"Magpie"}',
-  ], "then checks both mods and switches to the layout");
+  const calls = stub.calls();
+  assert.equal(calls.length, 3, "validates both staged mods before installing and switches to the layout");
+  assert.match(calls[0], /^check .+\/mods\/routing$/, "checks staged mods/routing before overwrite");
+  assert.match(calls[1], /^check .+\/mods\/tabs-routing$/, "checks staged mods/tabs-routing before overwrite");
+  assert.equal(calls[2], 'do layout.switch {"name":"Magpie"}');
 
   // run again over an install that has been configured
   fs.writeFileSync(path.join(home, "mods/routing/config.json"), '{"mine":true}');
@@ -427,13 +430,13 @@ test("install.sh honours XDG_CONFIG_HOME over HOME, and HERDR_APP_HOME over both
   const xdg = tmpdir("xdg");
   const fakeHome = tmpdir("home");
 
-  const r = spawnSync(path.join(src, "install.sh"), [], { encoding: "utf8", env: { ...base, XDG_CONFIG_HOME: xdg, HOME: fakeHome } });
+  const r = spawnSync(POSIX_BASH, [path.join(src, "install.sh")], { encoding: "utf8", env: { ...base, XDG_CONFIG_HOME: xdg, HOME: fakeHome } });
   assert.equal(r.status, 0, r.stderr);
   assert.ok(fs.existsSync(path.join(xdg, "herdr-app/mods/routing/main.js")), "installed under $XDG_CONFIG_HOME/herdr-app");
   assert.ok(!fs.existsSync(path.join(fakeHome, ".config/herdr-app")), "HOME's .config was not used");
 
   const override = tmpdir("override");
-  const r2 = spawnSync(path.join(src, "install.sh"), [], { encoding: "utf8", env: { ...base, XDG_CONFIG_HOME: xdg, HOME: fakeHome, HERDR_APP_HOME: override } });
+  const r2 = spawnSync(POSIX_BASH, [path.join(src, "install.sh")], { encoding: "utf8", env: { ...base, XDG_CONFIG_HOME: xdg, HOME: fakeHome, HERDR_APP_HOME: override } });
   assert.equal(r2.status, 0, r2.stderr);
   assert.ok(fs.existsSync(path.join(override, "mods/routing/main.js")), "HERDR_APP_HOME wins over XDG_CONFIG_HOME");
 });
@@ -445,16 +448,26 @@ test("install.sh refuses to fall into '/.config/herdr-app' when HOME is empty or
   // wherever in the filesystem it was headed
   const bin = tmpdir("bin");
   const log = path.join(bin, "calls.log");
+  const shLog = log.replace(/\\/g, "/");
   for (const tool of ["mkdir", "herdr-app"]) {
-    fs.writeFileSync(path.join(bin, tool), `#!/bin/sh\nprintf '%s\\n' '${tool}' >> '${log}'\necho '${tool}: refusing to run inside this test' >&2\nexit 1\n`, { mode: 0o755 });
+    fs.writeFileSync(path.join(bin, tool), `#!/bin/sh\nprintf '%s\\n' '${tool}' >> '${shLog}'\necho '${tool}: refusing to run inside this test' >&2\nexit 1\n`, { mode: 0o755 });
   }
-  const base = { ...process.env, PATH: `${bin}${path.delimiter}${process.env.PATH}` };
+  const base = { ...process.env, PATH: `${bin}${path.delimiter}${withPosixPath(process.env.PATH)}` };
   delete base.HERDR_APP_HOME;
   delete base.XDG_CONFIG_HOME;
 
-  for (const bad of ["", "/"]) {
-    const r = spawnSync(path.join(src, "install.sh"), [], { encoding: "utf8", env: { ...base, HOME: bad } });
-    assert.notEqual(r.status, 0, `HOME='${bad}' must not install`);
+  const installScript = path.join(src, "install.sh");
+  // Set or unset HOME inside bash before running install.sh: on Windows
+  // Git Bash (MSYS2), an empty or unset HOME in the parent process env is
+  // automatically populated to /c/Users/<user> at MSYS2 startup.
+  const cases = [
+    { label: "HOME=''", cmd: 'HOME=""; export HOME; . "$1"' },
+    { label: "HOME unset", cmd: 'unset HOME; . "$1"' },
+    { label: "HOME='/'", cmd: 'HOME="/"; export HOME; . "$1"' },
+  ];
+  for (const { label, cmd } of cases) {
+    const r = spawnSync(POSIX_BASH, ["-c", cmd, "_", installScript], { encoding: "utf8", env: base });
+    assert.notEqual(r.status, 0, `${label} must not install`);
     assert.match(r.stderr, /HOME/, "the refusal says why");
     assert.ok(!r.stdout.includes("Installed herdr-magpie"), "nothing was installed");
   }
@@ -475,7 +488,7 @@ test("install.sh never copies a source mods/routing/config.json over the install
   fs.writeFileSync(path.join(target, "config.json"), '{"mine":true}\n');
   const before = fs.readFileSync(path.join(target, "config.json"));
 
-  const r = spawnSync(path.join(src, "install.sh"), [], { encoding: "utf8", env: { ...process.env, PATH: stub.PATH, HERDR_APP_HOME: home } });
+  const r = spawnSync(POSIX_BASH, [path.join(src, "install.sh")], { encoding: "utf8", env: { ...process.env, PATH: stub.PATH, HERDR_APP_HOME: home } });
   assert.equal(r.status, 0, r.stderr);
   assert.deepEqual(fs.readFileSync(path.join(target, "config.json")), before, "the installed config.json is byte for byte what it was");
   assert.ok(fs.existsSync(path.join(target, "config.example.json")), "config.example.json is installed");
@@ -519,6 +532,7 @@ case "$url" in
   */download/v*/*) url="\${url%%/download/v*/*}/\${url##*/}" ;;
 esac
 src="\${url#file://}"
+case "$src" in /[A-Za-z]:/*) src="\${src#/}" ;; esac
 if [ -f "$src" ]; then cp "$src" "$out"; exit 0; fi
 echo "curl: (22) not found: $url" >&2
 exit 22
@@ -546,7 +560,7 @@ function pipedInstall(dir, { home, version, env = {}, before = "" } = {}) {
   const hostEnv = { ...process.env };
   delete hostEnv.HERDR_MAGPIE_RELEASE_BASE;
   delete hostEnv.HERDR_MAGPIE_VERSION;
-  const r = spawnSync("bash", [], {
+  const r = spawnSync(POSIX_BASH, [], {
     input: fs.readFileSync(path.join(ROOT, "install.sh"), "utf8"),
     encoding: "utf8",
     env: {
@@ -572,9 +586,11 @@ test("install.sh, piped into bash, downloads, verifies and installs the release"
   for (const f of ["mods/tabs-routing/main.js", "mods/tabs-routing/sidebar.js", "mods/tabs-routing/foot-left.svg", "mods/tabs-routing/foot-right.svg", "layouts/Magpie.json"]) {
     assert.ok(fs.existsSync(path.join(home, f)), `${f} laid down`);
   }
-  assert.deepEqual(r.stub.calls(), [
-    `check ${home}/mods/routing`, `check ${home}/mods/tabs-routing`, 'do layout.switch {"name":"Magpie"}',
-  ], "then checks both mods and switches to the layout, as the local install does");
+  const calls = r.stub.calls();
+  assert.equal(calls.length, 3, "validates both staged mods before installing and switches to the layout");
+  assert.match(calls[0], new RegExp(`^check .+/herdr-magpie-${V.replace(/\./g, "\\.")}/mods/routing$`));
+  assert.match(calls[1], new RegExp(`^check .+/herdr-magpie-${V.replace(/\./g, "\\.")}/mods/tabs-routing$`));
+  assert.equal(calls[2], 'do layout.switch {"name":"Magpie"}');
 
   // a second run over an install that has been configured keeps the person's
   // config.json, the same rule the local install follows
@@ -597,7 +613,8 @@ test("install.sh, piped into bash, refuses an archive that fails its sha256 and 
   // still produces the same refusal, just having read the untrusted bytes.
   const tarBin = tmpdir("tarbin");
   const tarLog = path.join(tarBin, "calls.log");
-  fs.writeFileSync(path.join(tarBin, "tar"), `#!/bin/sh\nprintf '%s\\n' "$*" >> '${tarLog}'\nexit 0\n`, { mode: 0o755 });
+  const shTarLog = tarLog.replace(/\\/g, "/");
+  fs.writeFileSync(path.join(tarBin, "tar"), `#!/bin/sh\nprintf '%s\\n' "$*" >> '${shTarLog}'\nexit 0\n`, { mode: 0o755 });
 
   const home = tmpdir("home");
   const r = pipedInstall(dir, { home, version: V, before: tarBin });
@@ -663,12 +680,18 @@ test("on Windows the updater is the PowerShell one, checksummed and atomic", asy
   // every native command's exit code is looked at
   assert.ok(script.includes("-LiteralPath"), "file operations use -LiteralPath");
   assert.ok(!script.includes("\\*')"), "no \\* wildcard tails in copy paths");
-  assert.ok(script.includes("[IO.File]::Replace($TmpMain, $DstMain, [System.Management.Automation.Language.NullString]::Value)"),
-    "main.js is swapped in by the atomic ReplaceFileW, the null backup passed so PowerShell 5.1 marshals a real CLR null");
-  assert.ok(!script.includes("[IO.File]::Replace($TmpMain, $DstMain, $null)"), "a bare $null never reaches ReplaceFileW's backup parameter");
-  assert.ok(/\[IO\.File\]::Move\(\$TmpMain, \$DstMain\)/.test(script), "with an atomic Move when nothing is there yet");
-  assert.ok(/Copy-Item -Force -LiteralPath [\s\S]*\.main\.js\.new[\s\S]*\[IO\.File\]::(Replace|Move)/.test(script),
-    "main.js is staged as .main.js.new and swapped in atomically, last");
+  assert.ok(script.includes("[IO.File]::Replace($Src, $Dst, [System.Management.Automation.Language.NullString]::Value)"),
+    "atomic swap uses ReplaceFileW with CLR NullString backup parameter");
+  assert.ok(!script.includes("[IO.File]::Replace($Src, $Dst, $null)") && !script.includes("[IO.File]::Replace($TmpMain, $DstMain, $null)"),
+    "a bare $null never reaches ReplaceFileW's backup parameter");
+  assert.ok(/\[IO\.File\]::Move\(\$Src, \$Dst\)/.test(script), "with an atomic Move when nothing is there yet");
+  assert.ok(/for \(\$try = 0; \$try -lt 3; \$try\+\+\)/.test(script), "Move-AtomicFile retries transient lock errors 3 times");
+  const swapTabs = script.indexOf("Move-AtomicFile $TmpTabs $DstTabs");
+  const swapMain = script.indexOf("Move-AtomicFile $TmpMain $DstMain");
+  const swapVer = script.indexOf("Move-AtomicFile $TmpVer $DstVer");
+  assert.ok(swapTabs >= 0 && swapMain > swapTabs && swapVer > swapMain,
+    "tabs-routing main.js, routing main.js, and routing VERSION are swapped atomically in order (VERSION last)");
+  assert.ok(script.includes("mods\\routing\\.VERSION.new"), "finally cleans up leftover staged .VERSION.new");
   // curl and tar are native commands that never raise: the failure branch of
   // each must read the exit code right where the command ran, not somewhere
   // downstream of it
@@ -796,11 +819,15 @@ test("install.ps1, the Windows installer, never poisons a successful install's e
   // PowerShell cannot run on the machines this suite targets, so what is
   // checked is the script's text -- the same defense the updater tests use
   // for the generated one.
-  const ps1 = fs.readFileSync(path.join(ROOT, "install.ps1"), "utf8");
-  // the checks stay fatal, by exit code, while the layout switch stays
-  // best-effort inside its try/catch
-  assert.equal((ps1.match(/if \(\$LASTEXITCODE -ne 0\) \{ throw "herdr-app check failed/g) || []).length, 2,
-    "both herdr-app checks throw on a non-zero exit");
+  const ps1 = fs.readFileSync(path.join(ROOT, "install.ps1"), "utf8").replace(/\r\n/g, "\n");
+  // the checks stay fatal, by Start-Process ExitCode, and run before overwriting $HerdrHome,
+  // while the layout switch stays best-effort inside its try/catch
+  assert.ok(ps1.includes("foreach ($mod in @('mods\\routing', 'mods\\tabs-routing'))"),
+    "install.ps1 validates both mods\\routing and mods\\tabs-routing");
+  assert.ok(ps1.includes("Start-Process -FilePath $HerdrAppBin -ArgumentList @('check', $target) -Wait -NoNewWindow -PassThru"),
+    "herdr-app check uses Start-Process -Wait -PassThru for reliable GUI-subsystem exit codes");
+  assert.ok(ps1.includes('if ($proc.ExitCode -ne 0) { throw "herdr-app check failed for $mod (exit $($proc.ExitCode))" }'),
+    "non-zero herdr-app check exit code throws");
   assert.ok(/try \{[\s\S]*layout\.switch[\s\S]*\} catch \{ \}/.test(ps1), "layout.switch is best-effort");
   // a successful install ends 0 even when that best-effort switch exited
   // non-zero. But a bare `exit` inside `irm ... | iex` would terminate the
@@ -841,10 +868,18 @@ test("install.ps1, the Windows installer, never poisons a successful install's e
   // proof of a refusal on Windows.
   const checksumThrow = ps1.indexOf('throw "install.ps1: checksum mismatch');
   const unpackTar = ps1.indexOf("& $Tar xzf");
+  const preCheck = ps1.indexOf("Start-Process -FilePath $HerdrAppBin -ArgumentList @('check', $target)");
   const firstCopy = ps1.indexOf("Copy-Item -LiteralPath");
   assert.ok(checksumThrow >= 0, "the checksum-mismatch throw exists");
   assert.ok(unpackTar > checksumThrow, "the tar unpack never precedes the checksum gate: a mismatch throws before the archive is unpacked");
+  assert.ok(preCheck > unpackTar && preCheck < firstCopy,
+    "herdr-app check runs after unpack and strictly before any Copy-Item overwrites $HerdrHome");
   assert.ok(firstCopy > checksumThrow, "no Copy-Item into the install precedes the checksum gate: a mismatch throws before anything is written");
+  const ps1SwapTabs = ps1.indexOf("Move-AtomicFile $TmpTabs $DstTabs");
+  const ps1SwapMain = ps1.indexOf("Move-AtomicFile $TmpMain $DstMain");
+  const ps1SwapVer = ps1.indexOf("Move-AtomicFile $TmpVer $DstVer");
+  assert.ok(ps1SwapTabs > firstCopy && ps1SwapMain > ps1SwapTabs && ps1SwapVer > ps1SwapMain,
+    "install.ps1 swaps tabs-routing main.js, routing main.js, and routing VERSION atomically in order (VERSION last)");
   assert.ok(ps1.includes("} finally {"), "the temporary folder is cleaned in finally");
   assert.ok(!ps1.includes("herdr-magpie-$V\\install.ps1"), "the downloaded .ps1 is never launched: it would not run under the Restricted policy irm | iex works around");
   // Legacy argument passing is the default before PowerShell 7.3, where the
@@ -1317,8 +1352,8 @@ test("install.sh switches layout only on first install unless --no-switch or HER
   const run = (homeDir, args = [], extraEnv = {}) => {
     const stub = stubHerdrApp();
     const res = spawnSync(
-      path.join(src, "install.sh"),
-      args,
+      POSIX_BASH,
+      [path.join(src, "install.sh"), ...args],
       { encoding: "utf8", env: { ...process.env, PATH: stub.PATH, HERDR_APP_HOME: homeDir, ...extraEnv } },
     );
     return { ...res, stub };
@@ -1351,8 +1386,8 @@ test("install.sh switches layout only on first install unless --no-switch or HER
 });
 
 test("install.ps1 and updater.js support --no-switch, prune stale js in both mods, trim leading sha256 whitespace, and omit bak/minHerdrVersion", async () => {
-  const ps1 = fs.readFileSync(path.join(ROOT, "install.ps1"), "utf8");
-  const shSrc = fs.readFileSync(path.join(ROOT, "install.sh"), "utf8");
+  const ps1 = fs.readFileSync(path.join(ROOT, "install.ps1"), "utf8").replace(/\r\n/g, "\n");
+  const shSrc = fs.readFileSync(path.join(ROOT, "install.sh"), "utf8").replace(/\r\n/g, "\n");
   assert.ok(ps1.includes("$FirstInstall") && ps1.includes("$NoSwitch") && ps1.includes("$CliArgs"), "install.ps1 supports --no-switch and first-install gating");
   assert.ok(ps1.includes(".Trim() -split"), "install.ps1 trims leading/trailing whitespace before splitting sha256");
   assert.ok(ps1.includes("[IO.File]::Replace"), "install.ps1 performs two-phase atomic main.js swap");
@@ -1383,4 +1418,31 @@ test("install.ps1 and updater.js support --no-switch, prune stale js in both mod
   assert.equal(sh.includes("/bak") || sh.includes("minHerdrVersion"), false, "Unix updater omits /bak and minHerdrVersion");
   assert.equal(winPs.includes("'bak'") || winPs.includes("minHerdrVersion"), false, "Windows updater omits bak and minHerdrVersion");
   assert.ok(winPs.includes(".Trim() -split"), "Windows updater trims leading/trailing whitespace before splitting sha256");
+
+  // Delayed atomic VERSION swap ordering in Unix updater & install.sh, plus uppercase sha256 normalization & signal traps.
+  assert.ok(sh.includes("trap 'rm -rf \"$T\"' EXIT INT TERM"), "Unix updater cleans temp dir on EXIT INT TERM");
+  assert.ok(sh.includes("tr 'A-F' 'a-f'"), "Unix updater normalizes uppercase sha256 digests");
+  assert.ok(sh.indexOf('mv -f "$H/mods/routing/.VERSION.new" "$H/mods/routing/VERSION"')
+    > sh.indexOf('mv -f "$H/mods/routing/.main.js.new" "$H/mods/routing/main.js"'),
+    "Unix updater swaps VERSION atomically after routing main.js");
+  assert.ok(shSrc.includes("tr 'A-F' 'a-f'"), "install.sh normalizes uppercase sha256 digests");
+  assert.ok(shSrc.indexOf('mv -f "$HERDR_HOME/mods/routing/.VERSION.new" "$HERDR_HOME/mods/routing/VERSION"')
+    > shSrc.indexOf('mv -f "$HERDR_HOME/mods/routing/.main.js.new" "$HERDR_HOME/mods/routing/main.js"'),
+    "install.sh swaps VERSION atomically after routing main.js");
+});
+
+test("updateMod surfaces offline/network error from checkLatestResult instead of silently returning", async () => {
+  const home = tmpdir("home");
+  oldInstall(home, "0.0.1");
+  const m = await loadMod({
+    home,
+    exec: offlineExec({ dir: tmpdir("empty"), fail: true }),
+  });
+  const o = m.make({ configReady: true });
+  await o.readModVersion();
+  await o.updateMod(m.cx);
+  assert.ok(o.updateError.length > 0, "offline updateMod records updateError");
+  assert.match(o.updateError, /Could not resolve host|exit 6|failed/i);
+  assert.ok(m.notes.some((n) => n?.level === "error" && /update/i.test(String(n?.title || n?.message || ""))),
+    "offline updateMod emits an error notification toast");
 });

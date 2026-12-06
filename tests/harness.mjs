@@ -7,10 +7,12 @@
 // the host calls (exec, appHome, readTextFile, notify, localStorage) are
 // handed in by the test. No line of the mod's own logic is copied or cut out.
 
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
+import { afterEach, beforeEach } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 export const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -20,13 +22,35 @@ export const REPO = "dorokuma/herdr-magpie";
 const IMPORT = /^import\s*\{([\s\S]*?)\}\s*from\s*"([^"]+)";[ \t]*$/gm;
 const HOST = ["gpui-kit", "gpui-base", "herdr"];
 let seq = 0;
-const made = [];
+const made = new Set();
 process.on("exit", () => { for (const d of made) fs.rmSync(d, { recursive: true, force: true }); });
+
+const noop = () => {};
+const noopAsync = async () => ({ code: 0, stdout: "", stderr: "" });
+let activeTestDepth = 0;
+const testCleanups = [];
+
+beforeEach(() => {
+  activeTestDepth++;
+});
+
+afterEach(() => {
+  while (testCleanups.length) {
+    const fn = testCleanups.pop();
+    try { fn(); } catch {}
+  }
+  activeTestDepth = Math.max(0, activeTestDepth - 1);
+});
 
 export function tmpdir(tag = "t") {
   const d = fs.mkdtempSync(path.join(os.tmpdir(), `herdr-magpie-${tag}-`));
-  made.push(d);
+  made.add(d);
   return d;
+}
+
+function removeTmpdir(d) {
+  made.delete(d);
+  try { fs.rmSync(d, { recursive: true, force: true }); } catch {}
 }
 
 // --- the UI stand-in ---------------------------------------------------------
@@ -323,9 +347,39 @@ export function storage(data = new Map()) {
   return { data, getItem: (k) => (data.has(k) ? data.get(k) : null), setItem: (k, v) => { data.set(k, String(v)); } };
 }
 
+function findGitUsrBin() {
+  if (process.platform !== "win32") return null;
+  for (const dir of [
+    path.join(process.env.ProgramFiles || "C:\\Program Files", "Git", "usr", "bin"),
+    path.join(process.env["ProgramFiles(x86)"] || "C:\\Program Files (x86)", "Git", "usr", "bin"),
+  ]) {
+    if (fs.existsSync(path.join(dir, "bash.exe"))) return dir;
+  }
+  return null;
+}
+
+const GIT_USR_BIN = findGitUsrBin();
+export const POSIX_SH = GIT_USR_BIN ? path.join(GIT_USR_BIN, "sh.exe") : "sh";
+export const POSIX_BASH = GIT_USR_BIN ? path.join(GIT_USR_BIN, "bash.exe") : "bash";
+export const TAR = process.platform === "win32"
+  ? path.join(process.env.SystemRoot || "C:\\Windows", "System32", "tar.exe")
+  : "tar";
+
+export function withPosixPath(pathVal = process.env.PATH || "") {
+  if (!GIT_USR_BIN) return pathVal;
+  const parts = String(pathVal).split(path.delimiter).filter(Boolean);
+  if (parts.some((p) => p.toLowerCase() === GIT_USR_BIN.toLowerCase())) return pathVal;
+  return `${pathVal}${path.delimiter}${GIT_USR_BIN}`;
+}
+
 // Runs a command for real, in the shape the mod's exec() resolves to.
 export function realExec(cmd, args = [], opts = {}) {
-  const r = spawnSync(cmd, args, { encoding: "utf8", timeout: opts.timeout, env: opts.env || process.env });
+  const actualCmd = cmd === "sh" ? POSIX_SH : cmd === "bash" ? POSIX_BASH : cmd;
+  const baseEnv = opts.env || process.env;
+  const env = (cmd === "sh" || cmd === "bash") && GIT_USR_BIN
+    ? { ...baseEnv, PATH: withPosixPath(baseEnv.PATH || process.env.PATH || "") }
+    : baseEnv;
+  const r = spawnSync(actualCmd, args, { encoding: "utf8", timeout: opts.timeout, env });
   return Promise.resolve({ code: r.status ?? 1, stdout: r.stdout || "", stderr: r.stderr || String(r.error || "") });
 }
 
@@ -401,7 +455,8 @@ export async function loadMod({ source, files, home, exec, hc: hcFn, writeTextFi
     apply(_t, _this, args) { return fresh("window", args); },
     construct(_t, args) { return fresh("window", args); },
   });
-  (globalThis.__herdrMagpie ??= {})[id] = { mods: hostModules(env, pathBuilds, shared, themeOverride), localStorage: st, window: windowProxy };
+  const mods = hostModules(env, pathBuilds, shared, themeOverride);
+  (globalThis.__herdrMagpie ??= {})[id] = { mods, localStorage: st, window: windowProxy };
 
   const readModFile = (rel) => {
     if (files && Object.hasOwn(files, rel)) return files[rel];
@@ -460,7 +515,12 @@ export async function loadMod({ source, files, home, exec, hc: hcFn, writeTextFi
     fs.mkdirSync(path.dirname(dest), { recursive: true });
     fs.writeFileSync(dest, text);
   }
-  const Routing = (await import(pathToFileURL(path.join(dir, "main.js")).href)).default;
+  let Routing;
+  try {
+    Routing = (await import(pathToFileURL(path.join(dir, "main.js")).href)).default;
+  } finally {
+    delete globalThis.__herdrMagpie?.[id];
+  }
   if (typeof Routing !== "function") throw new Error("main.js has no default export class");
 
   // Background tasks are queued for tests to run with their own context.
@@ -506,13 +566,54 @@ export async function loadMod({ source, files, home, exec, hc: hcFn, writeTextFi
   };
   cx.listener = (f) => f;
 
+  const instances = new Set();
+  let disposed = false;
+  const dispose = () => {
+    if (disposed) return;
+    disposed = true;
+    for (const o of instances) {
+      try { if (typeof o.close === "function") o.close(); } catch {}
+    }
+    instances.clear();
+    for (const t of cx.timers) {
+      try { t.cancel?.(); } catch {}
+    }
+    cx.timers.length = 0;
+    cx.spawns.length = 0;
+    pending.clear();
+    notes.length = 0;
+    pathBuilds.length = 0;
+    shared.clear();
+    windowStandIn.__node.kids.length = 0;
+    env.exec = noopAsync;
+    env.hc = noopAsync;
+    env.readTextFile = async () => "";
+    env.writeTextFile = async () => null;
+    env.notify = noop;
+    env.window = undefined;
+    env.checking = undefined;
+    env.layout = undefined;
+    env.props = undefined;
+    env.layoutOptions = undefined;
+    env.settings = undefined;
+    removeTmpdir(dir);
+  };
+  if (activeTestDepth > 0) testCleanups.push(dispose);
+
   // An instance with the fields init() sets, without init()'s polling.
   const make = (over = {}) => {
     const o = new Routing();
     o.init(env.props ? env.props() : {}, cx);
+    instances.add(o);
+    if (activeTestDepth > 0) {
+      testCleanups.push(() => {
+        instances.delete(o);
+        try { if (typeof o.close === "function") o.close(); } catch {}
+      });
+    }
     return Object.assign(o, over);
   };
-  return { Routing, env, notes, store: st, shared, cx, make, paths: pathBuilds };
+  return { Routing, env, mods, notes, store: st, shared, cx, make, paths: pathBuilds, dispose };
 }
 
 // Load mods/tabs-routing (main.js + sidebar.js) outside Herdr, with the same
@@ -585,8 +686,13 @@ export async function loadTabsMod({ spaces: spacesFn, panes: panesFn, checking: 
   const dir = tmpdir("tabs");
   fs.writeFileSync(path.join(dir, "sidebar.mjs"), rewrite(source.sidebar));
   fs.writeFileSync(path.join(dir, "main.mjs"), rewrite(source.main));
-  const Tabs = (await import(pathToFileURL(path.join(dir, "main.mjs")).href)).default;
-  const sidebar = await import(pathToFileURL(path.join(dir, "sidebar.mjs")).href);
+  let Tabs, sidebar;
+  try {
+    Tabs = (await import(pathToFileURL(path.join(dir, "main.mjs")).href)).default;
+    sidebar = await import(pathToFileURL(path.join(dir, "sidebar.mjs")).href);
+  } finally {
+    delete globalThis.__herdrMagpie?.[id];
+  }
   const cx = { redraws: 0, stops: 0, timers: [], notify() { this.redraws++; }, stop_propagation() { this.stops++; } };
   let now = 0;
   const pending = new Set();
@@ -609,7 +715,18 @@ export async function loadTabsMod({ spaces: spacesFn, panes: panesFn, checking: 
     }
     now = until;
   };
-  return { Tabs, sidebar, cx, shared, store: st, runs };
+  let disposed = false;
+  const dispose = () => {
+    if (disposed) return;
+    disposed = true;
+    cx.timers.length = 0;
+    pending.clear();
+    shared.clear();
+    runs.length = 0;
+    removeTmpdir(dir);
+  };
+  if (activeTestDepth > 0) testCleanups.push(dispose);
+  return { Tabs, sidebar, cx, shared, store: st, runs, dispose };
 }
 
 // --- a release on disk -------------------------------------------------------
@@ -652,9 +769,7 @@ export function offlineExec({ dir, latest, fail = false, releases, releasesFail 
 }
 
 export function sha256(file) {
-  const r = spawnSync("sha256sum", [file], { encoding: "utf8" });
-  if (r.status === 0) return r.stdout.slice(0, 64);
-  return spawnSync("shasum", ["-a", "256", file], { encoding: "utf8" }).stdout.slice(0, 64);
+  return crypto.createHash("sha256").update(fs.readFileSync(file)).digest("hex");
 }
 
 // Packs `files` ({ "mods/routing/main.js": "text", ... }) the way a release is
@@ -669,7 +784,7 @@ export function fakeRelease(version, files, { dir = tmpdir("rel"), checksum } = 
     fs.writeFileSync(f, text);
   }
   const tgz = path.join(dir, `${name}.tar.gz`);
-  const r = spawnSync("tar", ["czf", tgz, "-C", stage, name], { encoding: "utf8" });
+  const r = spawnSync(TAR, ["czf", tgz, "-C", stage, name], { encoding: "utf8" });
   if (r.status !== 0) throw new Error(`tar: ${r.stderr}`);
   fs.writeFileSync(`${tgz}.sha256`, `${checksum ?? sha256(tgz)}  ${name}.tar.gz\n`);
   return dir;
@@ -711,7 +826,7 @@ export function packTree(version = treeVersion()) {
   }
   const dir = tmpdir("rel");
   const tgz = path.join(dir, `${name}.tar.gz`);
-  const r = spawnSync("tar", ["czf", tgz, "-C", stage, name], { encoding: "utf8" });
+  const r = spawnSync(TAR, ["czf", tgz, "-C", stage, name], { encoding: "utf8" });
   if (r.status !== 0) throw new Error(`tar: ${r.stderr}`);
   fs.writeFileSync(`${tgz}.sha256`, `${sha256(tgz)}  ${name}.tar.gz\n`);
   return dir;
@@ -723,8 +838,12 @@ export function packTree(version = treeVersion()) {
 export function stubHerdrApp() {
   const bin = tmpdir("bin");
   const log = path.join(bin, "calls.log");
-  fs.writeFileSync(path.join(bin, "herdr-app"), `#!/bin/sh\nprintf '%s\\n' "$*" >> '${log}'\nexit 0\n`, { mode: 0o755 });
-  return { PATH: `${bin}${path.delimiter}${process.env.PATH}`, calls: () => (fs.existsSync(log) ? fs.readFileSync(log, "utf8").trim().split("\n") : []) };
+  const shLog = log.replace(/\\/g, "/");
+  fs.writeFileSync(path.join(bin, "herdr-app"), `#!/bin/sh\nprintf '%s\\n' "$*" >> '${shLog}'\nexit 0\n`, { mode: 0o755 });
+  return {
+    PATH: `${bin}${path.delimiter}${withPosixPath(process.env.PATH)}`,
+    calls: () => (fs.existsSync(log) ? fs.readFileSync(log, "utf8").trim().split(/\r?\n/).filter(Boolean) : []),
+  };
 }
 
 // Released versions whose main.js is in this checkout's git history, oldest

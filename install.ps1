@@ -64,6 +64,7 @@
   }
 
   $Tmp = $null
+  $StagedFiles = @()
   try {
     if ($null -eq $SrcDir) {
       # remote bootstrap: HERDR_MAGPIE_RELEASE_BASE overrides the release
@@ -124,6 +125,28 @@
       }
     }
 
+    # The herdr-app binary: on PATH first, then the folder the Windows
+    # installer puts it in.
+    $HerdrAppBin = $null
+    $cmd = Get-Command herdr-app -ErrorAction SilentlyContinue
+    if ($null -ne $cmd) {
+      $HerdrAppBin = $cmd.Source
+    } elseif (-not [string]::IsNullOrEmpty($env:LOCALAPPDATA)) {
+      $candidate = Join-Path (Join-Path $env:LOCALAPPDATA 'Programs\herdr-app') 'herdr-app.exe'
+      if (Test-Path -LiteralPath $candidate) { $HerdrAppBin = $candidate }
+    }
+
+    # Validate staged mods before touching $HerdrHome. Start-Process -Wait
+    # handles GUI-subsystem herdr-app.exe reliably under PowerShell 5.1
+    # Set-StrictMode where direct & invocation neither waits nor sets $LASTEXITCODE.
+    if ($null -ne $HerdrAppBin) {
+      foreach ($mod in @('mods\routing', 'mods\tabs-routing')) {
+        $target = Join-Path $SrcDir $mod
+        $proc = Start-Process -FilePath $HerdrAppBin -ArgumentList @('check', $target) -Wait -NoNewWindow -PassThru
+        if ($proc.ExitCode -ne 0) { throw "herdr-app check failed for $mod (exit $($proc.ExitCode))" }
+      }
+    }
+
     # Pick Magpie automatically only on first install; upgrades keep the active/custom layout.
     $FirstInstall = -not (
       (Test-Path -LiteralPath (Join-Path $HerdrHome 'layouts\Magpie.json') -PathType Leaf) -or
@@ -131,9 +154,9 @@
     )
 
     # Overlay the release's files onto the install: non-entry files are copied
-    # first, stale *.js files removed from both mods, and both main.js files
-    # swapped in atomically last, keeping any mods\routing\config.json or
-    # personal files untouched. Everything uses -LiteralPath (no \* wildcards).
+    # first, stale *.js files removed from both mods, both main.js files swapped
+    # in atomically, and VERSION flipped last, keeping any mods\routing\config.json
+    # or personal files untouched. Everything uses -LiteralPath (no \* wildcards).
     foreach ($d in @('layouts', 'mods\routing', 'mods\tabs-routing')) {
       New-Item -ItemType Directory -Force -Path (Join-Path $HerdrHome $d) | Out-Null
     }
@@ -141,7 +164,7 @@
       Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $HerdrHome 'layouts') -Recurse -Force
     }
     Get-ChildItem -LiteralPath (Join-Path $SrcDir 'mods\routing') -Force | Where-Object { $_.Name -ne 'config.json' } | ForEach-Object {
-      if ($_.Name -ne 'main.js') {
+      if ($_.Name -ne 'main.js' -and $_.Name -ne 'VERSION') {
         Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $HerdrHome 'mods\routing') -Recurse -Force
       }
     }
@@ -156,42 +179,44 @@
       }
     }
 
-    $TmpTabs = Join-Path $HerdrHome 'mods\tabs-routing\.main.js.new'
-    $DstTabs = Join-Path $HerdrHome 'mods\tabs-routing\main.js'
-    Copy-Item -Force -LiteralPath (Join-Path $SrcDir 'mods\tabs-routing\main.js') -Destination $TmpTabs
-    if ([IO.File]::Exists($DstTabs)) {
-      [IO.File]::Replace($TmpTabs, $DstTabs, [System.Management.Automation.Language.NullString]::Value)
-    } else {
-      [IO.File]::Move($TmpTabs, $DstTabs)
-    }
-    $TmpMain = Join-Path $HerdrHome 'mods\routing\.main.js.new'
-    $DstMain = Join-Path $HerdrHome 'mods\routing\main.js'
-    Copy-Item -Force -LiteralPath (Join-Path $SrcDir 'mods\routing\main.js') -Destination $TmpMain
-    if ([IO.File]::Exists($DstMain)) {
-      [IO.File]::Replace($TmpMain, $DstMain, [System.Management.Automation.Language.NullString]::Value)
-    } else {
-      [IO.File]::Move($TmpMain, $DstMain)
+    function Move-AtomicFile($TmpPath, $DstPath) {
+      for ($try = 0; $try -lt 3; $try++) {
+        try {
+          if ([IO.File]::Exists($DstPath)) {
+            [IO.File]::Replace($TmpPath, $DstPath, [System.Management.Automation.Language.NullString]::Value)
+          } else {
+            [IO.File]::Move($TmpPath, $DstPath)
+          }
+          return
+        } catch {
+          if ($try -ge 2) { throw }
+          Start-Sleep -Milliseconds 150
+        }
+      }
     }
 
-    # The herdr-app binary: on PATH first, then the folder the Windows
-    # installer puts it in.
-    $HerdrAppBin = $null
-    $cmd = Get-Command herdr-app -ErrorAction SilentlyContinue
-    if ($null -ne $cmd) {
-      $HerdrAppBin = $cmd.Source
-    } elseif (-not [string]::IsNullOrEmpty($env:LOCALAPPDATA)) {
-      $candidate = Join-Path (Join-Path $env:LOCALAPPDATA 'Programs\herdr-app') 'herdr-app.exe'
-      if (Test-Path -LiteralPath $candidate) { $HerdrAppBin = $candidate }
+    $TmpTabs = Join-Path $HerdrHome 'mods\tabs-routing\.main.js.new'
+    $DstTabs = Join-Path $HerdrHome 'mods\tabs-routing\main.js'
+    $StagedFiles += $TmpTabs
+    Copy-Item -Force -LiteralPath (Join-Path $SrcDir 'mods\tabs-routing\main.js') -Destination $TmpTabs
+    Move-AtomicFile $TmpTabs $DstTabs
+
+    $TmpMain = Join-Path $HerdrHome 'mods\routing\.main.js.new'
+    $DstMain = Join-Path $HerdrHome 'mods\routing\main.js'
+    $StagedFiles += $TmpMain
+    Copy-Item -Force -LiteralPath (Join-Path $SrcDir 'mods\routing\main.js') -Destination $TmpMain
+    Move-AtomicFile $TmpMain $DstMain
+
+    $SrcVer = Join-Path $SrcDir 'mods\routing\VERSION'
+    if (Test-Path -LiteralPath $SrcVer -PathType Leaf) {
+      $TmpVer = Join-Path $HerdrHome 'mods\routing\.VERSION.new'
+      $DstVer = Join-Path $HerdrHome 'mods\routing\VERSION'
+      $StagedFiles += $TmpVer
+      Copy-Item -Force -LiteralPath $SrcVer -Destination $TmpVer
+      Move-AtomicFile $TmpVer $DstVer
     }
 
     if ($null -ne $HerdrAppBin) {
-      # herdr-app is a native command: it exits non-zero on a failed check
-      # but never raises, so the exit code is what an install must fail on --
-      # a throwing stop here is what keeps "Installed" honest.
-      & $HerdrAppBin check (Join-Path $HerdrHome 'mods\routing')
-      if ($LASTEXITCODE -ne 0) { throw "herdr-app check failed for mods\routing (exit $LASTEXITCODE)" }
-      & $HerdrAppBin check (Join-Path $HerdrHome 'mods\tabs-routing')
-      if ($LASTEXITCODE -ne 0) { throw "herdr-app check failed for mods\tabs-routing (exit $LASTEXITCODE)" }
       # switching the layout is a nicety, never a reason to fail an install
       if ($FirstInstall -and -not $NoSwitch) {
         try {
@@ -214,6 +239,11 @@
 
     Write-Output "Installed herdr-magpie into $HerdrHome"
   } finally {
+    foreach ($f in $StagedFiles) {
+      if (Test-Path -LiteralPath $f) {
+        Remove-Item -Force -ErrorAction SilentlyContinue -LiteralPath $f
+      }
+    }
     if ($null -ne $Tmp) {
       Remove-Item -Recurse -Force -ErrorAction SilentlyContinue -LiteralPath $Tmp
     }

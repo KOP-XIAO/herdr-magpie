@@ -463,7 +463,8 @@ export const popoverMethods = {
     const showGatewayMenu = Boolean(this.gatewayMenuOpen);
     if (showAgentMenu || showGatewayMenu) {
       out.push(div().id("popover-backdrop").absolute().inset_0()
-        .on_mouse_down("left", (_e, cx2) => { cx2.stop_propagation(); this.closeMenus(cx2); }));
+        .on_mouse_down("left", (_e, cx2) => { cx2.stop_propagation(); this.closeMenus(cx2); })
+        .on_mouse_down("right", (_e, cx2) => { cx2.stop_propagation(); this.closeMenus(cx2); }));
     }
     if (showAgentMenu) {
       const m = this.agentMenu;

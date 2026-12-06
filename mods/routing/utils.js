@@ -195,6 +195,7 @@ export function fmtCheckAgo(ms) {
 export function fmtUntilText(iso) {
   if (!iso) return "";
   const ms = Date.parse(iso) - Date.now();
+  if (!Number.isFinite(ms)) return "";
   if (ms <= 0) return "soon";
   const m = Math.round(ms / 60000);
   if (m < 60) return `in ${m}m`;
@@ -797,7 +798,7 @@ export function redactDiagnosticText(raw, extraHost = "") {
     .replace(/\b(Immediate connect fail for\s+)(['"]?)(?!127\.0\.0\.1\b|localhost\b|(?:\[::1\]|::1)(?![0-9a-fA-F:])|\[redacted)(?:\[[0-9a-fA-F:%._-]+\]|[A-Za-z0-9._-]+)\2/gi, "$1[redacted-host]")
     .replace(/\b(connect to\s+)(?!127\.0\.0\.1\b|localhost\b|(?:\[::1\]|::1)(?=\s+port\b)|\[redacted)(?:\[[0-9a-fA-F:%._-]+\]|[0-9a-fA-F:]+(?:%[A-Za-z0-9._-]+)?|[A-Za-z0-9._-]+)(\s+port\b)/gi, "$1[redacted-host]$2")
     .replace(/(\/(?:Users|home)\/)[^/\s]+/g, "$1[redacted]")
-    .replace(/([A-Za-z]:\\Users\\)[^\\\s]+/g, "$1[redacted]");
+    .replace(/([A-Za-z]:[\\/]+Users[\\/]+)[^\\/\s]+/gi, "$1[redacted]");
 
   const rawExtra = String(extraHost ?? "").trim();
   const bareExtra = rawExtra.replace(/^\[|\]$/g, "");
@@ -1540,9 +1541,11 @@ export function fmtElapsedValue(ms) {
 
 /** @param {any} r */
 export function toksPerSValue(r) {
-  const out = r.out ?? 0, ms = r.ms ?? 0;
-  if (!ms || !out) return "—";
-  const tail = ms - (r.ttft ?? 0);
+  const out = Number(r?.out ?? 0), ms = Number(r?.ms ?? 0);
+  if (!Number.isFinite(ms) || !Number.isFinite(out) || ms <= 0 || out <= 0) return "—";
+  const rawTtft = Number(r?.ttft ?? 0);
+  const ttft = Number.isFinite(rawTtft) ? Math.max(0, Math.min(ms, rawTtft)) : 0;
+  const tail = ms - ttft;
   const gen = tail >= 500 && tail >= ms * 0.25 ? tail : ms;
   return `${Math.max(1, Math.round(out / (gen / 1000)))} tok/s`;
 }
@@ -1551,12 +1554,15 @@ export function toksPerSValue(r) {
 export function cacheHitValue(r) {
   let prompt = 0, read = 0;
   for (const u of r?.usage || []) {
-    if (u.cache_unknown) continue;
-    read += u.cache_read || 0;
-    prompt += (u.in || 0) + (u.cache_read || 0) + (u.cache_write || 0);
+    if (!u || u.cache_unknown) continue;
+    const uIn = Number.isFinite(u.in) && u.in > 0 ? u.in : 0;
+    const uRead = Number.isFinite(u.cache_read) && u.cache_read > 0 ? u.cache_read : 0;
+    const uWrite = Number.isFinite(u.cache_write) && u.cache_write > 0 ? u.cache_write : 0;
+    read += uRead;
+    prompt += uIn + uRead + uWrite;
   }
-  if (!prompt) return null;
-  return Math.round((read / prompt) * 100);
+  if (!Number.isFinite(prompt) || prompt <= 0) return null;
+  return Math.max(0, Math.min(100, Math.round((read / prompt) * 100)));
 }
 
 /**

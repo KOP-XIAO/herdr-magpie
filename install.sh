@@ -85,7 +85,7 @@ if [ -z "$SRC_DIR" ]; then
   }
 
   TMP_DIR="$(mktemp -d)"
-  trap 'rm -rf "$TMP_DIR"' EXIT
+  trap 'rm -rf "$TMP_DIR"' EXIT INT TERM
 
   TARBALL_URL="$RELEASE_BASE/download/v${V}/herdr-magpie-${V}.tar.gz"
   if ! get 120 "$TMP_DIR/pkg.tgz" "$TARBALL_URL" || ! get 30 "$TMP_DIR/pkg.sha256" "$TARBALL_URL.sha256"; then
@@ -93,11 +93,11 @@ if [ -z "$SRC_DIR" ]; then
     exit 1
   fi
 
-  WANT="$(awk '{print $1; exit}' "$TMP_DIR/pkg.sha256" | tr -d '[:space:]')"
+  WANT="$(awk '{print $1; exit}' "$TMP_DIR/pkg.sha256" | tr -d '[:space:]' | tr 'A-F' 'a-f')"
   if command -v sha256sum >/dev/null 2>&1; then
-    GOT="$(sha256sum "$TMP_DIR/pkg.tgz" | cut -d' ' -f1)"
+    GOT="$(sha256sum "$TMP_DIR/pkg.tgz" | cut -d' ' -f1 | tr 'A-F' 'a-f')"
   else
-    GOT="$(shasum -a 256 "$TMP_DIR/pkg.tgz" | cut -d' ' -f1)"
+    GOT="$(shasum -a 256 "$TMP_DIR/pkg.tgz" | cut -d' ' -f1 | tr 'A-F' 'a-f')"
   fi
   # the checksum gates everything below: a mismatch stops the install before
   # the archive is unpacked and long before HERDR_HOME is touched
@@ -128,6 +128,26 @@ if [ -z "${HERDR_APP_HOME:-}" ] && { [ -n "${WSL_DISTRO_NAME:-}" ] || grep -qi m
   echo "(Continuing: this install is what a Herdr running inside WSL reads.)" >&2
 fi
 
+# The herdr-app binary, by PATH first (so a stand-in or a fresh install is
+# honoured), then the spots the installers for Linux and macOS put it.
+HERDR_APP_BIN=""
+if command -v herdr-app >/dev/null 2>&1; then
+  HERDR_APP_BIN="herdr-app"
+else
+  for c in "${HOME:-}/.local/bin/herdr-app" "/opt/homebrew/bin/herdr-app" "/usr/local/bin/herdr-app"; do
+    # with HOME unset this first probe is '/.local/bin/herdr-app': not a real
+    # install spot, simply absent on the machines it matters on
+    if [ -x "$c" ]; then HERDR_APP_BIN="$c"; break; fi
+  done
+fi
+
+# Validate staged mods before touching HERDR_HOME so a broken release never
+# overwrites a working install.
+if [ -n "$HERDR_APP_BIN" ]; then
+  "$HERDR_APP_BIN" check "$SRC_DIR/mods/routing"
+  "$HERDR_APP_BIN" check "$SRC_DIR/mods/tabs-routing"
+fi
+
 # Switch to Magpie automatically only on first install; upgrades preserve active/custom layouts.
 FIRST_INSTALL=true
 if [ -f "$HERDR_HOME/layouts/Magpie.json" ] || [ -f "$HERDR_HOME/mods/routing/VERSION" ]; then
@@ -136,9 +156,9 @@ fi
 
 mkdir -p "$HERDR_HOME/layouts" "$HERDR_HOME/mods/routing" "$HERDR_HOME/mods/tabs-routing"
 
-# Copy non-entry siblings first, prune removed .js files, then swap both main.js atomically last
-# so a running Herdr instance never hot-reloads an incomplete set of modules, while keeping
-# any user-configured mods/routing/config.json or other personal files intact.
+# Copy non-entry siblings first, prune removed .js files, swap both main.js atomically,
+# and flip VERSION last so a running Herdr instance never hot-reloads an incomplete set
+# of modules, while keeping any user-configured mods/routing/config.json or other personal files intact.
 cp -r "$SRC_DIR/layouts/"* "$HERDR_HOME/layouts/"
 for src in "$SRC_DIR/mods/tabs-routing/"*; do
   [ "$(basename "$src")" = "main.js" ] && continue
@@ -146,7 +166,7 @@ for src in "$SRC_DIR/mods/tabs-routing/"*; do
 done
 for src in "$SRC_DIR/mods/routing/"*; do
   base="$(basename "$src")"
-  if [ "$base" = "config.json" ] || [ "$base" = "main.js" ]; then continue; fi
+  if [ "$base" = "config.json" ] || [ "$base" = "main.js" ] || [ "$base" = "VERSION" ]; then continue; fi
   cp -r "$src" "$HERDR_HOME/mods/routing/"
 done
 for mod in routing tabs-routing; do
@@ -161,26 +181,13 @@ cp "$SRC_DIR/mods/tabs-routing/main.js" "$HERDR_HOME/mods/tabs-routing/.main.js.
 mv -f "$HERDR_HOME/mods/tabs-routing/.main.js.new" "$HERDR_HOME/mods/tabs-routing/main.js"
 cp "$SRC_DIR/mods/routing/main.js" "$HERDR_HOME/mods/routing/.main.js.new"
 mv -f "$HERDR_HOME/mods/routing/.main.js.new" "$HERDR_HOME/mods/routing/main.js"
-
-# The herdr-app binary, by PATH first (so a stand-in or a fresh install is
-# honoured), then the spots the installers for Linux and macOS put it.
-HERDR_APP_BIN=""
-if command -v herdr-app >/dev/null 2>&1; then
-  HERDR_APP_BIN="herdr-app"
-else
-  for c in "${HOME:-}/.local/bin/herdr-app" "/opt/homebrew/bin/herdr-app" "/usr/local/bin/herdr-app"; do
-    # with HOME unset this first probe is '/.local/bin/herdr-app': not a real
-    # install spot, simply absent on the machines it matters on
-    if [ -x "$c" ]; then HERDR_APP_BIN="$c"; break; fi
-  done
+if [ -f "$SRC_DIR/mods/routing/VERSION" ]; then
+  cp "$SRC_DIR/mods/routing/VERSION" "$HERDR_HOME/mods/routing/.VERSION.new"
+  mv -f "$HERDR_HOME/mods/routing/.VERSION.new" "$HERDR_HOME/mods/routing/VERSION"
 fi
 
-if [ -n "$HERDR_APP_BIN" ]; then
-  "$HERDR_APP_BIN" check "$HERDR_HOME/mods/routing"
-  "$HERDR_APP_BIN" check "$HERDR_HOME/mods/tabs-routing"
-  if [ "$FIRST_INSTALL" = true ] && [ "$NO_SWITCH" != true ]; then
-    "$HERDR_APP_BIN" do layout.switch '{"name":"Magpie"}' >/dev/null 2>&1 || true
-  fi
+if [ -n "$HERDR_APP_BIN" ] && [ "$FIRST_INSTALL" = true ] && [ "$NO_SWITCH" != true ]; then
+  "$HERDR_APP_BIN" do layout.switch '{"name":"Magpie"}' >/dev/null 2>&1 || true
 fi
 
 echo "Installed herdr-magpie into $HERDR_HOME"
