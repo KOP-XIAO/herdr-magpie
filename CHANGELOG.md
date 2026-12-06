@@ -9,6 +9,33 @@ together at one version.
 
 ## [Unreleased]
 
+## [0.16.0] - 2026-12-06
+
+### Added
+
+- **Direct `⋯` model/effort menu trigger on agent pills (`mods/routing/stage.js`)**: left-clicking the hover `⋯` button on any agent pill now opens the quick-switch model and reasoning-effort menu directly.
+- **Keyboard focus cycling & two-step remote gateway removal (`mods/routing/popovers.js`)**: `#add-gateway-form` now supports `Tab` / `Shift+Tab` sequential field focus cycling, and remote gateway delete buttons widen to a `20px` hit target with two-step inline confirmation (`×` → `Remove?`).
+- **Offline privacy toggle & empty-stage hint (`mods/routing/main.js`, `mods/routing/stage.js`)**: added a `Masked` / `Shown` toggle (`#toggle-masked`) directly to the offline error action bar, and added a centered `"Waiting for routed requests…"` hint when the stage is empty.
+
+### Performance
+
+- **Render-hotpath & cache stability (`mods/routing/utils.js`, `mods/routing/stage.js`, `mods/routing/requests.js`)**: fixed `rgba()` continuous float alpha cache poisoning by keying on quantized `0..255` integer `alphaByte`; updated `recompute()` to shallow-compare and reuse stable references (eliminating 40-row completed-request `WeakMap` and `_geoCache` misses) and unified `_flatCache` keys; added a 512-entry cap to `VersionedIconMap`.
+- **O(1) quota versioning, idle-timer elimination & hidden fast-paths (`mods/routing/quota.js`, `mods/routing/main.js`, `mods/tabs-routing/main.js`)**: replaced per-frame full FNV-1a hashing and 8 unrelated invalidation fields in `quotaPanelModel()` with O(1) `_quotaVer`; eliminated the idle 30 FPS tick timer in default `minimal` style and removed dead code `flier()`; cached `tabs-routing` state in memory to avoid per-frame synchronous `localStorage` reads and parses; skipped redundant root renders and 800ms spinner waits while hidden.
+
+### Fixed
+
+- **Boot-switch race, self-healing polling & lifecycle guards (`mods/routing/gateway.js`, `mods/routing/main.js`, `mods/routing/updater.js`, `mods/tabs-routing/main.js`)**: guarded `poll()` with `targetDiscovering` and unified `_restartLiveLoops()` to drain all four waiter queues; wrapped `poll()` in outer `try/finally` with `sleepWithWaiters()` so exceptions cannot wedge polling; ignored corrupt `localStorage` backups when `config.json` is absent so `configError` does not lock up; restored `cliControlState()` and `Start Magpie` after non-default-port auto-discovery; added `targetEpoch` and `_closed` guards to `setAgentModel`, `setAgentEffort`, `updater.js`, and `tabs-routing`, plus a 10s timeout on `loadHcMachines()` with `timer.after` throw fallback.
+- **Narrow/short viewport layout & text truncation (`mods/routing/main.js`, `mods/routing/popovers.js`, `mods/routing/quota.js`, `mods/routing/requests.js`)**: prevented `#toggle-masked` clipping in narrow `280px` `Requests` headers; aligned `yieldForBrand` and popover width calculations to true `viewportWidth()` so the version capsule is not occluded at `315–348px`; let expanded `#quota-body` flex-shrink on short windows (`<= 440px`) to keep `Requests` visible; stopped folded empty Quota from permanently showing `"Loading provider quotas…"`; appended ellipsis `…` in `fitText()` and switched completed-row stats to `.truncate()`.
+
+### Security
+
+- **Provider email masking & diagnostic redaction (`mods/routing/utils.js`, `mods/routing/quota.js`, `mods/routing/popovers.js`, `mods/routing/updater.js`)**: added `safeProviderName()` to redact `@`-bearing provider titles across expanded Quota headers, folded summary chips, and hover cards; passed `updateMod()` failures and version-capsule / Release Notes errors through `redactDiagnosticText()`; expanded `redactDiagnosticText()` to scrub `api_key=`, `socks5://`, `wss://`, `file://`, `lookup <host>:`, space-containing Windows/Unix user paths, and `this.remote`.
+- **Origin, CLI token, path traversal & installer hardening (`mods/routing/utils.js`, `mods/routing/gateway.js`, `mods/routing/updater.js`, `install.sh`, `install.ps1`)**: tightened `isLoopbackOrigin()` to reject `?token=` query strings, converted `isSafeCliToken()` to a strict allowlist, and blocked `..` traversal in `readMagpieConfigFile()`; quoted paths containing spaces when `install.ps1` invokes `herdr-app check`; locked updater and installer `curl` calls to `--proto =https --proto-redir =https --` with Unix `trap` cleanup for `.new` staging files.
+
+### Upgrade
+
+- The `Magpie` layout ships unchanged at `0.16.0` alongside the updated `routing` and `tabs-routing` mods. Upgrade in-panel via the one-click version capsule (`↑ v0.15.9` → `0.16.0`), or run `curl -fsSL https://dorokuma.github.io/hm | bash` (macOS/Linux/WSL) or `irm https://dorokuma.github.io/hm.ps1 | iex` (Windows PowerShell). Existing layouts and `mods/routing/config.json` are preserved automatically.
+
 ## [0.15.9] - 2026-12-06
 
 ### Fixed
