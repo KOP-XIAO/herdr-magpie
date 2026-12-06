@@ -1030,7 +1030,7 @@ export default class Routing extends View {
 
     const cliCtrl = this.cliControlState();
     const rawRemote = this.safeHeaderTargetLabel();
-    const showGatewayMenu = !this.demo && Boolean(this.gatewayMenuOpen);
+    const showGatewayMenu = Boolean(this.gatewayMenuOpen);
     const showAgentMenu = !this.offline && Boolean(this.agentMenu && cliCtrl.writable);
     const showQuotaHover = !this.offline && !this.quotaOpen && Boolean(this.hoveredQuotaProv && this.quotas?.[this.hoveredQuotaProv]) && !this.agentMenu && !showGatewayMenu;
     const hoveredSeat = (!this.offline && !this.agentMenu && !showGatewayMenu && !showQuotaHover && this.hoveredAcct) ? this.acctOf(this.hoveredAcct) : null;
@@ -1039,8 +1039,8 @@ export default class Routing extends View {
     const brandZone = this.renderBrandZone(t, cliCtrl, rawRemote, bare, sf);
     const showBrandNotes = this.brandStage === "card" && !this.demo && Boolean(this.modVersion);
     const refreshBusy = Boolean(this.traceBusy || this.quotaBusy);
-    const gwSpec = !this.demo ? this.gatewayToggleSpec(g) : null;
-    const gwBtn = !this.demo ? this.renderGatewayToggle(t, g) : null;
+    const gwSpec = this.gatewayToggleSpec(g);
+    const gwBtn = this.renderGatewayToggle(t, g);
     const syncBtn = !this.offline
       ? h_flex().id("refresh-all").w(22).h_full().items_center().justify_center().flex_none()
         .cursor_pointer()
@@ -1118,7 +1118,7 @@ export default class Routing extends View {
           .child(brandZone)
           .child(div().flex_1().min_w(6))
           .child(h_flex().id("header-actions").items_center().gap(6).min_w(0)
-            .when(this.demo || Boolean(gwSpec?.compact), el => el.flex_none())
+            .when(Boolean(gwSpec?.compact), el => el.flex_none())
             .when(Boolean(controlGroup), el => el.child(controlGroup))))
         .when(Boolean(this.offline), el => {
           const showRecovery = this.hasRecoverableFault();

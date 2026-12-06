@@ -1,5 +1,32 @@
 {
   "label": "localhost · 127.0.0.1:3425",
+  "activeGateway": "remote-studio",
+  "gateways": [
+    {
+      "id": "local",
+      "kind": "local",
+      "name": "Localhost",
+      "remote": null,
+      "baseUrl": "http://127.0.0.1:3425",
+      "explicitBaseUrl": false
+    },
+    {
+      "id": "remote-studio",
+      "kind": "remote",
+      "name": "",
+      "remote": "studio",
+      "baseUrl": "http://127.0.0.1:3425",
+      "explicitBaseUrl": false
+    },
+    {
+      "id": "remote-studio-4525",
+      "kind": "remote",
+      "name": "Studio Canary",
+      "remote": "studio",
+      "baseUrl": "http://127.0.0.1:4525",
+      "explicitBaseUrl": true
+    }
+  ],
   "pid": 48210,
   "totals": {
     "requests": 142,

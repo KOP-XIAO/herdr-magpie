@@ -354,7 +354,26 @@ export const gatewayMethods = {
       try { cx?.notify?.(); } catch (_) {}
       return;
     }
-    if (d.label) this.remoteLabel = String(d.label);
+    const hasDemoGateways = Array.isArray(d.gateways) && d.gateways.length > 0;
+    const norm = hasDemoGateways ? normalizeGatewaysConfig(d) : null;
+    if (norm && !norm.invalidTarget) {
+      this._applyNormalizedTarget(norm);
+    } else {
+      const localGw = createLocalGateway();
+      this.gateways = [localGw];
+      this.activeGatewayId = "local";
+      this.remote = null;
+      this.baseUrl = localGw.baseUrl;
+      this.explicitBaseUrl = false;
+      this.remoteLabel = d.label ? String(d.label) : "localhost · 127.0.0.1:3425";
+      this.explicitLabel = Boolean(d.label && d.label !== "localhost · 127.0.0.1:3425");
+    }
+    this.discoveredBaseUrl = "";
+    this.gatewayMeta = null;
+    this.configError = false;
+    this._diskConfigCorrupt = false;
+    this.addGatewayOpen = false;
+    this.addGatewayError = "";
     this.pid = d.pid ?? null;
     this.totals = { requests: 0, rerouted: 0, errors: 0, ...(d.totals || {}) };
     this.agents = (d.agents || []).map((/** @type {any} */ a) => ({ id: String(a.id || a), color: hueOf(a.id || a) }));
@@ -950,7 +969,7 @@ export const gatewayMethods = {
   },
 
   toggleGatewayMenu(cx) {
-    if (this._closed || this.demo) return;
+    if (this._closed) return;
     const stageHoverCleared = this.hoveredAcct !== null || this.hoveredAgent !== null;
     this.agentMenuGen += 1;
     this.agentMenu = null;
@@ -963,7 +982,7 @@ export const gatewayMethods = {
       this.addGatewayOpen = false;
       this.addGatewayError = "";
       this.blurAndClearGatewayInputs();
-    } else {
+    } else if (!this.demo) {
       this.spawnAction(cx, (/** @type {any} */ cx3) => this.loadHcMachines(cx3));
     }
     if (stageHoverCleared) this.notifyAll(cx);
@@ -992,7 +1011,7 @@ export const gatewayMethods = {
   },
 
   setAddGatewayMode(mode, cx) {
-    if (this._closed) return;
+    if (this._closed || this.demo) return;
     const nextMode = mode === "url" ? "url" : "remote";
     this.addGatewayMode = nextMode;
     this.addGatewayError = "";
@@ -1267,10 +1286,26 @@ export const gatewayMethods = {
   },
 
   async selectGateway(id, cx) {
-    if (this._closed || this.demo) return false;
+    if (this._closed) return false;
     if (!this.gateways?.length) this.gateways = [createLocalGateway()];
     const gw = this.gateways.find((g) => g.id === id);
     if (!gw) return false;
+    if (this.demo) {
+      const nextBaseUrl = gw.baseUrl || DEFAULT_BASE_URL;
+      this.activeGatewayId = gw.id;
+      this.remote = gw.kind === "remote" ? (gw.remote || null) : null;
+      this.baseUrl = nextBaseUrl;
+      this.explicitBaseUrl = gw.kind === "url" ? true : Boolean(gw.explicitBaseUrl);
+      this.explicitLabel = gw.kind !== "local" && Boolean(gw.name);
+      this.remoteLabel = gw.kind === "local"
+        ? "localhost · 127.0.0.1:3425"
+        : gw.kind === "remote"
+          ? (gw.name || `${gw.remote} · ${nextBaseUrl.replace(/^https?:\/\//i, "")}`)
+          : (gw.name || nextBaseUrl);
+      this.closeMenus(cx);
+      this.notifyAll(cx);
+      return true;
+    }
     if (this.configReady && !this.configError && gw.id === this.activeGatewayId) {
       this.closeMenus(cx);
       return true;
