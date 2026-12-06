@@ -18,6 +18,13 @@ else
   HERDR_HOME="$HOME/.config/herdr-app"
 fi
 
+TMP_DIR=""
+cleanup_install() {
+  [ -z "$TMP_DIR" ] || rm -rf "$TMP_DIR"
+  rm -f "$HERDR_HOME/mods/tabs-routing/.main.js.new" "$HERDR_HOME/mods/routing/.main.js.new" "$HERDR_HOME/mods/routing/.VERSION.new"
+}
+trap cleanup_install EXIT INT TERM
+
 NO_SWITCH=false
 case "${HERDR_MAGPIE_NO_SWITCH:-}" in
   1|[Tt][Rr][Uu][Ee]) NO_SWITCH=true ;;
@@ -52,13 +59,17 @@ fi
 
 if [ -z "$SRC_DIR" ]; then
   RELEASE_BASE="${HERDR_MAGPIE_RELEASE_BASE:-https://github.com/dorokuma/herdr-magpie/releases}"
+  CURL_PROTO_ARGS=()
+  case "$RELEASE_BASE" in
+    https://*) CURL_PROTO_ARGS=(--proto =https --proto-redir =https) ;;
+  esac
   V="${HERDR_MAGPIE_VERSION:-}"
   if [ -z "$V" ]; then
     if ! command -v curl >/dev/null 2>&1; then
       echo "install.sh: curl is needed to download the release, and is not on PATH." >&2
       exit 1
     fi
-    LATEST="$(curl -fsSLI -o /dev/null -w '%{url_effective}' --max-time 30 "$RELEASE_BASE/latest" 2>/dev/null || true)"
+    LATEST="$(curl -fsSLI ${CURL_PROTO_ARGS[@]+"${CURL_PROTO_ARGS[@]}"} -o /dev/null -w '%{url_effective}' --max-time 30 -- "$RELEASE_BASE/latest" 2>/dev/null || true)"
     case "$LATEST" in
       */tag/v*) V="${LATEST##*/tag/v}" ;;
     esac
@@ -77,7 +88,7 @@ if [ -z "$SRC_DIR" ]; then
   # networks; three tries each
   get() {
     n=0
-    until curl -fsSL --max-time "$1" -o "$2" "$3"; do
+    until curl -fsSL ${CURL_PROTO_ARGS[@]+"${CURL_PROTO_ARGS[@]}"} --max-time "$1" -o "$2" -- "$3"; do
       n=$((n + 1))
       [ "$n" -lt 3 ] || return 1
       sleep 2
@@ -85,7 +96,6 @@ if [ -z "$SRC_DIR" ]; then
   }
 
   TMP_DIR="$(mktemp -d)"
-  trap 'rm -rf "$TMP_DIR"' EXIT INT TERM
 
   TARBALL_URL="$RELEASE_BASE/download/v${V}/herdr-magpie-${V}.tar.gz"
   if ! get 120 "$TMP_DIR/pkg.tgz" "$TARBALL_URL" || ! get 30 "$TMP_DIR/pkg.sha256" "$TARBALL_URL.sha256"; then

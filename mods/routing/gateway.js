@@ -357,7 +357,9 @@ export const gatewayMethods = {
       d = JSON.parse(raw || "{}");
     } catch (e) {
       if (this._closed) return;
-      this.offline = `demo.json: ${String(e).slice(0, 160)}`;
+      const rawErr = String(e);
+      const errText = this.masked ? redactDiagnosticText(rawErr) : rawErr;
+      this.offline = `demo.json: ${errText.slice(0, 160)}`;
       this._stageRenderError = null;
       try { cx?.notify?.(); } catch (_) {}
       return;
@@ -448,7 +450,9 @@ export const gatewayMethods = {
   },
 
   async readMagpieConfigFile(filename) {
-    if (!/^[a-z0-9._-]+$/i.test(filename)) return { status: "error", content: "" };
+    if (typeof filename !== "string" || !/^[a-z0-9._-]+$/i.test(filename) || filename.includes("..")) {
+      return { status: "error", content: "" };
+    }
     let r;
     try {
       if (!this.remote && this.isWindows()) {
@@ -761,7 +765,10 @@ export const gatewayMethods = {
                 detail = `HTTP ${httpStatus}${HTTP_REASONS[httpStatus] ? ` ${HTTP_REASONS[httpStatus]}` : ""}`;
               } else {
                 const extraHost = nonLoopbackGatewayHost(this.effectiveGatewayBaseUrl?.() || this.baseUrl);
-                detail = redactDiagnosticText(/** @type {any} */ (e)?.message || String(e), extraHost);
+                detail = redactDiagnosticText(
+                  /** @type {any} */ (e)?.message || String(e),
+                  this.remote ? [extraHost, this.remote] : extraHost,
+                );
               }
             } else {
               detail = /** @type {any} */ (e)?.message || String(e);

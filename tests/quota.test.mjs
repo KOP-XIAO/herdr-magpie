@@ -709,3 +709,72 @@ test("fetchQuotas releases quotaInFlight right after HTTP finishes while keeping
   assert.equal(o.quotaBusy, false);
   o.close();
 });
+
+test("pack 4 masked: email-shaped provider group names render as Provider in headers, summary chips, and hover card, and quotaPanel catch errors redact", async () => {
+  const { p, cx } = await panel({ quotaOpen: true });
+  p.quotas = {
+    "email-single": {
+      provider: "email-single",
+      name: "alice@corp.com",
+      accounts: [{ key: "k1", alias: "", user: "alice@corp.com", left: 72, allow: [{ label: "5h", left: 72 }] }],
+    },
+    "email-multi": {
+      provider: "email-multi",
+      name: "bob@corp.com (local)",
+      accounts: [
+        { key: "k2", alias: "Work", user: "bob@corp.com", left: 60, allow: [{ label: "5h", left: 60 }] },
+        { key: "k3", alias: "Spare", user: "bob2@corp.com", left: 40, allow: [{ label: "5h", left: 40 }] },
+      ],
+    },
+  };
+  p.masked = true;
+  p.size = { width: 380, height: 600 };
+
+  // 1. Expanded panel single- & multi-account headers mask @-bearing provider names
+  let tree = p.render(cx);
+  const singleHdr = texts(find(tree, "quota-prov-hdr-email-single")).join(" ");
+  const multiHdr = texts(find(tree, "quota-prov-hdr-email-multi")).join(" ");
+  assert.ok(singleHdr.includes("Provider") && !singleHdr.includes("@"), `single-account header masked: ${singleHdr}`);
+  assert.ok(multiHdr.includes("Provider") && !multiHdr.includes("@"), `multi-account header masked: ${multiHdr}`);
+
+  // 2. Collapsed summary chips mask @-bearing provider names
+  p.quotaOpen = false;
+  tree = p.render(cx);
+  const singleChip = texts(find(tree, "quota-chip-email-single")).join(" ");
+  const multiChip = texts(find(tree, "quota-chip-email-multi")).join(" ");
+  assert.ok(singleChip.includes("Provider") && !singleChip.includes("@"), `single chip masked: ${singleChip}`);
+  assert.ok(multiChip.includes("Provider") && !multiChip.includes("@"), `multi chip masked: ${multiChip}`);
+
+  // 3. Hover card title masks @-bearing provider name
+  p.hoveredQuotaProv = "email-single";
+  tree = p.render(cx);
+  const hoverTxt = texts(find(tree, "quota-hover-card")).join(" ");
+  assert.ok(hoverTxt.includes("Provider") && !hoverTxt.includes("alice@corp.com"), `hover card masked: ${hoverTxt}`);
+
+  // Unmasking restores the original provider labels across all three surfaces
+  p.masked = false;
+  assert.ok(texts(find(p.render(cx), "quota-hover-card")).join(" ").includes("alice@corp.com"));
+  p.hoveredQuotaProv = null;
+  assert.ok(texts(find(p.render(cx), "quota-chip-email-single")).join(" ").includes("alice@corp.com"));
+  assert.ok(texts(find(p.render(cx), "quota-chip-email-multi")).join(" ").includes("bob@corp.com"));
+  p.quotaOpen = true;
+  assert.ok(texts(find(p.render(cx), "quota-prov-hdr-email-single")).join(" ").includes("alice@corp.com"));
+  assert.ok(texts(find(p.render(cx), "quota-prov-hdr-email-multi")).join(" ").includes("bob@corp.com"));
+
+  // 4. quotaPanel catch block redacts paths/credentials/hosts when masked=true
+  p.masked = true;
+  p.remote = "prod-bastion";
+  p.baseUrl = "https://gw.internal.corp:8443";
+  p.explicitBaseUrl = true;
+  p.quotas["email-single"].accounts[0].leftResetsAt = "2030-01-19T15:00:00Z";
+  const origFmtUntil = p.fmtUntil;
+  p.fmtUntil = () => {
+    throw new Error("boom on prod-bastion reading /Users/John Doe/.config via https://u:p@proxy.corp:8080");
+  };
+  const errTree = p.quotaPanel({ surface: "#111", canvas: "#111", muted: "#888", dim: "#666", foreground: "#fff", border: "#333", blocked: "#f55" });
+  p.fmtUntil = origFmtUntil;
+  const errTxt = texts(errTree).join(" ");
+  assert.match(errTxt, /^quotaPanel: /);
+  assert.doesNotMatch(errTxt, /prod-bastion|John Doe|proxy\.corp|u:p/);
+  assert.ok(errTxt.includes("[redacted-host]") && errTxt.includes("/Users/[redacted]/.config") && errTxt.includes("[redacted-url]"), errTxt);
+});

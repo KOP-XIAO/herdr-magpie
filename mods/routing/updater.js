@@ -3,7 +3,7 @@ import {
   UPDATE_REPO, UPDATE_EVERY, UPDATE_ASKED, UPDATE_RETRY,
   RELEASE_NOTES_STORAGE, RELEASE_NOTES_TTL, RELEASE_NOTES_RETRY,
   RELEASE_NOTES_MAX, RELEASE_NOTES_BULLETS, SEMVER,
-  utf8ToBase64, cleanReleaseLine, parseReleaseNotes, fmtCheckAgo,
+  utf8ToBase64, cleanReleaseLine, parseReleaseNotes, fmtCheckAgo, redactDiagnosticText,
 } from "./utils.js";
 
 /**
@@ -94,8 +94,11 @@ export const updaterMethods = {
   async latestRelease() {
     // /dev/null is the bit bucket on every Unix; on Windows the same idea
     // is spelled NUL (curl.exe there is the real curl, only the name differs)
-    const r = await exec("curl", ["-fsSLI", "--max-time", "10", "-o", this.isWindows() ? "NUL" : "/dev/null", "-w", "%{url_effective}",
-      `https://github.com/${UPDATE_REPO}/releases/latest`], { timeout: 15000 });
+    const r = await exec("curl", [
+      "-fsSLI", "--proto", "=https", "--proto-redir", "=https",
+      "--max-time", "10", "-o", this.isWindows() ? "NUL" : "/dev/null", "-w", "%{url_effective}",
+      "--", `https://github.com/${UPDATE_REPO}/releases/latest`,
+    ], { timeout: 15000 });
     if (r.code !== 0) throw new Error((r.stderr || "").trim() || `curl exited ${r.code}`);
     const m = /\/releases\/tag\/v?(\d+\.\d+\.\d+)\s*$/.exec(r.stdout || "");
     return m ? m[1] : ""; // "": the repository has no release yet
@@ -210,8 +213,11 @@ export const updaterMethods = {
     try {
       // Keep curl flags strictly within minimal allowlists (no custom headers):
       // GitHub REST API accepts curl's default User-Agent cleanly.
-      const r = await exec("curl", ["-fsSL", "--max-time", "10",
-        `https://api.github.com/repos/${UPDATE_REPO}/releases?per_page=10`], { timeout: 15000 });
+      const r = await exec("curl", [
+        "-fsSL", "--proto", "=https", "--proto-redir", "=https",
+        "--max-time", "10", "--",
+        `https://api.github.com/repos/${UPDATE_REPO}/releases?per_page=10`,
+      ], { timeout: 15000 });
       if (this._closed) return false;
       if (r.code !== 0) throw new Error((r.stderr || "").trim() || `curl exited ${r.code}`);
       const parsed = JSON.parse(r.stdout || "");
@@ -327,10 +333,10 @@ export const updaterMethods = {
       `V=${q(version)}`,
       `U="https://github.com/${UPDATE_REPO}/releases/download/v$V/herdr-magpie-$V.tar.gz"`,
       'T=$(mktemp -d)',
-      'trap \'rm -rf "$T"\' EXIT INT TERM',
+      'trap \'rm -rf "$T"; rm -f "$H/mods/tabs-routing/.main.js.new" "$H/mods/routing/.main.js.new" "$H/mods/routing/.VERSION.new"\' EXIT INT TERM',
       // a connection to GitHub that drops mid-handshake is common on some
       // networks; three tries each, in the shell so any curl can do it
-      'get() { n=0; until curl -fsSL --max-time "$1" -o "$2" "$3"; do'
+      'get() { n=0; until curl -fsSL --proto =https --proto-redir =https --max-time "$1" -o "$2" -- "$3"; do'
         + ' n=$((n+1)); [ "$n" -lt 3 ] || return 1; sleep 2; done; }',
       'get 120 "$T/pkg.tgz" "$U"',
       'get 20 "$T/pkg.sha256" "$U.sha256"',
@@ -389,7 +395,7 @@ export const updaterMethods = {
       "try {",
       "  function Get-File($Timeout, $Out, $Url) {",
       "    for ($n = 0; $n -lt 3; $n++) {",
-      "      & $Curl -fsSL --max-time $Timeout -o \"$Out\" $Url",
+      "      & $Curl -fsSL --proto =https --proto-redir =https --max-time $Timeout -o \"$Out\" '--' $Url",
       "      if ($LASTEXITCODE -eq 0) { return }",
       "      Start-Sleep -Seconds 2",
       "    }",
@@ -479,7 +485,9 @@ export const updaterMethods = {
       this.announceVersion();
     } catch (e) {
       if (this._closed) return;
-      this.updateError = String(/** @type {any} */ (e)?.message ?? e).slice(0, 160);
+      const rawErr = String(/** @type {any} */ (e)?.message ?? e);
+      const errText = this.masked ? redactDiagnosticText(rawErr) : rawErr;
+      this.updateError = errText.slice(0, 160);
       notify({ title: "herdr-magpie update failed", level: "error", timeout: 9000,
         body: `${this.updateError}\nhttps://github.com/${UPDATE_REPO}/releases/latest` });
     } finally {

@@ -73,11 +73,12 @@
       # by their full System32 path because the ones Git for Windows ships
       # parse a path with a drive letter as scp syntax.
       $ReleaseBase = if (-not [string]::IsNullOrEmpty($env:HERDR_MAGPIE_RELEASE_BASE)) { $env:HERDR_MAGPIE_RELEASE_BASE } else { 'https://github.com/dorokuma/herdr-magpie/releases' }
+      $CurlProtoArgs = if ($ReleaseBase -match '^https://') { @('--proto', '=https', '--proto-redir', '=https') } else { @() }
       $V = $env:HERDR_MAGPIE_VERSION
       $Curl = Join-Path $env:SystemRoot 'System32\curl.exe'
       $Tar = Join-Path $env:SystemRoot 'System32\tar.exe'
       if ([string]::IsNullOrEmpty($V)) {
-        $Url = & $Curl -fsSLI -o NUL -w '%{url_effective}' --max-time 30 "$ReleaseBase/latest"
+        $Url = & $Curl -fsSLI @CurlProtoArgs -o NUL -w '%{url_effective}' --max-time 30 '--' "$ReleaseBase/latest"
         if ($LASTEXITCODE -ne 0) { throw "install.ps1: could not resolve the latest release (curl exit $LASTEXITCODE)" }
         if (([string]$Url) -match '/tag/v([0-9]+\.[0-9]+\.[0-9]+)$') { $V = $Matches[1] }
       }
@@ -93,7 +94,7 @@
       # command that never raises
       function Get-File($Timeout, $Out, $Url) {
         for ($n = 0; $n -lt 3; $n++) {
-          & $Curl -fsSL --max-time $Timeout -o "$Out" $Url
+          & $Curl -fsSL @CurlProtoArgs --max-time $Timeout -o "$Out" '--' $Url
           if ($LASTEXITCODE -eq 0) { return }
           Start-Sleep -Seconds 2
         }
@@ -142,7 +143,7 @@
     if ($null -ne $HerdrAppBin) {
       foreach ($mod in @('mods\routing', 'mods\tabs-routing')) {
         $target = Join-Path $SrcDir $mod
-        $proc = Start-Process -FilePath $HerdrAppBin -ArgumentList @('check', $target) -Wait -NoNewWindow -PassThru
+        $proc = Start-Process -FilePath $HerdrAppBin -ArgumentList @('check', "`"$target`"") -Wait -NoNewWindow -PassThru
         if ($proc.ExitCode -ne 0) { throw "herdr-app check failed for $mod (exit $($proc.ExitCode))" }
       }
     }
