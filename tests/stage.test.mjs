@@ -2129,7 +2129,7 @@ test("gateway switcher covers hc machine ls quick-add, InputState contract/focus
   const home = tmpdir("gw-ui");
   const m = await loadMod({
     home,
-    theme: { accent: "#2563eb", border: "#d0d7de" },
+    theme: { accent: "#2563eb", border: "#d0d7de", dim: "#6e7781", muted: "#57606a", foreground: "#1f2328", selected: "#eaeef2", hover: "#f3f4f6" },
     exec: async () => ({ code: 0, stdout: "{}" }),
     hc: async (args) => {
       assert.deepEqual(args, ["machine", "ls", "--json"]);
@@ -2149,7 +2149,8 @@ test("gateway switcher covers hc machine ls quick-add, InputState contract/focus
   });
   const o = m.make({ loaded: true, offline: "", configReady: true });
   m.cx.spawns.length = 0;
-  find(o.render(m.cx), "gateway-toggle").__node.args.on_click({}, m.cx);
+  const localGw = find(o.render(m.cx), "gateway-toggle").__node;
+  localGw.args.on_click({}, m.cx);
   while (m.cx.spawns.length) await m.cx.spawns.shift()(m.cx);
 
   let pop = find(o.render(m.cx), "gateway-menu-popover");
@@ -2161,9 +2162,19 @@ test("gateway switcher covers hc machine ls quick-add, InputState contract/focus
   while (m.cx.spawns.length) await m.cx.spawns.shift()(m.cx);
   assert.equal(o.remote, "columbus");
   assert.equal(o.gatewayMenuOpen, false);
+  const restGw = find(o.render(m.cx), "gateway-toggle").__node;
+  o.configError = true;
+  const errColor = find(o.render(m.cx), "gateway-toggle").__node.args.text_color;
+  o.configError = false;
 
   find(o.render(m.cx), "gateway-toggle").__node.args.on_click({}, m.cx);
-  pop = find(o.render(m.cx), "gateway-menu-popover");
+  const openTree = o.render(m.cx);
+  const openGw = find(openTree, "gateway-toggle").__node;
+  pop = find(openTree, "gateway-menu-popover");
+  assert.deepEqual(
+    [localGw.args.text_color, localGw.kids[0].__node.args.text_color, restGw.args.text_color, restGw.kids[0].__node.args.text_color, restGw.kids[1].__node.args.text_color, errColor, openGw.args.bg, openGw.args.text_color, openGw.methods.has("border"), find(pop, "open-add-gateway").__node.args.text_color],
+    ["#6e7781", undefined, "#57606a", undefined, undefined, "#e26a6a", "#eaeef2", "#1f2328", false, "#57606a"],
+  );
   assert.equal(find(pop, "quick-add-machine-columbus"), null, "already-added machine hidden from quick-add");
   find(pop, "open-add-gateway").__node.args.on_click({}, m.cx);
   assert.equal(o._gwHostInput.is_focused(), true);

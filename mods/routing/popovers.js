@@ -436,29 +436,22 @@ export const popoverMethods = {
 
   renderGatewayToggle(t, g) {
     const pal = statusPalette(t);
-    const { compact, isDefaultLocal, shortLabel, tooltip } = this.gatewayToggleSpec(g);
+    const { compact, shortLabel, tooltip } = this.gatewayToggleSpec(g);
     const open = Boolean(this.gatewayMenuOpen);
-    const iconColor = this.configError ? pal.err : (open || !isDefaultLocal ? t.accent : t.dim);
-    if (compact) {
-      return h_flex().id("gateway-toggle").size(20).rounded(5).items_center().justify_center().flex_none()
-        .cursor_pointer()
-        .when(open, el => el.bg(t.selected).border(1).border_color(t.accent))
-        .hover(s => s.bg(t.hover).text_color(t.foreground))
-        .tooltip(tooltip)
-        .on_click((_, cx2) => { cx2.stop_propagation(); this.toggleGatewayMenu(cx2); })
-        .child(svg("mods/routing/icons/server.svg").size(11.5).flex_none().text_color(iconColor));
-    }
-    return h_flex().id("gateway-toggle").h(20).px(5).gap(4).rounded(5).items_center().min_w(0)
-      .cursor_pointer()
-      .when(open, el => el.bg(t.selected).border(1).border_color(t.accent))
+    const tone = this.configError ? pal.err : (open ? t.foreground : (compact ? t.dim : t.muted));
+    const btn = compact
+      ? h_flex().id("gateway-toggle").size(20).rounded(5).items_center().justify_center().flex_none()
+      : h_flex().id("gateway-toggle").h(20).px(5).gap(4).rounded(5).items_center().min_w(0);
+    return btn.cursor_pointer()
+      .when(open, el => el.bg(t.selected))
+      .text_color(tone)
       .hover(s => s.bg(t.hover).text_color(t.foreground))
       .tooltip(tooltip)
       .on_click((_, cx2) => { cx2.stop_propagation(); this.toggleGatewayMenu(cx2); })
-      .child(svg("mods/routing/icons/server.svg").size(11.5).flex_none().text_color(iconColor))
-      .child(div().id("gateway-toggle-label").text_size(9.5).font_medium()
-        .text_color(this.configError ? pal.err : (open ? t.foreground : t.muted))
+      .child(svg("mods/routing/icons/server.svg").size(11.5).flex_none())
+      .when(!compact, el => el.child(div().id("gateway-toggle-label").text_size(9.5).font_medium()
         .min_w(0).max_w(g.W <= 280 ? 84 : 120).truncate()
-        .child(shortLabel));
+        .child(shortLabel)));
   },
 
   renderPopovers(t, g, bare, sf) {
@@ -622,8 +615,8 @@ export const popoverMethods = {
         .when(!this.addGatewayOpen, el => el.child(
           h_flex().id("open-add-gateway").flex_none().px(6).py(4).rounded(5).items_center().justify_center()
             .bg(sf.popWellBg).border(1).border_color(t.border)
-            .text_size(9.5).font_medium().text_color(t.accent)
-            .cursor_pointer().hover(s => s.bg(t.hover).border_color(t.accent))
+            .text_size(9.5).font_medium().text_color(t.muted)
+            .cursor_pointer().hover(s => s.bg(t.hover).border_color(t.selected).text_color(t.foreground))
             .on_click((_, cx2) => { cx2.stop_propagation(); this.openAddGatewayForm(cx2); })
             .child("+ Add remote gateway")))
         .when(showQuickAdd, el => el.child(
