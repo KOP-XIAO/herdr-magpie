@@ -817,3 +817,34 @@ test("pack 1 perf: quotaPanelModel ignores hover/busy/drag/quotasAt churn and in
   assert.deepEqual(switched.provIds, []);
   p.close();
 });
+
+test("pack 2 UX polish: short viewport shrinks quotaBodyMaxH below 110px to keep Requests visible, and empty collapsed strip distinguishes loading vs no data", async () => {
+  const { p, cx } = await panel({ quotaOpen: true });
+  const t = { surface: "#101010", canvas: "#101010", muted: "#888", dim: "#666", border: "#333", hover: "#222", selected: "#444", accent: "#38bdf8", foreground: "#fff" };
+  const sf = { panelBg: "#111", chipBg: "#222", innerChipBg: "#222", pillBg: "#222", cardBg: "#111" };
+
+  // Short 400px viewport with 2-row stage (H=92) shrinks quota-body max_h below 110px down to >= 56px
+  p.agents = [{ id: "claude", color: "#d97757" }, { id: "codex", color: "#5e95d7" }];
+  p.accounts = [{ key: "a1", name: "A1" }, { key: "a2", name: "A2" }];
+  p.panelHeight = 400;
+  const body400 = find(p.quotaPanel(t, sf, cx), "quota-body");
+  assert.ok(body400.__node.args.max_h >= 56 && body400.__node.args.max_h < 110,
+    `400px panel shrinks quota-body below 110px to preserve Requests list (got ${body400.__node.args.max_h})`);
+
+  // Very short 340px viewport floors at 56px instead of squeezing Requests to 0px
+  p.panelHeight = 340;
+  const body340 = find(p.quotaPanel(t, sf, cx), "quota-body");
+  assert.equal(body340.__node.args.max_h, 56, "very short viewport clamps quota-body at 56px floor");
+
+  // Collapsed empty state: quotasAt === 0 -> Loading..., quotasAt > 0 -> No quota reported yet.
+  p.quotaOpen = false;
+  p.quotas = {};
+  p.quotasAt = 0;
+  const loadingTxt = texts(find(p.quotaPanel(t, sf, cx), "quota-summary-clip")).join("");
+  assert.equal(loadingTxt, "Loading provider quotas\u2026");
+
+  p.quotasAt = Date.now();
+  const emptyTxt = texts(find(p.quotaPanel(t, sf, cx), "quota-summary-clip")).join("");
+  assert.equal(emptyTxt, "No quota reported yet.");
+  p.close();
+});

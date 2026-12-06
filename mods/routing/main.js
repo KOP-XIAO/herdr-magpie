@@ -196,6 +196,8 @@ export default class Routing extends View {
     this.activeGatewayId = "local";
     /** @type {boolean} */
     this.gatewayMenuOpen = false;
+    /** @type {string | null} */
+    this._pendingDeleteGatewayId = null;
     /** @type {boolean} */
     this.addGatewayOpen = false;
     /** @type {"remote" | "url"} */
@@ -824,6 +826,7 @@ export default class Routing extends View {
     this.agentMenuGen += 1;
     this.agentMenu = null;
     this.gatewayMenuOpen = false;
+    this._pendingDeleteGatewayId = null;
     this.addGatewayOpen = false;
     this.addGatewayError = "";
     this.blurAndClearGatewayInputs?.();
@@ -911,6 +914,20 @@ export default class Routing extends View {
     return res;
   }
 
+  /** @param {any} t */
+  renderMaskedToggle(t) {
+    return h_flex().id("toggle-masked").px(5).py(1).gap(4).rounded(4).items_center().flex_none()
+      .cursor_pointer()
+      .hover(s => s.bg(t.hover))
+      .tooltip(this.masked ? "Privacy masking ON — click to reveal account names" : "Privacy masking OFF — click to mask account names")
+      .on_click((_, cx2) => { cx2?.stop_propagation?.(); this.masked = !this.masked; this.notifyAll(cx2); })
+      .child(svg(`mods/routing/icons/${this.masked ? "eye-off" : "eye"}.svg`).size(11).flex_none()
+        .text_color(this.masked ? t.muted : t.accent))
+      .child(div().text_size(9.5).flex_none()
+        .text_color(this.masked ? t.muted : t.accent)
+        .child(this.masked ? "Masked" : "Shown"));
+  }
+
   /**
    * @param {any} s
    * @param {number} px
@@ -931,12 +948,35 @@ export default class Routing extends View {
     const w = (str) => this.estTextW(str, px, bold);
     let out = s;
     if (w(out) > cap) {
-      let lo = 0, hi = s.length;
-      while (hi - lo > 1) {
-        const mid = (lo + hi) >> 1;
-        if (w(s.slice(0, mid)) <= cap) lo = mid; else hi = mid;
+      const ell = "\u2026";
+      if (w(ell) <= cap) {
+        let lo = 0, hi = s.length;
+        while (hi - lo > 1) {
+          const mid = (lo + hi) >> 1;
+          if (w(`${s.slice(0, mid)}${ell}`) <= cap) lo = mid; else hi = mid;
+        }
+        if (lo > 0) {
+          const lastCode = s.charCodeAt(lo - 1);
+          if (lastCode >= 0xd800 && lastCode <= 0xdbff) lo -= 1;
+        }
+        if (lo > 0) {
+          out = `${s.slice(0, lo)}${ell}`;
+        } else {
+          let loPlain = 0, hiPlain = s.length;
+          while (hiPlain - loPlain > 1) {
+            const mid = (loPlain + hiPlain) >> 1;
+            if (w(s.slice(0, mid)) <= cap) loPlain = mid; else hiPlain = mid;
+          }
+          out = s.slice(0, loPlain);
+        }
+      } else {
+        let lo = 0, hi = s.length;
+        while (hi - lo > 1) {
+          const mid = (lo + hi) >> 1;
+          if (w(s.slice(0, mid)) <= cap) lo = mid; else hi = mid;
+        }
+        out = s.slice(0, lo);
       }
-      out = s.slice(0, lo);
     }
     if (cache) cache.put(key, out);
     return out;
@@ -1201,7 +1241,9 @@ export default class Routing extends View {
                   .when(!this.startingGateway, btn => btn.cursor_pointer().hover(s => s.opacity(0.85)))
                   .tooltip("Start local Magpie gateway (daemon / tray)")
                   .on_click((_, cx2) => { cx2.stop_propagation(); this.spawnRecovery(cx2, (/** @type {any} */ cx3) => this.startMagpie(cx3), { local: true }); })
-                  .child(this.startingGateway ? "Starting…" : "Start Magpie")))))
+                  .child(this.startingGateway ? "Starting…" : "Start Magpie")))
+              .child(div().flex_1().min_w(4))
+              .child(this.renderMaskedToggle(t))))
             .when(Boolean(startErrText), box => box.child(
               div().id("start-magpie-error").text_size(10).text_color(startErrColor).child(startErrText))));
         })
@@ -1246,48 +1288,48 @@ export default class Routing extends View {
                 .child(div().text_size(9).font_medium().text_color(t.muted)
                   .child(STAGE_STYLE_LABELS[this.stageStyle])))))
           .child(this.quotaPanel(t, sf))
-          .child(h_flex().id("requests-header").px(12).pt(2).pb(2).gap(5).items_center().min_w(0).overflow_hidden()
-            .child(div().text_size(11).font_semibold().flex_none().child("Requests"))
-            .when(hasFilter, el => el.child(h_flex().id("clear-filter").px(5).py(1).gap(4).rounded(4).min_w(0)
-              .bg(sf.chipBg).border(1).border_color(t.border).items_center().cursor_pointer()
-              .hover(s => s.bg(t.hover))
-              .on_click((_, cx2) => { this.selectedAgent = null; this.selectedAcct = null; this.selectedSource = null; this.statusFilter = null; this.notifyAll(cx2); })
-              .when(!sourceOnlyFilter, chip => chip.child(
-                div().text_size(9.5).text_color(t.accent).max_w(g.W < 300 ? 64 : 88).min_w(0).truncate().child(filterLabel)))
-              .when(sourceOnlyFilter, chip => chip.child(
-                div().id("clear-filter-source-swatch").w(3.5).h(10).rounded(2).bg(hueOf(this.selectedSource)).flex_none()
-                  .tooltip(this.masked
-                    ? "Conversation (click to clear filter)"
-                    : `${this.selectedSource} (click to clear filter)`)))
-              .child(div().text_size(9.5).text_color(t.dim).flex_none().child("×"))))
-            .when(inFlightAll.length > 0, el => el
-              .child(div().id("filter-active").px(4).py(0.5).rounded(4).text_size(9.5).flex_none().cursor_pointer()
-                .bg(rgba(pal.warn, activeFilter === "active" ? 0.14 : 0.08))
-                .border(1).border_color(activeFilter === "active" ? pal.warn : rgba(pal.warn, 0.28))
-                .text_color(pal.warn)
-                .hover(s => s.opacity(0.85))
-                .on_click((_, cx2) => { this.statusFilter = activeFilter === "active" ? null : "active"; cx2.notify(); })
-                .child(`${inFlightAll.length} active`)))
-            .when(recentAll.length > 0 && ((g.W >= 300 && !(hasFilter && ((inFlightAll.length > 0 && errorRoutes.length > 0 && g.W < 360) || ((inFlightAll.length > 0 || errorRoutes.length > 0) && g.W < 325)))) || (inFlightAll.length === 0 && errorRoutes.length === 0)), el => el
-              .child(div().text_size(9.5).text_color(t.dim).flex_none().child(`${recentAll.length} recent`)))
-            .when(errorRoutes.length > 0, el => el
-              .child(div().id("filter-errors").px(4).py(0.5).rounded(4).text_size(9.5).flex_none().cursor_pointer()
-                .bg(rgba(pal.err, activeFilter === "error" ? 0.14 : 0.08))
-                .border(1).border_color(activeFilter === "error" ? pal.err : rgba(pal.err, 0.28))
-                .text_color(pal.err)
-                .hover(s => s.opacity(0.85))
-                .on_click((_, cx2) => { this.statusFilter = activeFilter === "error" ? null : "error"; cx2.notify(); })
-                .child(`${errorRoutes.length} err`)))
-            .child(div().flex_1())
-            .child(h_flex().id("toggle-masked").gap(4).items_center().flex_none()
-              .cursor_pointer()
-              .tooltip(this.masked ? "Privacy masking ON — click to reveal account names" : "Privacy masking OFF — click to mask account names")
-              .on_click((_, cx2) => { this.masked = !this.masked; this.notifyAll(cx2); })
-              .child(svg(`mods/routing/icons/${this.masked ? "eye-off" : "eye"}.svg`).size(11)
-                .text_color(this.masked ? t.muted : t.accent))
-              .child(div().text_size(9.5)
-                .text_color(this.masked ? t.muted : t.accent)
-                .child(this.masked ? "Masked" : "Shown"))))
+          .child((() => {
+            const panelW = this.viewportWidth?.() || (g.W + 34);
+            const narrowHeader = panelW <= 300;
+            const showRecentCount = recentAll.length > 0 && (
+              (panelW >= 300 && !(hasFilter && ((inFlightAll.length > 0 && errorRoutes.length > 0 && panelW < 360) || ((inFlightAll.length > 0 || errorRoutes.length > 0) && panelW < 325))))
+              || (inFlightAll.length === 0 && errorRoutes.length === 0)
+            );
+            return h_flex().id("requests-header").px(12).pt(2).pb(2).gap(5).items_center().min_w(0).overflow_hidden()
+              .child(div().text_size(11).font_semibold().flex_none().child("Requests"))
+              .child(h_flex().id("requests-filters").flex_1().min_w(0).gap(narrowHeader ? 3 : 5).items_center().overflow_hidden()
+                .when(hasFilter, el => el.child(h_flex().id("clear-filter").px(narrowHeader ? 4 : 5).py(1).gap(3).rounded(4).min_w(0).flex_shrink(1).overflow_hidden()
+                  .bg(sf.chipBg).border(1).border_color(t.border).items_center().cursor_pointer()
+                  .hover(s => s.bg(t.hover))
+                  .on_click((_, cx2) => { this.selectedAgent = null; this.selectedAcct = null; this.selectedSource = null; this.statusFilter = null; this.notifyAll(cx2); })
+                  .when(!sourceOnlyFilter, chip => chip.child(
+                    div().text_size(9.5).text_color(t.accent).max_w(narrowHeader ? 48 : 88).min_w(0).truncate().child(filterLabel)))
+                  .when(sourceOnlyFilter, chip => chip.child(
+                    div().id("clear-filter-source-swatch").w(3.5).h(10).rounded(2).bg(hueOf(this.selectedSource)).flex_none()
+                      .tooltip(this.masked
+                        ? "Conversation (click to clear filter)"
+                        : `${this.selectedSource} (click to clear filter)`)))
+                  .child(div().text_size(9.5).text_color(t.dim).flex_none().child("×"))))
+                .when(inFlightAll.length > 0, el => el
+                  .child(div().id("filter-active").px(narrowHeader ? 3.5 : 4).py(0.5).rounded(4).text_size(9.5).flex_none().cursor_pointer()
+                    .bg(rgba(pal.warn, activeFilter === "active" ? 0.14 : 0.08))
+                    .border(1).border_color(activeFilter === "active" ? pal.warn : rgba(pal.warn, 0.28))
+                    .text_color(pal.warn)
+                    .hover(s => s.opacity(0.85))
+                    .on_click((_, cx2) => { this.statusFilter = activeFilter === "active" ? null : "active"; cx2.notify(); })
+                    .child(`${inFlightAll.length} active`)))
+                .when(showRecentCount, el => el
+                  .child(div().text_size(9.5).text_color(t.dim).flex_none().child(`${recentAll.length} recent`)))
+                .when(errorRoutes.length > 0, el => el
+                  .child(div().id("filter-errors").px(narrowHeader ? 3.5 : 4).py(0.5).rounded(4).text_size(9.5).flex_none().cursor_pointer()
+                    .bg(rgba(pal.err, activeFilter === "error" ? 0.14 : 0.08))
+                    .border(1).border_color(activeFilter === "error" ? pal.err : rgba(pal.err, 0.28))
+                    .text_color(pal.err)
+                    .hover(s => s.opacity(0.85))
+                    .on_click((_, cx2) => { this.statusFilter = activeFilter === "error" ? null : "error"; cx2.notify(); })
+                    .child(`${errorRoutes.length} err`))))
+              .child(this.renderMaskedToggle(t));
+          })())
           .child(list)
           .child(h_flex().px(12).py(6).gap(6).items_center().border_t(1).border_color(t.border)
             .child(div().text_size(10).text_color(t.dim).truncate().flex_1().min_w(0)
@@ -1323,6 +1365,7 @@ export default class Routing extends View {
     this.agentMenuGen += 1;
     this.agentMenu = null;
     this.gatewayMenuOpen = false;
+    this._pendingDeleteGatewayId = null;
     this.addGatewayOpen = false;
     this.addGatewayError = "";
     this.blurAndClearGatewayInputs?.();

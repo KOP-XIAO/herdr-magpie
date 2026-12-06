@@ -669,7 +669,7 @@ export const requestMethods = {
         .child(div().text_size(10).text_color(t.dim).flex_none().whitespace_nowrap().child(time)))
       .when(r.done, el => el.child(h_flex().items_center().gap(5).pl(plW).min_w(0).overflow_hidden()
         .when(Boolean(rowSrcBadges), row => row.child(rowSrcBadges))
-        .child(div().text_size(10).text_color(failed ? pal.err : t.dim).min_w(0).overflow_hidden().whitespace_nowrap().child(stat))
+        .child(div().text_size(10).text_color(failed ? pal.err : t.dim).min_w(0).truncate().child(stat))
         .when(Boolean(shownDoneTxt), row => row
           .child(div().flex_1().min_w(4))
           .child(div().text_size(10).text_color(t.dim).flex_none().whitespace_nowrap().child(shownDoneTxt)))))

@@ -298,7 +298,8 @@ export const popoverMethods = {
         .child(div().size(4).rounded_full().bg(t.border).flex_none())
         .child(div().text_size(9).text_color(t.muted).min_w(0).truncate().flex_1().child(line));
     });
-    const cardW = Math.min(264, Math.max(1, g.W - 20));
+    const panelW = this.viewportWidth?.() || (g.W + 34);
+    const cardW = Math.min(264, Math.max(1, panelW - 20));
     const card = v_flex().id("brand-notes-card").w(cardW).overflow_hidden()
       .p(9).gap(5).rounded(9).bg(sf.popBg).border(1).border_color(t.border)
       .child(h_flex().items_center().gap(6)
@@ -360,7 +361,8 @@ export const popoverMethods = {
   gatewayToggleSpec(g) {
     const eff = this.effectiveGatewayBaseUrl();
     const isDefaultLocal = !this.remote && !this.configError && isDefaultLocalLoopback(eff);
-    const yieldForBrand = g.W <= 280 && Boolean(this.brandStage);
+    const panelW = this.viewportWidth?.() || (g.W + 34);
+    const yieldForBrand = panelW <= 348 && Boolean(this.brandStage);
     const compact = isDefaultLocal || yieldForBrand;
     if (this.configError) {
       return { compact, isDefaultLocal: false, shortLabel: "Config error", tooltip: "config.json is invalid · Switch gateway" };
@@ -441,6 +443,7 @@ export const popoverMethods = {
 
   renderGatewayToggle(t, g) {
     const pal = statusPalette(t);
+    const panelW = this.viewportWidth?.() || (g.W + 34);
     const { compact, shortLabel, tooltip } = this.gatewayToggleSpec(g);
     const open = Boolean(this.gatewayMenuOpen);
     const tone = this.configError ? pal.err : (open ? t.foreground : (compact ? t.dim : t.foreground));
@@ -456,7 +459,7 @@ export const popoverMethods = {
       .on_click((_, cx2) => { cx2.stop_propagation(); this.toggleGatewayMenu(cx2); })
       .child(div().id("gateway-toggle-dot").size(5).rounded_full().flex_none().bg(dotColor))
       .when(!compact, el => el.child(div().id("gateway-toggle-label").text_size(9.5).font_medium()
-        .min_w(0).max_w(g.W <= 280 ? 84 : 120).truncate()
+        .min_w(0).max_w(panelW <= 280 ? 84 : 120).truncate()
         .child(shortLabel)))
       .child(svg("mods/routing/icons/chevron-down.svg").size(9).flex_none().text_color(open ? t.foreground : t.dim));
   },
@@ -548,7 +551,8 @@ export const popoverMethods = {
               }))))));
     }
     if (showGatewayMenu) {
-      const popW = Math.min(264, Math.max(1, g.W - 20));
+      const panelW = this.viewportWidth?.() || (g.W + 34);
+      const popW = Math.min(264, Math.max(1, panelW - 20));
       const gateways = this.gateways?.length ? this.gateways : [createLocalGateway()];
       const existingRemoteSet = new Set(
         gateways.filter((gw) => gw.kind === "remote" && gw.remote).map((gw) => String(gw.remote).toLowerCase()),
@@ -588,7 +592,13 @@ export const popoverMethods = {
         .on_key_down((e, cx2) => {
           if (keyNameOf(e) === "escape") this.handleGatewayEscape(cx2);
         })
-        .on_mouse_down("left", (_e, cx2) => cx2.stop_propagation())
+        .on_mouse_down("left", (_e, cx2) => {
+          cx2.stop_propagation();
+          if (this._pendingDeleteGatewayId) {
+            this._pendingDeleteGatewayId = null;
+            cx2?.notify?.();
+          }
+        })
         .child(h_flex().items_center().justify_between()
           .child(div().text_size(10.5).font_semibold().child("Switch Gateway"))
           .child(div().id("gateway-menu-close").px(4).text_size(11).text_color(t.dim).cursor_pointer()
@@ -618,17 +628,30 @@ export const popoverMethods = {
                   .child(div().text_size(10).font_semibold().text_color(isCur ? t.foreground : t.muted).truncate().min_w(0).child(pres.title))
                   .when(isCur, el => el.child(div().text_size(8.5).text_color(t.accent).flex_none().child("active"))))
                 .child(div().text_size(8.5).text_color(t.dim).truncate().child(pres.subtitle)))
-              .when(canDelete, el => el.child(
-                div().id(`del-gateway-${gw.id}`).px(4).py(1).rounded(4).flex_none()
-                  .text_size(10).text_color(t.dim).cursor_pointer()
-                  .hover(s => s.bg(rgba(pal.err, 0.14)).text_color(pal.err))
-                  .tooltip(`Remove ${pres.title}`)
-                  .on_mouse_down("left", (_e, cx2) => cx2.stop_propagation())
-                  .on_click((_, cx2) => {
-                    cx2.stop_propagation();
-                    this.spawnAction(cx2, (/** @type {any} */ cx3) => this.deleteGateway(gw.id, cx3));
-                  })
-                  .child("×")));
+              .when(canDelete, el => {
+                const isPendingDel = this._pendingDeleteGatewayId === gw.id;
+                return el.child(
+                  div().id(`del-gateway-${gw.id}`).h(20).px(isPendingDel ? 7 : 6).rounded(4).flex_none()
+                    .flex().items_center().justify_center()
+                    .text_size(isPendingDel ? 9 : 11)
+                    .when(isPendingDel, s => s.font_semibold().bg(rgba(pal.err, 0.14)).border(1).border_color(rgba(pal.err, 0.45)).text_color(pal.err))
+                    .when(!isPendingDel, s => s.text_color(t.dim))
+                    .cursor_pointer()
+                    .hover(s => s.bg(rgba(pal.err, isPendingDel ? 0.22 : 0.14)).text_color(pal.err))
+                    .tooltip(isPendingDel ? `Click again to remove ${pres.title}` : `Remove ${pres.title}`)
+                    .on_mouse_down("left", (_e, cx2) => cx2.stop_propagation())
+                    .on_click((_, cx2) => {
+                      cx2.stop_propagation();
+                      if (this._pendingDeleteGatewayId === gw.id) {
+                        this._pendingDeleteGatewayId = null;
+                        this.spawnAction(cx2, (/** @type {any} */ cx3) => this.deleteGateway(gw.id, cx3));
+                      } else {
+                        this._pendingDeleteGatewayId = gw.id;
+                        cx2?.notify?.();
+                      }
+                    })
+                    .child(isPendingDel ? "Remove?" : "×"));
+              });
           }))))
         .when(!this.demo && !addOpen, el => el.child(
           h_flex().id("open-add-gateway").flex_none().px(6).py(4).rounded(5).items_center().justify_center()
@@ -677,7 +700,16 @@ export const popoverMethods = {
                     try { state?.focus?.(); } catch (_) {}
                   }
                 })
-                .on_key_down((e, cx2) => { if (keyNameOf(e) === "escape") this.handleGatewayEscape(cx2); })
+                .on_key_down((e, cx2) => {
+                  const kn = keyNameOf(e);
+                  if (kn === "escape") {
+                    this.handleGatewayEscape(cx2);
+                  } else if (kn === "tab" || kn === "shift-tab") {
+                    cx2.stop_propagation();
+                    const reverse = kn === "shift-tab" || Boolean(e?.modifiers?.shift || e?.shift);
+                    this.cycleGatewayFormFocus?.(fieldKey, reverse, cx2);
+                  }
+                })
                 .child(state
                   ? Input.new(state).w_full().min_w(0).flex_1().overflow_hidden().text_size(9.5).line_height(1.25).text_color(t.foreground)
                   : div().w_full().min_w(0).truncate().text_size(9.5).text_color(t.dim).child(fallbackText)));
