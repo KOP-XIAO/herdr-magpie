@@ -9,6 +9,16 @@ together at one version.
 
 ## [Unreleased]
 
+## [0.15.5] - 2026-12-06
+
+### Changed
+
+- **Unified top-bar gateway switcher and refresh into a `22px` split control (`#header-control-group`)**: refactored `#gateway-toggle` and `#refresh-all` in `mods/routing/main.js` and `mods/routing/popovers.js` into an integrated `22px` native split control, replacing the top-bar server rack icon (`server.svg`) with a `5px` status dot (`#gateway-toggle-dot` — green when online, gray when `offline`, red on `configError`) and a new micro `mods/routing/icons/chevron-down.svg`, while preserving the original circular dual-arrow `sync.svg` refresh icon and left-side `Magpie` version/upgrade capsule, and automatically hiding `#header-control-divider` when only one side is shown in `offline` or `demo` state.
+
+### Upgrade
+
+- The `Magpie` layout and `tabs-routing` mod ship unchanged at `0.15.5` alongside the updated `routing` mod. Upgrade in-panel via the one-click version capsule (`↑ v0.15.4` → `0.15.5`), or run `curl -fsSL https://dorokuma.github.io/hm | bash` (macOS/Linux/WSL) or `irm https://dorokuma.github.io/hm.ps1 | iex` (Windows PowerShell). Existing layouts and `mods/routing/config.json` are preserved automatically.
+
 ## [0.15.4] - 2026-12-06
 
 ### Fixed
