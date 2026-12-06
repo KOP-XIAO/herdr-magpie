@@ -1042,7 +1042,7 @@ export default class Routing extends View {
     const gwSpec = !this.demo ? this.gatewayToggleSpec(g) : null;
     const gwBtn = !this.demo ? this.renderGatewayToggle(t, g) : null;
     const syncBtn = !this.offline
-      ? h_flex().id("refresh-all").size(20).rounded(5).items_center().justify_center().flex_none()
+      ? h_flex().id("refresh-all").w(22).h_full().items_center().justify_center().flex_none()
         .cursor_pointer()
         .hover(s => s.bg(t.hover).text_color(t.foreground))
         .on_click((_, cx2) => {
@@ -1056,6 +1056,13 @@ export default class Routing extends View {
         .child(svg("mods/routing/icons/sync.svg").size(11.5).flex_none()
           .text_color(refreshBusy ? t.accent : t.dim)
           .when(refreshBusy, ic => ic.loop("opacity", { from: 0.4, to: 1.0, period: 800 })))
+      : null;
+    const controlGroup = (gwBtn || syncBtn)
+      ? h_flex().id("header-control-group").h(22).rounded(6).items_center().overflow_hidden()
+        .bg(sf.chipBg).border(1).border_color(t.border).min_w(0)
+        .when(Boolean(gwBtn), el => el.child(gwBtn))
+        .when(Boolean(gwBtn && syncBtn), el => el.child(div().id("header-control-divider").w(1).h_full().bg(t.border).flex_none()))
+        .when(Boolean(syncBtn), el => el.child(syncBtn))
       : null;
     return div().relative().size_full().min_h(0).overflow_hidden().text_color(t.foreground)
       .when(!bare, el => el.bg(t.surface))
@@ -1112,8 +1119,7 @@ export default class Routing extends View {
           .child(div().flex_1().min_w(6))
           .child(h_flex().id("header-actions").items_center().gap(6).min_w(0)
             .when(this.demo || Boolean(gwSpec?.compact), el => el.flex_none())
-            .when(Boolean(gwBtn), el => el.child(gwBtn))
-            .when(Boolean(syncBtn), el => el.child(syncBtn))))
+            .when(Boolean(controlGroup), el => el.child(controlGroup))))
         .when(Boolean(this.offline), el => {
           const showRecovery = this.hasRecoverableFault();
           const canStartLocal = !this.remote && this.cliControlState().targetOk;

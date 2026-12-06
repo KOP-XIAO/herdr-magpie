@@ -434,20 +434,22 @@ export const popoverMethods = {
     const pal = statusPalette(t);
     const { compact, shortLabel, tooltip } = this.gatewayToggleSpec(g);
     const open = Boolean(this.gatewayMenuOpen);
-    const tone = this.configError ? pal.err : (open ? t.foreground : (compact ? t.dim : t.muted));
+    const tone = this.configError ? pal.err : (open ? t.foreground : (compact ? t.dim : t.foreground));
+    const dotColor = this.configError ? pal.err : (this.offline ? t.dim : pal.ok);
     const btn = compact
-      ? h_flex().id("gateway-toggle").size(20).rounded(5).items_center().justify_center().flex_none()
-      : h_flex().id("gateway-toggle").h(20).px(5).gap(4).rounded(5).items_center().min_w(0);
+      ? h_flex().id("gateway-toggle").h_full().px(5).gap(3).items_center().flex_none()
+      : h_flex().id("gateway-toggle").h_full().px(6).gap(4).items_center().min_w(0);
     return btn.cursor_pointer()
       .when(open, el => el.bg(t.selected))
       .text_color(tone)
       .hover(s => s.bg(t.hover).text_color(t.foreground))
       .tooltip(tooltip)
       .on_click((_, cx2) => { cx2.stop_propagation(); this.toggleGatewayMenu(cx2); })
-      .child(svg("mods/routing/icons/server.svg").size(11.5).flex_none())
+      .child(div().id("gateway-toggle-dot").size(5).rounded_full().flex_none().bg(dotColor))
       .when(!compact, el => el.child(div().id("gateway-toggle-label").text_size(9.5).font_medium()
         .min_w(0).max_w(g.W <= 280 ? 84 : 120).truncate()
-        .child(shortLabel)));
+        .child(shortLabel)))
+      .child(svg("mods/routing/icons/chevron-down.svg").size(9).flex_none().text_color(open ? t.foreground : t.dim));
   },
 
   renderPopovers(t, g, bare, sf) {
