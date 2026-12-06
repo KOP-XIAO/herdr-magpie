@@ -951,11 +951,18 @@ export class VersionedMap extends Map {
 }
 
 export class VersionedIconMap extends Map {
-  /** @param {Iterable<readonly [any, any]> | null} [entries] */
-  constructor(entries) {
+  /**
+   * @param {Iterable<readonly [any, any]> | null} [entries]
+   * @param {number} [max]
+   */
+  constructor(entries, max = 512) {
     super();
+    this.max = max;
     if (entries) {
-      for (const [k, v] of entries) super.set(k, v);
+      for (const [k, v] of entries) {
+        if (this.size >= this.max) break;
+        super.set(k, v);
+      }
     }
     this.__v = this.size ? 1 : 0;
     /** @type {LruMap | null} */
@@ -971,6 +978,12 @@ export class VersionedIconMap extends Map {
    */
   set(key, val) {
     if (this.has(key) && super.get(key) === val) return this;
+    if (this.has(key)) {
+      super.delete(key);
+    } else if (this.size >= this.max) {
+      const eldest = this.keys().next();
+      if (!eldest.done) super.delete(eldest.value);
+    }
     this.__v = (this.__v || 0) + 1;
     return super.set(key, val);
   }
@@ -1336,8 +1349,7 @@ export const hueOf = (id) => {
   const s = String(id || "");
   const memo = HUE_MEMO.get(s);
   if (memo !== undefined) return memo;
-  HUE_MEMO.put(s, hueRaw(s));
-  return HUE_MEMO.get(s);
+  return HUE_MEMO.put(s, hueRaw(s));
 };
 /**
  * @param {string} s
@@ -1353,13 +1365,17 @@ const hueRaw = (s) => {
 export const easeIO = (k) => (1 - Math.cos(Math.PI * k)) / 2;
 /** @type {((hex: any, a: number) => import("gpui-kit").Color) & { __memo?: Map<string, import("gpui-kit").Color> }} */
 export const rgba = (hex, a) => {
+  if (typeof hex !== "string") return /** @type {import("gpui-kit").Color} */ ("#00000000");
+  const isHex = hex[0] === "#" && (hex.length === 7 || hex.length === 9);
+  const rgb6 = isHex ? hex.slice(0, 7) : `#${hex.slice(1)}`;
+  const numA = Number(a);
+  const alphaByte = Math.round(Math.max(0, Math.min(1, Number.isFinite(numA) ? numA : 0)) * 255);
   const memo = rgba.__memo ??= new Map();
-  const key = `${hex}\u0000${a}`;
+  const key = `${rgb6}\u0000${alphaByte}`;
   const hit = memo.get(key);
   if (hit !== undefined) return hit;
-  const clamped = Math.max(0, Math.min(1, Number.isFinite(a) ? a : 0));
-  const out = /** @type {import("gpui-kit").Color} */ (`#${hex.slice(1)}${Math.round(clamped * 255).toString(16).padStart(2, "0")}`);
-  if (typeof hex === "string" && hex.length === 7 && hex[0] === "#" && memo.size < 1024) memo.set(key, out);
+  const out = /** @type {import("gpui-kit").Color} */ (`${rgb6}${alphaByte.toString(16).padStart(2, "0")}`);
+  if (isHex && memo.size < 1024) memo.set(key, out);
   return out;
 };
 /** @param {any} hex */

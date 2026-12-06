@@ -145,6 +145,7 @@ export default class Routing extends View {
     /** @type {Record<string, any>} */
     this.quotas = {};
     this.quotasAt = 0;
+    this._quotaVer = 0;
     this.quotaOpen = false;
     this.quotaBusy = false;
     this.brandStage = "";
@@ -256,7 +257,7 @@ export default class Routing extends View {
     this._lastAnimDrawAt = 0;
     this._quotaSleepIsBg = false;
     this._quotaSleepShortened = false;
-    this.quotaHistory = new Map();
+    this.quotaHistory = new VersionedMap();
     this.alertsEnabled = true;
     this.alertCooldowns = new Map();
     this.prevQuotaLeft = new Map();
@@ -341,7 +342,9 @@ export default class Routing extends View {
 
   needsFrameLoop() {
     if (this.demo || this.offline) return false;
-    if (this.flights.size > 0 || this.shakes.size > 0 || this.ticks.size > 0) return true;
+    if (this.shakes.size > 0 || this.ticks.size > 0) return true;
+    if (this.stageStyle === "minimal") return false;
+    if (this.flights.size > 0) return true;
     for (const r of this.routes.values()) {
       if (!r.done) return true;
     }
@@ -511,33 +514,13 @@ export default class Routing extends View {
     this._frameTimerActive = false;
   }
 
-  /** @param {any} cx2 */
-  onIdleHeartbeat(cx2) {
-    if (this._closed || this.demo) return;
-    const prevVisible = this._lastPanelVisible;
-    const { winVisible, panelVisible } = this.readVisibility(true);
-    this.syncVisibility(winVisible, panelVisible);
-    if (panelVisible && (prevVisible === false || this._stageDirtyOnShow)) {
-      this._stageDirtyOnShow = false;
-      this.notifyAll(cx2);
-    }
-    if (panelVisible && this.needsFrameLoop()) {
-      this.ensureFrameTimer(cx2 || this._asyncCx);
-    }
-  }
-
-  /** @param {any} cx2 */
-  onFrameTick(cx2) {
-    if (this._closed || this.demo) {
-      this.stopFrameTimer();
-      return;
-    }
-    const { winVisible, panelVisible } = this.readVisibility(false);
-    this.syncVisibility(winVisible, panelVisible);
-    if (!panelVisible) {
-      this.stopFrameTimer();
-      return;
-    }
+  /**
+   * Advance flight states, expire shakes/ticks, and notify when needed.
+   * Shared by the 33ms frame loop and the 500ms idle heartbeat (used by minimal mode).
+   * @param {any} cx2
+   * @param {{ forceNotify?: boolean }} [opts]
+   */
+  _stepFrame(cx2, { forceNotify = false } = {}) {
     const now = Date.now();
     let changed = false;
     let goneAny = false;
@@ -567,7 +550,7 @@ export default class Routing extends View {
     const animating = stageMounted && (needsFlow || needsFly || this.shakes.size > 0 || this.ticks.size > 0);
     const secTick = inFlightAny && (now < this.lastSecTick || now - this.lastSecTick >= 1000);
     if (secTick) this.lastSecTick = now;
-    if (changed || secTick) {
+    if (forceNotify || changed || secTick) {
       this._lastAnimDrawAt = now;
       this.notifyAll(cx2);
     } else if (animating) {
@@ -576,9 +559,43 @@ export default class Routing extends View {
         if (this._stageEntity) this.notifyStage(cx2);
         else cx2.notify();
       }
-    } else if (!this.needsFrameLoop()) {
+    }
+    if (!this.needsFrameLoop()) {
       this.stopFrameTimer();
     }
+  }
+
+  /** @param {any} cx2 */
+  onIdleHeartbeat(cx2) {
+    if (this._closed || this.demo) return;
+    const prevVisible = this._lastPanelVisible;
+    const { winVisible, panelVisible } = this.readVisibility(true);
+    this.syncVisibility(winVisible, panelVisible);
+    const needShowFlush = panelVisible && (prevVisible === false || this._stageDirtyOnShow);
+    if (needShowFlush) this._stageDirtyOnShow = false;
+    if (panelVisible && !this._frameTimerActive) {
+      this._stepFrame(cx2, { forceNotify: needShowFlush });
+    } else if (needShowFlush) {
+      this.notifyAll(cx2);
+    }
+    if (panelVisible && this.needsFrameLoop()) {
+      this.ensureFrameTimer(cx2 || this._asyncCx);
+    }
+  }
+
+  /** @param {any} cx2 */
+  onFrameTick(cx2) {
+    if (this._closed || this.demo) {
+      this.stopFrameTimer();
+      return;
+    }
+    const { winVisible, panelVisible } = this.readVisibility(false);
+    this.syncVisibility(winVisible, panelVisible);
+    if (!panelVisible) {
+      this.stopFrameTimer();
+      return;
+    }
+    this._stepFrame(cx2);
   }
 
   /**
