@@ -30,6 +30,11 @@ export const gatewayMethods = {
       : String(this.baseUrl || DEFAULT_BASE_URL);
     const norm = rawBase.trim().replace(/\/+$/, "").toLowerCase();
     const allowed = loopbackBaseAliases(DEFAULT_BASE_URL);
+    if (!this.explicitBaseUrl && this.discoveredBaseUrl && isLoopbackOrigin(this.discoveredBaseUrl)) {
+      for (const alias of loopbackBaseAliases(this.discoveredBaseUrl)) {
+        allowed.add(alias);
+      }
+    }
     if (!allowed.has(norm)) {
       return { targetOk: false, writable: false, reason: `CLI controls target ${this.remote ? `${this.remote} ` : "local "}${DEFAULT_BASE_URL} only` };
     }
@@ -290,8 +295,9 @@ export const gatewayMethods = {
         const backup = this.loadGatewaysBackup();
         if (backup) {
           const norm = normalizeGatewaysConfig(backup);
-          this._applyNormalizedTarget(norm);
-          if (norm.invalidTarget) this._diskConfigCorrupt = false;
+          if (norm && !norm.invalidTarget) {
+            this._applyNormalizedTarget(norm);
+          }
         }
         this._gatewaysHydrated = true;
       }
@@ -325,6 +331,8 @@ export const gatewayMethods = {
       } finally {
         if ((this.gatewaySwitchSeq || 0) === startSwitchSeq) {
           this.targetDiscovering = false;
+          this.wakeBackoff?.();
+          this.wakeQuotaSleep?.();
         }
       }
       if (this._closed || (this.gatewaySwitchSeq || 0) !== startSwitchSeq) return;
@@ -487,6 +495,7 @@ export const gatewayMethods = {
     this.quotaFetchSeq += 1;
     this.quotaInFlight = null;
     this.quotaBusy = false;
+    this.agentWrites.clear();
     this.seq = 0;
     this.pid = null;
     this.loaded = false;
@@ -673,83 +682,29 @@ export const gatewayMethods = {
     return true;
   },
 
-  async poll(cx) {
-    const myPollEpoch = (this.pollEpoch = (this.pollEpoch || 0) + 1);
+  async poll(cx, opts = {}) {
+    const myPollEpoch = Number.isInteger(opts?.epoch)
+      ? opts.epoch
+      : (this.pollEpoch = (this.pollEpoch || 0) + 1);
     this.pollPaused = false;
     this._livePolling = true;
     this._pollCx = cx || this._asyncCx;
-    while (!this._closed && myPollEpoch === this.pollEpoch) {
-      if (!this.wantsTracePolling()) {
-        this.pollPaused = true;
-        await this.waitForTraceResume();
-        if (this._closed || myPollEpoch !== this.pollEpoch) return;
-        this.pollPaused = false;
-        continue;
-      }
-      if (this.configError || !parseDirectGatewayUrl(this.baseUrl).ok) {
-        this.offline = "Invalid gateway configuration";
-        this._stageRenderError = null;
-        this.loaded = false;
-        if (this.agentMenu) {
-          this.agentMenuGen += 1;
-          this.agentMenu = null;
-        }
-        this.notifyAll(cx);
-        await new Promise((r) => { this._backoffWaiters.add(r); });
-        if (this._closed || myPollEpoch !== this.pollEpoch) return;
-        continue;
-      }
-      let sentGen = this.traceGen;
-      let sentOkSeq = this.traceOkSeq;
-      try {
-        const sentAfter = this.seq;
-        sentGen = this.traceGen;
-        sentOkSeq = this.traceOkSeq;
-        const url = `${this.baseUrl}/v1/magpie/trace?after=${sentAfter}${this.loaded ? "&wait=1" : ""}`;
-        const r = await exec(
-          "curl",
-          ["-g", "--proto", "=http,https", "-sS", "--max-time", "35", "-w", `${CURL_STATUS_MARKER}%{http_code}`, "--", url],
-          this.execOpts(40000),
-        );
-        if (this._closed || myPollEpoch !== this.pollEpoch) return;
-        const d = parseCurlJsonResponse(r);
-        this.applyTraceSnapshot(d, cx, { sentAfter, sentGen, fromPoll: true });
-      } catch (e) {
-        if (this._closed || myPollEpoch !== this.pollEpoch) return;
-        if (sentGen !== this.traceGen || sentOkSeq !== this.traceOkSeq) continue;
-        // If polling was paused while a long-poll request was in flight,
-        // park immediately without counting that interruption as a trace fault.
-        if (!this.wantsTracePolling()) continue;
-        this.failCount = (this.failCount || 0) + 1;
-        if (this.failCount >= 3 && this.failCount % 3 === 0 && !this.explicitBaseUrl && !this.configError) {
-          const moved = await this.discoverGateway({
-            allowReset: true,
-            cx,
-            expectedGen: sentGen,
-            expectedOkSeq: sentOkSeq,
-          }).catch(() => false);
+    try {
+      while (!this._closed && myPollEpoch === this.pollEpoch) {
+        if (!this.wantsTracePolling()) {
+          this.pollPaused = true;
+          await this.waitForTraceResume();
           if (this._closed || myPollEpoch !== this.pollEpoch) return;
-          if (moved) {
-            try { cx?.notify?.(); } catch (_) {}
-            continue;
-          }
-          if (sentGen !== this.traceGen || sentOkSeq !== this.traceOkSeq) continue;
+          this.pollPaused = false;
+          continue;
         }
-        if (!this.routes.size || this.failCount >= 3) {
-          const scope = (this.remote || !isLoopbackOrigin(this.baseUrl)) ? "Remote" : "Local";
-          const httpStatus = /** @type {any} */ (e)?.httpStatus;
-          let detail;
-          if (this.masked) {
-            if (Number.isInteger(httpStatus)) {
-              detail = `HTTP ${httpStatus}${HTTP_REASONS[httpStatus] ? ` ${HTTP_REASONS[httpStatus]}` : ""}`;
-            } else {
-              const extraHost = nonLoopbackGatewayHost(this.effectiveGatewayBaseUrl?.() || this.baseUrl);
-              detail = redactDiagnosticText(/** @type {any} */ (e)?.message || String(e), extraHost);
-            }
-          } else {
-            detail = /** @type {any} */ (e)?.message || String(e);
-          }
-          this.offline = `${scope} trace error: ${String(detail).slice(0, 240)}`;
+        if (this.targetDiscovering) {
+          await new Promise((r) => { this._backoffWaiters.add(r); });
+          if (this._closed || myPollEpoch !== this.pollEpoch) return;
+          continue;
+        }
+        if (this.configError || !parseDirectGatewayUrl(this.baseUrl).ok) {
+          this.offline = "Invalid gateway configuration";
           this._stageRenderError = null;
           this.loaded = false;
           if (this.agentMenu) {
@@ -757,9 +712,76 @@ export const gatewayMethods = {
             this.agentMenu = null;
           }
           this.notifyAll(cx);
+          await new Promise((r) => { this._backoffWaiters.add(r); });
+          if (this._closed || myPollEpoch !== this.pollEpoch) return;
+          continue;
         }
-        await this.sleepWithWaiters(cx, 4000, this._backoffWaiters);
-        if (this._closed || myPollEpoch !== this.pollEpoch) return;
+        let sentGen = this.traceGen;
+        let sentOkSeq = this.traceOkSeq;
+        try {
+          const sentAfter = this.seq;
+          sentGen = this.traceGen;
+          sentOkSeq = this.traceOkSeq;
+          const url = `${this.baseUrl}/v1/magpie/trace?after=${sentAfter}${this.loaded ? "&wait=1" : ""}`;
+          const r = await exec(
+            "curl",
+            ["-g", "--proto", "=http,https", "-sS", "--max-time", "35", "-w", `${CURL_STATUS_MARKER}%{http_code}`, "--", url],
+            this.execOpts(40000),
+          );
+          if (this._closed || myPollEpoch !== this.pollEpoch) return;
+          const d = parseCurlJsonResponse(r);
+          this.applyTraceSnapshot(d, cx, { sentAfter, sentGen, fromPoll: true });
+        } catch (e) {
+          if (this._closed || myPollEpoch !== this.pollEpoch) return;
+          if (sentGen !== this.traceGen || sentOkSeq !== this.traceOkSeq) continue;
+          // If polling was paused while a long-poll request was in flight,
+          // park immediately without counting that interruption as a trace fault.
+          if (!this.wantsTracePolling()) continue;
+          this.failCount = (this.failCount || 0) + 1;
+          if (this.failCount >= 3 && this.failCount % 3 === 0 && !this.explicitBaseUrl && !this.configError) {
+            const moved = await this.discoverGateway({
+              allowReset: true,
+              cx,
+              expectedGen: sentGen,
+              expectedOkSeq: sentOkSeq,
+            }).catch(() => false);
+            if (this._closed || myPollEpoch !== this.pollEpoch) return;
+            if (moved) {
+              try { cx?.notify?.(); } catch (_) {}
+              continue;
+            }
+            if (sentGen !== this.traceGen || sentOkSeq !== this.traceOkSeq) continue;
+          }
+          if (!this.routes.size || this.failCount >= 3) {
+            const scope = (this.remote || !isLoopbackOrigin(this.baseUrl)) ? "Remote" : "Local";
+            const httpStatus = /** @type {any} */ (e)?.httpStatus;
+            let detail;
+            if (this.masked) {
+              if (Number.isInteger(httpStatus)) {
+                detail = `HTTP ${httpStatus}${HTTP_REASONS[httpStatus] ? ` ${HTTP_REASONS[httpStatus]}` : ""}`;
+              } else {
+                const extraHost = nonLoopbackGatewayHost(this.effectiveGatewayBaseUrl?.() || this.baseUrl);
+                detail = redactDiagnosticText(/** @type {any} */ (e)?.message || String(e), extraHost);
+              }
+            } else {
+              detail = /** @type {any} */ (e)?.message || String(e);
+            }
+            this.offline = `${scope} trace error: ${String(detail).slice(0, 240)}`;
+            this._stageRenderError = null;
+            this.loaded = false;
+            if (this.agentMenu) {
+              this.agentMenuGen += 1;
+              this.agentMenu = null;
+            }
+            this.notifyAll(cx);
+          }
+          await this.sleepWithWaiters(cx, 4000, this._backoffWaiters);
+          if (this._closed || myPollEpoch !== this.pollEpoch) return;
+        }
+      }
+    } finally {
+      if (myPollEpoch === this.pollEpoch) {
+        this._livePolling = false;
       }
     }
   },
@@ -1063,9 +1085,26 @@ export const gatewayMethods = {
     if (!force && this._hcMachinesInFlight) return this._hcMachinesInFlight;
     if (!force && this._hcMachinesAt > 0 && (Date.now() - this._hcMachinesAt) < 15000) return;
     const mySeq = ++this._hcMachinesSeq;
+    const timerCx = cx || this._asyncCx;
     const p = (async () => {
+      /** @type {any} */
+      let timeoutHandle = null;
+      let timeoutKind = "";
       try {
-        const r = await hc(["machine", "ls", "--json"]);
+        const hcP = Promise.resolve(hc(["machine", "ls", "--json"]));
+        hcP.catch(() => {});
+        const timeoutP = new Promise((resolve) => {
+          const onTimeout = () => resolve({ code: -1, stdout: "", timedOut: true });
+          if (typeof timerCx?.timer?.after === "function") {
+            timeoutKind = "cx";
+            timeoutHandle = timerCx.timer.after(10000, onTimeout);
+          } else if (typeof setTimeout === "function") {
+            timeoutKind = "node";
+            timeoutHandle = setTimeout(onTimeout, 10000);
+            if (typeof timeoutHandle?.unref === "function") timeoutHandle.unref();
+          }
+        });
+        const r = await (timeoutHandle ? Promise.race([hcP, timeoutP]) : hcP);
         if (this._closed || mySeq !== this._hcMachinesSeq || r?.code !== 0) return;
         this.hcMachines = parseHcMachines(r.stdout || "");
         this._hcMachinesAt = Date.now();
@@ -1073,6 +1112,14 @@ export const gatewayMethods = {
           try { cx?.notify?.(); } catch (_) {}
         }
       } catch (_) { /* optional hc discovery */ }
+      finally {
+        if (timeoutHandle) {
+          try {
+            if (timeoutKind === "cx") timeoutHandle.cancel?.();
+            else if (timeoutKind === "node") clearTimeout(timeoutHandle);
+          } catch (_) {}
+        }
+      }
     })().finally(() => {
       if (this._hcMachinesInFlight === p) this._hcMachinesInFlight = null;
     });
@@ -1174,7 +1221,10 @@ export const gatewayMethods = {
         let rawIsCorrupt = false;
         if (inspected) {
           rawIsCorrupt = inspected.corrupt;
-          if (inspected.parsed) baseObj = inspected.parsed;
+          if (inspected.parsed) {
+            baseObj = { ...inspected.parsed };
+            delete baseObj.demo;
+          }
         }
         if (rawIsCorrupt) {
           this._diskConfigCorrupt = true;
@@ -1294,30 +1344,13 @@ export const gatewayMethods = {
     }).catch(() => {});
     const hostCx = this._pollCx || cx || this._asyncCx;
     if (!this._closed && !this.demo && !checking?.()) {
-      if (this._livePolling) {
-        this.drainWaiters(this._tracePauseWaiters);
-        void this.poll(hostCx).catch(() => {});
-        if (this._quotaPolling) {
-          this.drainWaiters(this._quotaPauseWaiters);
-          void this.pollQuota(hostCx).catch(() => {});
-        } else {
-          this.fetchQuotas(cx).catch(() => {});
-        }
+      const hadTraceIntent = Boolean(this._livePolling || this._bootPollingRequested);
+      this._restartLiveLoops(hostCx);
+      if (hadTraceIntent) {
         if (!this.wantsTracePolling()) {
           await this.refreshAll(cx);
         }
         return;
-      }
-      if (this._bootPollingRequested) {
-        this._ensureLiveLoops(hostCx);
-        if (!this.wantsTracePolling()) {
-          await this.refreshAll(cx);
-        }
-        return;
-      }
-      if (this._quotaPolling) {
-        this.drainWaiters(this._quotaPauseWaiters);
-        void this.pollQuota(hostCx).catch(() => {});
       }
     }
     await this.refreshAll(cx);
@@ -1359,7 +1392,7 @@ export const gatewayMethods = {
     const hv = validateHerdrHost(machineName);
     if (!hv.ok || hv.host.toLowerCase() === "localhost") return false;
     if (!this.gateways?.length) this.gateways = [createLocalGateway()];
-    let gw = this.gateways.find((g) => g.kind === "remote" && String(g.remote || "").toLowerCase() === hv.host.toLowerCase());
+    let gw = this.gateways.find((g) => g.kind === "remote" && String(g.remote || "").toLowerCase() === hv.host.toLowerCase() && !g.explicitBaseUrl);
     if (!gw) {
       gw = { id: this._nextGatewayId("remote", hv.host), kind: "remote", name: "", remote: hv.host, baseUrl: DEFAULT_BASE_URL, explicitBaseUrl: false };
       this.gateways.push(gw);
@@ -1567,12 +1600,10 @@ export const gatewayMethods = {
             this.configError = false;
             this._diskConfigCorrupt = false;
             this.demo = true;
-            this.pollEpoch = (this.pollEpoch || 0) + 1;
-            this.quotaPollEpoch = (this.quotaPollEpoch || 0) + 1;
-            this.drainWaiters?.(this._tracePauseWaiters);
-            this.drainWaiters?.(this._quotaPauseWaiters);
-            this.wakeBackoff?.();
-            this.wakeQuotaSleep?.();
+            this._livePolling = false;
+            this._quotaPolling = false;
+            this._bootPollingRequested = false;
+            this._restartLiveLoops(cx);
             this.stopFrameTimer();
             if (typeof this._idleTimer?.cancel === "function") {
               try { this._idleTimer.cancel(); } catch (_) {}
@@ -1626,19 +1657,8 @@ export const gatewayMethods = {
     if (this.targetEpoch !== activeEpoch) {
       return Boolean(this.loaded && !this.offline);
     }
-    if (moved && !this.demo && !checking?.()) {
-      const hostCx = this._pollCx || cx || this._asyncCx;
-      if (this._livePolling) {
-        this.drainWaiters(this._tracePauseWaiters);
-        void this.poll(hostCx).catch(() => {});
-      }
-      if (this._quotaPolling) {
-        if (this._quotaSleepWaiters.size === 0 && !this.quotaPaused) {
-          void this.pollQuota(hostCx).catch(() => {});
-        } else {
-          this.wakeQuotaSleep();
-        }
-      }
+    if ((moved || (this._bootPollingRequested && (!this._livePolling || !this._quotaPolling))) && !this.demo && !checking?.()) {
+      this._restartLiveLoops(cx);
     }
     if (!this.loaded && this.offline === "Connecting to Magpie…" && this.traceOkSeq === activeOkSeq) {
       this.failCount = moved ? 1 : Math.max(prevFails, 1);
@@ -1722,11 +1742,23 @@ export const gatewayMethods = {
       }
       const postDiscoveryEpoch = this.targetEpoch;
       const postDiscoveryOkSeq = this.traceOkSeq;
+      if (moved && !this.configError) {
+        this.discoverProviders(postDiscoveryEpoch).then(() => {
+          if (this._closed || this.targetEpoch !== postDiscoveryEpoch) return;
+          this.notifyAll(cx);
+        }).catch(() => {});
+      }
       this.wakePausedLoops();
       this.wakeBackoff();
       await this.refreshAll(cx);
       if (this._closed) return false;
-      if (this.targetEpoch !== postDiscoveryEpoch || this.traceOkSeq !== postDiscoveryOkSeq) {
+      if (this.targetEpoch !== postDiscoveryEpoch) {
+        return Boolean(this.loaded && !this.offline);
+      }
+      if ((moved || (this._bootPollingRequested && (!this._livePolling || !this._quotaPolling))) && !this.demo && !checking?.()) {
+        this._restartLiveLoops(cx);
+      }
+      if (this.traceOkSeq !== postDiscoveryOkSeq) {
         return Boolean(this.loaded && !this.offline);
       }
       if (this.loaded && !this.offline) {
@@ -1872,10 +1904,10 @@ export const gatewayMethods = {
       }
     } finally {
       if (this.agentWrites.get(cliAgent)?.seq === seq) this.agentWrites.delete(cliAgent);
-      if (this.agentMenu?.cliAgent === cliAgent) {
-        this.agentMenu = { ...this.agentMenu, busy: this.agentWrites.get(cliAgent)?.op || "" };
-      }
-      if (!this._closed) {
+      if (!this._closed && this.targetEpoch === startEpoch) {
+        if (this.agentMenu?.cliAgent === cliAgent) {
+          this.agentMenu = { ...this.agentMenu, busy: this.agentWrites.get(cliAgent)?.op || "" };
+        }
         try { cx?.notify?.(); } catch (_) {}
       }
     }
@@ -1919,10 +1951,10 @@ export const gatewayMethods = {
       }
     } finally {
       if (this.agentWrites.get(cliAgent)?.seq === seq) this.agentWrites.delete(cliAgent);
-      if (this.agentMenu?.cliAgent === cliAgent) {
-        this.agentMenu = { ...this.agentMenu, busy: this.agentWrites.get(cliAgent)?.op || "" };
-      }
-      if (!this._closed) {
+      if (!this._closed && this.targetEpoch === startEpoch) {
+        if (this.agentMenu?.cliAgent === cliAgent) {
+          this.agentMenu = { ...this.agentMenu, busy: this.agentWrites.get(cliAgent)?.op || "" };
+        }
         try { cx?.notify?.(); } catch (_) {}
       }
     }

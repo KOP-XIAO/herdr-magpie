@@ -671,3 +671,41 @@ test("expanded quota-body scales max_h dynamically to preserve requests list on 
   const tallBody = find(p.quotaPanel(t, sf, cx), "quota-body");
   assert.equal(tallBody.__node.args.max_h, 360, "tall panel keeps 360px cap");
 });
+
+test("fetchQuotas releases quotaInFlight right after HTTP finishes while keeping quotaBusy debounce isolated by seq", async () => {
+  let reqCount = 0;
+  let releaseDebounce;
+  const debounceEntered = new Promise((res) => { releaseDebounce = res; });
+  let finishDebounce;
+  const debounceGate = new Promise((res) => { finishDebounce = res; });
+  const m = await loadMod({
+    exec: async () => {
+      reqCount += 1;
+      return { code: 0, stdout: JSON.stringify({ data: [{ provider: "codex", user: "a@x.test", windows: [{ name: "5 hours", remaining: 100 - reqCount }] }] }), stderr: "" };
+    },
+  });
+  const o = m.make({ loaded: true, offline: "", configReady: true });
+  const slowDebounceCx = {
+    notify: () => m.cx.notify(),
+    sleep: () => {
+      releaseDebounce();
+      return debounceGate;
+    },
+  };
+  const p1 = o.fetchQuotas(slowDebounceCx);
+  await debounceEntered;
+  assert.equal(o.quotaInFlight, null, "quotaInFlight clears immediately after HTTP finishes");
+  assert.equal(o.quotaBusy, true, "quotaBusy remains true during 800ms visual debounce");
+
+  // Starting a second fetch while first's debounce is still sleeping issues a new HTTP request cleanly.
+  const p2 = o.fetchQuotas(m.cx);
+  await p2;
+  assert.equal(reqCount, 2, "second fetchQuotas during visual debounce executes fresh request");
+  assert.equal(o.quotaBusy, false);
+
+  finishDebounce();
+  await p1;
+  assert.equal(o.quotaInFlight, null);
+  assert.equal(o.quotaBusy, false);
+  o.close();
+});

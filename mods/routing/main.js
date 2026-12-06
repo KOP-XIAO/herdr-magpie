@@ -315,8 +315,11 @@ export default class Routing extends View {
     cx.spawn(async (/** @type {any} */ cx2) => {
       this._bootPollingRequested = true;
       this._pollCx = cx2;
+      const bootSwitchSeq = this.gatewaySwitchSeq || 0;
       await this.initTarget(cx2);
-      this._ensureLiveLoops(cx2);
+      if ((this.gatewaySwitchSeq || 0) === bootSwitchSeq && !this.targetDiscovering) {
+        this._ensureLiveLoops(cx2);
+      }
     });
     this._updateTimer = cx.timer.every(60000, (/** @type {any} */ cx2) => {
       this.maybeCheckUpdate(cx2, "routine");
@@ -378,6 +381,30 @@ export default class Routing extends View {
     this._pollCx = hostCx;
     void this.poll(hostCx).catch(() => {});
     void this.pollQuota(hostCx).catch(() => {});
+  }
+
+  /** @param {any} [cx] */
+  _restartLiveLoops(cx) {
+    const nextPollEpoch = (this.pollEpoch = (this.pollEpoch || 0) + 1);
+    const nextQuotaEpoch = (this.quotaPollEpoch = (this.quotaPollEpoch || 0) + 1);
+    this.drainWaiters(this._tracePauseWaiters);
+    this.drainWaiters(this._quotaPauseWaiters);
+    this.wakeBackoff();
+    this.wakeQuotaSleep();
+    if (this._closed || this.demo || checking?.()) return false;
+    const hostCx = this._pollCx || cx || this._asyncCx;
+    const wantTrace = Boolean(this._livePolling || this._bootPollingRequested);
+    const wantQuota = Boolean(this._quotaPolling || wantTrace);
+    if (!wantTrace && !wantQuota) return false;
+    if (wantTrace) {
+      this._livePolling = true;
+      this._pollCx = hostCx;
+      void this.poll(hostCx, { epoch: nextPollEpoch }).catch(() => {});
+    }
+    if (wantQuota) {
+      void this.pollQuota(hostCx, { epoch: nextQuotaEpoch }).catch(() => {});
+    }
+    return true;
   }
 
   close() {
@@ -705,9 +732,16 @@ export default class Routing extends View {
       resolveWake = r;
       waiters.add(r);
     });
-    const sleepP = cx?.sleep
-      ? Promise.resolve(cx.sleep(ms)).catch((e) => { if (!this._closed) throw e; })
-      : Promise.resolve();
+    let sleepP;
+    if (cx?.sleep) {
+      try {
+        sleepP = Promise.resolve(cx.sleep(ms)).catch(() => {});
+      } catch (_) {
+        sleepP = Promise.resolve();
+      }
+    } else {
+      sleepP = Promise.resolve();
+    }
     return Promise.race([sleepP, wakeP]).finally(() => {
       waiters.delete(resolveWake);
     });
@@ -1093,9 +1127,12 @@ export default class Routing extends View {
       .on_window_mouse_up("left", (_e, cx2) => {
         if (this.dragProvider === null && this.dragAcct === null) return;
         const seq = this.dragSeq || 0;
-        cx2?.timer?.after?.(0, (cx3) => {
-          if ((this.dragSeq || 0) === seq) this.clearDragState(cx3);
-        });
+        try {
+          cx2?.timer?.after?.(0, (cx3) => {
+            if (this._closed) return;
+            if ((this.dragSeq || 0) === seq) this.clearDragState(cx3);
+          });
+        } catch (_) {}
       })
       .child(v_flex().id("routing-main").size_full()
         .on_size_change((size, cx2) => {

@@ -120,6 +120,12 @@ export default class Tabs extends View {
     this._renderGen = 0;
     /** @type {number} */
     this._scrollNotifyGen = 0;
+    this._closed = false;
+  }
+
+  close() {
+    this._closed = true;
+    try { this.scroll?.release?.(); } catch (_) {}
   }
 
   /**
@@ -142,11 +148,13 @@ export default class Tabs extends View {
     const pending = { want: value };
     this.pending = pending;
     // The commands and a reset can both land before the next paint.
-    cx?.timer?.after?.(1000, (/** @type {any} */ cx) => {
-      if (this.pending !== pending) return;
-      this.pending = null;
-      cx.notify();
-    });
+    try {
+      cx?.timer?.after?.(1000, (/** @type {any} */ cx2) => {
+        if (this._closed || this.pending !== pending) return;
+        this.pending = null;
+        try { cx2?.notify?.(); } catch (_) {}
+      });
+    } catch (_) {}
     if (value) {
       run("layout.select", { stack: "panel-body", child: value });
       run("layout.show", { id: "panel" });
@@ -195,11 +203,13 @@ export default class Tabs extends View {
       /** @type {{ key: string, mode: "hide" | "rail", targetPx: number }} */
       const pendingSidebar = { key: wantKey, mode: pendMode, targetPx };
       this.pendingSidebar = pendingSidebar;
-      cx?.timer?.after?.(1000, (/** @type {any} */ cx2) => {
-        if (this.pendingSidebar !== pendingSidebar) return;
-        this.pendingSidebar = null;
-        cx2.notify();
-      });
+      try {
+        cx?.timer?.after?.(1000, (/** @type {any} */ cx2) => {
+          if (this._closed || this.pendingSidebar !== pendingSidebar) return;
+          this.pendingSidebar = null;
+          try { cx2?.notify?.(); } catch (_) {}
+        });
+      } catch (_) {}
       return true;
     };
 
@@ -329,11 +339,13 @@ export default class Tabs extends View {
         /** @type {{ wantHidden: boolean }} */
         const pendingMargin = { wantHidden };
         this.pendingMargin = pendingMargin;
-        cx?.timer?.after?.(1000, (/** @type {any} */ cx2) => {
-          if (this.pendingMargin !== pendingMargin) return;
-          this.pendingMargin = null;
-          cx2.notify();
-        });
+        try {
+          cx?.timer?.after?.(1000, (/** @type {any} */ cx2) => {
+            if (this._closed || this.pendingMargin !== pendingMargin) return;
+            this.pendingMargin = null;
+            try { cx2?.notify?.(); } catch (_) {}
+          });
+        } catch (_) {}
         run(wantHidden ? "layout.hide" : "layout.show", { id: "sheet-left-margin" });
       }
     }

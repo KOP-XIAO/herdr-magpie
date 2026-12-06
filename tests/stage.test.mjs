@@ -3155,9 +3155,11 @@ test("gateway.json auto-discovery adopts dynamic loopback ports for telemetry wh
   await o.initTarget(m.cx);
   assert.equal(o.baseUrl, "http://127.0.0.1:4425", "normalizes 0.0.0.0:4425 from gateway.json to 127.0.0.1:4425");
   assert.equal(o.remoteLabel, "localhost · 127.0.0.1:4425");
-  // Option A1: discovered custom port stays read-only telemetry; CLI writes stay restricted to default 3425
-  assert.equal(o.cliControlState().targetOk, false, "discovered custom port keeps CLI controls read-only");
-  assert.equal(o.cliControlState().writable, false);
+  // Auto-discovered custom loopback port restores CLI controls when !explicitBaseUrl
+  assert.equal(o.cliControlState().targetOk, true, "discovered custom loopback port enables CLI controls");
+  assert.equal(o.cliControlState().writable, false, "writable stays false while reconnecting");
+  o.offline = "";
+  assert.equal(o.cliControlState().writable, true, "writable unlocks once connected");
 
   // gateway.json pointing at default port 3425 (via 0.0.0.0:3425) keeps CLI controls enabled
   const mDef = await loadMod({
@@ -3193,6 +3195,8 @@ test("gateway.json auto-discovery adopts dynamic loopback ports for telemetry wh
   await oExp.initTarget(mExp.cx);
   assert.equal(oExp.baseUrl, "http://127.0.0.1:3999");
   assert.equal(probedGw, false, "explicit baseUrl skips gateway.json probe");
+  assert.equal(oExp.cliControlState().targetOk, false, "explicit non-default loopback port keeps CLI controls read-only");
+  assert.equal(oExp.cliControlState().writable, false);
 
   // Rejects non-loopback gateway.json addresses, accepts [::]:4525 & :4525
   for (const [payload, expected] of [
@@ -3451,7 +3455,7 @@ test("explicit invalid/non-local baseUrl or pre-discovery state disables targetO
   await initP;
   assert.equal(oPre.targetDiscovering, false);
   assert.equal(oPre.baseUrl, "http://127.0.0.1:4425");
-  assert.equal(oPre.cliControlState().targetOk, false, "resolved non-default port stays read-only");
+  assert.equal(oPre.cliControlState().targetOk, true, "resolved auto-discovered loopback port enables CLI controls");
 
   // 2. Explicit non-local baseUrl blocks Start Magpie
   const nonLocalHome = tmpdir("nonlocal");
@@ -7956,4 +7960,270 @@ test("auto-generated remote host · address labels normalize to empty name and r
   assert.equal(find(memTree, "gateway-toggle").__node.args.tooltip, "hive · https://••• · Switch gateway");
   assert.deepEqual(texts(find(memTree, "pick-gateway-remote-hive-mem")).slice(0, 3), ["hive", "active", "hc · https://•••"]);
   oArr.close();
+});
+
+test("pack 3 audit regressions: boot switch race, poll self-healing, corrupt backup, auto-discovered CLI controls, and lifecycle hardening", async () => {
+  // 1. poll() parks during targetDiscovering without curling DEFAULT_BASE_URL; boot coroutine switch skips duplicate _ensureLiveLoops;
+  //    _restartLiveLoops drains all 4 waiter sets (including _quotaSleepWaiters) and restarts both poll() and pollQuota().
+  const bootHome = tmpdir("pack3-boot-race");
+  fs.mkdirSync(path.join(bootHome, "mods/routing"), { recursive: true });
+  fs.writeFileSync(path.join(bootHome, "mods/routing/config.json"), JSON.stringify({
+    activeGateway: "local",
+    gateways: [{ id: "remote-box", kind: "remote", remote: "box" }],
+  }));
+  const initCfgEntered = deferred(), initCfgGate = deferred();
+  const boxDiscEntered = deferred(), boxDiscGate = deferred();
+  const curlUrls = [];
+  const longPoll4525 = deferred();
+  const mRace = await loadMod({
+    home: bootHome,
+    exec: async (cmd, args = [], opts = {}) => {
+      const j = args.join(" ");
+      if (opts?.on === "box" && j.includes("gateway.json")) {
+        boxDiscEntered.resolve();
+        await boxDiscGate.promise;
+        return { code: 0, stdout: JSON.stringify({ addr: "127.0.0.1:4525" }), stderr: "" };
+      }
+      if (j.includes("gateway.json")) return { code: 3, stdout: "", stderr: "" };
+      if (cmd === "curl") {
+        const u = args.at(-1) || "";
+        if (!u.includes("github.com")) curlUrls.push(u);
+        if (u.includes("4525/v1/magpie/trace") && u.includes("wait=1")) {
+          longPoll4525.resolve();
+          return new Promise(() => {});
+        }
+        if (u.includes("/v1/magpie/trace")) return { code: 0, stdout: '{"object":"trace","seq":1,"routes":[]}\n__HM_HTTP_STATUS__:200', stderr: "" };
+        if (u.includes("/v1/magpie/quotas")) return { code: 0, stdout: '{"data":[]}\n__HM_HTTP_STATUS__:200', stderr: "" };
+      }
+      return { code: 0, stdout: "", stderr: "" };
+    },
+  });
+  mRace.cx.sleep = (ms) => (ms >= 4000 ? new Promise(() => {}) : Promise.resolve());
+  const origReadCfg = mRace.env.readTextFile;
+  let readIdx = 0;
+  mRace.env.readTextFile = async (p) => {
+    if (p.endsWith("config.json") && ++readIdx === 1) {
+      initCfgEntered.resolve();
+      await initCfgGate.promise;
+    }
+    return origReadCfg(p);
+  };
+  const oRace = mRace.make();
+  const bootSpawn = mRace.cx.spawns.shift()(mRace.cx);
+  await initCfgEntered.promise;
+  // User switches to remote-box during initial config read; discovery hangs on box.
+  const selP = oRace.quickAddMachine("box", mRace.cx);
+  await boxDiscEntered.promise;
+  assert.equal(oRace.targetDiscovering, true);
+  // Even if poll() is invoked while targetDiscovering=true, it parks in _backoffWaiters without hitting 3425.
+  void oRace.poll(mRace.cx);
+  await flushMicrotasks(4);
+  assert.equal(oRace._backoffWaiters.size, 1, "poll() parks on _backoffWaiters while targetDiscovering=true");
+  assert.equal(curlUrls.filter((u) => u.includes("3425")).length, 0, "no premature curl to 3425 during targetDiscovering");
+
+  initCfgGate.resolve();
+  await bootSpawn;
+  assert.equal(oRace._quotaPolling, false, "boot completion does not call _ensureLiveLoops while gatewaySwitchSeq changed");
+
+  boxDiscGate.resolve();
+  await selP;
+  await longPoll4525.promise;
+  assert.equal(oRace._backoffWaiters.size, 0);
+  assert.equal(oRace._quotaPolling, true, "_restartLiveLoops starts pollQuota on discovered 4525");
+  assert.equal(curlUrls.filter((u) => u.includes("3425")).length, 0, "zero curls ever sent to default 3425");
+
+  // Also check _restartLiveLoops drains _quotaSleepWaiters and _runPostSwitchRefresh restarts dead pollQuota when _bootPollingRequested=true.
+  oRace._quotaPolling = false;
+  oRace._bootPollingRequested = true;
+  let staleSleepDrained = false;
+  oRace._quotaSleepWaiters.add(() => { staleSleepDrained = true; });
+  await oRace.selectGateway("local", mRace.cx);
+  await flushMicrotasks(6);
+  assert.equal(staleSleepDrained, true, "_restartLiveLoops drains _quotaSleepWaiters");
+  assert.equal(oRace._quotaPolling, true, "_runPostSwitchRefresh restarts dead pollQuota when _bootPollingRequested=true");
+  oRace.close();
+
+  // 2. sleepWithWaiters swallows cx.sleep rejection and poll() finally resets _livePolling=false on unexpected exit.
+  let throwInWants = false;
+  const mHeal = await loadMod({
+    exec: async () => ({ code: 7, stdout: "", stderr: "refused" }),
+  });
+  let sleepCalls = 0;
+  mHeal.cx.sleep = () => {
+    sleepCalls += 1;
+    if (sleepCalls === 1) return Promise.reject(new Error("sleep failed"));
+    return new Promise(() => {});
+  };
+  const oHeal = mHeal.make({ configReady: true });
+  const origWants = oHeal.wantsTracePolling.bind(oHeal);
+  oHeal.wantsTracePolling = (...args) => {
+    if (throwInWants) throw new Error("wants boom");
+    return origWants(...args);
+  };
+  const pHeal = oHeal.poll(mHeal.cx);
+  await flushMicrotasks(8);
+  assert.equal(sleepCalls, 2, "sleepWithWaiters swallows first rejection so poll() retries");
+  assert.equal(oHeal._livePolling, true);
+  throwInWants = true;
+  oHeal.wakeBackoff();
+  await assert.rejects(pHeal, /wants boom/);
+  assert.equal(oHeal._livePolling, false, "poll() finally resets _livePolling=false when current epoch exits unexpectedly");
+  oHeal.close();
+
+  // 3. Missing config.json + corrupt localStorage backup never locks configError.
+  const badBakHome = tmpdir("pack3-bad-bak");
+  const mBak = await loadMod({
+    home: badBakHome,
+    storage: { "routing.gateways": JSON.stringify({ activeGateway: "x", remote: "-bad-flag" }) },
+    exec: async () => ({ code: 3, stdout: "", stderr: "" }),
+  });
+  const oBak = mBak.make();
+  await oBak.initTarget(mBak.cx);
+  assert.equal(oBak.configError, false, "corrupt localStorage backup never locks configError when config.json is missing");
+  assert.equal(oBak._diskConfigCorrupt, false);
+  assert.equal(oBak.activeGatewayId, "local");
+  assert.equal(oBak.baseUrl, "http://127.0.0.1:3425");
+  oBak.close();
+
+  // 4. Auto-discovered non-default port enables setAgentModel; switchTarget clears agentWrites; stale finally skips agentMenu/notify.
+  const cliEntered = deferred(), cliGate = deferred();
+  const mCli = await loadMod({
+    exec: async (_cmd, args = []) => {
+      const j = args.join(" ");
+      if (j.includes("'claude' 'claude/sonnet'")) { cliEntered.resolve(); return cliGate.promise; }
+      return { code: 0, stdout: "" };
+    },
+  });
+  const oCli = mCli.make({
+    configReady: true,
+    loaded: true,
+    offline: "",
+    baseUrl: "http://127.0.0.1:4425",
+    discoveredBaseUrl: "http://127.0.0.1:4425",
+    explicitBaseUrl: false,
+  });
+  assert.equal(oCli.cliControlState().writable, true);
+  oCli.agentMenu = { agent: "claude", cliAgent: "claude", busy: "", error: "" };
+  const setP = oCli.setAgentModel("claude", "claude/sonnet", mCli.cx);
+  await cliEntered.promise;
+  assert.equal(oCli.agentWrites.size, 1);
+  const redrawsBeforeSwitch = mCli.cx.redraws;
+  oCli.switchTarget("http://127.0.0.1:4525", mCli.cx);
+  assert.equal(oCli.agentWrites.size, 0, "switchTarget clears agentWrites");
+  const redrawsAfterSwitch = mCli.cx.redraws;
+  oCli.agentMenu = { agent: "claude", cliAgent: "claude", busy: "keep-new", error: "" };
+  cliGate.resolve({ code: 0, stdout: "" });
+  await setP;
+  assert.ok(redrawsAfterSwitch > redrawsBeforeSwitch);
+  assert.equal(oCli.agentMenu.busy, "keep-new", "stale setAgentModel finally never overwrites new target agentMenu");
+  assert.equal(mCli.cx.redraws, redrawsAfterSwitch, "stale setAgentModel finally skips notify after targetEpoch moves");
+  oCli.close();
+
+  // 5. retryGateway demo reset, startMagpie post-discovery restart/providers, checkLatestResult close guard,
+  //    loadHcMachines 10s timeout, persistGatewaysConfig demo strip, quickAddMachine !explicitBaseUrl, and tabs-routing close().
+  const demoHome = tmpdir("pack3-retry-demo");
+  const demoCfgPath = path.join(demoHome, "mods/routing/config.json");
+  fs.mkdirSync(path.dirname(demoCfgPath), { recursive: true });
+  fs.writeFileSync(demoCfgPath, "{bad", "utf8");
+  fs.writeFileSync(path.join(demoHome, "mods/routing/demo.json"), JSON.stringify({ agents: [], accounts: [], routes: [] }));
+  const mRetryDemo = await loadMod({ home: demoHome });
+  const oRetryDemo = mRetryDemo.make({ configError: true, _livePolling: true, _bootPollingRequested: true, _quotaPolling: true });
+  fs.writeFileSync(demoCfgPath, JSON.stringify({ demo: true }));
+  await oRetryDemo.retryGateway(mRetryDemo.cx);
+  assert.equal(oRetryDemo.demo, true);
+  assert.equal(oRetryDemo._livePolling, false);
+  assert.equal(oRetryDemo._bootPollingRequested, false);
+  assert.equal(oRetryDemo._quotaPolling, false);
+  oRetryDemo.close();
+
+  // startMagpie discovery restarts live loops on 4425 and loads providers.json
+  let started4425 = false;
+  const poll4425Started = deferred();
+  const mStart = await loadMod({
+    exec: async (cmd, args = []) => {
+      const j = args.join(" ");
+      const u = args.at(-1) || "";
+      if (j.includes("'daemon' 'start'")) { started4425 = true; return { code: 0, stdout: "" }; }
+      if (j.includes("gateway.json")) return started4425 ? { code: 0, stdout: JSON.stringify({ addr: "127.0.0.1:4425" }) } : { code: 3, stdout: "" };
+      if (j.includes("providers.json")) return { code: 0, stdout: JSON.stringify({ providers: [{ id: "custom-p", icon: "openai" }] }) };
+      if (cmd === "curl" && u.includes("4425/v1/magpie/trace") && u.includes("wait=1")) {
+        poll4425Started.resolve();
+        return new Promise(() => {});
+      }
+      if (cmd === "curl" && u.includes("4425/v1/magpie/trace")) return { code: 0, stdout: '{"object":"trace","seq":1,"routes":[]}\n__HM_HTTP_STATUS__:200' };
+      if (cmd === "curl" && u.includes("4425/v1/magpie/quotas")) return { code: 0, stdout: '{"data":[]}\n__HM_HTTP_STATUS__:200' };
+      return { code: 0, stdout: "" };
+    },
+  });
+  const oStart = mStart.make({ configReady: true, offline: "Local trace error: refused", failCount: 3, _bootPollingRequested: true });
+  assert.equal(await oStart.startMagpie(mStart.cx), true);
+  await poll4425Started.promise;
+  assert.equal(oStart.providerIcons.get("custom-p"), "openai");
+  oStart.close();
+
+  // checkLatestResult after close() never increments upd.fails or writes dirty localStorage
+  const updEntered = deferred(), updGate = deferred();
+  const mUpd = await loadMod({
+    exec: async (_cmd, args = []) => {
+      if (args.join(" ").includes("github.com")) { updEntered.resolve(); return updGate.promise; }
+      return { code: 0, stdout: "" };
+    },
+  });
+  const oUpd = mUpd.make();
+  const chkP = oUpd.checkLatestResult();
+  await updEntered.promise;
+  oUpd.close();
+  updGate.reject(new Error("aborted on close"));
+  await chkP;
+  assert.equal(oUpd.upd.fails, 0, "close() during checkLatestResult does not increment upd.fails");
+  assert.equal(mUpd.store.getItem("routing.update"), null, "close() prevents dirty localStorage write");
+
+  // loadHcMachines times out after 10s and frees _hcMachinesInFlight; persistGatewaysConfig strips demo; quickAddMachine ignores explicitBaseUrl
+  let hcAttempt = 0;
+  const persistHome = tmpdir("pack3-persist");
+  const persistCfg = path.join(persistHome, "mods/routing/config.json");
+  fs.mkdirSync(path.dirname(persistCfg), { recursive: true });
+  fs.writeFileSync(persistCfg, JSON.stringify({ demo: false, activeGateway: "local", gateways: [] }));
+  const mMisc = await loadMod({
+    home: persistHome,
+    hc: async () => {
+      hcAttempt += 1;
+      if (hcAttempt === 1) return new Promise(() => {});
+      return { code: 0, stdout: JSON.stringify({ machines: [{ name: "delta" }] }), stderr: "" };
+    },
+    exec: async () => ({ code: 0, stdout: '{"object":"trace","seq":1,"routes":[]}\n__HM_HTTP_STATUS__:200' }),
+  });
+  const oMisc = mMisc.make({ configReady: true });
+  oMisc.gateways = [
+    { id: "local", kind: "local", name: "Localhost", remote: null, baseUrl: "http://127.0.0.1:3425", explicitBaseUrl: false },
+    { id: "remote-columbus-4525", kind: "remote", name: "", remote: "columbus", baseUrl: "http://127.0.0.1:4525", explicitBaseUrl: true },
+  ];
+  await oMisc.quickAddMachine("columbus", mMisc.cx);
+  assert.equal(oMisc.activeGatewayId, "remote-columbus", "quickAddMachine creates auto-discover entry instead of reusing explicitBaseUrl entry");
+  const savedCfg = JSON.parse(fs.readFileSync(persistCfg, "utf8"));
+  assert.equal("demo" in savedCfg, false, "persistGatewaysConfig strips demo key");
+
+  const hc1 = oMisc.loadHcMachines(mMisc.cx);
+  mMisc.cx.advance(10000);
+  await hc1;
+  assert.equal(oMisc._hcMachinesInFlight, null, "loadHcMachines releases _hcMachinesInFlight after 10s timeout");
+  await oMisc.loadHcMachines(mMisc.cx, { force: true });
+  assert.deepEqual(oMisc.hcMachines, ["delta"]);
+  oMisc.close();
+
+  // tabs-routing close() sets _closed, releases scroll handle, and guards timer.after callbacks
+  const mTabs = await loadTabsMod({
+    layout: () => ({ id: "root", children: [{ id: "panel", hidden: false }, { id: "panel-body", active: "routing" }] }),
+  });
+  let released = false;
+  const oTabs = new mTabs.Tabs();
+  oTabs.init();
+  oTabs.scroll.release = () => { released = true; };
+  oTabs.showPanel("routing", mTabs.cx);
+  oTabs.close();
+  assert.equal(oTabs._closed, true);
+  assert.equal(released, true);
+  const redrawsAtClose = mTabs.cx.redraws;
+  mTabs.cx.advance(1000);
+  assert.equal(mTabs.cx.redraws, redrawsAtClose, "tabs-routing timer.after callback skips notify after close()");
 });

@@ -634,7 +634,7 @@ test("offline error state renders Retry and local-only Start Magpie controls", a
   assert.deepEqual(texts(find(o.render(m.cx), "start-magpie-error")), ["Start requested — gateway not reachable yet; click Retry"]);
   o.startGatewayError = null;
 
-  // remote, invalid config, non-local baseUrl, or discovered custom port keeps Retry but hides Start Magpie
+  // remote, invalid config, non-local baseUrl, or explicit non-default port keeps Retry but hides Start Magpie
   o.remote = "prod-box";
   const remoteTree = o.render(m.cx);
   assert.notEqual(find(remoteTree, "offline-retry"), null);
@@ -647,8 +647,13 @@ test("offline error state renders Retry and local-only Start Magpie controls", a
 
   o.baseUrl = "http://127.0.0.1:4425";
   o.discoveredBaseUrl = "http://127.0.0.1:4425";
+  o.explicitBaseUrl = false;
   assert.notEqual(find(o.render(m.cx), "offline-retry"), null);
-  assert.equal(find(o.render(m.cx), "start-magpie"), null);
+  assert.notEqual(find(o.render(m.cx), "start-magpie"), null, "auto-discovered loopback port allows Start Magpie");
+
+  o.explicitBaseUrl = true;
+  assert.equal(find(o.render(m.cx), "start-magpie"), null, "explicit non-default loopback port hides Start Magpie");
+  o.explicitBaseUrl = false;
   o.baseUrl = "http://127.0.0.1:3425";
   o.discoveredBaseUrl = "";
 
