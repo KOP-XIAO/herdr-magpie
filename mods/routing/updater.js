@@ -107,6 +107,7 @@ export const updaterMethods = {
   },
 
   checkLatestResult() {
+    if (this._closed) return Promise.resolve({ moved: false, version: "", error: "" });
     if (this.updateCheckInFlight) return this.updateCheckInFlight;
     this.updateChecking = true;
     const before = this.upd.latest;
@@ -116,11 +117,13 @@ export const updaterMethods = {
       let error = "";
       try {
         version = await this.latestRelease();
+        if (this._closed) return { moved: false, version: "", error: "" };
         this.upd.checkedAt = Date.now();
         this.upd.fails = 0;
         if (version) this.upd.latest = version;
         if (version && version !== before) this.updateError = "";
       } catch (e) {
+        if (this._closed) return { moved: false, version: "", error: "" };
         this.upd.fails += 1; // offline or blocked: the kept answer stands, the retry is scheduled
         error = String(/** @type {any} */ (e)?.message ?? e) || "update check failed";
       }
@@ -129,6 +132,7 @@ export const updaterMethods = {
       if (this.updateCheckInFlight === check) {
         this.updateCheckInFlight = null;
         this.updateChecking = false;
+        if (this._closed) return;
         this.saveUpdateState();
       }
     });
