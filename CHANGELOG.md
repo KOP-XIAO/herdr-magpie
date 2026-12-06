@@ -9,6 +9,23 @@ together at one version.
 
 ## [Unreleased]
 
+## [0.15.2] - 2026-12-06
+
+### Added
+
+- **Custom port/URL support for Herdr Host multi-instance gateways**: added `parseRemoteGatewayEndpoint` and the optional `#gw-remote-port-input-wrap` field inside `renderField` (with compact `<= 24` character placeholders), tracked `explicit` vs `auto` endpoint provenance via `_gatewayEndpointKey`, displayed explicit non-default loopback endpoints as `<host>:<port>` in `gatewayToggleSpec`, and automatically routed `localhost` with a custom port to **Direct URL**.
+
+### Fixed
+
+- **Fail-closed `remote: ""` compatibility & short-hostname diagnostic redaction**: preserved fail-closed behavior for `remote: ""` (`kind: "remote"` / `baseUrl: ""`) without falling back to `Localhost`, and tightened `redactDiagnosticText` with word-boundary matching so short hostnames no longer corrupt unrelated diagnostic words.
+- **Startup discovery ordering, port-switch form preservation & `InputState` reactivity**: set `targetDiscovering` before starting trace/quota polling and cleared `_tracePauseWaiters` on transition, preserved the open gateway menu and form draft when `discoverGateway` switches ports, and wired `InputState` `change` events to trigger on-demand re-renders.
+- **Popover layout, single-flight `hc machine ls`, & offline resize guard**: added single-flight deduplication and a 15s TTL to `loadHcMachines` while moving quick-add machine chips below `+ Add remote gateway`, eliminated double nested scrolling inside `#gateway-menu-popover` with calibrated 3-field form height, and removed the redundant offline resize width override.
+- **Loopback origin path handling, strict `validateHerdrHost`, & `submitAddGateway` safety**: made `isLoopbackOrigin` compatible with URL paths, rejected IPv4 literals in `validateHerdrHost`, and added re-entrancy guards plus explicit `warning` notifications on save failure in `submitAddGateway`.
+
+### Upgrade
+
+- The `Magpie` layout and `tabs-routing` mod ship unchanged at `0.15.2` alongside the updated `routing` mod. Upgrade in-panel via the one-click version capsule (`↑ v0.15.1` → `0.15.2`), or run `curl -fsSL https://dorokuma.github.io/hm | bash` (macOS/Linux/WSL) or `irm https://dorokuma.github.io/hm.ps1 | iex` (Windows PowerShell). Existing layouts and `mods/routing/config.json` are preserved automatically.
+
 ## [0.15.1] - 2026-12-06
 
 ### Fixed
