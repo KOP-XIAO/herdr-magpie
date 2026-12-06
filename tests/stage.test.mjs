@@ -230,7 +230,7 @@ test("an off-stage 5th concurrent agent cannot push an orphaned hot seat onto th
   assert.deepEqual(o.accounts.map((a) => a.key), before);
 });
 
-test("stage pills right-anchor on wide panels, hard-truncate without ellipses, clip quota strip, and keep narrow request metrics", async () => {
+test("stage pills right-anchor on wide panels, truncate with ellipses, clip quota strip, and keep narrow request metrics", async () => {
   const m = await loadMod();
   const o = m.make({
     loaded: true,
@@ -239,10 +239,11 @@ test("stage pills right-anchor on wide panels, hard-truncate without ellipses, c
     size: { width: 500, height: 600 },
   });
 
-  // Hard truncation never appends ellipsis
+  // Truncation appends ellipsis when budget permits and fits within budget
   const cut = o.fitText("StepFun (China)", 11, 45, true);
   assert.ok(cut.length > 0 && cut.length < "StepFun (China)".length);
-  assert.ok(!cut.includes("\u2026") && !cut.includes("..."));
+  assert.ok(cut.endsWith("\u2026") && "StepFun (China)".startsWith(cut.slice(0, -1)));
+  assert.ok(o.estTextW(cut, 11, true) <= 45);
 
   o.agents = [{ id: "pig", color: "#d4b06a" }];
   o.accounts = [
@@ -296,12 +297,12 @@ test("stage pills right-anchor on wide panels, hard-truncate without ellipses, c
   const activeRow = find(tree, "req-row-1");
   const activeTexts = texts(activeRow);
   assert.ok(activeTexts.some((s) => /^3[0-9]s$/.test(s)), "active timer omits trailing ellipsis");
-  assert.ok(!activeTexts.some((s) => s.includes("\u2026") || s.includes("...")), "active row has no ellipses");
+  assert.ok(!activeTexts.some((s) => s.includes("...")), "active row never uses ASCII triple-dot ellipses");
 
   const doneRow = find(tree, "req-row-2");
   const doneTexts = texts(doneRow);
   assert.ok(doneTexts.some((s) => s.includes("99% cached")), "narrow request row preserves cache-hit stat");
-  assert.ok(!doneTexts.some((s) => s.includes("\u2026") || s.includes("...")), "narrow request row hard-truncates without ellipses");
+  assert.ok(!doneTexts.some((s) => s.includes("...")), "narrow request row never uses ASCII triple-dot ellipses");
 });
 
 test("stage card adapts height to active row count cleanly", async () => {
@@ -716,8 +717,9 @@ test("two-line request rows render route badge on line 1, live telemetry phases 
     assert.equal(narrowRow4[1], "Agy");
     assert.equal(narrowRow4[2], "→");
     assert.equal(narrowRow4[3], "Antigravity", "short enough provider name stays untruncated on line 1");
-    assert.ok(narrowRow4[4].startsWith("agy · Orche") && "agy · Orchestrator (Neon)".startsWith(narrowRow4[4]),
-      `expected meaningful prefix of badge at W=246, got ${narrowRow4[4]}`);
+    assert.ok(narrowRow4[4].startsWith("agy · Orche") && narrowRow4[4].endsWith("\u2026")
+      && "agy · Orchestrator (Neon)".startsWith(narrowRow4[4].slice(0, -1)),
+      `expected meaningful ellipsis-truncated prefix of badge at W=246, got ${narrowRow4[4]}`);
     assert.equal(narrowRow4[5], t4, "timestamp stays present at index 5 on line 1");
     assert.equal(narrowRow4[6], "417k tok · 6.5s · 53 tok/s · 100% cached");
 
@@ -750,7 +752,7 @@ test("two-line request rows render route badge on line 1, live telemetry phases 
     }
 
     for (const [id, l1, rt] of [[1, line1of(1), narrowRow1], [2, line1of(2), narrowRow2], [3, line1of(3), narrowRow3], [4, line1of(4), narrowRow4], [5, line1of(5), narrowRow5]]) {
-      assert.ok(!rt.some((s) => s.includes("\u2026") || s.includes("...")), `row ${id} has no ellipsis at W=246`);
+      assert.ok(!rt.some((s) => s.includes("...")), `row ${id} never uses ASCII triple-dot ellipses at W=246`);
       const hasBadge = l1.length === 6;
       assert.equal(l1.length, hasBadge ? 6 : 5, `row ${id} line 1 shape matches its badge presence`);
       const timeIdx = l1.length - 1;
@@ -805,7 +807,7 @@ test("request row line 1 model badge fits common model names untruncated at narr
     if (s.expectFull) {
       assert.equal(l1[4], s.model, `${s.model} fits untruncated on narrow line 1`);
     } else {
-      assert.ok(l1[4].length < s.model.length && s.model.startsWith(l1[4]));
+      assert.ok(l1[4].length < s.model.length && l1[4].endsWith("\u2026") && s.model.startsWith(l1[4].slice(0, -1)));
       const badgeEl = l1Node.__node.kids.find((k) => texts(k).includes(l1[4]));
       assert.equal(badgeEl?.__node?.args?.tooltip, s.model, "truncated badge carries full model name in tooltip");
     }
@@ -888,14 +890,17 @@ test("estTextW memoizes while matching the pre-optimization widths exactly, fitT
   o.estTextW("never-seen-string", 11, false);
   assert.equal(o._estWCache.size, freshKeyHits + 1, "a miss stores exactly one new entry");
 
-  // fitText: prefixes never exceed their budget, cache repeats are identical
+  // fitText: truncated strings append ellipsis when space permits, never exceed budget, cache repeats identically
   const budget = 45;
   const cut = o.fitText("StepFun (China)", 11, budget, true);
-  assert.ok("StepFun (China)".startsWith(cut) && cut.length < "StepFun (China)".length);
+  assert.ok(cut.endsWith("\u2026") && "StepFun (China)".startsWith(cut.slice(0, -1)) && cut.length < "StepFun (China)".length);
   assert.ok(o.estTextW(cut, 11, true) <= budget, "truncated prefix fits inside the budget");
   assert.equal(o.fitText("StepFun (China)", 11, budget, true), cut, "cached truncation repeats identically");
   assert.equal(o.fitText("short", 11, 500), "short", "a fitting string passes through whole");
   assert.equal(o.fitText("anything", 11, 0), "", "zero budget truncates to empty");
+  // When budget cannot fit 1 char + ellipsis, falls back without bare ellipsis
+  const tiny = o.fitText("OpenCode", 11, 14, true);
+  assert.ok(!tiny.includes("\u2026") && "OpenCode".startsWith(tiny) && o.estTextW(tiny, 11, true) <= 14);
 
   // Across an integer boundary in either order: estTextW is always an
   // integer, so a fractional budget of W - 0.2 truncates exactly like
@@ -917,7 +922,7 @@ test("estTextW memoizes while matching the pre-optimization widths exactly, fitT
     const [full, trimmed] = order === "int-then-frac" ? calls : [calls[1], calls[0]];
     assert.equal(full, s, `${order}: budget ${W} fits the whole string`);
     assert.notEqual(trimmed, s, `${order}: budget ${W - 0.2} truncates — estTextW only answers integers, so a width of ${W} never fits under ${W - 0.2}`);
-    assert.ok(trimmed.length < s.length && s.startsWith(trimmed), `${order}: the truncation is a real prefix`);
+    assert.ok(trimmed.endsWith("\u2026") && trimmed.length < s.length && s.startsWith(trimmed.slice(0, -1)), `${order}: the truncation is a real prefix with ellipsis`);
     assert.ok(inst.estTextW(trimmed, 11, false) <= W - 0.2, `${order}: the truncated prefix fits inside its own fractional budget`);
   }
 });
@@ -2289,8 +2294,18 @@ test("gateway switcher covers hc machine ls quick-add, InputState contract/focus
   o.toggleGatewayMenu(m.cx);
   pop = find(o.render(m.cx), "gateway-menu-popover");
   assert.equal(find(pop, "del-gateway-local"), null, "built-in Localhost cannot be deleted");
-  find(pop, `del-gateway-${lanId}`).__node.args.on_click({}, m.cx);
+  const delBtn1 = find(pop, `del-gateway-${lanId}`);
+  assert.equal(delBtn1.__node.args.h, 20, "delete button expands hitbox height to 20px");
+  assert.deepEqual(texts(delBtn1), ["×"]);
+  delBtn1.__node.args.on_click({ stop_propagation() {} }, m.cx);
+  assert.equal(o._pendingDeleteGatewayId, lanId, "first click arms inline confirmation");
+  assert.equal(o.activeGatewayId, lanId, "first click does not delete yet");
+  const popConfirm = find(o.render(m.cx), "gateway-menu-popover");
+  const delBtn2 = find(popConfirm, `del-gateway-${lanId}`);
+  assert.deepEqual(texts(delBtn2), ["Remove?"]);
+  delBtn2.__node.args.on_click({ stop_propagation() {} }, m.cx);
   while (m.cx.spawns.length) await m.cx.spawns.shift()(m.cx);
+  assert.equal(o._pendingDeleteGatewayId, null);
   assert.equal(o.activeGatewayId, "local");
   assert.equal(o.baseUrl, "http://127.0.0.1:3425");
 
@@ -8553,4 +8568,127 @@ test("pack 1 perf regressions: rgba quantization, stable recompute/geo/doneRowMo
   assert.equal(setCalls, 1, "choosePanel writes updated panels once");
   assert.equal(tv.getSavedPanels().s1, "files");
   tv.close();
+});
+
+test("pack 2 UX polish: agent ⋯ left-click opens menu, Add Gateway Tab/Shift+Tab cycling, two-step delete cancel, requests truncate(), and empty stage hint", async () => {
+  const execCalls = [];
+  const m = await loadMod({
+    home: ROOT,
+    exec: async (_cmd, args = []) => {
+      execCalls.push(args);
+      if (args.join(" ").includes("'models'")) return { code: 0, stdout: "anthropic/claude-sonnet-4\tClaude Sonnet 4" };
+      if (args.join(" ").includes("'claude'")) return { code: 0, stdout: "model: anthropic/claude-sonnet-4\neffort: high" };
+      return { code: 0, stdout: "" };
+    },
+  });
+  const o = m.make({ loaded: true, configReady: true, offline: "", remote: null, size: { width: 340, height: 600 } });
+
+  // 1. Empty connected stage renders subtle waiting prompt and hides once an agent arrives
+  const emptyTree = o.render(m.cx);
+  assert.deepEqual(texts(find(emptyTree, "stage-empty")), ["Waiting for routed requests\u2026"]);
+
+  o.agents = [{ id: "claude", color: "#d97757" }];
+  o.accounts = [{ key: "k1", name: "Work", provider: "anthropic", model: "claude-sonnet-4" }];
+  o.routes.set(1, {
+    id: 1,
+    agent: "claude",
+    model: "claude-sonnet-4",
+    time: new Date().toISOString(),
+    done: true,
+    status: 200,
+    tokens: 1200,
+    ms: 450,
+    tries: [{ id: "k1", name: "Work", provider: "anthropic", done: true, status: 200 }],
+  });
+  assert.equal(find(o.render(m.cx), "stage-empty"), null, "stage-empty hides once agents/accounts exist");
+
+  // 2. Requests done-row second-line stat uses .truncate()
+  const doneRowNode = find(o.render(m.cx), "req-row-1").__node;
+  const line2Stat = doneRowNode.kids[1].__node.kids[0].__node;
+  assert.ok(line2Stat.methods.has("truncate"), "done-row second-line stat uses .truncate()");
+
+  // 3. Hovered CLI agent pill ⋯ button opens agent menu on left-click without toggling selectedAgent
+  o.hoveredAgent = "claude";
+  const pillTree = o.render(m.cx);
+  const menuBtn = find(pillTree, "agent-menu-btn-claude").__node;
+  assert.equal(menuBtn.args.tooltip, "Quick switch model / effort");
+  assert.ok(menuBtn.methods.has("cursor_pointer") && menuBtn.methods.has("hover"));
+  let stoppedDown = 0;
+  let stoppedClick = 0;
+  menuBtn.args.on_mouse_down({}, { ...m.cx, stop_propagation: () => { stoppedDown += 1; } });
+  const spawnsBefore = m.cx.spawns.length;
+  menuBtn.args.on_click({}, { ...m.cx, stop_propagation: () => { stoppedClick += 1; } });
+  assert.equal(stoppedDown, 1, "left mouse down on ⋯ stops propagation");
+  assert.equal(stoppedClick, 1, "left click on ⋯ stops propagation");
+  assert.equal(o.selectedAgent, null, "clicking ⋯ does not toggle pill filter");
+  for (const fn of m.cx.spawns.splice(spawnsBefore)) await fn(m.cx);
+  assert.equal(o.agentMenu?.agent, "claude", "left-clicking ⋯ opens agent menu");
+  assert.ok(execCalls.some((a) => a.join(" ").includes("'models' 'claude'")));
+  o.closeMenus(m.cx);
+
+  // 4. Add Gateway form Tab / Shift+Tab focus cycling in remote and url modes
+  o.toggleGatewayMenu(m.cx);
+  o.openAddGatewayForm(m.cx);
+  assert.equal(o._gwFocusedField, "host");
+  assert.equal(o._gwHostInput.is_focused(), true);
+
+  const sendKey = (wrapId, keyEvent) => {
+    const w = find(o.render(m.cx), wrapId).__node;
+    w.args.on_key_down(keyEvent, { ...m.cx, stop_propagation() {} });
+  };
+  sendKey("gw-host-input-wrap", { keystroke: "tab" });
+  assert.equal(o._gwFocusedField, "remotePort");
+  assert.equal(o._gwRemotePortInput.is_focused(), true);
+  assert.equal(o._gwHostInput.is_focused(), false);
+
+  sendKey("gw-remote-port-input-wrap", { keystroke: "tab" });
+  assert.equal(o._gwFocusedField, "name");
+  assert.equal(o._gwNameInput.is_focused(), true);
+
+  sendKey("gw-name-input-wrap", { keystroke: "tab" });
+  assert.equal(o._gwFocusedField, "host", "Tab wraps from name back to host");
+  assert.equal(o._gwHostInput.is_focused(), true);
+
+  sendKey("gw-host-input-wrap", { keystroke: "shift-tab" });
+  assert.equal(o._gwFocusedField, "name", "Shift+Tab wraps from host back to name");
+  assert.equal(o._gwNameInput.is_focused(), true);
+
+  sendKey("gw-name-input-wrap", { key: "Tab", modifiers: { shift: true } });
+  assert.equal(o._gwFocusedField, "remotePort", "modifiers.shift + Tab moves backwards");
+  assert.equal(o._gwRemotePortInput.is_focused(), true);
+
+  o.setAddGatewayMode("url", m.cx);
+  assert.equal(o._gwFocusedField, "url");
+  sendKey("gw-url-input-wrap", { keystroke: "tab" });
+  assert.equal(o._gwFocusedField, "name");
+  sendKey("gw-name-input-wrap", { keystroke: "tab" });
+  assert.equal(o._gwFocusedField, "url");
+  sendKey("gw-url-input-wrap", { keystroke: "shift-tab" });
+  assert.equal(o._gwFocusedField, "name");
+  o.cancelAddGateway(m.cx);
+
+  // 5. Two-step delete confirmation cancels cleanly on popover background click or menu close
+  o.gateways = [
+    { id: "local", kind: "local", name: "Localhost", remote: null, baseUrl: "http://127.0.0.1:3425" },
+    { id: "remote-a", kind: "remote", name: "Box A", remote: "box-a", baseUrl: "http://127.0.0.1:3425" },
+    { id: "remote-b", kind: "remote", name: "Box B", remote: "box-b", baseUrl: "http://127.0.0.1:3425" },
+  ];
+  let pop = find(o.render(m.cx), "gateway-menu-popover");
+  find(pop, "del-gateway-remote-a").__node.args.on_click({ stop_propagation() {} }, m.cx);
+  assert.equal(o._pendingDeleteGatewayId, "remote-a");
+  assert.deepEqual(texts(find(o.render(m.cx), "del-gateway-remote-a")), ["Remove?"]);
+  // Clicking another gateway's delete arms that gateway instead of deleting either
+  find(o.render(m.cx), "del-gateway-remote-b").__node.args.on_click({ stop_propagation() {} }, m.cx);
+  assert.equal(o._pendingDeleteGatewayId, "remote-b");
+  assert.equal(o.gateways.length, 3);
+  // Clicking popover body cancels pending delete
+  find(o.render(m.cx), "gateway-menu-popover").__node.args.on_mouse_down({ stop_propagation() {} }, m.cx);
+  assert.equal(o._pendingDeleteGatewayId, null);
+  assert.deepEqual(texts(find(o.render(m.cx), "del-gateway-remote-b")), ["×"]);
+  // Closing menu also clears pending delete
+  find(o.render(m.cx), "del-gateway-remote-a").__node.args.on_click({ stop_propagation() {} }, m.cx);
+  assert.equal(o._pendingDeleteGatewayId, "remote-a");
+  o.closeMenus(m.cx);
+  assert.equal(o._pendingDeleteGatewayId, null);
+  o.close();
 });

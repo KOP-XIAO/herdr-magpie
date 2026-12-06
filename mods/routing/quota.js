@@ -1303,8 +1303,12 @@ export const quotaMethods = {
       if (!rows.length) rows.push(div().text_size(10).text_color(t.dim).child("No quota reported yet."));
       const panelH = this.viewportHeight?.() || 0;
       const stageH = this.geometry().H;
+      const minReqH = 96;
+      const avail = panelH > 0
+        ? Math.min(panelH - stageH - 148 - minReqH, Math.floor((panelH - stageH - 180) * 0.55))
+        : 360;
       const quotaBodyMaxH = panelH > 0
-        ? Math.max(110, Math.min(360, Math.floor((panelH - stageH - 180) * 0.55)))
+        ? Math.max(56, Math.min(360, avail))
         : 360;
       const body = div().relative().max_h(quotaBodyMaxH).min_h(0).flex_shrink(1)
         .child(v_flex().id("quota-body").max_h(quotaBodyMaxH).min_h(0).flex_shrink(1)
@@ -1348,7 +1352,8 @@ export const quotaMethods = {
           .on_click((_, cx2) => { this.quotaOpen = true; this.hoveredQuotaProv = null; this.saveQuotaPrefs(); cx2.notify(); })
           .child(h_flex().id("quota-summary-clip").flex_1().min_w(0).gap(8).items_center().overflow_hidden()
             .when(summaryChips.length > 0, el => el.children(summaryChips))
-            .when(!summaryChips.length, el => el.child(div().text_size(9).text_color(t.dim).child("Loading provider quotas…"))))
+            .when(!summaryChips.length, el => el.child(div().text_size(9).text_color(t.dim)
+              .child(this.quotasAt > 0 ? "No quota reported yet." : "Loading provider quotas…"))))
           .when(M.overflowCount > 0, el => el.child(div().id("quota-summary-more")
             .px(4).py(0.5).rounded(4).bg(sf.innerChipBg).border(1).border_color(t.border)
             .text_size(8).text_color(t.dim).flex_none()

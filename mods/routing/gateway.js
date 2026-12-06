@@ -491,6 +491,7 @@ export const gatewayMethods = {
 
   switchTarget(nextBaseUrl, cx = null, opts = {}) {
     const { preserveGatewayMenu = false } = opts;
+    this._pendingDeleteGatewayId = null;
     this.baseUrl = nextBaseUrl;
     this.targetEpoch += 1;
     this.traceGen += 1;
@@ -1010,6 +1011,7 @@ export const gatewayMethods = {
 
   toggleGatewayMenu(cx) {
     if (this._closed) return;
+    this._pendingDeleteGatewayId = null;
     const stageHoverCleared = this.hoveredAcct !== null || this.hoveredAgent !== null;
     this.agentMenuGen += 1;
     this.agentMenu = null;
@@ -1043,6 +1045,7 @@ export const gatewayMethods = {
 
   openAddGatewayForm(cx) {
     if (this._closed || this.demo) return;
+    this._pendingDeleteGatewayId = null;
     this.addGatewayOpen = true;
     this.addGatewayError = "";
     this.ensureGatewayInputs();
@@ -1050,8 +1053,40 @@ export const gatewayMethods = {
     try { cx?.notify?.(); } catch (_) {}
   },
 
+  cycleGatewayFormFocus(currentKey, reverse = false, cx = null) {
+    if (this._closed || this.demo || !this.addGatewayOpen) return false;
+    this.ensureGatewayInputs();
+    const fields = this.addGatewayMode === "url"
+      ? [
+          { key: "url", input: this._gwUrlInput },
+          { key: "name", input: this._gwNameInput },
+        ]
+      : [
+          { key: "host", input: this._gwHostInput },
+          { key: "remotePort", input: this._gwRemotePortInput },
+          { key: "name", input: this._gwNameInput },
+        ];
+    const activeKey = currentKey || this._gwFocusedField || fields[0].key;
+    const idx = Math.max(0, fields.findIndex((f) => f.key === activeKey));
+    const nextIdx = reverse
+      ? (idx - 1 + fields.length) % fields.length
+      : (idx + 1) % fields.length;
+    const prevField = fields[idx];
+    const nextField = fields[nextIdx];
+    const target = nextField?.input;
+    if (!target) return false;
+    if (prevField?.input && prevField.input !== target) {
+      try { prevField.input.blur?.(); } catch (_) {}
+    }
+    this._gwFocusedField = nextField.key;
+    try { target.focus?.(); } catch (_) {}
+    try { cx?.notify?.(); } catch (_) {}
+    return true;
+  },
+
   setAddGatewayMode(mode, cx) {
     if (this._closed || this.demo) return;
+    this._pendingDeleteGatewayId = null;
     const nextMode = mode === "url" ? "url" : "remote";
     this.addGatewayMode = nextMode;
     this.addGatewayError = "";
@@ -1382,6 +1417,7 @@ export const gatewayMethods = {
 
   async selectGateway(id, cx) {
     if (this._closed) return false;
+    this._pendingDeleteGatewayId = null;
     if (!this.gateways?.length) this.gateways = [createLocalGateway()];
     const gw = this.gateways.find((g) => g.id === id);
     if (!gw) return false;
@@ -1413,6 +1449,7 @@ export const gatewayMethods = {
 
   async quickAddMachine(machineName, cx) {
     if (this._closed || this.demo) return false;
+    this._pendingDeleteGatewayId = null;
     const hv = validateHerdrHost(machineName);
     if (!hv.ok || hv.host.toLowerCase() === "localhost") return false;
     if (!this.gateways?.length) this.gateways = [createLocalGateway()];
@@ -1431,6 +1468,7 @@ export const gatewayMethods = {
 
   async submitAddGateway(cx) {
     if (this._closed || this.demo || !this.addGatewayOpen) return false;
+    this._pendingDeleteGatewayId = null;
     if (!this.gateways?.length) this.gateways = [createLocalGateway()];
     const customName = String(this._gwNameInput?.value?.() || "").trim().slice(0, 64);
     /** @param {ReturnType<typeof parseDirectGatewayUrl>} parsed */
@@ -1532,6 +1570,7 @@ export const gatewayMethods = {
 
   async deleteGateway(id, cx) {
     if (this._closed || this.demo || !id || id === "local") return false;
+    this._pendingDeleteGatewayId = null;
     if (!this.gateways?.length) return false;
     const idx = this.gateways.findIndex((g) => g.id === id && g.id !== "local" && g.kind !== "local");
     if (idx < 0) return false;

@@ -721,6 +721,11 @@ export const stageMethods = {
   renderStageChildren({ t, pal, sf, g, liveAgents, liveSeats, hasLive, hovering, focusAgent, focusAcct, animNow, now }) {
     /** @type {import("gpui-kit").Element[]} */
     const children = [];
+    if (!this.offline && this.agents.length === 0 && this.accounts.length === 0) {
+      children.push(div().id("stage-empty").absolute().inset_0().flex().items_center().justify_center()
+        .text_size(10.5).text_color(t.dim).opacity(0.7)
+        .child("Waiting for routed requests\u2026"));
+    }
     const orderedWires = this.offline ? [] : this.stageWires();
     this._streamFocusFlow = this.stageStyle === "stream" && !this.offline && hovering
       && orderedWires.some((/** @type {any} */ w) =>
@@ -1013,8 +1018,17 @@ export const stageMethods = {
         .child(div().text_size(11).font_semibold().min_w(0).overflow_hidden().whitespace_nowrap()
           .text_color(ticked ? t.accent : (on || hovered || selected) ? t.foreground : t.muted)
           .child(g.agentTxts?.[i] ?? this.fitText(agentLabel(a.id), 11, Math.max(12, g.agentW - 29), true)))
-        .when(showCliHint, el => el.child(div().absolute().right(3).top(4).bottom(4).px(3).rounded(4)
-          .bg((selected && t.selected) ? t.selected : t.raised).flex().items_center().text_size(10).text_color(t.muted).child("⋯"))));
+        .when(showCliHint, el => el.child(div().id(`agent-menu-btn-${a.id}`).absolute().right(3).top(4).bottom(4).px(3).rounded(3)
+          .bg((selected && t.selected) ? t.selected : t.raised).flex().items_center().text_size(10).text_color(t.muted)
+          .cursor_pointer()
+          .hover(s => s.bg(t.hover).text_color(t.foreground))
+          .tooltip("Quick switch model / effort")
+          .on_mouse_down("left", (_e, cx2) => cx2.stop_propagation())
+          .on_click((_, cx2) => {
+            cx2.stop_propagation();
+            this.spawnAction(this._asyncCx || cx2, (/** @type {any} */ cx3) => this.openAgentMenu(a.id, i, cx3));
+          })
+          .child("⋯"))));
     }
 
     const {

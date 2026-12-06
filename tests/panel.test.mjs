@@ -418,8 +418,17 @@ test("the brand zone's pill is inert until the config is ready and stays inside 
 
   hover(o, cx, "open-magpie");
   hover(o, cx, "brand-version-slot");
+  o.size = { width: 348, height: 200 };
+  assert.equal(find(o.render(cx), "gateway-toggle-label"), null, "<=348px brand hover keeps gateway toggle collapsed");
+  o.size = { width: 349, height: 200 };
+  assert.equal(find(o.render(cx), "gateway-toggle-label")?.__node.args.max_w, 120);
+  hover(o, cx, "open-magpie", false);
+  hover(o, cx, "brand-version-slot", false);
+  cx.advance(180);
   o.size = { width: 281, height: 200 };
   assert.equal(find(o.render(cx), "gateway-toggle-label")?.__node.args.max_w, 120);
+  hover(o, cx, "open-magpie");
+  hover(o, cx, "brand-version-slot");
   o.remote = null;
   o.activeGatewayId = "local";
   o.baseUrl = "http://127.0.0.1:3425";
@@ -1394,5 +1403,71 @@ test("pack 4 masked: updateMod redacts error state/toast and popovers re-redact 
   assert.doesNotMatch(maskedTip, /proxyuser|proxypass|internal\.corp\.net|John Doe/);
   assert.doesNotMatch(maskedCard, /proxyuser|proxypass|internal\.corp\.net|John Doe/);
   assert.ok(maskedTip.includes("[redacted-url]") && maskedCard.includes("/Users/[redacted]/.config"));
+  o.close();
+});
+
+test("pack 2 UX polish: narrow Requests header keeps toggle-masked unclipped, offline exposes toggle-masked, and popovers use viewportWidth", async () => {
+  const { o, cx } = await demo();
+  o.demo = false;
+  o.offline = "";
+  o.configReady = true;
+  o.modVersion = "0.15.9";
+  o.gateways = [
+    { id: "local", kind: "local", name: "Localhost", remote: null, baseUrl: "http://127.0.0.1:3425" },
+    { id: "remote-prod", kind: "remote", name: "Work-Production-US", remote: "prod-us", baseUrl: "http://127.0.0.1:3425" },
+  ];
+  o.activeGatewayId = "remote-prod";
+  o.remote = "prod-us";
+  o.remoteLabel = "Work-Production-US";
+
+  // 1. Narrow 280px panel with filter chip + active + error keeps #requests-filters shrinkable and #toggle-masked visible with hitbox
+  o._rawPanelWidth = 280;
+  o.size = { width: 246, height: 200 };
+  o.selectedAgent = "claude";
+  const routes = [...o.routes.values()];
+  routes[0].agent = "claude";
+  routes[0].done = false;
+  routes[1].agent = "claude";
+  routes[1].done = true;
+  routes[1].status = 502;
+  const narrowTree = o.render(cx);
+  const filters = find(narrowTree, "requests-filters").__node;
+  const clearChip = find(narrowTree, "clear-filter").__node;
+  const maskedBtn = find(narrowTree, "toggle-masked").__node;
+  assert.ok(filters.methods.has("flex_1") && filters.args.min_w === 0 && filters.methods.has("overflow_hidden"),
+    "filter chip container shrinks inside requests-header");
+  assert.ok(clearChip.methods.has("flex_shrink") && clearChip.methods.has("overflow_hidden"));
+  assert.ok(find(narrowTree, "filter-active") && find(narrowTree, "filter-errors"));
+  assert.ok(maskedBtn.methods.has("flex_none") && maskedBtn.methods.has("px") && maskedBtn.methods.has("py")
+    && maskedBtn.methods.has("rounded") && maskedBtn.methods.has("hover"),
+    "toggle-masked stays flex_none with interactive hitbox padding and hover");
+
+  // 2. Online viewportWidth (340px panel vs 306px inner stage) yields brand hover to avoid overlap and sizes popovers from viewportWidth
+  o._rawPanelWidth = 340;
+  o.size = { width: 306, height: 200 };
+  hover(o, cx, "open-magpie");
+  hover(o, cx, "brand-version-slot");
+  cx.advance(250);
+  const tree340 = o.render(cx);
+  assert.equal(find(tree340, "gateway-toggle-label"), null, "online 340px panel collapses gateway label when brand slot opens");
+  assert.equal(find(tree340, "brand-notes-card").__node.args.w, 264, "brand-notes-card uses 340px viewportWidth, not 306px stage width");
+  o.gatewayMenuOpen = true;
+  o._rawPanelWidth = 280;
+  o.size = { width: 246, height: 200 };
+  assert.equal(find(o.render(cx), "gateway-menu-popover").__node.args.w, 260, "gateway-menu-popover uses 280px viewportWidth (280 - 20), not 246 - 20");
+  o.closeMenus(cx);
+
+  // 3. Offline recoverable fault exposes #toggle-masked so users can unmask diagnostics
+  o.offline = "Local trace error: connection refused";
+  o.failCount = 2;
+  o.startGatewayError = { kind: "exit", code: 2, raw: "/Users/alice/secret boom" };
+  o.masked = true;
+  const offTree1 = o.render(cx);
+  const offMask = find(offTree1, "toggle-masked");
+  assert.ok(offMask, "offline action bar includes toggle-masked");
+  assert.deepEqual(texts(find(offTree1, "start-magpie-error")), ["Failed to start Magpie (exit 2)"]);
+  offMask.__node.args.on_click({ stop_propagation() {} }, cx);
+  assert.equal(o.masked, false);
+  assert.deepEqual(texts(find(o.render(cx), "start-magpie-error")), ["/Users/alice/secret boom"]);
   o.close();
 });
