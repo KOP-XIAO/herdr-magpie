@@ -307,7 +307,7 @@ function walk(dir, res = []) {
   }
   return res.sort();
 }
-const re = /from\s+["\x27]node:|require\s*\(|\bBuffer\b/g;
+const re = /\bfrom\s*["\x27]node:|(?<![.\w$])import\s*(?:\(\s*["\x27`]|["\x27])node:|(?<![.\w$])require\s*\(|\bBuffer\b/g;
 const hits = [];
 for (const f of walk("mods")) {
   const clean = stripComments(fs.readFileSync(f, "utf8"));

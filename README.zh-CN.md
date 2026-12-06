@@ -214,9 +214,8 @@ herdr-magpie/
 │       ├── foot-left.svg           # 激活标签左下角反圆角贴底件
 │       ├── foot-right.svg          # 激活标签右下角反圆角贴底件
 │       └── win-*.svg               # 自包含的窗口控制图标
-├── tests/                          # node --test tests/*.test.mjs（见 tests/README.md）
+├── tests/                          # node --test tests/*.test.mjs
 ├── scripts/release-check.sh        # 发布门禁
-├── RECIPE.md                       # Herdr 布局与 mod 构建规范
 ├── install.sh                      # 一键安装与校验脚本（Linux 与 macOS）
 └── install.ps1                     # 一键安装与校验脚本（Windows）
 ```
@@ -238,7 +237,7 @@ cd herdr-magpie
 .\install.ps1
 ```
 
-离线测试套件：`node --test tests/*.test.mjs`（见 `tests/README.md`）；Herdr 布局与 mod 构建规范见 `RECIPE.md`。
+离线测试套件：`node --test tests/*.test.mjs`。
 
 </details>
 
