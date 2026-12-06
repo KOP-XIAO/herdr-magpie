@@ -561,7 +561,10 @@ export const popoverMethods = {
       const hideListForForm = Boolean(
         addOpen && gwPos.maxH != null && gwPos.maxH < Math.max(260, 40 + cfgWarnH + formH + 56),
       );
-      const gwScrollable = hideListForForm;
+      const compactOverflow = Boolean(
+        !addOpen && gwPos.maxH != null && gwPos.maxH < (40 + cfgWarnH + quickH + formH + 48),
+      );
+      const gwScrollable = hideListForForm || compactOverflow;
       const gwListMaxH = gwPos.maxH != null
         ? Math.min(220, Math.max(48, gwPos.maxH - 40 - cfgWarnH - quickH - formH))
         : 220;
@@ -585,7 +588,9 @@ export const popoverMethods = {
         .when(Boolean(this.configError), el => el.child(
           div().id("gateway-config-warning").text_size(8.5).text_color(pal.warn)
             .child("config.json is invalid — pick Localhost for this session, or add/save a gateway to back up & repair.")))
-        .when(!hideListForForm, el => el.child(v_flex().id("gateway-menu-list").max_h(gwListMaxH).min_h(0).flex_shrink(1).overflow_y_scroll().gap(4)
+        .when(!hideListForForm, el => el.child(v_flex().id("gateway-menu-list").gap(4)
+          .when(!compactOverflow, el => el.max_h(gwListMaxH).min_h(0).flex_shrink(1).overflow_y_scroll())
+          .when(compactOverflow, el => el.flex_none())
           .children(gateways.map((gw) => {
             const isCur = !this.configError && gw.id === this.activeGatewayId;
             const pres = this.gatewayItemDisplay(gw);

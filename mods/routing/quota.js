@@ -840,30 +840,32 @@ export const quotaMethods = {
   },
 
   async pollQuota(cx) {
+    const myQuotaEpoch = (this.quotaPollEpoch = (this.quotaPollEpoch || 0) + 1);
+    this.quotaPaused = false;
     this._quotaPolling = true;
     try {
-      while (!this._closed) {
+      while (!this._closed && myQuotaEpoch === this.quotaPollEpoch) {
         if (!this.wantsQuotaPolling()) {
           this.quotaPaused = true;
           await this.waitForQuotaResume();
+          if (this._closed || myQuotaEpoch !== this.quotaPollEpoch) return;
           this.quotaPaused = false;
-          if (this._closed) return;
           continue;
         }
         if (this.configError || this.targetDiscovering || !parseDirectGatewayUrl(this.baseUrl).ok) {
           await new Promise((r) => { this._quotaSleepWaiters.add(r); });
-          if (this._closed) return;
+          if (this._closed || myQuotaEpoch !== this.quotaPollEpoch) return;
           continue;
         }
         const fetchEpoch = this.targetEpoch;
         try { await this.fetchQuotas(cx); } catch (_) { /* keep the last numbers */ }
-        if (this._closed) return;
+        if (this._closed || myQuotaEpoch !== this.quotaPollEpoch) return;
         if (this.targetEpoch !== fetchEpoch) continue;
         let sleepBase = 0;
         const panelVisible = this.isPanelVisible();
         let isBg = !panelVisible;
         let nextWait = panelVisible ? QUOTA_POLL_MS : QUOTA_POLL_BG_MS;
-        while (!this._closed) {
+        while (!this._closed && myQuotaEpoch === this.quotaPollEpoch) {
           if (nextWait <= 0 || this.targetEpoch !== fetchEpoch) break;
           sleepBase = Date.now();
           this._quotaSleepIsBg = isBg;
@@ -873,7 +875,7 @@ export const quotaMethods = {
           } finally {
             this._quotaSleepIsBg = false;
           }
-          if (this._closed) return;
+          if (this._closed || myQuotaEpoch !== this.quotaPollEpoch) return;
           if (this.targetEpoch !== fetchEpoch) break;
           if (!this.wantsQuotaPolling()) break;
           if (this._quotaSleepShortened && this.isPanelVisible()) {
@@ -885,7 +887,9 @@ export const quotaMethods = {
         }
       }
     } finally {
-      this._quotaPolling = false;
+      if (myQuotaEpoch === this.quotaPollEpoch) {
+        this._quotaPolling = false;
+      }
     }
   },
 
