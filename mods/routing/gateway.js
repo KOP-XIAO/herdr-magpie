@@ -424,6 +424,13 @@ export const gatewayMethods = {
     this.providerOrder = [];
     this.accountOrder = {};
     this.masked = d.masked !== false;
+    this.alertsEnabled = d.alertsEnabled !== false;
+    this.updateChecking = false;
+    this.updateBusy = false;
+    this.updateError = "";
+    this.upd = { latest: "", checkedAt: 0, triedAt: 0, fails: 0, seen: "" };
+    this.relNotes = { items: [], fetchedAt: 0, triedAt: 0, fails: 0, missedVer: "", misses: 0 };
+    this.releaseNotesLoading = false;
     this.loaded = true;
     this.configReady = true;
     this.offline = "";
@@ -1032,13 +1039,6 @@ export const gatewayMethods = {
     this.blurAndClearGatewayInputs();
     if (!this._closed) {
       try { cx?.notify?.(); } catch (_) {}
-    }
-  },
-
-  handleGatewayEscape(cx) {
-    cx?.stop_propagation?.();
-    if (this.addGatewayOpen) {
-      this.cancelAddGateway(cx);
       try {
         cx?.timer?.after?.(0, () => {
           if (!this._closed && this.gatewayMenuOpen && !this.addGatewayOpen) {
@@ -1046,6 +1046,13 @@ export const gatewayMethods = {
           }
         });
       } catch (_) {}
+    }
+  },
+
+  handleGatewayEscape(cx) {
+    cx?.stop_propagation?.();
+    if (this.addGatewayOpen) {
+      this.cancelAddGateway(cx);
       return;
     }
     this.closeMenus(cx);
@@ -1142,6 +1149,23 @@ export const gatewayMethods = {
         const wasHydrated = this._gatewaysHydrated;
         this._hydrateInitialGatewaysIfNeeded(snap, inspected);
         if (!wasHydrated && this._gatewaysHydrated) this.notifyAll(this._asyncCx);
+        if (this._gatewaysHydrated === true && inspected && !inspected.corrupt && inspected.norm) {
+          if (!this.gateways?.length) this.gateways = [createLocalGateway()];
+          const existingIds = new Set(this.gateways.map((g) => g?.id).filter(Boolean));
+          const existingEps = new Set(this.gateways.map((g) => this._gatewayEndpointKey(g)));
+          let mergedDisk = false;
+          for (const dg of inspected.norm.gateways || []) {
+            if (!dg || dg.id === "local" || dg.kind === "local") continue;
+            const ep = this._gatewayEndpointKey(dg);
+            if (existingIds.has(dg.id) || existingEps.has(ep)) continue;
+            if (this._deletedGatewayIds?.has(dg.id) || this._deletedGatewayEndpoints?.has(ep)) continue;
+            this.gateways.push({ ...dg });
+            existingIds.add(dg.id);
+            existingEps.add(ep);
+            mergedDisk = true;
+          }
+          if (mergedDisk) this.notifyAll(this._asyncCx);
+        }
         if (snap.status === "missing" && (this.gateways?.length || 0) <= 1 && this.activeGatewayId === "local" && !allowOverwriteCorrupt) {
           this.saveGatewaysBackup();
           return true;
@@ -1225,6 +1249,7 @@ export const gatewayMethods = {
     this.localProviderIcons = new Map();
     this.providerIcons = new VersionedIconMap();
     this.agentWrites.clear();
+    this._startGatewaySeq = (this._startGatewaySeq || 0) + 1;
     this.startingGateway = false;
     this.targetDiscovering = !this.explicitBaseUrl;
     this._ensureModVersion(cx || this._asyncCx);
@@ -1542,6 +1567,12 @@ export const gatewayMethods = {
             this.configError = false;
             this._diskConfigCorrupt = false;
             this.demo = true;
+            this.pollEpoch = (this.pollEpoch || 0) + 1;
+            this.quotaPollEpoch = (this.quotaPollEpoch || 0) + 1;
+            this.drainWaiters?.(this._tracePauseWaiters);
+            this.drainWaiters?.(this._quotaPauseWaiters);
+            this.wakeBackoff?.();
+            this.wakeQuotaSleep?.();
             this.stopFrameTimer();
             if (typeof this._idleTimer?.cancel === "function") {
               try { this._idleTimer.cancel(); } catch (_) {}
@@ -1628,6 +1659,7 @@ export const gatewayMethods = {
 
   async startMagpie(cx) {
     if (this._closed || this.remote || this.startingGateway || !this.cliControlState().targetOk) return false;
+    const mySeq = (this._startGatewaySeq = (this._startGatewaySeq || 0) + 1);
     const startEpoch = this.targetEpoch;
     const startOkSeq = this.traceOkSeq;
     this.startingGateway = true;
@@ -1640,7 +1672,8 @@ export const gatewayMethods = {
       if (!this.remote && this.isWindows()) {
         const ps = "$cmd = Get-Command magpie -ErrorAction SilentlyContinue;"
           + " if (-not $cmd) { [Console]::Error.WriteLine('magpie not found on PATH'); exit 127 };"
-          + " Start-Process -FilePath $cmd.Source -ArgumentList 'tray' -WindowStyle Hidden";
+          + " try { Start-Process -FilePath $cmd.Source -ArgumentList 'tray' -WindowStyle Hidden -ErrorAction Stop }"
+          + " catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }";
         r = await exec("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", ps], this.execOpts(10000));
         if (this._closed) return false;
       } else {
@@ -1714,7 +1747,9 @@ export const gatewayMethods = {
       }
       return false;
     } finally {
-      this.startingGateway = false;
+      if (mySeq === this._startGatewaySeq) {
+        this.startingGateway = false;
+      }
       if (!this._closed) {
         try { cx?.notify?.(); } catch (_) { /* keep lock released even if notify throws */ }
       }

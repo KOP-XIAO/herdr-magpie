@@ -1,0 +1,3 @@
+*.sh text eol=lf
+VERSION text eol=lf
+mods/routing/VERSION text eol=lf

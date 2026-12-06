@@ -2118,7 +2118,7 @@ test("gateway switcher covers hc machine ls quick-add, InputState contract/focus
   await oCheck.loadHcMachines(mCheck.cx);
   assert.equal(hcCallsInCheck, 0);
 
-  const InputMod = globalThis.__herdrMagpie[Object.keys(globalThis.__herdrMagpie).at(-1)].mods["gpui-base"];
+  const InputMod = mCheck.mods["gpui-base"];
   const probeState = InputMod.InputState.new({ value: "x" });
   for (const forbidden of ["on_key_down", "on_mouse_down", "track_focus"]) {
     assert.throws(() => InputMod.Input.new(probeState)[forbidden](() => {}), /forbidden by GPUI host contract/);
@@ -4123,7 +4123,7 @@ test("switching gateways isolates in-flight single-flight slots, routes, icons, 
     writeTextFile: async (p, text, expected) => {
       const cur = fs.existsSync(p) ? fs.readFileSync(p, "utf8") : null;
       assert.equal(cur, expected);
-      if (p === chainCfg && ++cfgWriteCalls === 1) {
+      if (path.resolve(p) === path.resolve(chainCfg) && ++cfgWriteCalls === 1) {
         repairWriteEntered.resolve();
         await repairWriteGate.promise;
       }
@@ -7076,7 +7076,7 @@ test("unhydrated gateway switch during initial config read preserves disk/backup
   });
   const baseRead = mHyd.env.readTextFile;
   mHyd.env.readTextFile = async (p) => {
-    if (p === hydCfg && ++reads === 1) {
+    if (path.resolve(p) === path.resolve(hydCfg) && ++reads === 1) {
       read1Entered.resolve();
       const raw = fs.readFileSync(p, "utf8");
       await read1Gate.promise;
@@ -7122,7 +7122,7 @@ test("unhydrated gateway switch during initial config read preserves disk/backup
   }));
   const baseBakRead = mBak.env.readTextFile;
   mBak.env.readTextFile = async (p) => {
-    if (p === bakCfg && ++missReads === 1) {
+    if (path.resolve(p) === path.resolve(bakCfg) && ++missReads === 1) {
       missEntered.resolve();
       await missGate.promise;
     }
@@ -7159,7 +7159,7 @@ test("unhydrated gateway switch during initial config read preserves disk/backup
   const mDedup = await loadMod({ home: dedupHome, exec: async () => ({ code: 0, stdout: "{}" }) });
   const baseDedupRead = mDedup.env.readTextFile;
   mDedup.env.readTextFile = async (p) => {
-    if (p === dedupCfg) { dEntered.resolve(); await dGate.promise; }
+    if (path.resolve(p) === path.resolve(dedupCfg)) { dEntered.resolve(); await dGate.promise; }
     return baseDedupRead(p);
   };
   const oDedup = mDedup.make({ offline: "", pollPaused: true });
@@ -7193,7 +7193,7 @@ test("unhydrated gateway switch during initial config read preserves disk/backup
   const mTomb = await loadMod({ home: tombHome, exec: async () => ({ code: 0, stdout: "{}" }) });
   const baseTombRead = mTomb.env.readTextFile;
   mTomb.env.readTextFile = async (p) => {
-    if (p === tombCfg) { tEntered.resolve(); await tGate.promise; }
+    if (path.resolve(p) === path.resolve(tombCfg)) { tEntered.resolve(); await tGate.promise; }
     return baseTombRead(p);
   };
   const oTomb = mTomb.make({ offline: "", pollPaused: true });
@@ -7776,4 +7776,101 @@ test("v0.15.6 bugfixes: retryGateway config reload & poll restart, hung pollQuot
   assert.ok(tallPop.__node.methods.has("overflow_hidden") && !tallPop.__node.methods.has("overflow_y_scroll"), "tall !addOpen restores outer overflow_hidden");
   assert.ok(tallList.__node.methods.has("overflow_y_scroll"), "tall !addOpen keeps single inner scroll on list");
   oUi.close();
+});
+
+test("audit real-bugs regressions: disk gateway merge, configError->demo epoch bump, cancelAddGateway focus, utils bounds, and savePanel quota guard", async () => {
+  // 1. persistGatewaysConfig merges externally added disk gateways while honoring deleted tombstones.
+  const mergeHome = tmpdir("gw-disk-merge");
+  const mergeCfg = path.join(mergeHome, "mods/routing/config.json");
+  fs.mkdirSync(path.dirname(mergeCfg), { recursive: true });
+  fs.writeFileSync(mergeCfg, JSON.stringify({
+    activeGateway: "local",
+    gateways: [
+      { id: "local", kind: "local", name: "Localhost", baseUrl: "http://127.0.0.1:3425" },
+      { id: "r-old", kind: "remote", remote: "old-box" },
+    ],
+  }, null, 2));
+  const mMerge = await loadMod({ home: mergeHome, exec: async () => ({ code: 0, stdout: '{"object":"trace","seq":1,"routes":[]}\n__HM_HTTP_STATUS__:200' }) });
+  const oMerge = mMerge.make({ offline: "", pollPaused: true });
+  await oMerge.initTarget(mMerge.cx);
+  // External editor adds r-ext to config.json while panel is running; user adds r-new and deletes r-old.
+  fs.writeFileSync(mergeCfg, JSON.stringify({
+    activeGateway: "local",
+    gateways: [
+      { id: "local", kind: "local", name: "Localhost", baseUrl: "http://127.0.0.1:3425" },
+      { id: "r-old", kind: "remote", remote: "old-box" },
+      { id: "r-ext", kind: "url", name: "External", baseUrl: "http://10.0.0.42:3425" },
+    ],
+  }, null, 2));
+  await oMerge.deleteGateway("r-old", mMerge.cx);
+  await oMerge.quickAddMachine("new-box", mMerge.cx);
+  const mergedDisk = JSON.parse(fs.readFileSync(mergeCfg, "utf8"));
+  const mergedIds = mergedDisk.gateways.map((g) => g.id);
+  assert.ok(mergedIds.includes("r-ext"), "externally added disk gateway is preserved on persist");
+  assert.ok(mergedIds.includes("remote-new-box"), "newly added gateway is persisted");
+  assert.equal(mergedIds.includes("r-old"), false, "deleted gateway tombstone is not resurrected from disk");
+
+  // 2. retryGateway from configError into demo mode bumps pollEpoch & quotaPollEpoch and drains pause waiters.
+  const demoHome = tmpdir("gw-retry-demo");
+  const demoCfg = path.join(demoHome, "mods/routing/config.json");
+  fs.mkdirSync(path.dirname(demoCfg), { recursive: true });
+  fs.writeFileSync(demoCfg, "{ invalid json");
+  fs.copyFileSync(path.join(ROOT, "mods/routing/demo.json"), path.join(demoHome, "mods/routing/demo.json"));
+  const mDemo = await loadMod({ home: demoHome, exec: async () => ({ code: 0, stdout: "" }) });
+  const oDemo = mDemo.make({ offline: "" });
+  await oDemo.initTarget(mDemo.cx);
+  assert.equal(oDemo.configError, true);
+  let traceWoken = false, quotaWoken = false;
+  oDemo._tracePauseWaiters.add(() => { traceWoken = true; });
+  oDemo._quotaPauseWaiters.add(() => { quotaWoken = true; });
+  const prevPollEpoch = oDemo.pollEpoch;
+  const prevQuotaEpoch = oDemo.quotaPollEpoch;
+  fs.writeFileSync(demoCfg, JSON.stringify({ demo: true }));
+  await oDemo.retryGateway(mDemo.cx);
+  assert.equal(oDemo.demo, true);
+  assert.equal(oDemo.configError, false);
+  assert.ok(oDemo.pollEpoch > prevPollEpoch, "configError -> demo bumps pollEpoch");
+  assert.ok(oDemo.quotaPollEpoch > prevQuotaEpoch, "configError -> demo bumps quotaPollEpoch");
+  assert.equal(traceWoken, true, "configError -> demo drains _tracePauseWaiters");
+  assert.equal(quotaWoken, true, "configError -> demo drains _quotaPauseWaiters");
+
+  // 3. cancelAddGateway restores _menuFocus via timer.after(0) so Escape closes the menu after clicking Cancel.
+  const mFocus = await loadMod({ exec: async () => ({ code: 0, stdout: "{}" }) });
+  const oFocus = mFocus.make({ configReady: true, gatewayMenuOpen: true, addGatewayOpen: true });
+  const focusHandle = mFocus.cx.focus_handle();
+  oFocus._menuFocus = focusHandle;
+  oFocus.cancelAddGateway(mFocus.cx);
+  assert.equal(oFocus.addGatewayOpen, false);
+  assert.equal(focusHandle.calls, 0, "focus restore is deferred to next tick");
+  mFocus.cx.advance(0);
+  assert.equal(focusHandle.calls, 1, "cancelAddGateway restores _menuFocus on next tick");
+
+  // 4. fmtUntilText / toksPerSValue / cacheHitValue / redactDiagnosticText edge cases.
+  assert.equal(oFocus.fmtUntil("not-a-date"), "", "fmtUntilText returns empty string on invalid ISO");
+  assert.equal(oFocus.toksPerS({ out: 100, ms: -50 }), "—", "toksPerSValue rejects negative ms");
+  assert.equal(oFocus.toksPerS({ out: Number.NaN, ms: 1000 }), "—", "toksPerSValue rejects NaN out");
+  assert.equal(oFocus.toksPerS({ out: 100, ms: 1000, ttft: 5000 }), "100 tok/s", "toksPerSValue clamps ttft > ms");
+  assert.equal(oFocus.cacheHit({ usage: [{ in: -10, cache_read: Number.NaN, cache_write: 0 }] }), null, "cacheHitValue ignores non-positive/NaN usage");
+  assert.equal(oFocus.cacheHit({ usage: [{ in: 0, cache_read: 50, cache_write: 0 }] }), 100, "cacheHitValue clamps to 100");
+  // Windows forward-slash user path redaction through poll diagnostics
+  const mWinPath = await loadMod({
+    exec: async () => ({ code: 7, stdout: "", stderr: "failed reading C:/Users/alice/secret.key and D:\\Users\\bob\\cfg" }),
+  });
+  mWinPath.cx.sleep = (ms) => (ms >= 4000 ? new Promise(() => {}) : Promise.resolve());
+  const oWinPath = mWinPath.make({ configReady: true, baseUrl: "http://10.0.0.9:3425", explicitBaseUrl: true, masked: true });
+  const pWinPath = oWinPath.poll(mWinPath.cx);
+  await flushMicrotasks(6);
+  assert.ok(!oWinPath.offline.includes("alice") && !oWinPath.offline.includes("bob"), "Windows forward-slash and backslash user paths are redacted");
+  assert.ok(oWinPath.offline.includes("C:/Users/[redacted]/secret.key") && oWinPath.offline.includes("D:\\Users\\[redacted]\\cfg"));
+  oWinPath.close();
+  await pWinPath;
+
+  // 5. tabs-routing savePanel tolerates localStorage.setItem throwing QuotaExceededError.
+  const throwingStore = {
+    getItem: () => null,
+    setItem: () => { throw new Error("QuotaExceededError"); },
+  };
+  const mTabs = await loadTabsMod({ store: throwingStore });
+  const tabs = new mTabs.Tabs();
+  assert.doesNotThrow(() => tabs.savePanel("s", true), "savePanel swallows localStorage.setItem errors");
 });

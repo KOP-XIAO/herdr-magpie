@@ -113,16 +113,18 @@ export const updaterMethods = {
     this.upd.triedAt = Date.now();
     const check = (async () => {
       let version = "";
+      let error = "";
       try {
         version = await this.latestRelease();
         this.upd.checkedAt = Date.now();
         this.upd.fails = 0;
         if (version) this.upd.latest = version;
         if (version && version !== before) this.updateError = "";
-      } catch (_) {
+      } catch (e) {
         this.upd.fails += 1; // offline or blocked: the kept answer stands, the retry is scheduled
+        error = String(/** @type {any} */ (e)?.message ?? e) || "update check failed";
       }
-      return { moved: this.upd.latest !== before, version };
+      return { moved: this.upd.latest !== before, version, error };
     })().finally(() => {
       if (this.updateCheckInFlight === check) {
         this.updateCheckInFlight = null;
@@ -321,16 +323,16 @@ export const updaterMethods = {
       `V=${q(version)}`,
       `U="https://github.com/${UPDATE_REPO}/releases/download/v$V/herdr-magpie-$V.tar.gz"`,
       'T=$(mktemp -d)',
-      'trap \'rm -rf "$T"\' EXIT',
+      'trap \'rm -rf "$T"\' EXIT INT TERM',
       // a connection to GitHub that drops mid-handshake is common on some
       // networks; three tries each, in the shell so any curl can do it
       'get() { n=0; until curl -fsSL --max-time "$1" -o "$2" "$3"; do'
         + ' n=$((n+1)); [ "$n" -lt 3 ] || return 1; sleep 2; done; }',
       'get 120 "$T/pkg.tgz" "$U"',
       'get 20 "$T/pkg.sha256" "$U.sha256"',
-      'WANT=$(awk \'{print $1; exit}\' "$T/pkg.sha256" | tr -d \'[:space:]\')',
-      'if command -v sha256sum >/dev/null 2>&1; then GOT=$(sha256sum "$T/pkg.tgz" | cut -d" " -f1);'
-        + ' else GOT=$(shasum -a 256 "$T/pkg.tgz" | cut -d" " -f1); fi',
+      'WANT=$(awk \'{print $1; exit}\' "$T/pkg.sha256" | tr -d \'[:space:]\' | tr \'A-F\' \'a-f\')',
+      'if command -v sha256sum >/dev/null 2>&1; then GOT=$(sha256sum "$T/pkg.tgz" | cut -d" " -f1 | tr \'A-F\' \'a-f\');'
+        + ' else GOT=$(shasum -a 256 "$T/pkg.tgz" | cut -d" " -f1 | tr \'A-F\' \'a-f\'); fi',
       '[ -n "$WANT" ] && [ "$WANT" = "$GOT" ] || { echo "checksum mismatch" >&2; exit 1; }',
       'X="$T/x"; mkdir -p "$X"',
       'tar xzf "$T/pkg.tgz" -C "$X" --strip-components=1',
@@ -339,12 +341,14 @@ export const updaterMethods = {
       '[ -f "$X/mods/routing/VERSION" ] || printf "%s\\n" "$V" > "$X/mods/routing/VERSION"',
       // Never overwrite an existing user config.json even if a repacked tarball contains one.
       'rm -f "$X/mods/routing/config.json"',
-      // Both entry points go aside first: their siblings (sidebar.js, the
-      // foot-*.svg, the win-*.svg, layouts, *.js modules) land while the old
+      // Both entry points and VERSION go aside first: their siblings (sidebar.js,
+      // the foot-*.svg, the win-*.svg, layouts, *.js modules) land while the old
       // main.js files are still live, so Herdr reloads once onto a complete
-      // install when the two mains are renamed in at the end.
+      // install when the two mains are renamed in at the end, and VERSION flips
+      // last only after both entry points succeed.
       'mv "$X/mods/routing/main.js" "$T/main.js"',
       'mv "$X/mods/tabs-routing/main.js" "$T/tabs-main.js"',
+      'mv "$X/mods/routing/VERSION" "$T/VERSION"',
       'mkdir -p "$H/mods/routing" "$H/mods/tabs-routing" "$H/layouts"',
       'cp -R "$X/mods/tabs-routing/." "$H/mods/tabs-routing/"',
       'if [ -d "$X/layouts" ]; then cp -R "$X/layouts/." "$H/layouts/"; fi',
@@ -361,6 +365,8 @@ export const updaterMethods = {
       'mv -f "$H/mods/tabs-routing/.main.js.new" "$H/mods/tabs-routing/main.js"',
       'cp "$T/main.js" "$H/mods/routing/.main.js.new"',
       'mv -f "$H/mods/routing/.main.js.new" "$H/mods/routing/main.js"',
+      'cp "$T/VERSION" "$H/mods/routing/.VERSION.new"',
+      'mv -f "$H/mods/routing/.VERSION.new" "$H/mods/routing/VERSION"',
     ].join("\n");
   },
 
@@ -401,6 +407,7 @@ export const updaterMethods = {
       "  Remove-Item -LiteralPath (Join-Path $X 'mods\\routing\\config.json') -Force -ErrorAction SilentlyContinue",
       "  Move-Item -Force -LiteralPath (Join-Path $X 'mods\\routing\\main.js') -Destination (Join-Path $T 'main.js')",
       "  Move-Item -Force -LiteralPath (Join-Path $X 'mods\\tabs-routing\\main.js') -Destination (Join-Path $T 'tabs-main.js')",
+      "  Move-Item -Force -LiteralPath (Join-Path $X 'mods\\routing\\VERSION') -Destination (Join-Path $T 'VERSION')",
       "  foreach ($d in @('mods\\routing', 'mods\\tabs-routing', 'layouts')) {",
       "    New-Item -ItemType Directory -Force -Path (Join-Path $H $d) | Out-Null",
       "  }",
@@ -410,23 +417,37 @@ export const updaterMethods = {
       "  foreach ($m in @('mods\\routing', 'mods\\tabs-routing')) {",
       "    Get-ChildItem -LiteralPath (Join-Path $H $m) -Filter '*.js' -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -ne 'main.js' -and -not (Test-Path -LiteralPath (Join-Path (Join-Path $X $m) $_.Name)) } | ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue }",
       "  }",
-      "  Copy-Item -Force -LiteralPath (Join-Path $T 'tabs-main.js') -Destination (Join-Path $H 'mods\\tabs-routing\\.main.js.new')",
+      "  function Move-AtomicFile($Src, $Dst) {",
+      "    for ($try = 0; $try -lt 3; $try++) {",
+      "      try {",
+      "        if ([IO.File]::Exists($Dst)) {",
+      "          [IO.File]::Replace($Src, $Dst, [System.Management.Automation.Language.NullString]::Value)",
+      "        } else {",
+      "          [IO.File]::Move($Src, $Dst)",
+      "        }",
+      "        return",
+      "      } catch {",
+      "        if ($try -ge 2) { throw }",
+      "        Start-Sleep -Milliseconds 150",
+      "      }",
+      "    }",
+      "  }",
       "  $TmpTabs = Join-Path $H 'mods\\tabs-routing\\.main.js.new'",
       "  $DstTabs = Join-Path $H 'mods\\tabs-routing\\main.js'",
-      "  if ([IO.File]::Exists($DstTabs)) {",
-      "    [IO.File]::Replace($TmpTabs, $DstTabs, [System.Management.Automation.Language.NullString]::Value)",
-      "  } else {",
-      "    [IO.File]::Move($TmpTabs, $DstTabs)",
-      "  }",
-      "  Copy-Item -Force -LiteralPath (Join-Path $T 'main.js') -Destination (Join-Path $H 'mods\\routing\\.main.js.new')",
+      "  Copy-Item -Force -LiteralPath (Join-Path $T 'tabs-main.js') -Destination $TmpTabs",
+      "  Move-AtomicFile $TmpTabs $DstTabs",
       "  $TmpMain = Join-Path $H 'mods\\routing\\.main.js.new'",
       "  $DstMain = Join-Path $H 'mods\\routing\\main.js'",
-      "  if ([IO.File]::Exists($DstMain)) {",
-      "    [IO.File]::Replace($TmpMain, $DstMain, [System.Management.Automation.Language.NullString]::Value)",
-      "  } else {",
-      "    [IO.File]::Move($TmpMain, $DstMain)",
-      "  }",
+      "  Copy-Item -Force -LiteralPath (Join-Path $T 'main.js') -Destination $TmpMain",
+      "  Move-AtomicFile $TmpMain $DstMain",
+      "  $TmpVer = Join-Path $H 'mods\\routing\\.VERSION.new'",
+      "  $DstVer = Join-Path $H 'mods\\routing\\VERSION'",
+      "  Copy-Item -Force -LiteralPath (Join-Path $T 'VERSION') -Destination $TmpVer",
+      "  Move-AtomicFile $TmpVer $DstVer",
       "} finally {",
+      "  foreach ($f in @((Join-Path $H 'mods\\tabs-routing\\.main.js.new'), (Join-Path $H 'mods\\routing\\.main.js.new'), (Join-Path $H 'mods\\routing\\.VERSION.new'))) {",
+      "    if (Test-Path -LiteralPath $f) { Remove-Item -Force -ErrorAction SilentlyContinue -LiteralPath $f }",
+      "  }",
       "  Remove-Item -Recurse -Force -ErrorAction SilentlyContinue -LiteralPath $T",
       "}",
     ].join("\n");
@@ -440,8 +461,9 @@ export const updaterMethods = {
       try { cx?.notify?.(); } catch (_) {}
     }
     try {
-      const { version: v } = await this.checkLatestResult(); // reuse a pending check or ask before installing
+      const { version: v, error } = await this.checkLatestResult(); // reuse a pending check or ask before installing
       if (this._closed) return;
+      if (error) throw new Error(error);
       if (!SEMVER.test(v) || !this.newerThan(v, this.modVersion)) return; // nothing newer after all
       const r = this.isWindows()
         ? await exec("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", this.updateScriptWindows(v)], { timeout: 480000 })

@@ -70,3 +70,47 @@ jobs:
           else
             bash scripts/release-check.sh --published
           fi
+
+  windows-gate:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Check JS syntax
+        shell: pwsh
+        run: |
+          Get-ChildItem -Path mods/routing/*.js, mods/tabs-routing/*.js | ForEach-Object {
+            node --check $_.FullName
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+      - name: Check install.ps1 PowerShell syntax
+        shell: pwsh
+        run: |
+          $tokens = $null
+          $errors = $null
+          [void][System.Management.Automation.Language.Parser]::ParseFile(
+            (Resolve-Path 'install.ps1').Path,
+            [ref]$tokens,
+            [ref]$errors
+          )
+          if ($errors -and $errors.Count -gt 0) {
+            $errors | ForEach-Object { Write-Error $_.ToString() }
+            exit 1
+          }
+
+      - name: Run tests
+        shell: pwsh
+        run: |
+          $files = Get-ChildItem -Path tests/*.test.mjs | ForEach-Object { $_.FullName }
+          node --test --test-reporter=spec @files
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

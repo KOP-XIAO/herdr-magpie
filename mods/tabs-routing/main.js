@@ -129,7 +129,9 @@ export default class Tabs extends View {
   savePanel(space, value) {
     const panels = savedPanels();
     if (checking() || panels[space] === value) return;
-    localStorage.setItem("panels", JSON.stringify({ ...panels, [space]: value }));
+    try {
+      localStorage.setItem("panels", JSON.stringify({ ...panels, [space]: value }));
+    } catch (_) {}
   }
 
   /**
