@@ -7513,8 +7513,11 @@ test("Herdr Host optional port/endpoint supports multiple Magpie instances on th
     assert.equal(o.activeGatewayId, "remote-columbus-4525");
     assert.equal(o.baseUrl, "http://127.0.0.1:4525");
     assert.equal(o.explicitBaseUrl, true);
-    assert.equal(texts(find(o.render(m.cx), "gateway-toggle-label")).join(""), "columbus:4525",
-      "top bar distinguishes explicit loopback instance port on same host");
+    const tree4525 = o.render(m.cx);
+    assert.equal(texts(find(tree4525, "gateway-toggle-label")).join(""), "columbus",
+      "top bar shows plain hostname without explicit port suffix");
+    assert.match(find(tree4525, "gateway-toggle").__node.args.tooltip, /127\.0\.0\.1:4525/,
+      "gateway-toggle tooltip still exposes explicit loopback instance port");
 
     // 3. Colon-prefixed port :4526 + custom name on same host columbus
     o.gatewayMenuOpen = true;

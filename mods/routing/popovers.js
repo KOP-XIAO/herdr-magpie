@@ -365,10 +365,6 @@ export const popoverMethods = {
     const activeGw = (this.gateways || []).find((x) => x.id === this.activeGatewayId) || null;
     if (this.remote) {
       const customName = activeGw?.kind === "remote" ? String(activeGw.name || "") : "";
-      const explicitPort = (activeGw?.kind === "remote" && activeGw.explicitBaseUrl && eff && isLoopbackOrigin(eff))
-        ? (/:(\d{1,5})(?:\/|$)/.exec(eff)?.[1] || "")
-        : "";
-      const defaultRemoteLabel = explicitPort ? `${this.remote}:${explicitPort}` : String(this.remote);
       const addrSummary = (this.masked && eff && !isLoopbackOrigin(eff))
         ? `${urlSchemeOf(eff)}://•••`
         : (eff || DEFAULT_BASE_URL).replace(/^https?:\/\//i, "");
@@ -376,7 +372,7 @@ export const popoverMethods = {
       return {
         compact,
         isDefaultLocal: false,
-        shortLabel: customName || defaultRemoteLabel,
+        shortLabel: customName || String(this.remote),
         tooltip: `${customName ? `${customName} (${hostSummary})` : hostSummary} · Switch gateway`,
       };
     }
