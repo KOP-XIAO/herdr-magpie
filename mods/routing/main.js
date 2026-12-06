@@ -228,6 +228,7 @@ export default class Routing extends View {
     this._bgPollingTouched = false;
     this.gatewaySwitchSeq = 0;
     this.pollEpoch = 0;
+    this.quotaPollEpoch = 0;
     this._bootPollingRequested = false;
     this._livePolling = false;
     this._quotaPolling = false;
@@ -386,6 +387,7 @@ export default class Routing extends View {
     this._quotaPolling = false;
     this._hcMachinesInFlight = null;
     this.pollEpoch = (this.pollEpoch || 0) + 1;
+    this.quotaPollEpoch = (this.quotaPollEpoch || 0) + 1;
     this.stopFrameTimer();
     if (typeof this._idleTimer?.cancel === "function") {
       try { this._idleTimer.cancel(); } catch (_) {}

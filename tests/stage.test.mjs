@@ -7607,3 +7607,173 @@ test("Herdr Host optional port/endpoint supports multiple Magpie instances on th
     if (!o._closed) o.close();
   }
 });
+
+test("v0.15.6 bugfixes: retryGateway config reload & poll restart, hung pollQuota epoch isolation, and short-viewport gateway menu scroll", async () => {
+  // Bug 1a: retryGateway reloads repaired or deleted config.json when configError is set.
+  for (const mode of ["repaired", "deleted"]) {
+    const hRetry = tmpdir(`gw-retry-${mode}`);
+    const pCfg = path.join(hRetry, "mods/routing/config.json");
+    fs.mkdirSync(path.dirname(pCfg), { recursive: true });
+    fs.writeFileSync(pCfg, "{ bad json", "utf8");
+    const wantHost = mode === "repaired" ? "10.0.0.77:3425" : "127.0.0.1:3425";
+    const mRetry = await loadMod({
+      home: hRetry,
+      exec: async (cmd, args = []) => {
+        const u = args.at(-1) || "";
+        if (cmd === "curl" && u.includes(`${wantHost}/v1/magpie/trace`)) {
+          return { code: 0, stdout: '{"object":"trace","seq":1,"routes":[]}\n__HM_HTTP_STATUS__:200', stderr: "" };
+        }
+        if (cmd === "curl" && u.includes(`${wantHost}/v1/magpie/quotas`)) {
+          return { code: 0, stdout: '{"data":[]}\n__HM_HTTP_STATUS__:200', stderr: "" };
+        }
+        return { code: 0, stdout: "", stderr: "" };
+      },
+    });
+    const oRetry = mRetry.make();
+    await oRetry.initTarget(mRetry.cx);
+    assert.equal(oRetry.configError, true);
+    if (mode === "repaired") {
+      fs.writeFileSync(pCfg, JSON.stringify({ activeGateway: "u-fixed", gateways: [{ id: "u-fixed", kind: "url", baseUrl: "http://10.0.0.77:3425" }] }), "utf8");
+    } else {
+      fs.unlinkSync(pCfg);
+    }
+    const ok = await oRetry.retryGateway(mRetry.cx);
+    assert.equal(ok, true, `${mode}: retryGateway recovers`);
+    assert.equal(oRetry.configError, false);
+    assert.equal(oRetry._diskConfigCorrupt, false);
+    assert.equal(oRetry.baseUrl, `http://${wantHost}`);
+    oRetry.close();
+  }
+
+  // Bug 1b: retryGateway discovering a moved port retires a hung 35s poll() immediately and restarts poll() on the new port.
+  let gwMoved = false;
+  const hungOldPollEntered = deferred();
+  const newPortLongPollEntered = deferred();
+  const waitResolvers = [];
+  const mMove = await loadMod({
+    exec: async (cmd, args = []) => {
+      const j = args.join(" ");
+      const u = args.at(-1) || "";
+      if (j.includes("gateway.json")) {
+        return gwMoved
+          ? { code: 0, stdout: JSON.stringify({ addr: "127.0.0.1:4525" }), stderr: "" }
+          : { code: 3, stdout: "", stderr: "" };
+      }
+      if (cmd === "curl" && u.includes("127.0.0.1:3425/v1/magpie/trace")) {
+        if (u.includes("wait=1")) {
+          hungOldPollEntered.resolve();
+          return new Promise((r) => waitResolvers.push(() => r({ code: 0, stdout: '{"object":"trace","seq":1,"routes":[]}\n__HM_HTTP_STATUS__:200', stderr: "" })));
+        }
+        return { code: 0, stdout: '{"object":"trace","seq":1,"routes":[]}\n__HM_HTTP_STATUS__:200', stderr: "" };
+      }
+      if (cmd === "curl" && u.includes("127.0.0.1:4525/v1/magpie/trace")) {
+        if (u.includes("wait=1")) {
+          newPortLongPollEntered.resolve();
+          return new Promise((r) => waitResolvers.push(() => r({ code: 0, stdout: '{"object":"trace","seq":2,"routes":[]}\n__HM_HTTP_STATUS__:200', stderr: "" })));
+        }
+        return { code: 0, stdout: '{"object":"trace","seq":2,"routes":[]}\n__HM_HTTP_STATUS__:200', stderr: "" };
+      }
+      if (cmd === "curl" && u.includes("/v1/magpie/quotas")) {
+        return { code: 0, stdout: '{"data":[]}\n__HM_HTTP_STATUS__:200', stderr: "" };
+      }
+      return { code: 0, stdout: "", stderr: "" };
+    },
+  });
+  mMove.cx.sleep = (ms) => (ms >= 4000 ? new Promise(() => {}) : Promise.resolve());
+  const oMove = mMove.make({ configReady: true });
+  const movePollP = oMove.poll(mMove.cx);
+  await hungOldPollEntered.promise;
+  gwMoved = true;
+  await oMove.retryGateway(mMove.cx);
+  await newPortLongPollEntered.promise;
+  assert.equal(oMove.baseUrl, "http://127.0.0.1:4525");
+  oMove.close();
+  while (waitResolvers.length) waitResolvers.shift()();
+  await movePollP;
+
+  // Bug 2: Switching gateways while pollQuota() is hung on Gateway A immediately retires old quotaPollEpoch and loads Gateway B quotas.
+  const qHome = tmpdir("gw-quota-epoch");
+  fs.mkdirSync(path.join(qHome, "mods/routing"), { recursive: true });
+  fs.writeFileSync(path.join(qHome, "mods/routing/config.json"), JSON.stringify({
+    activeGateway: "local",
+    gateways: [{ id: "url-b", kind: "url", baseUrl: "http://10.0.0.88:3425" }],
+  }));
+  const hungQuotaAEntered = deferred();
+  const hungQuotaAGate = deferred();
+  let hiddenQ = false;
+  const mQ = await loadMod({
+    home: qHome,
+    layout: () => ({ id: "root", children: [{ id: "routing", hidden: hiddenQ, content: { mod: "routing" } }] }),
+    exec: async (cmd, args = []) => {
+      const u = args.at(-1) || "";
+      if (cmd === "curl" && u.includes("127.0.0.1:3425/v1/magpie/quotas")) {
+        hungQuotaAEntered.resolve();
+        await hungQuotaAGate.promise;
+        return {
+          code: 0,
+          stdout: `${JSON.stringify({ data: [{ provider: "openai", name: "OpenAI", alias: "stale-a", left: 5 }] })}\n__HM_HTTP_STATUS__:200`,
+          stderr: "",
+        };
+      }
+      if (cmd === "curl" && u.includes("10.0.0.88:3425/v1/magpie/quotas")) {
+        return {
+          code: 0,
+          stdout: `${JSON.stringify({ data: [{ provider: "anthropic", name: "Anthropic", alias: "b-ok", left: 88 }] })}\n__HM_HTTP_STATUS__:200`,
+          stderr: "",
+        };
+      }
+      if (cmd === "curl" && u.includes("/v1/magpie/trace")) {
+        return { code: 0, stdout: '{"object":"trace","seq":1,"routes":[]}\n__HM_HTTP_STATUS__:200', stderr: "" };
+      }
+      return { code: 0, stdout: "", stderr: "" };
+    },
+  });
+  mQ.cx.sleep = (ms) => (ms >= 4000 ? new Promise(() => {}) : Promise.resolve());
+  const oQ = mQ.make();
+  await oQ.initTarget(mQ.cx);
+  const oldQuotaPollP = oQ.pollQuota(mQ.cx);
+  await hungQuotaAEntered.promise;
+  await oQ.selectGateway("url-b", mQ.cx);
+  await flushMicrotasks(10);
+  assert.equal(oQ.quotas.anthropic?.accounts?.[0]?.left, 88, "Gateway B quotas load immediately without waiting for hung Gateway A fetch");
+  hungQuotaAGate.resolve();
+  await oldQuotaPollP;
+  assert.equal(oQ.quotas.openai, undefined, "retired quotaPollEpoch never pollutes Gateway B quotas");
+
+  // Also drains _quotaPauseWaiters cleanly when switching while pollQuota is paused.
+  hiddenQ = true;
+  oQ.backgroundPolling = "off";
+  oQ.quotaPollEpoch += 1;
+  const pausedQuotaPollP = oQ.pollQuota(mQ.cx);
+  await flushMicrotasks(4);
+  assert.equal(oQ.quotaPaused, true);
+  assert.equal(oQ._quotaPauseWaiters.size, 1);
+  oQ.activateGatewayTarget(oQ.gateways[0], mQ.cx);
+  assert.equal(oQ._quotaPauseWaiters.size, 0, "activateGatewayTarget drains _quotaPauseWaiters");
+  await pausedQuotaPollP;
+  oQ.close();
+
+  // Bug 3: Short-viewport !addOpen menu delegates scroll to outer popover so warning/add/chips never clip and no nested scrollbars appear.
+  const mUi = await loadMod({ exec: async () => ({ code: 0, stdout: "{}" }) });
+  const oUi = mUi.make({
+    configReady: true,
+    configError: true,
+    gatewayMenuOpen: true,
+    addGatewayOpen: false,
+    hcMachines: ["alpha", "beta", "gamma"],
+    panelHeight: 180,
+  });
+  const shortPop = find(oUi.render(mUi.cx), "gateway-menu-popover");
+  const shortList = find(shortPop, "gateway-menu-list");
+  assert.ok(shortPop.__node.methods.has("overflow_y_scroll") && shortPop.__node.methods.has("overflow_x_hidden"), "short !addOpen scrolls outer popover");
+  assert.equal(shortPop.__node.methods.has("overflow_hidden"), false);
+  assert.ok(shortList && !shortList.__node.methods.has("overflow_y_scroll"), "no nested scroll container inside short !addOpen list");
+  assert.ok(find(shortPop, "open-add-gateway") && find(shortPop, "quick-add-machine-alpha"));
+
+  oUi.panelHeight = 500;
+  const tallPop = find(oUi.render(mUi.cx), "gateway-menu-popover");
+  const tallList = find(tallPop, "gateway-menu-list");
+  assert.ok(tallPop.__node.methods.has("overflow_hidden") && !tallPop.__node.methods.has("overflow_y_scroll"), "tall !addOpen restores outer overflow_hidden");
+  assert.ok(tallList.__node.methods.has("overflow_y_scroll"), "tall !addOpen keeps single inner scroll on list");
+  oUi.close();
+});

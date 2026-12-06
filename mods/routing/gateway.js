@@ -1231,9 +1231,17 @@ export const gatewayMethods = {
     this.switchTarget(nextBaseUrl, cx, { preserveGatewayMenu: keepMenuOpen });
     if (this._closed || this.demo || checking?.()) {
       this.pollEpoch = (this.pollEpoch || 0) + 1;
-    } else if (this._livePolling) {
-      this.pollEpoch = (this.pollEpoch || 0) + 1;
-      this.drainWaiters(this._tracePauseWaiters);
+      this.quotaPollEpoch = (this.quotaPollEpoch || 0) + 1;
+    } else {
+      if (this._livePolling) {
+        this.pollEpoch = (this.pollEpoch || 0) + 1;
+        this.drainWaiters(this._tracePauseWaiters);
+      }
+      if (this._quotaPolling) {
+        this.quotaPollEpoch = (this.quotaPollEpoch || 0) + 1;
+        this.drainWaiters(this._quotaPauseWaiters);
+        this.wakeQuotaSleep();
+      }
     }
     this.notifyAll(cx);
     return mySwitchSeq;
@@ -1265,7 +1273,8 @@ export const gatewayMethods = {
         this.drainWaiters(this._tracePauseWaiters);
         void this.poll(hostCx).catch(() => {});
         if (this._quotaPolling) {
-          this.wakeQuotaSleep();
+          this.drainWaiters(this._quotaPauseWaiters);
+          void this.pollQuota(hostCx).catch(() => {});
         } else {
           this.fetchQuotas(cx).catch(() => {});
         }
@@ -1280,6 +1289,10 @@ export const gatewayMethods = {
           await this.refreshAll(cx);
         }
         return;
+      }
+      if (this._quotaPolling) {
+        this.drainWaiters(this._quotaPauseWaiters);
+        void this.pollQuota(hostCx).catch(() => {});
       }
     }
     await this.refreshAll(cx);
@@ -1506,12 +1519,72 @@ export const gatewayMethods = {
       try { cx?.notify?.(); } catch (_) {}
     }
     let moved = false;
-    if (!this.configError && !this.explicitBaseUrl) {
-      moved = await this.discoverGateway({ allowReset: true, cx, expectedEpoch: startEpoch }).catch(() => false);
+    let reloadedConfig = false;
+    if (this.configError) {
+      const cfgPath = `${appHome()}/mods/routing/config.json`;
+      const snap = await this._readRawFileSnapshot(cfgPath);
+      if (this._closed) return false;
+      if (this.targetEpoch !== startEpoch) {
+        return Boolean(this.loaded && !this.offline);
+      }
+      if (snap.status === "missing") {
+        this.configError = false;
+        this._diskConfigCorrupt = false;
+        this._applyNormalizedTarget(normalizeGatewaysConfig(null));
+        this._gatewaysHydrated = true;
+        this.switchTarget(this.baseUrl, cx, { preserveGatewayMenu: true });
+        moved = true;
+        reloadedConfig = true;
+      } else if (snap.status === "ok" && snap.raw !== null) {
+        const inspected = this._inspectDiskConfigSnapshot(snap.raw);
+        if (!inspected.corrupt) {
+          if (inspected.parsed?.demo) {
+            this.configError = false;
+            this._diskConfigCorrupt = false;
+            this.demo = true;
+            this.stopFrameTimer();
+            if (typeof this._idleTimer?.cancel === "function") {
+              try { this._idleTimer.cancel(); } catch (_) {}
+            }
+            this._idleTimer = null;
+            if (typeof this._updateTimer?.cancel === "function") {
+              try { this._updateTimer.cancel(); } catch (_) {}
+            }
+            this._updateTimer = null;
+            await this.loadDemo(cx);
+            if (this._closed) return false;
+            return Boolean(this.loaded && !this.offline);
+          }
+          if (inspected.norm) {
+            this.configError = false;
+            this._diskConfigCorrupt = false;
+            this._applyNormalizedTarget(inspected.norm);
+            this._gatewaysHydrated = true;
+            this.saveGatewaysBackup();
+            this.switchTarget(this.baseUrl, cx, { preserveGatewayMenu: true });
+            moved = true;
+            reloadedConfig = true;
+          }
+        }
+      }
     }
-    if (this._closed) return false;
-    if (!moved && this.targetEpoch !== startEpoch) {
+    const expectedAfterReload = moved ? this.targetEpoch : startEpoch;
+    if (!this.configError && !this.explicitBaseUrl) {
+      const discMoved = await this.discoverGateway({ allowReset: true, cx, expectedEpoch: expectedAfterReload }).catch(() => false);
+      if (this._closed) return false;
+      if (!discMoved && this.targetEpoch !== expectedAfterReload) {
+        return Boolean(this.loaded && !this.offline);
+      }
+      moved = moved || discMoved;
+    } else if (this.targetEpoch !== expectedAfterReload) {
       return Boolean(this.loaded && !this.offline);
+    }
+    if (reloadedConfig && !this.configError) {
+      const provEpoch = this.targetEpoch;
+      this.discoverProviders(provEpoch).then(() => {
+        if (this._closed || this.targetEpoch !== provEpoch) return;
+        this.notifyAll(cx);
+      }).catch(() => {});
     }
     const activeEpoch = this.targetEpoch;
     const activeOkSeq = moved ? this.traceOkSeq : startOkSeq;
@@ -1521,6 +1594,20 @@ export const gatewayMethods = {
     if (this._closed) return false;
     if (this.targetEpoch !== activeEpoch) {
       return Boolean(this.loaded && !this.offline);
+    }
+    if (moved && !this.demo && !checking?.()) {
+      const hostCx = this._pollCx || cx || this._asyncCx;
+      if (this._livePolling) {
+        this.drainWaiters(this._tracePauseWaiters);
+        void this.poll(hostCx).catch(() => {});
+      }
+      if (this._quotaPolling) {
+        if (this._quotaSleepWaiters.size === 0 && !this.quotaPaused) {
+          void this.pollQuota(hostCx).catch(() => {});
+        } else {
+          this.wakeQuotaSleep();
+        }
+      }
     }
     if (!this.loaded && this.offline === "Connecting to Magpie…" && this.traceOkSeq === activeOkSeq) {
       this.failCount = moved ? 1 : Math.max(prevFails, 1);
