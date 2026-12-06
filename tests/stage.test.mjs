@@ -7874,3 +7874,86 @@ test("audit real-bugs regressions: disk gateway merge, configError->demo epoch b
   const tabs = new mTabs.Tabs();
   assert.doesNotThrow(() => tabs.savePanel("s", true), "savePanel swallows localStorage.setItem errors");
 });
+
+test("auto-generated remote host · address labels normalize to empty name and render compact host label in top bar and menu", async () => {
+  // 1. Legacy config migration: { remote: "hive", label: "hive · gateway.example.test:8443" }
+  const legacyHome = tmpdir("gw-legacy-auto-lbl");
+  const legacyCfg = path.join(legacyHome, "mods/routing/config.json");
+  fs.mkdirSync(path.dirname(legacyCfg), { recursive: true });
+  fs.writeFileSync(legacyCfg, JSON.stringify({
+    remote: "hive",
+    label: "hive · gateway.example.test:8443",
+  }, null, 2));
+  const mLegacy = await loadMod({
+    home: legacyHome,
+    exec: async () => ({ code: 0, stdout: '{"object":"trace","seq":1,"routes":[]}\n__HM_HTTP_STATUS__:200' }),
+  });
+  const oLegacy = mLegacy.make({ offline: "", pollPaused: true, size: { width: 340, height: 300 } });
+  await oLegacy.initTarget(mLegacy.cx);
+  const legacyRemote = oLegacy.gateways.find((g) => g.kind === "remote");
+  assert.ok(legacyRemote, "migrated legacy remote gateway exists");
+  assert.equal(legacyRemote.name, "", "legacy auto-generated host · address label is not treated as custom name");
+  const legacyTree = oLegacy.render(mLegacy.cx);
+  assert.deepEqual(texts(find(legacyTree, "gateway-toggle-label")), ["hive"]);
+  oLegacy.gatewayMenuOpen = true;
+  const legacyMenuItem = texts(find(oLegacy.render(mLegacy.cx), `pick-gateway-${legacyRemote.id}`));
+  assert.deepEqual(legacyMenuItem.slice(0, 3), ["hive", "active", "hc · 127.0.0.1:3425"]);
+  oLegacy.close();
+
+  // 2. Persisted gateways array with legacy-migrated auto label + genuine custom name + masked display fallback
+  const arrHome = tmpdir("gw-array-auto-lbl");
+  const arrCfg = path.join(arrHome, "mods/routing/config.json");
+  fs.mkdirSync(path.dirname(arrCfg), { recursive: true });
+  fs.writeFileSync(arrCfg, JSON.stringify({
+    activeGateway: "remote-hive",
+    gateways: [
+      { id: "local", kind: "local", name: "Localhost", baseUrl: "http://127.0.0.1:3425" },
+      { id: "remote-hive", kind: "remote", remote: "hive", name: "hive · gateway.example.test:8443", baseUrl: "http://127.0.0.1:3425" },
+      { id: "remote-studio-canary", kind: "remote", remote: "studio", name: "Studio Canary", baseUrl: "http://127.0.0.1:4525", explicitBaseUrl: true },
+    ],
+  }, null, 2));
+  const mArr = await loadMod({
+    home: arrHome,
+    exec: async () => ({ code: 0, stdout: '{"object":"trace","seq":1,"routes":[]}\n__HM_HTTP_STATUS__:200' }),
+  });
+  const oArr = mArr.make({ offline: "", pollPaused: true, size: { width: 340, height: 300 } });
+  await oArr.initTarget(mArr.cx);
+  assert.equal(oArr.gateways.find((g) => g.id === "remote-hive")?.name, "", "persisted auto host · address name is sanitized");
+  assert.equal(oArr.gateways.find((g) => g.id === "remote-studio-canary")?.name, "Studio Canary", "genuine custom name is preserved");
+  const arrTree = oArr.render(mArr.cx);
+  assert.deepEqual(texts(find(arrTree, "gateway-toggle-label")), ["hive"]);
+  assert.doesNotMatch(texts(find(arrTree, "gateway-toggle-label")).join(""), /gateway\.example\.test|8443/);
+
+  oArr.gatewayMenuOpen = true;
+  const arrPop = oArr.render(mArr.cx);
+  assert.deepEqual(texts(find(arrPop, "pick-gateway-remote-hive")).slice(0, 3), ["hive", "active", "hc · 127.0.0.1:3425"]);
+  assert.deepEqual(texts(find(arrPop, "pick-gateway-remote-studio-canary")).slice(0, 2), ["Studio Canary", "hc · studio · 127.0.0.1:4525"]);
+
+  await oArr.selectGateway("remote-studio-canary", mArr.cx);
+  assert.deepEqual(texts(find(oArr.render(mArr.cx), "gateway-toggle-label")), ["Studio Canary"]);
+
+  // Auto-heal on persist: saving config strips polluted auto-label from remote-hive while preserving Studio Canary
+  assert.equal(await oArr.persistGatewaysConfig(), true);
+  const healedDisk = JSON.parse(fs.readFileSync(arrCfg, "utf8"));
+  const healedHive = healedDisk.gateways.find((g) => g.id === "remote-hive");
+  const healedCanary = healedDisk.gateways.find((g) => g.id === "remote-studio-canary");
+  assert.equal("name" in healedHive, false, "persisted remote-hive drops polluted auto-label");
+  assert.equal(healedCanary?.name, "Studio Canary");
+
+  // Defense-in-depth: un-normalized in-memory entry with case-variant auto label stays compact & masked
+  oArr.gateways = [
+    { id: "local", kind: "local", name: "Localhost", remote: null, baseUrl: "http://127.0.0.1:3425" },
+    { id: "remote-hive-mem", kind: "remote", remote: "hive", name: "HIVE · gateway.example.test:8443", baseUrl: "https://gateway.example.test:8443", explicitBaseUrl: true },
+  ];
+  oArr.activeGatewayId = "remote-hive-mem";
+  oArr.remote = "hive";
+  oArr.baseUrl = "https://gateway.example.test:8443";
+  oArr.explicitBaseUrl = true;
+  oArr.masked = true;
+  oArr.gatewayMenuOpen = true;
+  const memTree = oArr.render(mArr.cx);
+  assert.deepEqual(texts(find(memTree, "gateway-toggle-label")), ["hive"]);
+  assert.equal(find(memTree, "gateway-toggle").__node.args.tooltip, "hive · https://••• · Switch gateway");
+  assert.deepEqual(texts(find(memTree, "pick-gateway-remote-hive-mem")).slice(0, 3), ["hive", "active", "hc · https://•••"]);
+  oArr.close();
+});

@@ -2,7 +2,7 @@ import { div, svg } from "gpui-kit";
 import { h_flex, v_flex, Input } from "gpui-base";
 import {
   DEFAULT_BASE_URL, UPDATE_REPO, HEADER_GUTTER, HEADER_TOP, BRAND_HEIGHT, RELEASE_NOTES_BULLETS,
-  isDefaultLocalLoopback, isLoopbackOrigin, urlSchemeOf, createLocalGateway,
+  isDefaultLocalLoopback, isLoopbackOrigin, urlSchemeOf, createLocalGateway, isAutoRemoteLabel,
   resolveCliAgent, shortQuotaError, shortModelName, agentLabel, quotaWindowBarSpec,
   provLabel, iconNamed, iconEl, hueOf, rgba,
   isLightTheme, statusPalette, surfaceTokens, effortTone,
@@ -364,7 +364,8 @@ export const popoverMethods = {
     }
     const activeGw = (this.gateways || []).find((x) => x.id === this.activeGatewayId) || null;
     if (this.remote) {
-      const customName = activeGw?.kind === "remote" ? String(activeGw.name || "") : "";
+      const rawCustomName = activeGw?.kind === "remote" ? String(activeGw.name || "").trim() : "";
+      const customName = isAutoRemoteLabel(rawCustomName, this.remote) ? "" : rawCustomName;
       const addrSummary = (this.masked && eff && !isLoopbackOrigin(eff))
         ? `${urlSchemeOf(eff)}://•••`
         : (eff || DEFAULT_BASE_URL).replace(/^https?:\/\//i, "");
@@ -417,8 +418,10 @@ export const popoverMethods = {
       const addrTxt = (this.masked && !isLoopbackOrigin(eff))
         ? `${urlSchemeOf(eff)}://•••`
         : eff.replace(/^https?:\/\//i, "");
-      const title = gw.name || gw.remote;
-      const subtitle = (gw.name && gw.name !== gw.remote)
+      const rawName = String(gw.name || "").trim();
+      const customName = isAutoRemoteLabel(rawName, gw.remote) ? "" : rawName;
+      const title = customName || gw.remote;
+      const subtitle = (customName && customName !== gw.remote)
         ? `hc · ${gw.remote} · ${addrTxt}`
         : `hc · ${addrTxt}`;
       return { title, subtitle };
