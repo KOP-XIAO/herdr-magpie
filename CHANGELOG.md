@@ -9,6 +9,16 @@ together at one version.
 
 ## [Unreleased]
 
+## [0.15.8] - 2026-12-06
+
+### Fixed
+
+- **Deterministic LF release archives & Windows CI reliability (`.gitattributes`, `scripts/release-check.sh`, `tests/harness.mjs`)**: enforced LF line endings for `.gitattributes` and passed `git -c core.autocrlf=false archive` in `scripts/release-check.sh` so release tarballs built on Windows match Linux `git archive` byte for byte; resolved Windows 8.3 short `TMPDIR` paths via `fs.realpathSync.native` in `tests/harness.mjs` so `windows-latest` CI passes cleanly.
+
+### Upgrade
+
+- Republishes `0.15.7` with a byte-exact LF release archive (`herdr-magpie-0.15.8.tar.gz`) verified by `scripts/release-check.sh --published`. The `Magpie` layout, `routing`, and `tabs-routing` mods carry no functional changes from `0.15.7`. Upgrade in-panel via the one-click version capsule (`↑ v0.15.7` → `0.15.8`), or run `curl -fsSL https://dorokuma.github.io/hm | bash` (macOS/Linux/WSL) or `irm https://dorokuma.github.io/hm.ps1 | iex` (Windows PowerShell). Existing layouts and `mods/routing/config.json` are preserved automatically.
+
 ## [0.15.7] - 2026-12-06
 
 ### Fixed
