@@ -887,13 +887,31 @@ export const gatewayMethods = {
       try { st.blur?.(); } catch (_) {}
       try { st.set_value?.(""); } catch (_) {}
     }
+    this._gwFocusedField = "";
   },
 
   ensureGatewayInputs() {
     if (this._closed || checking?.()) return false;
-    /** @param {string} placeholder */
-    const createState = (placeholder) => {
+    /**
+     * @param {string} fieldKey
+     * @param {string} placeholder
+     */
+    const createState = (fieldKey, placeholder) => {
       const st = InputState.new({ placeholder, value: "" });
+      st.on("focus", (_ev, cx2) => {
+        if (this._closed) return;
+        if (this._gwFocusedField !== fieldKey) {
+          this._gwFocusedField = fieldKey;
+          try { cx2?.notify?.(); } catch (_) {}
+        }
+      });
+      st.on("blur", (_ev, cx2) => {
+        if (this._closed) return;
+        if (this._gwFocusedField === fieldKey) {
+          this._gwFocusedField = "";
+          try { cx2?.notify?.(); } catch (_) {}
+        }
+      });
       st.on("change", (_ev, cx2) => {
         if (this._closed) return;
         if (this.addGatewayError) this.addGatewayError = "";
@@ -905,9 +923,9 @@ export const gatewayMethods = {
       });
       return st;
     };
-    if (!this._gwHostInput) this._gwHostInput = createState("e.g. columbus");
-    if (!this._gwUrlInput) this._gwUrlInput = createState("http://10.0.0.5:3425 or https://gw.example.com");
-    if (!this._gwNameInput) this._gwNameInput = createState("Optional display name");
+    if (!this._gwHostInput) this._gwHostInput = createState("host", "e.g. columbus");
+    if (!this._gwUrlInput) this._gwUrlInput = createState("url", "http://10.0.0.5:3425");
+    if (!this._gwNameInput) this._gwNameInput = createState("name", "Display label");
     return true;
   },
 
@@ -968,9 +986,12 @@ export const gatewayMethods = {
 
   setAddGatewayMode(mode, cx) {
     if (this._closed) return;
-    this.addGatewayMode = mode === "url" ? "url" : "remote";
+    const nextMode = mode === "url" ? "url" : "remote";
+    this.addGatewayMode = nextMode;
     this.addGatewayError = "";
     this.ensureGatewayInputs();
+    const hidden = nextMode === "url" ? this._gwHostInput : this._gwUrlInput;
+    try { hidden?.blur?.(); } catch (_) {}
     this.focusActiveGatewayInput(cx);
     try { cx?.notify?.(); } catch (_) {}
   },

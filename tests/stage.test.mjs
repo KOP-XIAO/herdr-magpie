@@ -2129,6 +2129,7 @@ test("gateway switcher covers hc machine ls quick-add, InputState contract/focus
   const home = tmpdir("gw-ui");
   const m = await loadMod({
     home,
+    theme: { accent: "#2563eb", border: "#d0d7de" },
     exec: async () => ({ code: 0, stdout: "{}" }),
     hc: async (args) => {
       assert.deepEqual(args, ["machine", "ls", "--json"]);
@@ -2166,6 +2167,30 @@ test("gateway switcher covers hc machine ls quick-add, InputState contract/focus
   assert.equal(find(pop, "quick-add-machine-columbus"), null, "already-added machine hidden from quick-add");
   find(pop, "open-add-gateway").__node.args.on_click({}, m.cx);
   assert.equal(o._gwHostInput.is_focused(), true);
+  for (const st of [o._gwHostInput, o._gwUrlInput, o._gwNameInput]) {
+    assert.ok(st.placeholder.length > 0 && st.placeholder.length <= 24, `compact placeholder: ${st.placeholder}`);
+  }
+  const assertStyledInput = (wrapEl, wantBorder) => {
+    const wn = wrapEl?.__node;
+    const cn = wn?.kids?.[0]?.__node;
+    assert.ok(wn && cn?.label === "Input" && wn.methods.has("border") && wn.methods.has("overflow_hidden") && cn.methods.has("overflow_hidden"));
+    assert.deepEqual([wn.args.h, wn.args.text_size, wn.args.min_w, wn.args.border_color, cn.args.text_size, cn.args.min_w], [25, 9.5, 0, wantBorder, 9.5, 0]);
+  };
+  pop = find(o.render(m.cx), "gateway-menu-popover");
+  assert.ok(pop.__node.args.text_size === 9.5 && pop.__node.methods.has("overflow_x_hidden"));
+  assertStyledInput(find(pop, "gw-host-input-wrap"), "#2563eb");
+  assertStyledInput(find(pop, "gw-name-input-wrap"), "#d0d7de");
+  let nameFocusCalls = 0;
+  o._gwNameInput.on("focus", () => { nameFocusCalls += 1; });
+  o._gwHostInput.blur(m.cx);
+  find(o.render(m.cx), "gw-name-input-wrap").__node.args.on_click({}, m.cx);
+  assert.equal(nameFocusCalls, 1, "unfocused wrapper click focuses InputState");
+  find(o.render(m.cx), "gw-name-input-wrap").__node.args.on_click({}, m.cx);
+  assert.equal(nameFocusCalls, 1, "focused wrapper click never re-fires focus()");
+  assertStyledInput(find(o.render(m.cx), "gw-host-input-wrap"), "#d0d7de");
+  assertStyledInput(find(o.render(m.cx), "gw-name-input-wrap"), "#2563eb");
+  o._gwNameInput.blur(m.cx);
+  o._gwHostInput.focus(m.cx);
   o._menuFocus.focused = false;
   m.cx.advance(0);
   assert.equal(o._menuFocus.focused, false, "0ms menu timer never steals focus while addGatewayOpen is true");
@@ -2180,7 +2205,9 @@ test("gateway switcher covers hc machine ls quick-add, InputState contract/focus
 
   find(o.render(m.cx), "gw-mode-url").__node.args.on_click({}, m.cx);
   assert.equal(o.addGatewayMode, "url");
+  assert.equal(o._gwHostInput.is_focused(), false);
   assert.equal(o._gwUrlInput.is_focused(), true);
+  assertStyledInput(find(o.render(m.cx), "gw-url-input-wrap"), "#2563eb");
 
   for (const badUrl of [
     "", "-K/etc/passwd", "ftp://example.com:3425", "file:///etc/passwd",

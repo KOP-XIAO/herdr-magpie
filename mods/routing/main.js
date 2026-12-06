@@ -209,6 +209,7 @@ export default class Routing extends View {
     this._gwUrlInput = null;
     /** @type {import("gpui-base").InputState | null} */
     this._gwNameInput = null;
+    this._gwFocusedField = "";
     this._diskConfigCorrupt = false;
     this._diskConfigWriteSeq = 0;
     /** @type {Promise<any> | null} */
@@ -398,6 +399,7 @@ export default class Routing extends View {
     this._gwUrlInput = null;
     try { (/** @type {any} */ (this._gwNameInput))?.release?.(); } catch (_) {}
     this._gwNameInput = null;
+    this._gwFocusedField = "";
     try { (/** @type {any} */ (this.requestsScroll))?.release?.(); } catch (_) {}
     this.requestsScroll = null;
     try { (/** @type {any} */ (this._menuFocus))?.release?.(); } catch (_) {}
