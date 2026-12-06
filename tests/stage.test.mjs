@@ -6288,11 +6288,15 @@ test("adaptive frame timer cancels when idle/hidden/demo, guards hidden start, a
   initialFrame.fn(m.cx);
   assert.equal(initialFrame.canceled, true, "cancels 33ms timer when stage is completely idle");
   assert.equal(o._frameTimerActive, false);
+  // In default minimal mode without shakes/ticks, idle heartbeat does NOT spin 33ms frame timer.
   o.routes.set(1, { id: 1, agent: "codex", done: false, time: new Date().toISOString(), tries: [{ id: "codex", done: false }] });
   o.render(m.cx);
   assert.equal(o._frameTimerActive, false, "renderBody never starts frame timer synchronously during render");
+  idleTimer.fn(m.cx);
+  assert.equal(o._frameTimerActive, false, "minimal mode without shakes/ticks avoids 33ms loop for live route");
 
-  // 500ms heartbeat restarts the 33ms timer when visible with live work.
+  // 500ms heartbeat restarts the 33ms timer when visible with live work in stream/magpie mode.
+  o.stageStyle = "stream";
   idleTimer.fn(m.cx);
   assert.equal(o._frameTimerActive, true, "idle heartbeat restarts 33ms loop for live route");
   const restarted = m.cx.timers.filter((t) => t.ms === 33).at(-1);
@@ -8374,4 +8378,179 @@ test("pack 4 security regressions: extended redactDiagnosticText, remote scrubbi
   assert.deepEqual(badCfg, { status: "error", content: "" });
   assert.equal(cfgExecCount, 0);
   oCfg.close();
+});
+
+test("pack 1 perf regressions: rgba quantization, stable recompute/geo/doneRowModel, unified flatCache, minimal idle loop, hidden polling, and tabs-routing cache", async () => {
+  // 1. rgba() supports 8-digit hex, guards non-strings, and quantizes float alpha so cache never grows unbounded
+  const utilsSrc = fs.readFileSync(path.join(ROOT, "mods/routing/utils.js"), "utf8");
+  const start = utilsSrc.indexOf("export const rgba = ");
+  const end = utilsSrc.indexOf("};", start) + 2;
+  const rgbaFn = new Function(`${utilsSrc.slice(start, end).replace(/^export /, "")}; return rgba;`)();
+  assert.equal(rgbaFn("#d97757ff", 0.5), "#d9775780", "8-digit hex truncates to 6-digit RGB before applying quantized alpha");
+  assert.equal(rgbaFn(null, 0.5), "#00000000", "non-string color returns transparent black safely");
+  for (let i = 0; i < 1000; i++) rgbaFn("#d97757", i / 1000);
+  assert.ok(rgbaFn.__memo.size <= 256, `single color space stays <= 256 entries (got ${rgbaFn.__memo.size})`);
+
+  // 2. recompute() preserves array/object references, _geoCache, and doneRowModel WeakMap hits; acctRow compares consumed fields
+  const m = await loadMod({ home: ROOT });
+  const o = m.make({ loaded: true, offline: "", size: { width: 360, height: 600 } });
+  o.stageStyle = "stream";
+  o.routes.set(1, {
+    id: 1, agent: "codex", model: "gpt-5", served: "gpt-5", provider: "openai",
+    time: new Date(0).toISOString(), done: true, status: 200, tokens: 100, in: 80, out: 20, ms: 400, ttft: 100,
+    tries: [{ id: "openai", name: "OpenAI", provider: "openai", who: "u@ex.com", model: "gpt-5", status: 200, done: true }],
+  });
+  o.recompute();
+  const agentsRef = o.agents;
+  const acctsRef = o.accounts;
+  const geoRef = o.geometry();
+  const rowInnerW = Math.max(160, geoRef.W + 14 - 4);
+  const doneRef = o.doneRowModel(o.routes.get(1), acctsRef[0], geoRef.W, rowInnerW, false);
+  o.recompute();
+  assert.equal(o.agents, agentsRef, "recompute preserves identical agents array reference");
+  assert.equal(o.accounts, acctsRef, "recompute preserves identical accounts array reference");
+  assert.equal(o.geometry(), geoRef, "unchanged recompute preserves _geoCache");
+  assert.equal(o.doneRowModel(o.routes.get(1), { ...acctsRef[0], plan: "pro" }, geoRef.W, rowInnerW, false), doneRef,
+    "doneRowModel hits WeakMap cache when acctRow is rebuilt with identical consumed fields");
+  assert.notEqual(o.doneRowModel(o.routes.get(1), { ...acctsRef[0], name: "Other" }, geoRef.W, rowInnerW, false), doneRef,
+    "doneRowModel invalidates when consumed acctRow field changes");
+
+  // 3. flatCached and getFlat share the same _flatCache key format without duplicate tessellations
+  let flatCalls = 0;
+  const origFlat = o.flat.bind(o);
+  o.flat = (...args) => { flatCalls += 1; return origFlat(...args); };
+  o.hoveredAgent = "codex";
+  o.render(m.cx);
+  const flatAfterRender = flatCalls;
+  const cacheSizeAfterRender = o._flatCache.size;
+  const c = o.curveBetween(o.agentIndex("codex"), o.acctIndex("openai"));
+  o.flatCached([c.seg]);
+  assert.equal(flatCalls, flatAfterRender, "flatCached reuses polyline cached by getFlat");
+  assert.equal(o._flatCache.size, cacheSizeAfterRender, "no duplicate _flatCache entry created");
+  o.close();
+
+  // 4. flier() removed; minimal mode advances flights & secTick via 500ms idle heartbeat without 33ms idle spinning
+  const realNow = Date.now;
+  let now = 2_000_000_000_000;
+  Date.now = () => now;
+  try {
+    let panelVisible = true;
+    let quotaSleeps = 0;
+    const mMin = await loadMod({
+      home: ROOT,
+      layout: () => ({ id: "root", children: [{ id: "routing", hidden: !panelVisible, content: { mod: "routing" } }] }),
+      exec: async (_cmd, args = []) => {
+        if ((args || []).join(" ").includes("/v1/magpie/quotas")) {
+          return { code: 0, stdout: JSON.stringify({ data: [{ provider: "codex", user: "a@x.test", windows: [{ name: "5 hours", remaining: 88 }] }] }) };
+        }
+        return { code: 0, stdout: "" };
+      },
+    });
+    mMin.cx.sleep = (ms) => {
+      if (ms > 0 && ms <= 800) quotaSleeps += 1;
+      return Promise.resolve();
+    };
+    const oMin = mMin.make({ loaded: true, offline: "", configReady: true, stageStyle: "minimal", size: { width: 340, height: 600 } });
+    assert.equal(oMin.flier, undefined, "dead flier() method is removed");
+    const initFrame = mMin.cx.timers.find((t) => t.ms === 33);
+    const idleTimer = mMin.cx.timers.find((t) => t.ms === 500);
+    initFrame.fn(mMin.cx);
+    assert.equal(oMin._frameTimerActive, false);
+
+    // Live route in minimal mode advances wait -> fly -> held via 500ms idle heartbeat without 33ms timer
+    oMin.applyTraceSnapshot({
+      object: "trace",
+      seq: 2,
+      totals: { requests: 1, rerouted: 0, errors: 0 },
+      routes: [{
+        id: 10, agent: "codex", model: "gpt-5", done: false, time: new Date(now).toISOString(),
+        tries: [{ id: "openai", name: "OpenAI", provider: "openai", done: false }],
+      }],
+    }, mMin.cx);
+    assert.equal(oMin._frameTimerActive, false, "minimal applyTraceSnapshot does not start 33ms timer");
+    assert.equal(oMin.flights.get(10)?.state, "wait");
+    now += 500;
+    idleTimer.fn(mMin.cx);
+    assert.equal(oMin.flights.get(10)?.state, "fly", "500ms idle heartbeat advances wait -> fly");
+    assert.equal(oMin._frameTimerActive, false, "minimal fly phase does not start 33ms timer");
+    now += 5000;
+    idleTimer.fn(mMin.cx);
+    assert.equal(oMin.flights.get(10)?.state, "held", "500ms idle heartbeat advances fly -> held");
+
+    // Error shake in minimal mode temporarily activates 33ms timer, then cancels after 450ms expiry
+    oMin.shakes.set("openai", now);
+    idleTimer.fn(mMin.cx);
+    assert.equal(oMin._frameTimerActive, true, "shakes activate 33ms timer in minimal mode");
+    const shakeTimer = mMin.cx.timers.filter((t) => t.ms === 33).at(-1);
+    now += 500;
+    shakeTimer.fn(mMin.cx);
+    assert.equal(oMin.shakes.size, 0);
+    assert.equal(oMin._frameTimerActive, false, "33ms timer stops once shake expires");
+
+    // Hidden panel suppresses notifyAll and 800ms quota spinner sleep, setting _stageDirtyOnShow
+    panelVisible = false;
+    oMin._visCache.at = 0;
+    const redrawsHidden = mMin.cx.redraws;
+    oMin.applyTraceSnapshot({
+      object: "trace",
+      seq: 3,
+      totals: { requests: 2, rerouted: 0, errors: 0 },
+      routes: [{
+        id: 11, agent: "codex", model: "gpt-5", done: true, status: 200, time: new Date(now).toISOString(),
+        tries: [{ id: "openai", name: "OpenAI", provider: "openai", status: 200, done: true }],
+      }],
+    }, mMin.cx);
+    assert.equal(mMin.cx.redraws, redrawsHidden, "hidden applyTraceSnapshot skips notifyAll");
+    assert.equal(oMin._stageDirtyOnShow, true, "hidden applyTraceSnapshot marks _stageDirtyOnShow");
+
+    oMin._stageDirtyOnShow = false;
+    await oMin.fetchQuotas(mMin.cx);
+    assert.equal(mMin.cx.redraws, redrawsHidden, "hidden fetchQuotas skips notifyAll");
+    assert.equal(quotaSleeps, 0, "hidden fetchQuotas skips 800ms visual spinner sleep");
+    assert.equal(oMin._stageDirtyOnShow, true, "hidden fetchQuotas marks _stageDirtyOnShow");
+
+    panelVisible = true;
+    oMin._visCache.at = 0;
+    idleTimer.fn(mMin.cx);
+    assert.equal(mMin.cx.redraws, redrawsHidden + 1, "returning visible flushes _stageDirtyOnShow once");
+    assert.equal(oMin._stageDirtyOnShow, false);
+
+    // VersionedIconMap enforces 512-entry cap
+    for (let i = 0; i < 600; i++) oMin.providerIcons.set(`dyn-prov-${i}`, "openai");
+    assert.equal(oMin.providerIcons.size, 512, "providerIcons caps at 512 entries");
+    oMin.close();
+  } finally {
+    Date.now = realNow;
+  }
+
+  // 5. tabs-routing caches localStorage panels in memory across repeated renders
+  let getCalls = 0;
+  let setCalls = 0;
+  const backing = new Map([["panels", JSON.stringify({ s1: "routing" })]]);
+  const countingStore = {
+    getItem: (k) => { if (k === "panels") getCalls += 1; return backing.get(k) ?? null; },
+    setItem: (k, v) => { if (k === "panels") setCalls += 1; backing.set(k, String(v)); },
+  };
+  const mTabs = await loadTabsMod({
+    store: countingStore,
+    spaces: () => [{ id: "s1", active: true, tabs: [{ id: "t1", name: "tab", active: true }] }],
+    layout: () => ({
+      id: "root",
+      children: [
+        { id: "panel", hidden: false, children: [{ id: "panel-body", type: "stack", active: "routing", children: [{ id: "routing", content: { mod: "routing" } }] }] },
+      ],
+    }),
+  });
+  const tv = new mTabs.Tabs();
+  tv.init({}, mTabs.cx);
+  tv.render(mTabs.cx);
+  tv.render(mTabs.cx);
+  tv.render(mTabs.cx);
+  assert.equal(getCalls, 1, "tabs-routing reads localStorage('panels') at most once across 3 renders");
+  assert.equal(setCalls, 0, "tabs-routing writes localStorage('panels') zero times when unchanged");
+  tv.choosePanel({ id: "s1" }, "files", mTabs.cx);
+  assert.equal(getCalls, 1, "choosePanel reuses cached panels without re-reading localStorage");
+  assert.equal(setCalls, 1, "choosePanel writes updated panels once");
+  assert.equal(tv.getSavedPanels().s1, "files");
+  tv.close();
 });

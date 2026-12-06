@@ -778,3 +778,42 @@ test("pack 4 masked: email-shaped provider group names render as Provider in hea
   assert.doesNotMatch(errTxt, /prod-bastion|John Doe|proxy\.corp|u:p/);
   assert.ok(errTxt.includes("[redacted-host]") && errTxt.includes("/Users/[redacted]/.config") && errTxt.includes("[redacted-url]"), errTxt);
 });
+
+test("pack 1 perf: quotaPanelModel ignores hover/busy/drag/quotasAt churn and invalidates in O(1) via _quotaVer", async () => {
+  const { p } = await panel({ quotaOpen: false });
+  const t = { surface: "#101010", canvas: "#101010", muted: "#888", dim: "#666" };
+  const t0 = 1_700_000_000_000;
+  const base = p.quotaPanelModel(t, 380, t0);
+
+  // Flipping the 8 UI-only / transient fields must reuse the exact cached model.
+  p.quotasAt = t0 + 5000;
+  p.quotaOpen = true;
+  p.hoveredQuotaProv = "agy-cli";
+  p.quotaBusy = true;
+  p.quotaInFlight = Promise.resolve();
+  p.dragProvider = "agy-cli";
+  p.dragAcct = { prov: "agy-cli", key: "u:ada@example.com" };
+  assert.equal(p.quotaPanelModel(t, 380, t0 + 5000), base, "UI-only field churn keeps cached quotaPanelModel");
+
+  // Drag reorder bumps _quotaVer and invalidates O(1) cache.
+  const provIds = base.provIds;
+  p.dragProvider = provIds[1];
+  p.overProvider = provIds[0];
+  p.finishProviderDrag(null, provIds);
+  const reordered = p.quotaPanelModel(t, 380, t0 + 5000);
+  assert.notEqual(reordered, base, "finishProviderDrag bumps _quotaVer and rebuilds model");
+  assert.equal(reordered.provIds[0], provIds[1]);
+
+  // Direct test reassignment of p.quotas also invalidates via reference guard.
+  p.quotas = { codex: { name: "Codex", accounts: [{ key: "k1", allow: [{ label: "5h", left: 90 }] }] } };
+  const replaced = p.quotaPanelModel(t, 380, t0 + 5000);
+  assert.notEqual(replaced, reordered, "direct p.quotas reassignment invalidates via reference guard");
+  assert.deepEqual(replaced.provIds, ["codex"]);
+
+  // switchTarget resets quotas and bumps _quotaVer.
+  p.switchTarget("http://127.0.0.1:4425");
+  const switched = p.quotaPanelModel(t, 380, t0 + 5000);
+  assert.notEqual(switched, replaced, "switchTarget invalidates cached model");
+  assert.deepEqual(switched.provIds, []);
+  p.close();
+});

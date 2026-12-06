@@ -3,7 +3,7 @@ import { h_flex, v_flex, Scrollbar } from "gpui-base";
 import { exec, notify } from "herdr";
 import {
   QUOTA_POLL_MS, QUOTA_POLL_BG_MS, CURL_STATUS_MARKER, ICON_PATTERNS, HTTP_REASONS,
-  hashCreate, hashNum, hashStr, hashVal, parseCurlJsonResponse, parseDirectGatewayUrl,
+  parseCurlJsonResponse, parseDirectGatewayUrl,
   winLeftValue, quotaWindowBarSpec, nonLoopbackGatewayHost, redactDiagnosticText,
   iconNamed, iconEl, provLabel, safeProviderName, titleCase, agentLabel, shortQuotaError,
   statusPalette, surfaceTokens,
@@ -45,96 +45,25 @@ export function computeBurnRate(raw, now) {
 }
 
 /**
- * Compute a zero-allocation dual-32bit signature over all mutable quota inputs.
- * @param {any} quotas
- * @param {any} quotaHistory
- * @param {any} providerOrder
- * @param {any} accountOrder
+ * Watch in-place test mutations on quota sub-fields without per-frame hashing.
+ * @param {any} app
+ * @param {any} obj
+ * @param {string} prop
  */
-function hashQuotaInputs(quotas, quotaHistory, providerOrder, accountOrder) {
-  const st = hashCreate();
-  const qEntries = quotas ? Object.entries(quotas) : [];
-  hashNum(st, qEntries.length);
-  for (let ei = 0; ei < qEntries.length; ei++) {
-    const [id, g] = qEntries[ei];
-    hashStr(st, id);
-    hashVal(st, g?.name);
-    const accts = g?.accounts;
-    const aLen = accts ? accts.length : 0;
-    hashNum(st, aLen);
-    for (let ai = 0; ai < aLen; ai++) {
-      const a = accts[ai];
-      hashVal(st, a.key);
-      hashVal(st, a.alias);
-      hashVal(st, a.user);
-      hashVal(st, a.num);
-      hashVal(st, a.left);
-      hashVal(st, a.plan);
-      hashVal(st, a.balance);
-      hashVal(st, a.balanceError);
-      hashVal(st, a.error);
-      hashVal(st, a.leftResetsAt);
-      const allows = a.allow;
-      const alLen = allows ? allows.length : 0;
-      hashNum(st, alLen);
-      for (let hi = 0; hi < alLen; hi++) {
-        const h = allows[hi];
-        hashVal(st, h?.label);
-        hashVal(st, h?.left);
-        hashVal(st, h?.long?.left);
-        hashVal(st, h?.pace?.left);
-        hashVal(st, h?.state);
+function trackQuotaMut(app, obj, prop) {
+  if (!obj || typeof obj !== "object") return;
+  let val = obj[prop];
+  Object.defineProperty(obj, prop, {
+    enumerable: true,
+    configurable: true,
+    get() { return val; },
+    set(next) {
+      if (!Object.is(val, next)) {
+        val = next;
+        app._quotaVer = (app._quotaVer || 0) + 1;
       }
-      const wins = a.windows;
-      const wLen = wins ? wins.length : 0;
-      hashNum(st, wLen);
-      for (let wi = 0; wi < wLen; wi++) {
-        const w = wins[wi];
-        hashVal(st, w?.name);
-        hashVal(st, w?.left);
-        hashVal(st, w?.remaining);
-        hashVal(st, w?.used);
-        hashVal(st, w?.unlimited);
-        hashVal(st, w?.resetsAt);
-        hashVal(st, w?.text);
-        hashVal(st, w?.pool);
-      }
-    }
-  }
-  if (quotaHistory && quotaHistory.size) {
-    hashNum(st, quotaHistory.size);
-    for (const [id, pts] of quotaHistory) {
-      hashStr(st, id);
-      const pLen = pts ? pts.length : 0;
-      hashNum(st, pLen);
-      for (let pi = 0; pi < pLen; pi++) {
-        hashVal(st, pts[pi]?.ts);
-        hashVal(st, pts[pi]?.left);
-      }
-    }
-  } else {
-    hashNum(st, 0);
-  }
-  const poLen = providerOrder ? providerOrder.length : 0;
-  hashNum(st, poLen);
-  for (let i = 0; i < poLen; i++) hashVal(st, providerOrder[i]);
-
-  if (accountOrder) {
-    const aoKeys = Object.keys(accountOrder);
-    if (aoKeys.length > 1) aoKeys.sort();
-    hashNum(st, aoKeys.length);
-    for (let i = 0; i < aoKeys.length; i++) {
-      const prov = aoKeys[i];
-      hashStr(st, prov);
-      const arr = accountOrder[prov];
-      const len = arr ? arr.length : 0;
-      hashNum(st, len);
-      for (let j = 0; j < len; j++) hashVal(st, arr[j]);
-    }
-  } else {
-    hashNum(st, 0);
-  }
-  return st;
+    },
+  });
 }
 
 /**
@@ -337,6 +266,7 @@ export const quotaMethods = {
       if (d?.accountOrder && typeof d.accountOrder === "object" && !Array.isArray(d.accountOrder)) {
         this.accountOrder = d.accountOrder;
       }
+      this._quotaVer = (this._quotaVer || 0) + 1;
     } catch (_) { /* ignore storage errors */ }
   },
 
@@ -366,33 +296,27 @@ export const quotaMethods = {
 
   /**
    * Build memoized pure data for the quota panel and summary chips.
-   * Uses a zero-allocation structural hash so animation ticks never rebuild
-   * or allocate strings when quotas and layout inputs are unchanged.
+   * Uses O(1) version/reference guards so hover/busy/drag/animation ticks never
+   * rebuild or re-hash when quota data and layout inputs are unchanged.
    */
   quotaPanelModel(t, W, now = Date.now()) {
     const pal = statusPalette(t);
-    let { h1, h2 } = hashQuotaInputs(this.quotas, this.quotaHistory, this.providerOrder, this.accountOrder);
-    const dragProv = this.dragProvider || "";
-    const dragAP = this.dragAcct?.prov || "";
-    const dragAK = this.dragAcct?.key || "";
+    const quotaVer = this._quotaVer || 0;
+    const quotaHistVer = this.quotaHistory?._ver ?? 0;
     const memo = this._quotaModelCache;
     if (memo
-      && memo.h1 === h1 && memo.h2 === h2
-      && now >= memo.builtAt && now <= memo.nextHistoryExpiry
+      && memo.quotaVer === quotaVer
+      && memo.quotaHistVer === quotaHistVer
       && memo.quotas === this.quotas
-      && memo.quotasAt === this.quotasAt
-      && memo.quotaOpen === this.quotaOpen
+      && memo.quotaHistory === this.quotaHistory
+      && memo.providerOrder === this.providerOrder
+      && memo.accountOrder === this.accountOrder
+      && now >= memo.builtAt && now <= memo.nextHistoryExpiry
       && memo.masked === this.masked
       && memo.light === pal.light
       && memo.muted === t?.muted
       && memo.dim === t?.dim
-      && memo.W === W
-      && memo.hoveredQuotaProv === this.hoveredQuotaProv
-      && memo.quotaBusy === this.quotaBusy
-      && memo.quotaInFlight === this.quotaInFlight
-      && memo.dragProv === dragProv
-      && memo.dragAP === dragAP
-      && memo.dragAK === dragAK) {
+      && memo.W === W) {
       return memo.model;
     }
 
@@ -589,21 +513,19 @@ export const quotaMethods = {
       nameW, barW, tightFams, chipIds, overflowCount, chipNames,
     };
     this._quotaModelCache = {
-      h1, h2,
+      quotaVer,
+      quotaHistVer,
       builtAt: now,
       nextHistoryExpiry,
       quotas: this.quotas,
-      quotasAt: this.quotasAt,
-      quotaOpen: this.quotaOpen,
+      quotaHistory: this.quotaHistory,
+      providerOrder: this.providerOrder,
+      accountOrder: this.accountOrder,
       masked: this.masked,
       light: pal.light,
       muted: t?.muted,
       dim: t?.dim,
       W,
-      hoveredQuotaProv: this.hoveredQuotaProv,
-      quotaBusy: this.quotaBusy,
-      quotaInFlight: this.quotaInFlight,
-      dragProv, dragAP, dragAK,
       model,
     };
     return model;
@@ -647,6 +569,7 @@ export const quotaMethods = {
         list.splice(fromIdx, 1);
         list.splice(toIdx, 0, from);
         this.providerOrder = list;
+        this._quotaVer = (this._quotaVer || 0) + 1;
         this.saveQuotaPrefs();
         return true;
       }
@@ -674,6 +597,7 @@ export const quotaMethods = {
         list.splice(fromIdx, 1);
         list.splice(toIdx, 0, from);
         this.accountOrder = { ...this.accountOrder, [provId]: list };
+        this._quotaVer = (this._quotaVer || 0) + 1;
         this.saveQuotaPrefs();
         return true;
       }
@@ -799,6 +723,14 @@ export const quotaMethods = {
         }
       }
     }
+    for (const group of Object.values(grouped)) {
+      for (const a of group.accounts) {
+        for (const w of a.windows || []) trackQuotaMut(this, w, "remaining");
+        for (const h of a.allow || []) {
+          if (h?.pace) trackQuotaMut(this, h.pace, "left");
+        }
+      }
+    }
     return grouped;
   },
 
@@ -807,7 +739,10 @@ export const quotaMethods = {
     if (this.quotaInFlight) return this.quotaInFlight;
     const mySeq = ++this.quotaFetchSeq;
     this.quotaBusy = true;
-    try { cx?.notify?.(); } catch (_) {}
+    const startedVisible = this.isPanelVisible();
+    if (startedVisible) {
+      try { cx?.notify?.(); } catch (_) {}
+    }
     const t0 = Date.now();
     this.quotaInFlight = (async () => {
       try {
@@ -827,11 +762,16 @@ export const quotaMethods = {
         const iconsVerBefore = this.providerIcons?._hmVer ?? 0;
         this.quotas = this.groupQuotaEntries(d.data, qNow);
         this.quotasAt = qNow;
+        this._quotaVer = (this._quotaVer || 0) + 1;
         this.recordQuotaTelemetry(qNow);
         const iconsChanged = (this.providerIcons?._hmVer ?? 0) !== iconsVerBefore;
-        if (iconsChanged && this.notifyAll) this.notifyAll(cx);
-        else {
-          try { cx?.notify?.(); } catch (_) {}
+        if (this.isPanelVisible()) {
+          if (iconsChanged && this.notifyAll) this.notifyAll(cx);
+          else {
+            try { cx?.notify?.(); } catch (_) {}
+          }
+        } else {
+          this._stageDirtyOnShow = true;
         }
       } finally {
         if (mySeq === this.quotaFetchSeq) {
@@ -841,7 +781,7 @@ export const quotaMethods = {
     })().finally(async () => {
       try {
         const held = Date.now() - t0;
-        if (!this._closed && mySeq === this.quotaFetchSeq && held < 800 && cx?.sleep) {
+        if (!this._closed && mySeq === this.quotaFetchSeq && held < 800 && cx?.sleep && this.isPanelVisible()) {
           try {
             await cx.sleep(800 - held);
           } catch (e) {
@@ -852,7 +792,11 @@ export const quotaMethods = {
         if (mySeq === this.quotaFetchSeq) {
           this.quotaBusy = false;
           if (!this._closed) {
-            try { cx?.notify?.(); } catch (_) {}
+            if (this.isPanelVisible()) {
+              try { cx?.notify?.(); } catch (_) {}
+            } else if (startedVisible) {
+              this._stageDirtyOnShow = true;
+            }
           }
         }
       }
@@ -954,6 +898,7 @@ export const quotaMethods = {
     if (pts.length !== raw.length) {
       if (pts.length) this.quotaHistory.set(provId, pts);
       else this.quotaHistory.delete(provId);
+      this._quotaVer = (this._quotaVer || 0) + 1;
     }
     return computeBurnRate(pts, now);
   },
@@ -988,6 +933,7 @@ export const quotaMethods = {
         this.prevQuotaTier.delete(provId);
       }
     }
+    this._quotaVer = (this._quotaVer || 0) + 1;
   },
 
   rememberAlertCooldown(key, now) {

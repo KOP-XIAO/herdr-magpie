@@ -120,6 +120,8 @@ export default class Tabs extends View {
     this._renderGen = 0;
     /** @type {number} */
     this._scrollNotifyGen = 0;
+    /** @type {Record<string, any> | null} */
+    this._panelsCache = null;
     this._closed = false;
   }
 
@@ -128,15 +130,23 @@ export default class Tabs extends View {
     try { this.scroll?.release?.(); } catch (_) {}
   }
 
+  /** @returns {Record<string, any>} */
+  getSavedPanels() {
+    if (this._panelsCache) return this._panelsCache;
+    return (this._panelsCache = savedPanels());
+  }
+
   /**
    * @param {string} space
    * @param {string | null} value
    */
   savePanel(space, value) {
-    const panels = savedPanels();
+    const panels = this.getSavedPanels();
     if (checking() || panels[space] === value) return;
+    const next = { ...panels, [space]: value };
+    this._panelsCache = next;
     try {
-      localStorage.setItem("panels", JSON.stringify({ ...panels, [space]: value }));
+      localStorage.setItem("panels", JSON.stringify(next));
     } catch (_) {}
   }
 
@@ -266,7 +276,7 @@ export default class Tabs extends View {
   syncPanel(space, panel, body, enabled, cx) {
     if (!space || !panel) return;
     const now = shownPanel(panel, body);
-    const stored = savedPanels()[space.id];
+    const stored = this.getSavedPanels()[space.id];
     if (space.id !== this.space) {
       const switching = this.space !== undefined;
       this.space = space.id;

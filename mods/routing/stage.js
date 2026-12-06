@@ -1,6 +1,5 @@
 import { div, svg, PathBuilder } from "gpui-kit";
 import { h_flex } from "gpui-base";
-import { theme } from "herdr";
 import {
   PAD, ROW_H, MAX_AGENTS, MAX_ACCOUNTS, PNG_ICONS, MONO_SVGS,
   provLabel, resolveIconName, iconNamed, agentLabel, resolveCliAgent,
@@ -44,11 +43,13 @@ export const stageMethods = {
     }
     agents.reverse();
     accounts.reverse();
-    this.agents = this.stable(this.agents, agents, "id", MAX_AGENTS);
-    this.accounts = this.stable(this.accounts, accounts, "key", MAX_ACCOUNTS);
-    this._agentIdxCache = null;
-    this._acctIdxCache = null;
-    this._geoCache = null;
+    const prevAgents = this.agents;
+    const prevAccounts = this.accounts;
+    this.agents = this.stable(prevAgents, agents, "id", MAX_AGENTS);
+    this.accounts = this.stable(prevAccounts, accounts, "key", MAX_ACCOUNTS);
+    if (this.agents !== prevAgents) this._agentIdxCache = null;
+    if (this.accounts !== prevAccounts) this._acctIdxCache = null;
+    if (this.agents !== prevAgents || this.accounts !== prevAccounts) this._geoCache = null;
   },
 
   stable(oldRows, freshRows, k, max) {
@@ -56,10 +57,23 @@ export const stageMethods = {
     const rows = [];
     for (const o of oldRows) {
       const f = byKey.get(o[k]);
-      if (f) { byKey.delete(o[k]); rows.push({ ...o, ...f }); }
+      if (f) {
+        byKey.delete(o[k]);
+        let same = true;
+        for (const prop of Object.keys(f)) {
+          if (!Object.prototype.hasOwnProperty.call(o, prop) || !Object.is(o[prop], f[prop])) {
+            same = false;
+            break;
+          }
+        }
+        rows.push(same ? o : { ...o, ...f });
+      }
     }
     for (const r of freshRows) if (byKey.has(r[k])) rows.push(r);
     while (rows.length > max) rows.shift();
+    if (rows.length === oldRows.length && rows.every((r, i) => r === oldRows[i])) {
+      return oldRows;
+    }
     return rows;
   },
 
@@ -101,6 +115,29 @@ export const stageMethods = {
     const pillW = Math.max(64, Math.min(maxAcctW, Math.round(maxFullNeed)));
     const sx = Math.max(ax + agentW + minSky, W - ax - pillW);
     const acctW = Math.max(64, Math.min(pillW, W - ax - sx));
+    for (const spec of rows) {
+      let rowNameMax = 0, rowModelMax = 0, nameTxt = "", modelTxt = "";
+      if (!spec.model) {
+        rowNameMax = Math.max(0, acctW - BORDER - PAD_X * 2);
+        nameTxt = this.fitText(spec.name, 11, rowNameMax, true);
+      } else {
+        const rowInnerW = Math.max(0, acctW - BORDER - PAD_X * 2 - DIVIDER_W);
+        if (spec.nameW + spec.modelW <= rowInnerW) {
+          rowNameMax = spec.nameW;
+          rowModelMax = spec.modelW;
+        } else {
+          const minNameW = Math.min(spec.nameW, Math.max(28, Math.round(rowInnerW * 0.30)));
+          rowModelMax = Math.min(spec.modelW, Math.max(0, rowInnerW - minNameW));
+          rowNameMax = Math.min(spec.nameW, Math.max(0, rowInnerW - rowModelMax));
+        }
+        nameTxt = this.fitText(spec.name, 11, rowNameMax, true);
+        modelTxt = this.fitText(spec.model, 9.5, rowModelMax, false);
+      }
+      spec.rowNameMax = rowNameMax;
+      spec.rowModelMax = rowModelMax;
+      spec.nameTxt = nameTxt;
+      spec.modelTxt = modelTxt;
+    }
     return {
       BORDER, PAD_X, SEP_GAP, SEP_W, DIVIDER_W,
       ax, agentW, minSky, maxAcctW, pillW: acctW, sx, acctW,
@@ -299,10 +336,13 @@ export const stageMethods = {
     const agentW = Math.max(56, Math.min(agentMax, agentNeed));
     const acctLayout = this.acctPillLayout(W, agentW);
     const { acctW, sx, sky } = acctLayout;
+    const agentNameMax = Math.max(12, agentW - 29);
+    const agentTxts = agents.map((a) => this.fitText(agentLabel(a?.id), 11, agentNameMax, true));
     const g = {
       W, H, agentW, acctW, sky,
       gapX: (ax + agentW + sx) / 2,
       acctLayout,
+      agentTxts,
       agent: (/** @type {number} */ i) => ({ x1: ax, x2: ax + agentW, cy: cy(i) }),
       acct: (/** @type {number} */ i) => ({ x1: sx, x2: sx + acctW, cy: cy(i) }),
     };
@@ -475,24 +515,32 @@ export const stageMethods = {
   },
 
   /**
+   * Cache a single-segment flattened Bezier/line polyline in `_flatCache` so
+   * `flyTo()`, `pose()`, and `renderStageChildren()` share one unified cache key.
+   * @param {number[]} s
+   */
+  flatSegCached(s) {
+    const cache = this._flatCache;
+    const key = cache ? (s.length === 4
+      ? `L:${s[0].toFixed(1)},${s[1].toFixed(1)},${s[2].toFixed(1)},${s[3].toFixed(1)}`
+      : `C:${s[0].toFixed(1)},${s[1].toFixed(1)},${s[2].toFixed(1)},${s[3].toFixed(1)},${s[4].toFixed(1)},${s[5].toFixed(1)},${s[6].toFixed(1)},${s[7].toFixed(1)}`) : "";
+    if (cache) {
+      const hit = cache.get(key);
+      if (hit) return hit;
+    }
+    const poly = this.flat([s]);
+    if (cache && poly) cache.put(key, poly);
+    return poly;
+  },
+
+  /**
    * Cache single-segment flattened Bezier/line polylines in `_flatCache` so
    * `flyTo()` and `pose()` reuse pre-sampled curves without per-frame tessellation.
    * @param {any[]} segs
    */
   flatCached(segs) {
     if (segs && segs.length === 1 && Array.isArray(segs[0]) && (segs[0].length === 4 || segs[0].length === 8)) {
-      const s = segs[0];
-      const cache = this._flatCache;
-      const key = s.length === 4
-        ? `L:${s[0].toFixed(1)},${s[1].toFixed(1)},${s[2].toFixed(1)},${s[3].toFixed(1)}`
-        : `C:${s[0].toFixed(1)},${s[1].toFixed(1)},${s[2].toFixed(1)},${s[3].toFixed(1)},${s[4].toFixed(1)},${s[5].toFixed(1)},${s[6].toFixed(1)},${s[7].toFixed(1)}`;
-      if (cache) {
-        const hit = cache.get(key);
-        if (hit) return hit;
-      }
-      const poly = this.flat(segs);
-      if (cache && poly) cache.put(key, poly);
-      return poly;
+      return this.flatSegCached(segs[0]);
     }
     return this.flat(segs);
   },
@@ -510,7 +558,7 @@ export const stageMethods = {
       bird: null, birdT0: 0, awayT0: null, awayDir: 1,
       back: false, err: false, held: false, swapped: false,
     });
-    if (this.isPanelVisible()) this.ensureFrameTimer?.(this._asyncCx);
+    if (this.isPanelVisible() && this.needsFrameLoop?.()) this.ensureFrameTimer?.(this._asyncCx);
   },
 
   segsOf(f) { return (typeof f.segs === "function" ? f.segs() : f.segs) || []; },
@@ -526,7 +574,7 @@ export const stageMethods = {
         o !== f && o.bird === bird && o.agent === f.agent && o.state === "fly");
       if (!busy) { f.bird = bird; f.birdT0 = Date.now(); f.awayT0 = null; }
     }
-    if (this.isPanelVisible()) this.ensureFrameTimer?.(this._asyncCx);
+    if (this.isPanelVisible() && this.needsFrameLoop?.()) this.ensureFrameTimer?.(this._asyncCx);
   },
 
   advance(f, now) {
@@ -534,16 +582,17 @@ export const stageMethods = {
     if (!r) { f.state = "gone"; return; }
     switch (f.state) {
       case "wait": {
-        const p = this.waitPos(f); if (p) f.pos = p;
         if (f.tryIndex < (r.tries?.length || 0)) this.beginTry(f, r);
         else if (r.done) f.state = "gone";
         return;
       }
       case "fly": {
-        const e = easeIO(Math.min(1, (now - f.t0) / f.ms));
-        this.pose(f, e);
-        if (f.phase === "retry" && !f.swapped && f.vel && f.vel.x > 0) {
-          f.swapped = true; f.back = false; f.err = false;
+        if (f.phase === "retry" && !f.swapped) {
+          const e = easeIO(Math.min(1, (now - f.t0) / f.ms));
+          this.pose(f, e);
+          if (f.vel && f.vel.x > 0) {
+            f.swapped = true; f.back = false; f.err = false;
+          }
         }
         if (now - f.t0 < f.ms) return;
         if (f.phase === "out" || f.phase === "retry") {
@@ -562,8 +611,6 @@ export const stageMethods = {
         return;
       }
       case "held": {
-        const s = this.acctBox(f.seat);
-        if (s) f.pos = { x: s.x1 - 7, y: s.cy };
         const tr = r.tries?.[f.tryIndex];
         if (!tr) { f.held = false; f.state = r.done ? "gone" : "wait"; return; }
         if (!tr.done) return;
@@ -586,8 +633,6 @@ export const stageMethods = {
         return;
       }
       case "waitDone": {
-        const s = this.acctBox(f.seat);
-        if (s) f.pos = { x: s.x1 - 7, y: s.cy };
         if (!r.done) return;
         if (!this.backSegs(f)) { f.state = "gone"; return; }
         this.flyTo(f, () => this.backSegs(f) || [], "back",
@@ -626,37 +671,6 @@ export const stageMethods = {
     f.vel = { x: vx, y: vy };
     f.dir = vx < 0 ? -1 : 1;
     f.pos = pt;
-  },
-
-  flier(f, now) {
-    const left = f.dir === -1;
-    const sfx = left ? "-l" : "";
-    const W = 27.4, H = 22.3;
-    const ox = f.pos.x - (left ? 1.9 : 25.5), oy = f.pos.y - 14.3;
-    const come = Math.min(1, (now - f.birdT0) / 300);
-    const away = f.awayT0 ? Math.min(1, (now - f.awayT0) / 450) : 0;
-    const dx = -6 * (1 - come) + 14 * away * (f.awayDir || 1);
-    const dy = -10 * (1 - come) - 16 * away;
-    const op = come * (1 - away);
-    /**
-     * @param {string} name
-     * @param {any} color
-     * @param {number} opacity
-     */
-    const part = (name, color, opacity) =>
-      svg(`mods/routing/flier-${name}${sfx}.svg`).absolute().left(ox + dx).top(oy + dy)
-        .w(W).h(H).text_color(color).opacity(opacity * op);
-    const t = /** @type {Record<string, import("gpui-kit").Color>} */ (theme());
-    const body = t.foreground;
-    const u = Math.floor((now - f.birdT0) / 210) % 2 ? "down" : "up";
-    const uf = Math.floor((now - f.birdT0 - 70) / 210) % 2 ? "down" : "up";
-    return [
-      part(`far-${uf}`, body, .45),
-      part("body", body, 1),
-      part("belly", t.raised, 1),
-      part(`near-${u}`, body, 1),
-      part(`bar-${u}`, t.raised, .85),
-    ];
   },
 
   stageWires() {
@@ -751,17 +765,7 @@ export const stageMethods = {
     };
 
     /** @param {any} c */
-    const getFlat = (c) => {
-      const cache = this._flatCache;
-      const key = cache ? `${c.x0.toFixed(1)},${c.y0.toFixed(1)},${c.x3.toFixed(1)},${c.y3.toFixed(1)}` : "";
-      if (cache) {
-        const hit = cache.get(key);
-        if (hit) return hit;
-      }
-      const poly = this.flat([c.seg]);
-      if (cache && poly) cache.put(key, poly);
-      return poly;
-    };
+    const getFlat = (c) => this.flatSegCached(c.seg);
 
     /**
      * @param {any} poly
@@ -1008,7 +1012,7 @@ export const stageMethods = {
         .child(leading)
         .child(div().text_size(11).font_semibold().min_w(0).overflow_hidden().whitespace_nowrap()
           .text_color(ticked ? t.accent : (on || hovered || selected) ? t.foreground : t.muted)
-          .child(this.fitText(agentLabel(a.id), 11, Math.max(12, g.agentW - 29), true)))
+          .child(g.agentTxts?.[i] ?? this.fitText(agentLabel(a.id), 11, Math.max(12, g.agentW - 29), true)))
         .when(showCliHint, el => el.child(div().absolute().right(3).top(4).bottom(4).px(3).rounded(4)
           .bg((selected && t.selected) ? t.selected : t.raised).flex().items_center().text_size(10).text_color(t.muted).child("⋯"))));
     }
@@ -1028,23 +1032,7 @@ export const stageMethods = {
       const errShake = this.shakes.has(a.key);
       const hotColor = errShake ? pal.err : hot;
 
-      let rowNameMax = 0, rowModelMax = 0, nameTxt = "", modelTxt = "";
-      if (!spec.model) {
-        rowNameMax = Math.max(0, pillW - BORDER - PAD_X * 2);
-        nameTxt = this.fitText(spec.name, 11, rowNameMax, true);
-      } else {
-        const rowInnerW = Math.max(0, pillW - BORDER - PAD_X * 2 - DIVIDER_W);
-        if (spec.nameW + spec.modelW <= rowInnerW) {
-          rowNameMax = spec.nameW;
-          rowModelMax = spec.modelW;
-        } else {
-          const minNameW = Math.min(spec.nameW, Math.max(28, Math.round(rowInnerW * 0.30)));
-          rowModelMax = Math.min(spec.modelW, Math.max(0, rowInnerW - minNameW));
-          rowNameMax = Math.min(spec.nameW, Math.max(0, rowInnerW - rowModelMax));
-        }
-        nameTxt = this.fitText(spec.name, 11, rowNameMax, true);
-        modelTxt = this.fitText(spec.model, 9.5, rowModelMax, false);
-      }
+      const { rowNameMax, rowModelMax, nameTxt, modelTxt } = spec;
 
       children.push(h_flex().id(`acct-pill-${a.key}`).absolute().left(b.x1 + shake(a.key)).top(b.cy - 13)
         .w(pillW).h(26).overflow_hidden()

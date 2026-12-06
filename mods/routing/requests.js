@@ -415,6 +415,13 @@ export const requestMethods = {
    */
   doneRowModel(r, acctRow, gW, rowInnerW, showRowSourceBar) {
     const masked = this.masked;
+    const hasAcctRow = Boolean(acctRow);
+    const acctKey = acctRow?.key;
+    const acctName = acctRow?.name;
+    const acctWho = acctRow?.who;
+    const acctModel = acctRow?.model;
+    const acctProvider = acctRow?.provider;
+    const acctNameIsId = acctRow?.nameIsIdentity;
     const cache = this._rowModelCache;
     const hit = cache.get(r);
     if (hit
@@ -424,7 +431,15 @@ export const requestMethods = {
       && hit.srcBar === showRowSourceBar
       && hit.selectedSource === this.selectedSource
       && hit.expanded === (this.expandedRouteId === r.id)
-      && hit.acctRow === acctRow
+      && (hit.acctRow === acctRow || (
+        hit.hasAcctRow === hasAcctRow
+        && hit.acctKey === acctKey
+        && hit.acctName === acctName
+        && hit.acctWho === acctWho
+        && hit.acctModel === acctModel
+        && hit.acctProvider === acctProvider
+        && hit.acctNameIsId === acctNameIsId
+      ))
       && hit.status === r.status
       && hit.ms === r.ms
       && hit.out === r.out
@@ -475,7 +490,8 @@ export const requestMethods = {
       : `${base.src.isSession ? "Session" : "Conv"}: ${base.src.rawId} (${srcFilteredRow ? "click to clear filter" : "click to filter"})`;
 
     const out2 = {
-      rowInnerW, gW, masked, srcBar: showRowSourceBar, expanded, acctRow,
+      rowInnerW, gW, masked, srcBar: showRowSourceBar, expanded,
+      acctRow, hasAcctRow, acctKey, acctName, acctWho, acctModel, acctProvider, acctNameIsId,
       selectedSource: this.selectedSource,
       status: r.status, ms: r.ms, out: r.out, in: r.in, cached: r.cached,
       tokens: r.tokens, ttft: r.ttft, routeTime: r.time,
