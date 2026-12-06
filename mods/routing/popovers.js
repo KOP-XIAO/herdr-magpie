@@ -550,7 +550,7 @@ export const popoverMethods = {
       );
       const quickMachines = (this.hcMachines || []).filter((mName) => !existingRemoteSet.has(String(mName).toLowerCase()));
       const showQuickAdd = quickMachines.length > 0 && !this.addGatewayOpen;
-      const formH = this.addGatewayOpen ? (this.addGatewayError ? 172 : 152) : 28;
+      const formH = this.addGatewayOpen ? (this.addGatewayError ? 192 : 164) : 28;
       const quickH = showQuickAdd ? 38 : 0;
       const cfgWarnH = this.configError ? 20 : 0;
       const tightForm = Boolean(this.addGatewayOpen && panelH > 0 && (panelH - (34 + dy) - 10) < 260);
@@ -563,7 +563,8 @@ export const popoverMethods = {
         : 220;
       const modeRemote = this.addGatewayMode !== "url";
       out.push(v_flex().id("gateway-menu-popover").absolute().right(10).top(gwPos.top).w(popW)
-        .when(gwScrollable, el => el.overflow_y_scroll())
+        .text_size(9.5).text_color(t.foreground)
+        .when(gwScrollable, el => el.overflow_y_scroll().overflow_x_hidden())
         .when(!gwScrollable, el => el.overflow_hidden())
         .when(gwPos.maxH != null, el => el.max_h(gwPos.maxH))
         .p(8).gap(5).rounded(8).bg(sf.popBg).border(1).border_color(t.accent)
@@ -632,61 +633,74 @@ export const popoverMethods = {
             .cursor_pointer().hover(s => s.bg(t.hover).border_color(t.accent))
             .on_click((_, cx2) => { cx2.stop_propagation(); this.openAddGatewayForm(cx2); })
             .child("+ Add remote gateway")))
-        .when(Boolean(this.addGatewayOpen), el => el.child(
-          v_flex().id("add-gateway-form").flex_none().pt(4).gap(5).border_t(1).border_color(t.border)
-            .child(h_flex().gap(4).items_center()
-              .child(div().id("gw-mode-remote").flex_1().py(2.5).rounded(4).text_size(9).font_medium()
-                .flex().items_center().justify_center()
-                .bg(modeRemote ? t.selected : sf.popWellBg)
-                .border(1).border_color(modeRemote ? t.accent : t.border)
-                .text_color(modeRemote ? t.foreground : t.muted)
-                .cursor_pointer().hover(s => s.bg(t.hover))
-                .on_click((_, cx2) => { cx2.stop_propagation(); this.setAddGatewayMode("remote", cx2); })
-                .child("Herdr Host"))
-              .child(div().id("gw-mode-url").flex_1().py(2.5).rounded(4).text_size(9).font_medium()
-                .flex().items_center().justify_center()
-                .bg(!modeRemote ? t.selected : sf.popWellBg)
-                .border(1).border_color(!modeRemote ? t.accent : t.border)
-                .text_color(!modeRemote ? t.foreground : t.muted)
-                .cursor_pointer().hover(s => s.bg(t.hover))
-                .on_click((_, cx2) => { cx2.stop_propagation(); this.setAddGatewayMode("url", cx2); })
-                .child("Direct URL")))
-            .when(modeRemote, f => f.child(
-              div().id("gw-host-input-wrap").w_full()
+        .when(Boolean(this.addGatewayOpen), el => {
+          /**
+           * @param {string} label
+           * @param {string} hint
+           * @param {string} wrapId
+           * @param {string} fieldKey
+           * @param {import("gpui-base").InputState | null} state
+           * @param {string} fallbackText
+           */
+          const renderField = (label, hint, wrapId, fieldKey, state, fallbackText) => {
+            const isFocused = this._gwFocusedField === fieldKey;
+            return v_flex().gap(2.5).w_full().min_w(0)
+              .child(h_flex().items_center().justify_between().gap(4).min_w(0)
+                .child(div().text_size(8.5).font_medium().text_color(t.muted).flex_none().child(label))
+                .child(div().text_size(8).text_color(t.dim).truncate().min_w(0).child(hint)))
+              .child(h_flex().id(wrapId).w_full().min_w(0).h(25).px(7).rounded(5).items_center().overflow_hidden()
+                .bg(sf.popWellBg).border(1).border_color(isFocused ? t.accent : t.border)
+                .hover(s => s.border_color(isFocused ? t.accent : t.muted))
+                .cursor_text().text_size(9.5).line_height(1.25).text_color(t.foreground)
                 .on_mouse_down("left", (_e, cx2) => cx2.stop_propagation())
-                .on_key_down((e, cx2) => { if (keyNameOf(e) === "escape") this.handleGatewayEscape(cx2); })
-                .child(this._gwHostInput
-                  ? Input.new(this._gwHostInput)
-                  : div().h(24).px(6).rounded(4).bg(sf.popWellBg).border(1).border_color(t.border).text_size(9.5).text_color(t.dim).child("e.g. columbus"))))
-            .when(!modeRemote, f => f.child(
-              div().id("gw-url-input-wrap").w_full()
-                .on_mouse_down("left", (_e, cx2) => cx2.stop_propagation())
-                .on_key_down((e, cx2) => { if (keyNameOf(e) === "escape") this.handleGatewayEscape(cx2); })
-                .child(this._gwUrlInput
-                  ? Input.new(this._gwUrlInput)
-                  : div().h(24).px(6).rounded(4).bg(sf.popWellBg).border(1).border_color(t.border).text_size(9.5).text_color(t.dim).child("http://10.0.0.5:3425"))))
-            .child(div().id("gw-name-input-wrap").w_full()
-              .on_mouse_down("left", (_e, cx2) => cx2.stop_propagation())
-              .on_key_down((e, cx2) => { if (keyNameOf(e) === "escape") this.handleGatewayEscape(cx2); })
-              .child(this._gwNameInput
-                ? Input.new(this._gwNameInput)
-                : div().h(24).px(6).rounded(4).bg(sf.popWellBg).border(1).border_color(t.border).text_size(9.5).text_color(t.dim).child("Optional display name")))
-            .when(Boolean(this.addGatewayError), f => f.child(
-              div().id("add-gateway-error").text_size(8.5).text_color(pal.err).child(this.addGatewayError)))
-            .child(h_flex().gap(5).items_center().justify_end()
-              .child(div().id("cancel-add-gateway").px(7).py(2.5).rounded(4).text_size(9).font_medium()
-                .bg(sf.popWellBg).border(1).border_color(t.border).text_color(t.muted)
-                .cursor_pointer().hover(s => s.bg(t.hover).text_color(t.foreground))
-                .on_click((_, cx2) => { cx2.stop_propagation(); this.cancelAddGateway(cx2); })
-                .child("Cancel"))
-              .child(div().id("submit-add-gateway").px(8).py(2.5).rounded(4).text_size(9).font_semibold()
-                .bg(t.accent).text_color(t.canvas)
-                .cursor_pointer().hover(s => s.opacity(0.88))
                 .on_click((_, cx2) => {
                   cx2.stop_propagation();
-                  this.spawnAction(cx2, (/** @type {any} */ cx3) => this.submitAddGateway(cx3));
+                  if (this._gwFocusedField !== fieldKey) {
+                    try { state?.focus?.(); } catch (_) {}
+                  }
                 })
-                .child("Save & Switch"))))));
+                .on_key_down((e, cx2) => { if (keyNameOf(e) === "escape") this.handleGatewayEscape(cx2); })
+                .child(state
+                  ? Input.new(state).w_full().min_w(0).flex_1().overflow_hidden().text_size(9.5).line_height(1.25).text_color(t.foreground)
+                  : div().w_full().min_w(0).truncate().text_size(9.5).text_color(t.dim).child(fallbackText)));
+          };
+          return el.child(
+            v_flex().id("add-gateway-form").flex_none().mt(2).pt(6).gap(6).w_full().min_w(0).overflow_hidden().border_t(1).border_color(t.border)
+              .child(h_flex().p(2).gap(2).rounded(5).bg(sf.popWellBg).border(1).border_color(t.border)
+                .child(div().id("gw-mode-remote").flex_1().min_w(0).py(2.5).rounded(4).text_size(9)
+                  .flex().items_center().justify_center()
+                  .when(modeRemote, s => s.bg(t.selected).border(1).border_color(t.accent).text_color(t.foreground).font_semibold())
+                  .when(!modeRemote, s => s.text_color(t.muted).font_medium().cursor_pointer().hover(h => h.bg(t.hover).text_color(t.foreground)))
+                  .on_click((_, cx2) => { cx2.stop_propagation(); this.setAddGatewayMode("remote", cx2); })
+                  .child("Herdr Host"))
+                .child(div().id("gw-mode-url").flex_1().min_w(0).py(2.5).rounded(4).text_size(9)
+                  .flex().items_center().justify_center()
+                  .when(!modeRemote, s => s.bg(t.selected).border(1).border_color(t.accent).text_color(t.foreground).font_semibold())
+                  .when(modeRemote, s => s.text_color(t.muted).font_medium().cursor_pointer().hover(h => h.bg(t.hover).text_color(t.foreground)))
+                  .on_click((_, cx2) => { cx2.stop_propagation(); this.setAddGatewayMode("url", cx2); })
+                  .child("Direct URL")))
+              .when(modeRemote, f => f.child(renderField("Host", "Herdr / SSH alias", "gw-host-input-wrap", "host", this._gwHostInput, "e.g. columbus")))
+              .when(!modeRemote, f => f.child(renderField("Endpoint", "http:// or https://", "gw-url-input-wrap", "url", this._gwUrlInput, "http://10.0.0.5:3425")))
+              .child(renderField("Name", "optional", "gw-name-input-wrap", "name", this._gwNameInput, "Display label"))
+              .when(Boolean(this.addGatewayError), f => f.child(
+                div().id("add-gateway-error").w_full().min_w(0).px(6).py(3).rounded(4)
+                  .bg(rgba(pal.err, 0.10)).border(1).border_color(rgba(pal.err, 0.28))
+                  .text_size(8.5).line_height(1.3).text_color(pal.err).child(this.addGatewayError)))
+              .child(h_flex().gap(5).items_center().justify_end()
+                .child(div().id("cancel-add-gateway").px(7).py(2.5).rounded(4).text_size(9).font_medium()
+                  .bg(sf.popWellBg).border(1).border_color(t.border).text_color(t.muted)
+                  .cursor_pointer().hover(s => s.bg(t.hover).text_color(t.foreground))
+                  .on_click((_, cx2) => { cx2.stop_propagation(); this.cancelAddGateway(cx2); })
+                  .child("Cancel"))
+                .child(div().id("submit-add-gateway").px(8).py(2.5).rounded(4).text_size(9).font_semibold()
+                  .bg(t.accent).text_color(t.canvas)
+                  .cursor_pointer().hover(s => s.opacity(0.88))
+                  .on_click((_, cx2) => {
+                    cx2.stop_propagation();
+                    this.spawnAction(cx2, (/** @type {any} */ cx3) => this.submitAddGateway(cx3));
+                  })
+                  .child("Save & Switch"))));
+        }));
     }
     const quotasMap = /** @type {Record<string, any>} */ (this.quotas);
     const showQuotaHover = !this.offline && !this.quotaOpen && Boolean(this.hoveredQuotaProv && quotasMap?.[this.hoveredQuotaProv]) && !this.agentMenu && !showGatewayMenu;
