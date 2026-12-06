@@ -8211,6 +8211,70 @@ test("pack 3 audit regressions: boot switch race, poll self-healing, corrupt bac
   assert.deepEqual(oMisc.hcMachines, ["delta"]);
   oMisc.close();
 
+  // loadHcMachines guards synchronous timer.after throw: no unhandledRejection, falls back to setTimeout, cleans up handle, and frees _hcMachinesInFlight
+  let fallbackTimerCb = null;
+  let fallbackTimerMs = null;
+  let clearedFallbackHandle = null;
+  const fakeFallbackHandle = { unrefCalled: false, unref() { this.unrefCalled = true; } };
+  const origSetTimeout = globalThis.setTimeout;
+  const origClearTimeout = globalThis.clearTimeout;
+  const unhandledRejections = [];
+  const onUnhandled = (err) => unhandledRejections.push(err);
+  process.on("unhandledRejection", onUnhandled);
+  try {
+    let throwStage = 0;
+    const mTimerErr = await loadMod({
+      hc: async () => {
+        throwStage += 1;
+        if (throwStage === 1) return new Promise(() => {});
+        return { code: 0, stdout: JSON.stringify({ machines: [{ name: "foxtrot" }] }), stderr: "" };
+      },
+    });
+    const oTimerErr = mTimerErr.make({ configReady: true });
+    mTimerErr.cx.timer.after = () => { throw new Error("timer.after sync boom"); };
+    globalThis.setTimeout = (fn, ms, ...args) => {
+      if (ms === 10000) {
+        fallbackTimerCb = fn;
+        fallbackTimerMs = ms;
+        return fakeFallbackHandle;
+      }
+      return origSetTimeout(fn, ms, ...args);
+    };
+    globalThis.clearTimeout = (handle) => {
+      if (handle === fakeFallbackHandle) {
+        clearedFallbackHandle = handle;
+        return;
+      }
+      return origClearTimeout(handle);
+    };
+
+    const pHang = oTimerErr.loadHcMachines(mTimerErr.cx);
+    assert.equal(fallbackTimerMs, 10000, "loadHcMachines falls back to 10000ms setTimeout when timer.after throws");
+    assert.equal(fakeFallbackHandle.unrefCalled, true, "fallback setTimeout handle calls unref()");
+    assert.equal(typeof fallbackTimerCb, "function");
+    fallbackTimerCb();
+    await pHang;
+    await new Promise((r) => origSetTimeout(r, 0));
+    assert.equal(unhandledRejections.length, 0, "no unhandledRejection when timer.after throws");
+    assert.equal(clearedFallbackHandle, fakeFallbackHandle, "finally clears fallback timeoutHandle");
+    assert.equal(oTimerErr._hcMachinesInFlight, null, "loadHcMachines releases _hcMachinesInFlight after fallback timeout");
+
+    clearedFallbackHandle = null;
+    fallbackTimerMs = null;
+    await oTimerErr.loadHcMachines(mTimerErr.cx, { force: true });
+    await new Promise((r) => origSetTimeout(r, 0));
+    assert.equal(fallbackTimerMs, 10000);
+    assert.equal(clearedFallbackHandle, fakeFallbackHandle, "finally clears fallback timeoutHandle on hc success");
+    assert.equal(unhandledRejections.length, 0, "still no unhandledRejection when hc resolves");
+    assert.deepEqual(oTimerErr.hcMachines, ["foxtrot"]);
+    assert.equal(oTimerErr._hcMachinesInFlight, null);
+    oTimerErr.close();
+  } finally {
+    globalThis.setTimeout = origSetTimeout;
+    globalThis.clearTimeout = origClearTimeout;
+    process.off("unhandledRejection", onUnhandled);
+  }
+
   // tabs-routing close() sets _closed, releases scroll handle, and guards timer.after callbacks
   const mTabs = await loadTabsMod({
     layout: () => ({ id: "root", children: [{ id: "panel", hidden: false }, { id: "panel-body", active: "routing" }] }),

@@ -1095,13 +1095,26 @@ export const gatewayMethods = {
         hcP.catch(() => {});
         const timeoutP = new Promise((resolve) => {
           const onTimeout = () => resolve({ code: -1, stdout: "", timedOut: true });
+          let scheduled = false;
           if (typeof timerCx?.timer?.after === "function") {
-            timeoutKind = "cx";
-            timeoutHandle = timerCx.timer.after(10000, onTimeout);
-          } else if (typeof setTimeout === "function") {
-            timeoutKind = "node";
-            timeoutHandle = setTimeout(onTimeout, 10000);
-            if (typeof timeoutHandle?.unref === "function") timeoutHandle.unref();
+            try {
+              timeoutHandle = timerCx.timer.after(10000, onTimeout);
+              timeoutKind = "cx";
+              scheduled = true;
+            } catch (_) {
+              timeoutKind = "";
+              timeoutHandle = null;
+            }
+          }
+          if (!scheduled && typeof setTimeout === "function") {
+            try {
+              timeoutHandle = setTimeout(onTimeout, 10000);
+              if (typeof timeoutHandle?.unref === "function") timeoutHandle.unref();
+              timeoutKind = "node";
+            } catch (_) {
+              timeoutKind = "";
+              timeoutHandle = null;
+            }
           }
         });
         const r = await (timeoutHandle ? Promise.race([hcP, timeoutP]) : hcP);
