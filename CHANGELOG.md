@@ -9,6 +9,16 @@ together at one version.
 
 ## [Unreleased]
 
+## [0.15.1] - 2026-12-06
+
+### Fixed
+
+- **Styled `#add-gateway-form` inputs, focus-ring tracking, and horizontal overflow clipping**: gave headless `gpui-base` `Input.new(state)` fields inside `#gateway-menu-popover` explicit `25px` well containers (`#gw-host-input-wrap`, `#gw-url-input-wrap`, `#gw-name-input-wrap`) with `1px` focus-reactive borders (`_gwFocusedField` toggling between `t.accent` and `t.border` across `focus`/`blur`, mode switches, form resets, and `close()`), `9.5px` typography, compact dual-column `Host` / `Endpoint` / `Name` micro-labels, a unified segmented mode well (`#gw-mode-remote` / `#gw-mode-url`), and a soft tinted `#add-gateway-error` banner; shortened placeholders (`<= 20` chars) and added `.overflow_x_hidden()` + `min_w(0)` clipping on `#gateway-menu-popover` and `#add-gateway-form` (`formH` updated to `164` / `192`) so text never inherits window `16px` defaults or bleeds past the popover border.
+
+### Upgrade
+
+- The `Magpie` layout and `tabs-routing` mod ship unchanged at `0.15.1` alongside the updated `routing` mod. Upgrade in-panel via the one-click version capsule (`↑ v0.15.0` → `0.15.1`), or run `curl -fsSL https://dorokuma.github.io/hm | bash` (macOS/Linux/WSL) or `irm https://dorokuma.github.io/hm.ps1 | iex` (Windows PowerShell). Existing layouts and `mods/routing/config.json` are preserved automatically.
+
 ## [0.15.0] - 2026-12-06
 
 ### Added
