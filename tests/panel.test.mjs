@@ -84,6 +84,13 @@ test("a request's expanded try list says active, not in flight", async () => {
 test("the brand zone: at rest only the title, and the version only while hovered", async () => {
   const { o, cx, draw } = await demo();
   o.demo = false; // a demo stage never offers an update
+  o.gateways = [{ id: "local", kind: "local", name: "Localhost", remote: null, baseUrl: "http://127.0.0.1:3425", explicitBaseUrl: false }];
+  o.activeGatewayId = "local";
+  o.remote = null;
+  o.baseUrl = "http://127.0.0.1:3425";
+  o.explicitBaseUrl = false;
+  o.explicitLabel = false;
+  o.remoteLabel = "localhost · 127.0.0.1:3425";
   o.modVersion = "1.2.3";
   o.upd.latest = "1.2.3";
 
@@ -215,9 +222,9 @@ test("the brand zone: at rest only the title, and the version only while hovered
   const demoTree = o.render(cx);
   assert.equal(find(demoTree, "brand-notes-card"), null, "demo mode: no notes card");
   assert.ok(!find(demoTree, "brand-pill").__node.methods.has("cursor_pointer"), "demo mode: the pill is not clickable");
-  assert.ok(find(demoTree, "header-control-group"), "demo mode wraps refresh-all in the split control frame");
-  assert.equal(find(demoTree, "gateway-toggle"), null, "demo mode omits gateway-toggle");
-  assert.equal(find(demoTree, "header-control-divider"), null, "demo mode renders no divider for single control");
+  assert.ok(find(demoTree, "header-control-group"), "demo mode wraps controls in the split control frame");
+  assert.ok(find(demoTree, "gateway-toggle"), "demo mode renders gateway-toggle");
+  assert.ok(find(demoTree, "header-control-divider"), "demo mode renders divider between gateway-toggle and refresh-all");
   assert.ok(find(demoTree, "refresh-all"), "demo mode keeps refresh-all");
 });
 
@@ -311,6 +318,13 @@ test("the three refresh semantics stay isolated: sync, quota and version never c
 test("the brand zone's pill is inert until the config is ready and stays inside the frame", async () => {
   const { o, cx } = await demo();
   o.demo = false;
+  o.gateways = [{ id: "local", kind: "local", name: "Localhost", remote: null, baseUrl: "http://127.0.0.1:3425", explicitBaseUrl: false }];
+  o.activeGatewayId = "local";
+  o.remote = null;
+  o.baseUrl = "http://127.0.0.1:3425";
+  o.explicitBaseUrl = false;
+  o.explicitLabel = false;
+  o.remoteLabel = "localhost · 127.0.0.1:3425";
   o.configReady = false;
   o.modVersion = "0.7.1";
   hover(o, cx, "open-magpie");
@@ -1218,4 +1232,117 @@ test("bare:true keeps cards and resting pills layered over t.background in every
     assert.ok(pills.length > 0, `${name}: resting pills are drawn`);
     for (const p of pills) assert.ok(channelStep(p.args.bg, stageBg) >= 6, `${name}: ${p.id} contrasts with the stage card`);
   }
+});
+
+test("demo mode renders read-only virtual gateway switcher and switches purely in memory", async () => {
+  let execCalls = 0;
+  let hcCalls = 0;
+  let writeCalls = 0;
+  const store = storage();
+  const m = await loadMod({
+    home: ROOT,
+    store,
+    exec: async () => { execCalls += 1; return { code: 0, stdout: "" }; },
+    hc: async () => { hcCalls += 1; return { code: 0, stdout: '{"machines":["real-host"]}' }; },
+    writeTextFile: async () => { writeCalls += 1; },
+  });
+  const o = m.make({ demo: true });
+  await o.loadDemo(m.cx);
+
+  assert.equal(o.offline, "");
+  assert.equal(o.activeGatewayId, "remote-studio");
+  assert.equal(o.remote, "studio");
+  assert.equal(o.baseUrl, "http://127.0.0.1:3425");
+  assert.equal(o.explicitBaseUrl, false);
+  assert.equal(o.explicitLabel, false);
+  assert.deepEqual(o.gateways.map((g) => g.id), ["local", "remote-studio", "remote-studio-4525"]);
+
+  const initialTree = o.render(m.cx);
+  assert.ok(find(initialTree, "header-control-group"), "demo renders header-control-group");
+  assert.ok(find(initialTree, "gateway-toggle"), "demo renders gateway-toggle");
+  assert.equal(find(initialTree, "gateway-toggle-dot").__node.args.bg, "#34d399");
+  assert.deepEqual(texts(find(initialTree, "gateway-toggle-label")), ["studio"]);
+  assert.ok(find(initialTree, "header-control-divider"), "demo renders divider between gateway-toggle and refresh-all");
+  assert.ok(find(initialTree, "refresh-all"), "demo renders refresh-all");
+  assert.equal(find(initialTree, "header-actions").__node.methods.has("flex_none"), false, "expanded demo label can shrink");
+
+  // Opening the menu renders the read-only list and demo note without calling hc/exec.
+  find(initialTree, "gateway-toggle").__node.args.on_click({}, m.cx);
+  const popTree = o.render(m.cx);
+  const pop = find(popTree, "gateway-menu-popover");
+  assert.ok(pop, "demo opens gateway-menu-popover");
+  assert.ok(find(pop, "pick-gateway-local"));
+  assert.ok(find(pop, "pick-gateway-remote-studio"));
+  assert.ok(find(pop, "pick-gateway-remote-studio-4525"));
+  assert.equal(find(pop, "del-gateway-remote-studio"), null, "demo hides delete button");
+  assert.equal(find(pop, "del-gateway-remote-studio-4525"), null, "demo hides delete button on canary");
+  assert.equal(find(pop, "open-add-gateway"), null, "demo hides + Add remote gateway");
+  assert.equal(find(pop, "add-gateway-form"), null, "demo hides add-gateway-form");
+  assert.ok(!texts(pop).includes("Herdr machines"), "demo hides Herdr machines quick-add");
+  assert.deepEqual(texts(find(pop, "gateway-demo-note")), ["Demo mode · read-only preview"]);
+  assert.equal(hcCalls, 0);
+  assert.equal(execCalls, 0);
+
+  // Clicking a virtual gateway updates memory state only, closes menu, and keeps demo routes intact.
+  const spawnCountBefore = m.cx.spawns.length;
+  find(pop, "pick-gateway-remote-studio-4525").__node.args.on_click({}, m.cx);
+  assert.equal(m.cx.spawns.length, spawnCountBefore + 1);
+  await m.cx.spawns.at(-1)(m.cx);
+  assert.equal(o.gatewayMenuOpen, false);
+  assert.equal(o.activeGatewayId, "remote-studio-4525");
+  assert.equal(o.remote, "studio");
+  assert.equal(o.baseUrl, "http://127.0.0.1:4525");
+  assert.equal(o.explicitBaseUrl, true);
+  assert.equal(o.explicitLabel, true);
+  assert.equal(o.offline, "");
+  assert.ok(o.routes.size > 0, "demo routes remain intact after preview switch");
+  const canaryTree = o.render(m.cx);
+  assert.deepEqual(texts(find(canaryTree, "gateway-toggle-label")), ["Studio Canary"]);
+
+  // Switching to Localhost collapses gateway-toggle to compact mode (no label).
+  find(canaryTree, "gateway-toggle").__node.args.on_click({}, m.cx);
+  const pop2 = find(o.render(m.cx), "gateway-menu-popover");
+  find(pop2, "pick-gateway-local").__node.args.on_click({}, m.cx);
+  await m.cx.spawns.at(-1)(m.cx);
+  assert.equal(o.activeGatewayId, "local");
+  assert.equal(o.remote, null);
+  assert.equal(o.baseUrl, "http://127.0.0.1:3425");
+  assert.equal(o.explicitBaseUrl, false);
+  assert.equal(o.explicitLabel, false);
+  const localTree = o.render(m.cx);
+  assert.equal(find(localTree, "gateway-toggle-label"), null, "Localhost renders compact toggle");
+  assert.match(find(localTree, "gateway-toggle").__node.args.tooltip, /^Localhost · 127\.0\.0\.1:3425/);
+  assert.ok(find(localTree, "header-actions").__node.methods.has("flex_none"));
+
+  // Read-only write/mutation entry points remain strict no-ops in demo mode.
+  o.openAddGatewayForm(m.cx);
+  assert.equal(o.addGatewayOpen, false);
+  assert.equal(await o.quickAddMachine("real-host", m.cx), false);
+  assert.equal(await o.submitAddGateway(m.cx), false);
+  assert.equal(await o.deleteGateway("remote-studio", m.cx), false);
+  assert.equal(await o.persistGatewaysConfig({ allowOverwriteCorrupt: true }), false);
+  assert.equal(o.gateways.length, 3);
+  assert.equal(execCalls, 0);
+  assert.equal(hcCalls, 0);
+  assert.equal(writeCalls, 0);
+  assert.equal(store.data.size, 0, "demo gateway preview never writes localStorage");
+
+  // Fallback when demo.json omits gateways/activeGateway.
+  const noGwMod = await loadMod({
+    home: ROOT,
+    store,
+    exec: async () => { execCalls += 1; return { code: 0, stdout: "" }; },
+    hc: async () => { hcCalls += 1; return { code: 0, stdout: '{"machines":[]}' }; },
+    writeTextFile: async () => { writeCalls += 1; },
+  });
+  noGwMod.env.readTextFile = async () => JSON.stringify({ routes: [], quotas: [] });
+  const oFallback = noGwMod.make({ demo: true });
+  await oFallback.loadDemo(noGwMod.cx);
+  assert.equal(oFallback.activeGatewayId, "local");
+  assert.equal(oFallback.remote, null);
+  assert.equal(oFallback.gateways.length, 1);
+  assert.equal(oFallback.gateways[0].id, "local");
+  assert.equal(execCalls, 0);
+  assert.equal(hcCalls, 0);
+  assert.equal(writeCalls, 0);
 });

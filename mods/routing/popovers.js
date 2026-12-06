@@ -460,7 +460,7 @@ export const popoverMethods = {
     const panelH = this.viewportHeight?.() || 0;
     const cliCtrl = this.cliControlState();
     const showAgentMenu = !this.offline && Boolean(this.agentMenu && cliCtrl.writable);
-    const showGatewayMenu = !this.demo && Boolean(this.gatewayMenuOpen);
+    const showGatewayMenu = Boolean(this.gatewayMenuOpen);
     if (showAgentMenu || showGatewayMenu) {
       out.push(div().id("popover-backdrop").absolute().inset_0()
         .on_mouse_down("left", (_e, cx2) => { cx2.stop_propagation(); this.closeMenus(cx2); }));
@@ -543,18 +543,23 @@ export const popoverMethods = {
       const existingRemoteSet = new Set(
         gateways.filter((gw) => gw.kind === "remote" && gw.remote).map((gw) => String(gw.remote).toLowerCase()),
       );
-      const quickMachines = (this.hcMachines || []).filter((mName) => !existingRemoteSet.has(String(mName).toLowerCase()));
+      const quickMachines = this.demo
+        ? []
+        : (this.hcMachines || []).filter((mName) => !existingRemoteSet.has(String(mName).toLowerCase()));
+      const addOpen = !this.demo && Boolean(this.addGatewayOpen);
       const modeRemote = this.addGatewayMode !== "url";
-      const showQuickAdd = quickMachines.length > 0 && !this.addGatewayOpen;
+      const showQuickAdd = !this.demo && quickMachines.length > 0 && !addOpen;
       const formBaseH = modeRemote ? 210 : 164;
-      const formH = this.addGatewayOpen ? (this.addGatewayError ? formBaseH + 28 : formBaseH) : 28;
+      const formH = this.demo
+        ? 22
+        : (addOpen ? (this.addGatewayError ? formBaseH + 28 : formBaseH) : 28);
       const quickH = showQuickAdd ? 38 : 0;
       const cfgWarnH = this.configError ? 20 : 0;
-      const tightForm = Boolean(this.addGatewayOpen && panelH > 0 && (panelH - (34 + dy) - 10) < 260);
+      const tightForm = Boolean(addOpen && panelH > 0 && (panelH - (34 + dy) - 10) < 260);
       const gwEstH = Math.min(360, 42 + cfgWarnH + (tightForm ? 0 : gateways.length * 40) + quickH + formH);
       const gwPos = clampPopoverLayout(panelH, 34 + dy, gwEstH, 34 + dy);
       const hideListForForm = Boolean(
-        this.addGatewayOpen && gwPos.maxH != null && gwPos.maxH < Math.max(260, 40 + cfgWarnH + formH + 56),
+        addOpen && gwPos.maxH != null && gwPos.maxH < Math.max(260, 40 + cfgWarnH + formH + 56),
       );
       const gwScrollable = hideListForForm;
       const gwListMaxH = gwPos.maxH != null
@@ -584,7 +589,7 @@ export const popoverMethods = {
           .children(gateways.map((gw) => {
             const isCur = !this.configError && gw.id === this.activeGatewayId;
             const pres = this.gatewayItemDisplay(gw);
-            const canDelete = gw.id !== "local" && gw.kind !== "local";
+            const canDelete = !this.demo && gw.id !== "local" && gw.kind !== "local";
             return h_flex().id(`pick-gateway-${gw.id}`).flex_none().px(6).py(4).gap(6).rounded(5).items_center()
               .bg(isCur ? t.selected : sf.popWellBg)
               .border(1).border_color(isCur ? t.accent : t.border)
@@ -610,7 +615,7 @@ export const popoverMethods = {
                   })
                   .child("×")));
           }))))
-        .when(!this.addGatewayOpen, el => el.child(
+        .when(!this.demo && !addOpen, el => el.child(
           h_flex().id("open-add-gateway").flex_none().px(6).py(4).rounded(5).items_center().justify_center()
             .bg(sf.popWellBg).border(1).border_color(t.border)
             .text_size(9.5).font_medium().text_color(t.muted)
@@ -631,7 +636,7 @@ export const popoverMethods = {
                     this.spawnAction(cx2, (/** @type {any} */ cx3) => this.quickAddMachine(mName, cx3));
                   })
                   .child(`+ ${mName}`))))))
-        .when(Boolean(this.addGatewayOpen), el => {
+        .when(addOpen, el => {
           /**
            * @param {string} label
            * @param {string} hint
@@ -699,7 +704,10 @@ export const popoverMethods = {
                     this.spawnAction(cx2, (/** @type {any} */ cx3) => this.submitAddGateway(cx3));
                   })
                   .child("Save & Switch"))));
-        }));
+        })
+        .when(Boolean(this.demo), el => el.child(
+          div().id("gateway-demo-note").pt(1).text_size(8.5).text_color(t.dim)
+            .child("Demo mode · read-only preview"))));
     }
     const quotasMap = /** @type {Record<string, any>} */ (this.quotas);
     const showQuotaHover = !this.offline && !this.quotaOpen && Boolean(this.hoveredQuotaProv && quotasMap?.[this.hoveredQuotaProv]) && !this.agentMenu && !showGatewayMenu;
