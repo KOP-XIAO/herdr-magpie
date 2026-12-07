@@ -10,6 +10,9 @@ import {
  * Stage layout, flight animation physics, wire geometry, and stage element builder.
  * @type {Record<string, (...args: any[]) => any> & ThisType<import("./main.js").RoutingInstance>}
  */
+const AGENT_CHROME = 29;
+const AGENT_MENU_BTN_RESERVE = 22;
+
 export const stageMethods = {
   recompute() {
     const all = [...this.routes.values()].sort((a, b) => b.id - a.id);
@@ -334,10 +337,11 @@ export const stageMethods = {
       : (this.size.width || 336);
     const agents = /** @type {any[]} */ (this.agents || []);
     const accounts = /** @type {any[]} */ (this.accounts || []);
+    const cliWritable = Boolean(this.cliControlState?.().writable);
     const memo = this._geoCache;
     if (memo && memo.W === W && memo.agents === agents && memo.accounts === accounts
       && memo.agentsN === agents.length && memo.accountsN === accounts.length
-      && memo.masked === this.masked) {
+      && memo.masked === this.masked && memo.cliWritable === cliWritable) {
       return memo.g;
     }
     const n = Math.max(1, agents.length, accounts.length);
@@ -345,14 +349,16 @@ export const stageMethods = {
     /** @param {number} i */
     const cy = (i) => PAD + i * ROW_H + ROW_H / 2;
     const ax = W < 280 ? 2 : 5;
-    const AGENT_CHROME = 29;
-    const agentNeed = agents.reduce(
-      (m, a) => Math.max(m, AGENT_CHROME + this.estTextW(agentLabel(a?.id), 11, true)), 56);
+    const agentNeed = agents.reduce((m, a) => {
+      const canCli = cliWritable && Boolean(resolveCliAgent(a?.id));
+      const chrome = AGENT_CHROME + (canCli ? AGENT_MENU_BTN_RESERVE : 0);
+      return Math.max(m, chrome + this.estTextW(agentLabel(a?.id), 11, true));
+    }, 56);
     const agentMax = Math.min(104, Math.max(76, Math.round(W * 0.28)));
     const agentW = Math.max(56, Math.min(agentMax, agentNeed));
     const acctLayout = this.acctPillLayout(W, agentW);
     const { acctW, sx, sky } = acctLayout;
-    const agentNameMax = Math.max(12, agentW - 29);
+    const agentNameMax = Math.max(12, agentW - AGENT_CHROME);
     const agentTxts = agents.map((a) => this.fitText(agentLabel(a?.id), 11, agentNameMax, true));
     const g = {
       W, H, agentW, acctW, sky,
@@ -362,7 +368,10 @@ export const stageMethods = {
       agent: (/** @type {number} */ i) => ({ x1: ax, x2: ax + agentW, cy: cy(i) }),
       acct: (/** @type {number} */ i) => ({ x1: sx, x2: sx + acctW, cy: cy(i) }),
     };
-    this._geoCache = { W, agents, accounts, agentsN: agents.length, accountsN: accounts.length, masked: this.masked, g };
+    this._geoCache = {
+      W, agents, accounts, agentsN: agents.length, accountsN: accounts.length,
+      masked: this.masked, cliWritable, g,
+    };
     return g;
   },
 
@@ -1009,6 +1018,9 @@ export const stageMethods = {
         : div().id(`agent-icon-${a.id}`).size(13).flex_none().flex().items_center().justify_center()
             .child(div().size(6).rounded(3).bg(a.color));
       const showCliHint = hovered && canCli;
+      const labelTxt = showCliHint
+        ? this.fitText(agentLabel(a.id), 11, Math.max(12, g.agentW - AGENT_CHROME - AGENT_MENU_BTN_RESERVE), true)
+        : (g.agentTxts?.[i] ?? this.fitText(agentLabel(a.id), 11, Math.max(12, g.agentW - AGENT_CHROME), true));
       children.push(h_flex().id(`agent-pill-${a.id}`).absolute().left(b.x1 + shake(a.id)).top(b.cy - 13).w(g.agentW).h(26)
         .items_center().gap(4).px(5).rounded(7).overflow_hidden().cursor_pointer()
         .bg(selected ? t.selected : on ? rgba(a.color, 0.08) : hovered ? t.raised : sf.stagePillBg)
@@ -1016,8 +1028,15 @@ export const stageMethods = {
         .when(!on && hasLive && !hovered && !selected, el => el.opacity(0.48))
         .on_hover((isOn, cx2) => {
           const prev = this.hoveredAgent;
-          if (isOn) this.hoveredAgent = a.id;
-          else if (prev === a.id) this.hoveredAgent = null;
+          if (isOn) {
+            this.hoveredAgent = a.id;
+            if (canCli && (prev !== a.id || !this._agentPrefetchTimer)) {
+              this.scheduleAgentMenuPrefetch?.(a.id, this._asyncCx || cx2);
+            }
+          } else {
+            if (prev === a.id) this.hoveredAgent = null;
+            if (!this.hoveredAgent) this.cancelAgentMenuPrefetch?.();
+          }
           if (prev !== this.hoveredAgent) {
             if (this.stageStyle === "stream" && this.isPanelVisible()) this.ensureFrameTimer(this._asyncCx);
             this.notifyAll(cx2, Boolean(this._stageEntity));
@@ -1037,11 +1056,13 @@ export const stageMethods = {
           this.notifyAll(cx2, Boolean(this._stageEntity));
         })
         .child(leading)
-        .child(div().text_size(11).font_semibold().min_w(0).overflow_hidden().whitespace_nowrap()
+        .child(div().flex_1().min_w(0).overflow_hidden().whitespace_nowrap()
+          .text_size(11).font_semibold()
           .text_color(ticked ? t.accent : (on || hovered || selected) ? t.foreground : t.muted)
-          .child(g.agentTxts?.[i] ?? this.fitText(agentLabel(a.id), 11, Math.max(12, g.agentW - 29), true)))
-        .when(showCliHint, el => el.child(div().id(`agent-menu-btn-${a.id}`).absolute().right(3).top(4).bottom(4).px(3).rounded(3)
-          .bg((selected && t.selected) ? t.selected : t.raised).flex().items_center().text_size(10).text_color(t.muted)
+          .child(labelTxt))
+        .when(showCliHint, el => el.child(div().id(`agent-menu-btn-${a.id}`).flex_none().h(18).px(3).rounded(3)
+          .bg((selected && t.selected) ? t.selected : sf.chipBg)
+          .flex().items_center().justify_center().text_size(10).text_color(t.foreground)
           .cursor_pointer()
           .hover(s => s.bg(t.hover).text_color(t.foreground))
           .tooltip("Quick switch model / effort")

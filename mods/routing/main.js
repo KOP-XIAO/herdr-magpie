@@ -241,6 +241,11 @@ export default class Routing extends View {
     this.agentWrites = new Map();
     this.agentWriteSeq = 0;
     this.agentWriteDoneSeq = new Map();
+    this._agentMenuCache = new Map();
+    this._agentMenuFailAt = new Map();
+    this._agentMenuInflight = new Map();
+    this._agentPrefetchTimer = null;
+    this._agentPrefetchSeq = 0;
     this.discoverySeq = 0;
     this.targetEpoch = 0;
     this.traceGen = 0;
@@ -416,6 +421,10 @@ export default class Routing extends View {
     this._livePolling = false;
     this._quotaPolling = false;
     this._hcMachinesInFlight = null;
+    this.cancelAgentMenuPrefetch?.();
+    this._agentMenuCache?.clear();
+    this._agentMenuFailAt?.clear();
+    this._agentMenuInflight?.clear();
     this.pollEpoch = (this.pollEpoch || 0) + 1;
     this.quotaPollEpoch = (this.quotaPollEpoch || 0) + 1;
     this.stopFrameTimer();
@@ -1189,7 +1198,7 @@ export default class Routing extends View {
           let changed = false;
           let stageChanged = false;
           if (this.stageHovered) { this.stageHovered = false; changed = true; stageChanged = true; }
-          if (this.hoveredAgent !== null) { this.hoveredAgent = null; changed = true; stageChanged = true; }
+          if (this.hoveredAgent !== null) { this.hoveredAgent = null; this.cancelAgentMenuPrefetch?.(); changed = true; stageChanged = true; }
           if (this.hoveredAcct !== null) { this.hoveredAcct = null; changed = true; stageChanged = true; }
           if (this.hoveredQuotaProv !== null) { this.hoveredQuotaProv = null; changed = true; }
           if (this.brandStage || this.brandHovered.size) { this.resetBrandZone(); changed = true; }
@@ -1279,7 +1288,7 @@ export default class Routing extends View {
               let stageChanged = false;
               if (this.stageHovered !== isOn) { this.stageHovered = isOn; changed = true; }
               if (!isOn) {
-                if (this.hoveredAgent !== null) { this.hoveredAgent = null; changed = true; stageChanged = true; }
+                if (this.hoveredAgent !== null) { this.hoveredAgent = null; this.cancelAgentMenuPrefetch?.(); changed = true; stageChanged = true; }
                 if (this.hoveredAcct !== null) { this.hoveredAcct = null; changed = true; stageChanged = true; }
               }
               if (changed) {
