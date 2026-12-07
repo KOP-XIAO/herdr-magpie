@@ -779,13 +779,13 @@ test("pack 4 masked: email-shaped provider group names render as Provider in hea
   assert.ok(errTxt.includes("[redacted-host]") && errTxt.includes("/Users/[redacted]/.config") && errTxt.includes("[redacted-url]"), errTxt);
 });
 
-test("pack 1 perf: quotaPanelModel ignores hover/busy/drag/quotasAt churn and invalidates in O(1) via _quotaVer", async () => {
+test("pack 1 perf: quotaPanelModel ignores hover/busy/drag/quotasAt churn and invalidates via structural signature", async () => {
   const { p } = await panel({ quotaOpen: false });
   const t = { surface: "#101010", canvas: "#101010", muted: "#888", dim: "#666" };
   const t0 = 1_700_000_000_000;
   const base = p.quotaPanelModel(t, 380, t0);
 
-  // Flipping the 8 UI-only / transient fields must reuse the exact cached model.
+  // Flipping the 7 UI-only / transient fields must reuse the exact cached model.
   p.quotasAt = t0 + 5000;
   p.quotaOpen = true;
   p.hoveredQuotaProv = "agy-cli";
@@ -795,25 +795,71 @@ test("pack 1 perf: quotaPanelModel ignores hover/busy/drag/quotasAt churn and in
   p.dragAcct = { prov: "agy-cli", key: "u:ada@example.com" };
   assert.equal(p.quotaPanelModel(t, 380, t0 + 5000), base, "UI-only field churn keeps cached quotaPanelModel");
 
-  // Drag reorder bumps _quotaVer and invalidates O(1) cache.
+  // Drag reorder updates providerOrder and invalidates cached model.
   const provIds = base.provIds;
   p.dragProvider = provIds[1];
   p.overProvider = provIds[0];
   p.finishProviderDrag(null, provIds);
   const reordered = p.quotaPanelModel(t, 380, t0 + 5000);
-  assert.notEqual(reordered, base, "finishProviderDrag bumps _quotaVer and rebuilds model");
+  assert.notEqual(reordered, base, "finishProviderDrag updates providerOrder and rebuilds model");
   assert.equal(reordered.provIds[0], provIds[1]);
 
-  // Direct test reassignment of p.quotas also invalidates via reference guard.
-  p.quotas = { codex: { name: "Codex", accounts: [{ key: "k1", allow: [{ label: "5h", left: 90 }] }] } };
+  // In-place providerOrder.push and accountOrder[prov].splice invalidate without replacing arrays.
+  p.providerOrder = [provIds[0], provIds[1]];
+  const orderedBase = p.quotaPanelModel(t, 380, t0 + 5000);
+  p.providerOrder.push(provIds[2] || provIds[0]);
+  p.providerOrder.splice(0, 1);
+  const afterPush = p.quotaPanelModel(t, 380, t0 + 5000);
+  assert.notEqual(afterPush, orderedBase, "in-place providerOrder.push/splice invalidates cached model");
+
+  const multiProv = Object.keys(p.quotas).find((id) => (p.quotas[id].accounts || []).length > 1);
+  if (multiProv) {
+    const keys = p.orderedAccounts(multiProv, p.quotas[multiProv].accounts).map((a) => a.key);
+    p.accountOrder = { ...p.accountOrder, [multiProv]: [...keys] };
+    const beforeSplice = p.quotaPanelModel(t, 380, t0 + 5000);
+    p.accountOrder[multiProv].splice(0, 1);
+    p.accountOrder[multiProv].push(keys[0]);
+    const afterSplice = p.quotaPanelModel(t, 380, t0 + 5000);
+    assert.notEqual(afterSplice, beforeSplice, "in-place accountOrder[prov].splice invalidates cached model");
+    assert.equal(afterSplice.provById.get(multiProv).acctKeys[0], keys[1]);
+  }
+
+  // Direct test reassignment of p.quotas followed by in-place w.used and a.balance mutations also invalidate.
+  p.quotas = {
+    codex: {
+      name: "Codex",
+      accounts: [{
+        key: "k1",
+        balance: "$10.00",
+        windows: [{ name: "5h", used: 20, resetsAt: "" }],
+        allow: [{ label: "s:", left: 80, resetsAt: "", pace: { left: 80, text: "80%", status: "ok" } }],
+      }],
+    },
+  };
   const replaced = p.quotaPanelModel(t, 380, t0 + 5000);
-  assert.notEqual(replaced, reordered, "direct p.quotas reassignment invalidates via reference guard");
+  assert.notEqual(replaced, afterPush, "direct p.quotas reassignment invalidates cached model");
   assert.deepEqual(replaced.provIds, ["codex"]);
 
-  // switchTarget resets quotas and bumps _quotaVer.
+  // UI-only churn after direct p.quotas assignment still hits cache.
+  p.hoveredQuotaProv = "codex";
+  p.dragProvider = "codex";
+  p.quotaBusy = false;
+  assert.equal(p.quotaPanelModel(t, 380, t0 + 5000), replaced, "hover/drag/busy churn after direct assignment hits cache");
+
+  p.quotas.codex.accounts[0].windows[0].used = 55;
+  const afterUsed = p.quotaPanelModel(t, 380, t0 + 5000);
+  assert.notEqual(afterUsed, replaced, "in-place w.used mutation after direct p.quotas assignment invalidates model");
+  assert.equal(afterUsed.provById.get("codex").bars[0].bars[0].valText, "45%");
+
+  p.quotas.codex.accounts[0].balance = "$4.50";
+  const afterBal = p.quotaPanelModel(t, 380, t0 + 5000);
+  assert.notEqual(afterBal, afterUsed, "in-place a.balance mutation invalidates model");
+  assert.equal(afterBal.provById.get("codex").bars[0].foot.text, "Balance: $4.50");
+
+  // switchTarget resets quotas and invalidates cached model.
   p.switchTarget("http://127.0.0.1:4425");
   const switched = p.quotaPanelModel(t, 380, t0 + 5000);
-  assert.notEqual(switched, replaced, "switchTarget invalidates cached model");
+  assert.notEqual(switched, afterBal, "switchTarget invalidates cached model");
   assert.deepEqual(switched.provIds, []);
   p.close();
 });

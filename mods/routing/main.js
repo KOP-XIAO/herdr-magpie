@@ -17,7 +17,6 @@ import {
   FRAME, BG_FRAME, VIS_POLL_MS, IDLE_VIS_MS,
   STAGE_STYLE_LABELS,
   LruMap, VersionedMap, VersionedIconMap, createLocalGateway,
-  hashCreate, hashNum, hashStr,
   fmtCheckAgo, fmtUntilText, isModVisibleInLayout,
   agentLabel,
   hueOf, rgba, statusPalette, surfaceTokens,
@@ -145,7 +144,6 @@ export default class Routing extends View {
     /** @type {Record<string, any>} */
     this.quotas = {};
     this.quotasAt = 0;
-    this._quotaVer = 0;
     this.quotaOpen = false;
     this.quotaBusy = false;
     this.brandStage = "";
@@ -984,18 +982,44 @@ export default class Routing extends View {
 
   derivedViews() {
     const routes = this.routes;
-    const st = hashCreate();
-    hashNum(st, routes._ver | 0);
-    for (const r of routes.values()) {
-      hashNum(st, r.done ? 1 : 2);
-      hashNum(st, r.status || 0);
-      hashNum(st, r.tries?.length || 0);
-      hashStr(st, r.session);
-      hashStr(st, r.conv);
-    }
+    const ver = routes._ver | 0;
+    const len = routes.size;
     const memo = this._derived;
-    if (memo && memo.h1 === st.h1 && memo.h2 === st.h2 && memo.map === routes) return memo;
-    const sortedRoutes = [...routes.values()].sort((a, b) => b.id - a.id);
+    if (memo && memo.map === routes && memo.ver === ver && memo.len === len) {
+      const snap = memo.snap;
+      let i = 0;
+      let same = true;
+      for (const r of routes.values()) {
+        if (
+          snap[i] !== r ||
+          snap[i + 1] !== (r.done ? 1 : 0) ||
+          snap[i + 2] !== (r.status || 0) ||
+          snap[i + 3] !== (r.tries?.length || 0) ||
+          snap[i + 4] !== (r.session ?? "") ||
+          snap[i + 5] !== (r.conv ?? "")
+        ) {
+          same = false;
+          break;
+        }
+        i += 6;
+      }
+      if (same) return memo;
+    }
+    const snap = new Array(len * 6);
+    const sortedRoutes = new Array(len);
+    let i = 0;
+    let j = 0;
+    for (const r of routes.values()) {
+      sortedRoutes[j++] = r;
+      snap[i] = r;
+      snap[i + 1] = r.done ? 1 : 0;
+      snap[i + 2] = r.status || 0;
+      snap[i + 3] = r.tries?.length || 0;
+      snap[i + 4] = r.session ?? "";
+      snap[i + 5] = r.conv ?? "";
+      i += 6;
+    }
+    sortedRoutes.sort((a, b) => b.id - a.id);
     const distinctSources = new Set();
     for (const r of sortedRoutes) {
       const sid = normalizeSourceId(r);
@@ -1003,9 +1027,10 @@ export default class Routing extends View {
     }
     const recentAll = sortedRoutes.filter((r) => r.done).slice(0, 40);
     const out = {
-      h1: st.h1,
-      h2: st.h2,
       map: routes,
+      ver,
+      len,
+      snap,
       sortedRoutes,
       distinctSources,
       inFlightAll: sortedRoutes.filter((r) => !r.done),

@@ -820,10 +820,12 @@ test("rgba clamps non-finite and out-of-range alpha into a valid two-digit hex c
   // rgba() is a module-local function, so it is exercised through the exact
   // source slice the mod itself ships (the same lines the harness loads).
   const src = fs.readFileSync(path.join(ROOT, "mods/routing/utils.js"), "utf8");
+  const lruStart = src.indexOf("export class LruMap ");
+  const lruEnd = src.indexOf("export class VersionedMap ", lruStart);
   const start = src.indexOf("export const rgba = ");
   const end = src.indexOf("};", start) + 2;
-  assert.ok(start >= 0 && end > start, "utils.js still defines rgba");
-  const rgba = new Function(`${src.slice(start, end).replace(/^export /, "")}; return rgba;`)();
+  assert.ok(lruStart >= 0 && lruEnd > lruStart && start >= 0 && end > start, "utils.js still defines LruMap and rgba");
+  const rgba = new Function(`${src.slice(lruStart, lruEnd).replace(/^export /, "")}\n${src.slice(start, end).replace(/^export /, "")}; return rgba;`)();
 
   for (const a of [NaN, Infinity, -Infinity]) {
     assert.equal(rgba("#d97757", a), "#d9775700", `non-finite alpha ${a} clamps to 00`);
@@ -8396,7 +8398,7 @@ test("pack 4 security regressions: extended redactDiagnosticText, remote scrubbi
 });
 
 test("pack 1 perf regressions: rgba quantization, stable recompute/geo/doneRowModel, unified flatCache, minimal idle loop, hidden polling, and tabs-routing cache", async () => {
-  // 1. rgba() supports 8-digit hex, guards non-strings, and quantizes float alpha so cache never grows unbounded
+  // 1. rgba() supports 8-digit hex, guards non-strings, and quantizes float alpha with 4096-slot FIFO Map cache
   const utilsSrc = fs.readFileSync(path.join(ROOT, "mods/routing/utils.js"), "utf8");
   const start = utilsSrc.indexOf("export const rgba = ");
   const end = utilsSrc.indexOf("};", start) + 2;
@@ -8405,6 +8407,24 @@ test("pack 1 perf regressions: rgba quantization, stable recompute/geo/doneRowMo
   assert.equal(rgbaFn(null, 0.5), "#00000000", "non-string color returns transparent black safely");
   for (let i = 0; i < 1000; i++) rgbaFn("#d97757", i / 1000);
   assert.ok(rgbaFn.__memo.size <= 256, `single color space stays <= 256 entries (got ${rgbaFn.__memo.size})`);
+  const colors12 = [
+    "#d97757", "#bd8638", "#a59234", "#849e4a", "#5aa66c", "#25a98f",
+    "#00a6b0", "#2e9fc9", "#5e95d7", "#858ad7", "#a47fca", "#bb77b1",
+  ];
+  for (let ci = 0; ci < colors12.length; ci++) {
+    for (let a = 0; a <= 255; a++) rgbaFn(colors12[ci], a / 255);
+  }
+  assert.equal(rgbaFn.__memo.size, 3072, "rgba.__memo holds all 12 colors x 256 alphas without eviction");
+  assert.equal(rgbaFn(colors12[11], 1), "#bb77b1ff");
+  assert.equal(rgbaFn.__memo.get(`${colors12[11]}\u0000255`), "#bb77b1ff", "12th color new alpha is cached (no lockup)");
+  assert.ok(rgbaFn.__memo.size <= 4096, `rgba.__memo stays <= 4096 entries (got ${rgbaFn.__memo.size})`);
+  const eldestKey = rgbaFn.__memo.keys().next().value;
+  for (let i = 0; i < 1200; i++) {
+    rgbaFn(`#${(0x100000 + i).toString(16)}`, 0.5);
+  }
+  assert.equal(rgbaFn.__memo.size, 4096, "rgba.__memo caps cleanly at 4096 FIFO slots");
+  assert.equal(rgbaFn.__memo.has(eldestKey), false, "exceeding 4096 entries evicts oldest key");
+  assert.equal(rgbaFn.__memo.get(`#${(0x100000 + 1199).toString(16)}\u0000128`), `#${(0x100000 + 1199).toString(16)}80`, "new key beyond 4096 is cached");
 
   // 2. recompute() preserves array/object references, _geoCache, and doneRowModel WeakMap hits; acctRow compares consumed fields
   const m = await loadMod({ home: ROOT });
@@ -8429,6 +8449,50 @@ test("pack 1 perf regressions: rgba quantization, stable recompute/geo/doneRowMo
     "doneRowModel hits WeakMap cache when acctRow is rebuilt with identical consumed fields");
   assert.notEqual(o.doneRowModel(o.routes.get(1), { ...acctsRef[0], name: "Other" }, geoRef.W, rowInnerW, false), doneRef,
     "doneRowModel invalidates when consumed acctRow field changes");
+
+  // 2b. stable() explicit field comparison catches icon/plan/kind updates; _seatMemo caches per try without multi-try thrash; derivedViews compares flat reference snapshot
+  let seatRawCalls = 0;
+  const origSeatRaw = o.seatEntryRaw.bind(o);
+  o.seatEntryRaw = (...args) => { seatRawCalls += 1; return origSeatRaw(...args); };
+  const multiTryRoute = {
+    id: 2, agent: "codex", model: "gpt-5", served: "gpt-5", provider: "openai",
+    time: new Date(0).toISOString(), done: true, status: 200,
+    session: "sess-long-identifier-0123456789abcdef0123456789abcdef",
+    conv: "conv-long-identifier-0123456789abcdef0123456789abcdef",
+    tries: [
+      { id: "acct-a", name: "Acct A", provider: "openai", model: "gpt-5", status: 500, done: true },
+      { id: "acct-b", name: "Acct B", provider: "openai", model: "gpt-5", status: 200, done: true },
+    ],
+  };
+  o.routes.set(2, multiTryRoute);
+  o.recompute();
+  const callsAfterRecompute = seatRawCalls;
+  // Alternating forward and reverse lookups on the same multi-try route must hit _seatMemo (0 extra seatEntryRaw calls).
+  o.seatEntry(multiTryRoute, multiTryRoute.tries[0]);
+  o.seatEntry(multiTryRoute, multiTryRoute.tries[1]);
+  o.seatEntry(multiTryRoute, multiTryRoute.tries[0]);
+  assert.equal(seatRawCalls, callsAfterRecompute, "_seatMemo keyed by try avoids thrashing between recompute and detail");
+  // Same try object paired with a different route object invalidates via hit.r === r.
+  o.seatEntry({ ...multiTryRoute, id: 99 }, multiTryRoute.tries[0]);
+  assert.equal(seatRawCalls, callsAfterRecompute + 1, "_seatMemo checks hit.r === r");
+
+  // Mutating an account field (e.g. try icon) causes stable() to rebuild accounts[] with the new field.
+  const acctsBeforeIcon = o.accounts;
+  multiTryRoute.tries[1] = { ...multiTryRoute.tries[1], icon: "codex-color" };
+  o.recompute();
+  assert.notEqual(o.accounts, acctsBeforeIcon, "stable() detects consumed account field changes without Object.keys");
+  assert.equal(o.acctOf("acct-b").icon, "codex-color");
+
+  // derivedViews() compares flat 6-slot snapshot and invalidates on in-place session/conv/status edits.
+  const dv1 = o.derivedViews();
+  assert.ok(Array.isArray(dv1.snap) && dv1.snap.length === o.routes.size * 6, "derivedViews stores 6-slot flat snapshot");
+  assert.equal(o.derivedViews(), dv1, "unchanged routes reuse derivedViews cache");
+  multiTryRoute.session = "sess-long-identifier-mutated-0123456789abcdef";
+  const dv2 = o.derivedViews();
+  assert.notEqual(dv2, dv1, "in-place r.session edit invalidates derivedViews");
+  multiTryRoute.conv = "conv-long-identifier-mutated-0123456789abcdef";
+  const dv3 = o.derivedViews();
+  assert.notEqual(dv3, dv2, "in-place r.conv edit invalidates derivedViews");
 
   // 3. flatCached and getFlat share the same _flatCache key format without duplicate tessellations
   let flatCalls = 0;
@@ -8530,21 +8594,46 @@ test("pack 1 perf regressions: rgba quantization, stable recompute/geo/doneRowMo
     assert.equal(mMin.cx.redraws, redrawsHidden + 1, "returning visible flushes _stageDirtyOnShow once");
     assert.equal(oMin._stageDirtyOnShow, false);
 
-    // VersionedIconMap enforces 512-entry cap
-    for (let i = 0; i < 600; i++) oMin.providerIcons.set(`dyn-prov-${i}`, "openai");
+    // VersionedIconMap skips LRU reorder when size <= max/2 and refreshes LRU when > max/2 (without bumping _hmVer)
+    oMin.providerIcons.clear();
+    oMin.providerIcons.set("core-local-prov", "claude-color");
+    oMin.providerIcons.set("dyn-early", "openai");
+    assert.equal(oMin.providerIcons.get("core-local-prov"), "claude-color");
+    assert.deepEqual([...oMin.providerIcons.keys()], ["core-local-prov", "dyn-early"], "VersionedIconMap.get skips delete+set below half capacity");
+    for (let i = 0; i < 300; i++) oMin.providerIcons.set(`dyn-prov-${i}`, "openai");
+    const verBeforeGet = oMin.providerIcons._hmVer;
+    assert.equal(oMin.providerIcons.get("core-local-prov"), "claude-color");
+    assert.equal(oMin.providerIcons._hmVer, verBeforeGet, "VersionedIconMap.get refreshes LRU without bumping _hmVer");
+    for (let i = 300; i < 600; i++) {
+      if (i % 150 === 0) oMin.providerIcons.get("core-local-prov");
+      oMin.providerIcons.set(`dyn-prov-${i}`, "openai");
+    }
     assert.equal(oMin.providerIcons.size, 512, "providerIcons caps at 512 entries");
+    assert.equal(oMin.providerIcons.get("core-local-prov"), "claude-color", "frequently read early core icon survives >512 insertions");
     oMin.close();
   } finally {
     Date.now = realNow;
   }
 
-  // 5. tabs-routing caches localStorage panels in memory across repeated renders
+  // 5. tabs-routing keeps zero-getItem cached reads on repeated renders,
+  //    merges fresh localStorage on savePanel across two Tabs instances without clobbering,
+  //    and handles setItem/getItem errors, external clear, and malformed JSON safely
   let getCalls = 0;
   let setCalls = 0;
+  let throwOnGet = false;
+  let throwOnSet = false;
   const backing = new Map([["panels", JSON.stringify({ s1: "routing" })]]);
   const countingStore = {
-    getItem: (k) => { if (k === "panels") getCalls += 1; return backing.get(k) ?? null; },
-    setItem: (k, v) => { if (k === "panels") setCalls += 1; backing.set(k, String(v)); },
+    getItem: (k) => {
+      if (k === "panels") getCalls += 1;
+      if (throwOnGet) throw new Error("SecurityError");
+      return backing.get(k) ?? null;
+    },
+    setItem: (k, v) => {
+      if (throwOnSet) throw new Error("QuotaExceededError");
+      if (k === "panels") setCalls += 1;
+      backing.set(k, String(v));
+    },
   };
   const mTabs = await loadTabsMod({
     store: countingStore,
@@ -8558,16 +8647,59 @@ test("pack 1 perf regressions: rgba quantization, stable recompute/geo/doneRowMo
   });
   const tv = new mTabs.Tabs();
   tv.init({}, mTabs.cx);
-  tv.render(mTabs.cx);
-  tv.render(mTabs.cx);
-  tv.render(mTabs.cx);
-  assert.equal(getCalls, 1, "tabs-routing reads localStorage('panels') at most once across 3 renders");
-  assert.equal(setCalls, 0, "tabs-routing writes localStorage('panels') zero times when unchanged");
+  const tv2 = new mTabs.Tabs();
+  tv2.init({}, mTabs.cx);
+
+  let parseCalls = 0;
+  const origJsonParse = JSON.parse;
+  JSON.parse = (...args) => { parseCalls += 1; return origJsonParse(...args); };
+  try {
+    const panelsRef1 = tv.getSavedPanels();
+    tv.render(mTabs.cx);
+    tv.render(mTabs.cx);
+    tv.render(mTabs.cx);
+    const panelsRef2 = tv.getSavedPanels();
+    assert.equal(getCalls, 1, "tabs-routing reads localStorage('panels') at most once across 3 renders");
+    assert.equal(parseCalls, 1, "tabs-routing parses JSON at most once when localStorage raw string is unchanged across renders");
+    assert.equal(panelsRef2, panelsRef1, "getSavedPanels reuses exact cached object reference across renders");
+    assert.equal(setCalls, 0, "tabs-routing writes localStorage('panels') zero times when unchanged");
+  } finally {
+    JSON.parse = origJsonParse;
+  }
+
+  // Two Tabs instances writing different spaces never overwrite each other
   tv.choosePanel({ id: "s1" }, "files", mTabs.cx);
-  assert.equal(getCalls, 1, "choosePanel reuses cached panels without re-reading localStorage");
-  assert.equal(setCalls, 1, "choosePanel writes updated panels once");
-  assert.equal(tv.getSavedPanels().s1, "files");
+  tv2.choosePanel({ id: "s2" }, "changes", mTabs.cx);
+  assert.deepEqual(JSON.parse(backing.get("panels")), { s1: "files", s2: "changes" });
+  tv.choosePanel({ id: "s1" }, "routing", mTabs.cx);
+  assert.deepEqual(JSON.parse(backing.get("panels")), { s1: "routing", s2: "changes" }, "second write from first instance preserves other window's space");
+  assert.equal(tv2.getSavedPanels().s1, "files", "cached read on second instance stays zero-getItem");
+  assert.equal(tv2.getSavedPanels(true).s1, "routing", "fresh read on second instance observes updated localStorage string");
+
+  // localStorage.setItem throwing leaves in-memory cache and raw string unpolluted
+  throwOnSet = true;
+  tv.choosePanel({ id: "s1" }, "files", mTabs.cx);
+  throwOnSet = false;
+  assert.equal(tv.getSavedPanels().s1, "routing", "setItem failure must not pollute _panelsCache");
+  assert.deepEqual(JSON.parse(backing.get("panels")), { s1: "routing", s2: "changes" });
+
+  // Boundary cases: getItem error fallback, external clear (null), and malformed JSON
+  const tvErr = new mTabs.Tabs();
+  tvErr.init({}, mTabs.cx);
+  throwOnGet = true;
+  assert.deepEqual(tvErr.getSavedPanels(), {}, "getItem failure falls back to {} when cache is empty");
+  throwOnGet = false;
+  tvErr.close();
+
+  backing.delete("panels");
+  assert.equal(tv.getSavedPanels().s1, "routing", "cached read keeps previous panels before explicit refresh");
+  assert.deepEqual(tv.getSavedPanels(true), {}, "external clear returning null refreshes getSavedPanels(true) to {}");
+
+  backing.set("panels", "{bad-json");
+  assert.deepEqual(tv.getSavedPanels(true), {}, "invalid JSON in localStorage falls back to {}");
+
   tv.close();
+  tv2.close();
 });
 
 test("pack 2 UX polish: agent ⋯ left-click opens menu, Add Gateway Tab/Shift+Tab cycling, two-step delete cancel, requests truncate(), and empty stage hint", async () => {

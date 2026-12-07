@@ -433,7 +433,6 @@ export const gatewayMethods = {
     this.expandedAccounts = new Set((d.expandedAccounts || []).map(String));
     this.providerOrder = [];
     this.accountOrder = {};
-    this._quotaVer = (this._quotaVer || 0) + 1;
     this.masked = d.masked !== false;
     this.alertsEnabled = d.alertsEnabled !== false;
     this.updateChecking = false;
@@ -536,7 +535,6 @@ export const gatewayMethods = {
     this.quotas = {};
     this.quotasAt = 0;
     this.quotaHistory.clear();
-    this._quotaVer = (this._quotaVer || 0) + 1;
     this.prevQuotaLeft.clear();
     this.prevQuotaTier.clear();
     this.alertCooldowns.clear();

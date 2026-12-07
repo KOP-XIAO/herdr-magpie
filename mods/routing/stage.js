@@ -32,8 +32,9 @@ export const stageMethods = {
     const accounts = [], seen = new Map();
     for (const r of ordered) {
       if (!onStageAgents.has(r.agent || "agent")) continue;
-      for (const tr of [...(r.tries || [])].reverse()) {
-        const seat = this.seatEntry(r, tr);
+      const tries = r.tries || [];
+      for (let i = tries.length - 1; i >= 0; i--) {
+        const seat = this.seatEntry(r, tries[i]);
         if (!seat || seen.has(seat.key)) continue;
         seen.set(seat.key, true);
         accounts.push(seat);
@@ -53,26 +54,41 @@ export const stageMethods = {
   },
 
   stable(oldRows, freshRows, k, max) {
-    const byKey = new Map(freshRows.map((/** @type {any} */ r) => [r[k], r]));
+    // Keep compared fields aligned with seatEntryRaw() output (accounts) and { id, color } (agents).
+    const byKey = new Map();
+    for (let i = 0; i < freshRows.length; i++) byKey.set(freshRows[i][k], freshRows[i]);
     const rows = [];
-    for (const o of oldRows) {
+    const isAgent = k === "id";
+    for (let i = 0; i < oldRows.length; i++) {
+      const o = oldRows[i];
       const f = byKey.get(o[k]);
       if (f) {
         byKey.delete(o[k]);
-        let same = true;
-        for (const prop of Object.keys(f)) {
-          if (!Object.prototype.hasOwnProperty.call(o, prop) || !Object.is(o[prop], f[prop])) {
-            same = false;
-            break;
-          }
-        }
+        const same = isAgent
+          ? (Object.is(o.id, f.id) && Object.is(o.color, f.color))
+          : (Object.is(o.key, f.key)
+            && Object.is(o.name, f.name)
+            && Object.is(o.nameIsIdentity, f.nameIsIdentity)
+            && Object.is(o.provider, f.provider)
+            && Object.is(o.icon, f.icon)
+            && Object.is(o.who, f.who)
+            && Object.is(o.plan, f.plan)
+            && Object.is(o.kind, f.kind)
+            && Object.is(o.model, f.model));
         rows.push(same ? o : { ...o, ...f });
       }
     }
-    for (const r of freshRows) if (byKey.has(r[k])) rows.push(r);
+    for (let i = 0; i < freshRows.length; i++) {
+      const r = freshRows[i];
+      if (byKey.has(r[k])) rows.push(r);
+    }
     while (rows.length > max) rows.shift();
-    if (rows.length === oldRows.length && rows.every((r, i) => r === oldRows[i])) {
-      return oldRows;
+    if (rows.length === oldRows.length) {
+      let allSame = true;
+      for (let i = 0; i < rows.length; i++) {
+        if (rows[i] !== oldRows[i]) { allSame = false; break; }
+      }
+      if (allSame) return oldRows;
     }
     return rows;
   },
@@ -390,10 +406,11 @@ export const stageMethods = {
 
   seatEntry(r, tr) {
     if (!tr) return null;
-    const memo = r && this._seatMemo?.get(r);
-    if (memo && memo.tr === tr) return memo.out;
+    const isObj = typeof tr === "object";
+    const memo = isObj ? this._seatMemo?.get(tr) : null;
+    if (memo && memo.r === r) return memo.out;
     const out = this.seatEntryRaw(r, tr);
-    if (r) this._seatMemo.set(r, { tr, out });
+    if (isObj && this._seatMemo) this._seatMemo.set(tr, { r, out });
     return out;
   },
 
@@ -570,8 +587,13 @@ export const stageMethods = {
     f.phase = phase; f.state = "fly"; f.back = back; f.err = err;
     f.held = false; f.swapped = false;
     if (bird) {
-      const busy = [...this.flights.values()].some((o) =>
-        o !== f && o.bird === bird && o.agent === f.agent && o.state === "fly");
+      let busy = false;
+      for (const o of this.flights.values()) {
+        if (o !== f && o.bird === bird && o.agent === f.agent && o.state === "fly") {
+          busy = true;
+          break;
+        }
+      }
       if (!busy) { f.bird = bird; f.birdT0 = Date.now(); f.awayT0 = null; }
     }
     if (this.isPanelVisible() && this.needsFrameLoop?.()) this.ensureFrameTimer?.(this._asyncCx);

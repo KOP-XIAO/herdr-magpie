@@ -9,6 +9,14 @@ together at one version.
 
 ## [Unreleased]
 
+### Performance
+
+- **Single-object quota signature, bounded caches & stage fast-paths (`mods/routing/quota.js`, `mods/routing/main.js`, `mods/routing/stage.js`, `mods/routing/utils.js`)**: replaced test-specific `trackQuotaMut` property hooks and incomplete `_quotaVer` invalidation on in-place quota mutations, accepting one O(data) signature pass per frame for correctness, in `quotaPanelModel()` with `hashQuotaInputs()`, a single-object structural signature (no per-field allocation) covering all consumed fields and order arrays (while ignoring hover/drag/busy UI churn); switched `rgba()` memoization to a 4096-entry FIFO `Map` to eliminate 1024-slot saturation lockup, and added >50%-capacity LRU touch in `VersionedIconMap.get()` without bumping `_hmVer`; removed per-frame allocations in `recompute()` / `stable()` and `derivedViews()` (6-slot flat reference snapshot comparison), and keyed `_seatMemo` by try object (`{ r, out }`) to stop multi-try single-slot thrashing.
+
+### Fixed
+
+- **Multi-window `tabs-routing` panel cache & write merging (`mods/tabs-routing/main.js`)**: kept zero-`localStorage` cached reads on steady-state renders via `getSavedPanels(fresh = false)` while updating `savePanel()` to check `checking()`, merge against `getSavedPanels(true)`, and update `_panelsRaw` / `_panelsCache` only after `localStorage.setItem()` succeeds, preventing cross-window clobbering and cache divergence on storage errors (and refreshing on space switches in `syncPanel()` without per-frame `getItem` overhead).
+
 ## [0.16.0] - 2026-12-06
 
 ### Added

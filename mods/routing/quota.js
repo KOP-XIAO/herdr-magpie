@@ -3,7 +3,7 @@ import { h_flex, v_flex, Scrollbar } from "gpui-base";
 import { exec, notify } from "herdr";
 import {
   QUOTA_POLL_MS, QUOTA_POLL_BG_MS, CURL_STATUS_MARKER, ICON_PATTERNS, HTTP_REASONS,
-  parseCurlJsonResponse, parseDirectGatewayUrl,
+  hashCreate, hashNum, hashStr, hashVal, parseCurlJsonResponse, parseDirectGatewayUrl,
   winLeftValue, quotaWindowBarSpec, nonLoopbackGatewayHost, redactDiagnosticText,
   iconNamed, iconEl, provLabel, safeProviderName, titleCase, agentLabel, shortQuotaError,
   statusPalette, surfaceTokens,
@@ -45,25 +45,92 @@ export function computeBurnRate(raw, now) {
 }
 
 /**
- * Watch in-place test mutations on quota sub-fields without per-frame hashing.
- * @param {any} app
- * @param {any} obj
- * @param {string} prop
+ * Compute a zero-allocation dual-32bit structural signature over all consumed quota inputs.
+ * Keep hashed fields in sync with quotaPanelModel() (quotas/accounts/windows/allow, providerOrder, accountOrder).
+ * @param {any} quotas
+ * @param {any} providerOrder
+ * @param {any} accountOrder
  */
-function trackQuotaMut(app, obj, prop) {
-  if (!obj || typeof obj !== "object") return;
-  let val = obj[prop];
-  Object.defineProperty(obj, prop, {
-    enumerable: true,
-    configurable: true,
-    get() { return val; },
-    set(next) {
-      if (!Object.is(val, next)) {
-        val = next;
-        app._quotaVer = (app._quotaVer || 0) + 1;
+function hashQuotaInputs(quotas, providerOrder, accountOrder) {
+  const st = hashCreate();
+  let qCount = 0;
+  if (quotas) {
+    for (const id in quotas) {
+      if (!Object.hasOwn(quotas, id)) continue;
+      qCount++;
+      const g = quotas[id];
+      hashStr(st, id);
+      hashVal(st, g?.provider);
+      hashVal(st, g?.name);
+      const accts = g?.accounts;
+      const aLen = accts ? accts.length : 0;
+      hashNum(st, aLen);
+      for (let ai = 0; ai < aLen; ai++) {
+        const a = accts[ai];
+        hashVal(st, a?.key);
+        hashVal(st, a?.alias);
+        hashVal(st, a?.user);
+        hashVal(st, a?.num);
+        hashVal(st, a?.plan);
+        hashVal(st, a?.left);
+        hashVal(st, a?.balance);
+        hashVal(st, a?.balanceError);
+        hashVal(st, a?.error);
+        hashVal(st, a?.leftResetsAt);
+        const wins = a?.windows;
+        const wLen = wins ? wins.length : 0;
+        hashNum(st, wLen);
+        for (let wi = 0; wi < wLen; wi++) {
+          const w = wins[wi];
+          hashVal(st, w?.name);
+          hashVal(st, w?.used);
+          hashVal(st, w?.remaining);
+          hashVal(st, w?.resetsAt);
+          hashVal(st, w?.pool);
+          hashVal(st, w?.text);
+          hashVal(st, w?.display);
+          hashVal(st, w?.unit);
+          hashVal(st, w?.unlimited);
+        }
+        const allows = a?.allow;
+        const alLen = allows ? allows.length : 0;
+        hashNum(st, alLen);
+        for (let hi = 0; hi < alLen; hi++) {
+          const h = allows[hi];
+          hashVal(st, h?.label);
+          hashVal(st, h?.left);
+          hashVal(st, h?.resetsAt);
+          hashVal(st, h?.state);
+          hashVal(st, h?.long?.left);
+          hashVal(st, h?.long?.resetsAt);
+          hashVal(st, h?.pace?.left);
+          hashVal(st, h?.pace?.resetsAt);
+          hashVal(st, h?.pace?.text);
+          hashVal(st, h?.pace?.status);
+        }
       }
-    },
-  });
+    }
+  }
+  hashNum(st, qCount);
+
+  const poLen = providerOrder ? providerOrder.length : 0;
+  hashNum(st, poLen);
+  for (let i = 0; i < poLen; i++) hashVal(st, providerOrder[i]);
+
+  let aoCount = 0;
+  if (accountOrder) {
+    for (const prov in accountOrder) {
+      if (!Object.hasOwn(accountOrder, prov)) continue;
+      aoCount++;
+      hashStr(st, prov);
+      const arr = accountOrder[prov];
+      const len = arr ? arr.length : 0;
+      hashNum(st, len);
+      for (let j = 0; j < len; j++) hashVal(st, arr[j]);
+    }
+  }
+  hashNum(st, aoCount);
+  return st;
 }
 
 /**
@@ -266,7 +333,6 @@ export const quotaMethods = {
       if (d?.accountOrder && typeof d.accountOrder === "object" && !Array.isArray(d.accountOrder)) {
         this.accountOrder = d.accountOrder;
       }
-      this._quotaVer = (this._quotaVer || 0) + 1;
     } catch (_) { /* ignore storage errors */ }
   },
 
@@ -296,21 +362,19 @@ export const quotaMethods = {
 
   /**
    * Build memoized pure data for the quota panel and summary chips.
-   * Uses O(1) version/reference guards so hover/busy/drag/animation ticks never
-   * rebuild or re-hash when quota data and layout inputs are unchanged.
+   * Uses a zero-allocation structural signature so in-place mutations invalidate
+   * reliably while hover/busy/drag/quotasAt churn still hits cache.
    */
   quotaPanelModel(t, W, now = Date.now()) {
     const pal = statusPalette(t);
-    const quotaVer = this._quotaVer || 0;
+    const sig = hashQuotaInputs(this.quotas, this.providerOrder, this.accountOrder);
     const quotaHistVer = this.quotaHistory?._ver ?? 0;
     const memo = this._quotaModelCache;
     if (memo
-      && memo.quotaVer === quotaVer
+      && memo.h1 === sig.h1
+      && memo.h2 === sig.h2
       && memo.quotaHistVer === quotaHistVer
-      && memo.quotas === this.quotas
       && memo.quotaHistory === this.quotaHistory
-      && memo.providerOrder === this.providerOrder
-      && memo.accountOrder === this.accountOrder
       && now >= memo.builtAt && now <= memo.nextHistoryExpiry
       && memo.masked === this.masked
       && memo.light === pal.light
@@ -513,14 +577,12 @@ export const quotaMethods = {
       nameW, barW, tightFams, chipIds, overflowCount, chipNames,
     };
     this._quotaModelCache = {
-      quotaVer,
+      h1: sig.h1,
+      h2: sig.h2,
       quotaHistVer,
       builtAt: now,
       nextHistoryExpiry,
-      quotas: this.quotas,
       quotaHistory: this.quotaHistory,
-      providerOrder: this.providerOrder,
-      accountOrder: this.accountOrder,
       masked: this.masked,
       light: pal.light,
       muted: t?.muted,
@@ -569,7 +631,6 @@ export const quotaMethods = {
         list.splice(fromIdx, 1);
         list.splice(toIdx, 0, from);
         this.providerOrder = list;
-        this._quotaVer = (this._quotaVer || 0) + 1;
         this.saveQuotaPrefs();
         return true;
       }
@@ -597,7 +658,6 @@ export const quotaMethods = {
         list.splice(fromIdx, 1);
         list.splice(toIdx, 0, from);
         this.accountOrder = { ...this.accountOrder, [provId]: list };
-        this._quotaVer = (this._quotaVer || 0) + 1;
         this.saveQuotaPrefs();
         return true;
       }
@@ -723,14 +783,6 @@ export const quotaMethods = {
         }
       }
     }
-    for (const group of Object.values(grouped)) {
-      for (const a of group.accounts) {
-        for (const w of a.windows || []) trackQuotaMut(this, w, "remaining");
-        for (const h of a.allow || []) {
-          if (h?.pace) trackQuotaMut(this, h.pace, "left");
-        }
-      }
-    }
     return grouped;
   },
 
@@ -762,7 +814,6 @@ export const quotaMethods = {
         const iconsVerBefore = this.providerIcons?._hmVer ?? 0;
         this.quotas = this.groupQuotaEntries(d.data, qNow);
         this.quotasAt = qNow;
-        this._quotaVer = (this._quotaVer || 0) + 1;
         this.recordQuotaTelemetry(qNow);
         const iconsChanged = (this.providerIcons?._hmVer ?? 0) !== iconsVerBefore;
         if (this.isPanelVisible()) {
@@ -898,7 +949,6 @@ export const quotaMethods = {
     if (pts.length !== raw.length) {
       if (pts.length) this.quotaHistory.set(provId, pts);
       else this.quotaHistory.delete(provId);
-      this._quotaVer = (this._quotaVer || 0) + 1;
     }
     return computeBurnRate(pts, now);
   },
@@ -933,7 +983,6 @@ export const quotaMethods = {
         this.prevQuotaTier.delete(provId);
       }
     }
-    this._quotaVer = (this._quotaVer || 0) + 1;
   },
 
   rememberAlertCooldown(key, now) {

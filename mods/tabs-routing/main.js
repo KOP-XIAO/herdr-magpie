@@ -83,10 +83,13 @@ function shownPanel(panel, body) {
   return panel && !panel.hidden ? body?.active ?? null : null;
 }
 
-/** @returns {Record<string, any>} */
-function savedPanels() {
+/**
+ * @param {string | null | undefined} raw
+ * @returns {Record<string, any>}
+ */
+function parseSavedPanels(raw) {
   try {
-    const panels = JSON.parse(localStorage.getItem("panels") ?? "{}");
+    const panels = JSON.parse(raw ?? "{}");
     if (panels && typeof panels === "object" && !Array.isArray(panels)) return panels;
   } catch {}
   return {};
@@ -120,6 +123,8 @@ export default class Tabs extends View {
     this._renderGen = 0;
     /** @type {number} */
     this._scrollNotifyGen = 0;
+    /** @type {string | null | undefined} */
+    this._panelsRaw = undefined;
     /** @type {Record<string, any> | null} */
     this._panelsCache = null;
     this._closed = false;
@@ -130,10 +135,23 @@ export default class Tabs extends View {
     try { this.scroll?.release?.(); } catch (_) {}
   }
 
-  /** @returns {Record<string, any>} */
-  getSavedPanels() {
-    if (this._panelsCache) return this._panelsCache;
-    return (this._panelsCache = savedPanels());
+  /**
+   * @param {boolean} [fresh]
+   * @returns {Record<string, any>}
+   */
+  getSavedPanels(fresh = false) {
+    if (!fresh && this._panelsCache) return this._panelsCache;
+    let raw = null;
+    try {
+      raw = localStorage.getItem("panels");
+    } catch (_) {
+      return this._panelsCache ?? {};
+    }
+    if (this._panelsCache && raw === this._panelsRaw) return this._panelsCache;
+    const parsed = parseSavedPanels(raw);
+    this._panelsRaw = raw;
+    this._panelsCache = parsed;
+    return parsed;
   }
 
   /**
@@ -141,12 +159,15 @@ export default class Tabs extends View {
    * @param {string | null} value
    */
   savePanel(space, value) {
-    const panels = this.getSavedPanels();
-    if (checking() || panels[space] === value) return;
+    if (checking()) return;
+    const panels = this.getSavedPanels(true);
+    if (panels[space] === value) return;
     const next = { ...panels, [space]: value };
-    this._panelsCache = next;
+    const json = JSON.stringify(next);
     try {
-      localStorage.setItem("panels", JSON.stringify(next));
+      localStorage.setItem("panels", json);
+      this._panelsRaw = json;
+      this._panelsCache = next;
     } catch (_) {}
   }
 
@@ -276,9 +297,9 @@ export default class Tabs extends View {
   syncPanel(space, panel, body, enabled, cx) {
     if (!space || !panel) return;
     const now = shownPanel(panel, body);
-    const stored = this.getSavedPanels()[space.id];
+    const switching = space.id !== this.space && this.space !== undefined;
+    const stored = this.getSavedPanels(switching)[space.id];
     if (space.id !== this.space) {
-      const switching = this.space !== undefined;
       this.space = space.id;
       this.pending = null;
       const want = enabled.includes(stored) ? stored : null;
@@ -290,7 +311,7 @@ export default class Tabs extends View {
     if (this.pending && this.pending.want !== now) return;
     this.pending = null;
     // Keep choices for panels available in a different composition.
-    if (now !== null || typeof stored !== "string" || enabled.includes(stored)) {
+    if (stored !== now && (now !== null || typeof stored !== "string" || enabled.includes(stored))) {
       this.savePanel(space.id, now);
     }
   }
