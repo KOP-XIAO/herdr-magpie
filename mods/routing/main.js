@@ -260,6 +260,7 @@ export default class Routing extends View {
     this.quotaFetchSeq = 0;
     this.quotaInFlight = null;
     this._asyncCx = cx;
+    this._rootCx = null;
     this._menuFocus = typeof cx?.focus_handle === "function" ? cx.focus_handle() : null;
     this.backgroundPolling = "all";
     this._lastPanelVisible = null;
@@ -324,6 +325,7 @@ export default class Routing extends View {
     }
 
     cx.spawn(async (/** @type {any} */ cx2) => {
+      this._rootCx = cx2;
       this._bootPollingRequested = true;
       this._pollCx = cx2;
       const bootSwitchSeq = this.gatewaySwitchSeq || 0;
@@ -337,6 +339,7 @@ export default class Routing extends View {
     });
     try {
       const task = cx.timer.every(FRAME, (/** @type {any} */ cx2) => {
+        if (!this._rootCx) this._rootCx = cx2;
         this.onFrameTick(cx2);
       });
       this._frameTimer = task;
@@ -346,6 +349,7 @@ export default class Routing extends View {
       this._frameTimerActive = false;
     }
     this._idleTimer = cx.timer.every(IDLE_VIS_MS, (/** @type {any} */ cx2) => {
+      if (!this._rootCx) this._rootCx = cx2;
       this.onIdleHeartbeat(cx2);
     });
   }
@@ -461,6 +465,7 @@ export default class Routing extends View {
     try { (/** @type {any} */ (this._menuFocus))?.release?.(); } catch (_) {}
     this._menuFocus = null;
     this._pollCx = null;
+    this._rootCx = null;
     STAGE_HOSTS.delete(this._hostId);
     try { this._stageEntity?.release?.(); } catch (_) {}
     this._stageEntity = null;
@@ -491,7 +496,7 @@ export default class Routing extends View {
   notifyStage(cx) {
     if (this._closed || !this._stageEntity) return false;
     try {
-      const hostCx = cx || this._asyncCx;
+      const hostCx = this._rootCx || this._pollCx || cx || this._asyncCx;
       if (typeof hostCx?.notify !== "function") return false;
       hostCx.notify(this._stageEntity);
       return true;
@@ -507,13 +512,19 @@ export default class Routing extends View {
    */
   notifyAll(cx, fromStage = false) {
     if (this._closed) return;
+    const rootCx = this._rootCx || this._pollCx || this._asyncCx;
     if (fromStage) {
       try { cx?.notify?.(); } catch (_) {}
-      try { this._asyncCx?.notify?.(); } catch (_) {}
+      if (rootCx && rootCx !== cx) {
+        try { rootCx.notify?.(); } catch (_) {}
+      }
       return;
     }
     try { cx?.notify?.(); } catch (_) {}
-    if (this._stageEntity) this.notifyStage(cx);
+    if (rootCx && rootCx !== cx) {
+      try { rootCx.notify?.(); } catch (_) {}
+    }
+    if (this._stageEntity) this.notifyStage(rootCx || cx);
   }
 
   stopFrameTimer() {
