@@ -11,6 +11,7 @@
 - Requires `Herdr >= 0.1.19` (`Magpie.json` uses `v0.1.20` Sheet). Keep `mods/` pure QuickJS ESM (no `node:`, `require(`, `Buffer`).
 - Scroll: `quota-body` uses `relative().max_h(360)` + `overflow_y_scroll()` + `Scrollbar.vertical("quota-body")`, never `overflow_y_scrollbar()` (breaks `max_h`). Keep stable `.id()` on `quota-body` and `requests-list`.
 - Icons: `svg().text_color()` for monochrome icons; `64×64` PNG + `image()` for multi-color brand icons.
+- StageView cross-view tasks: any cx.spawn() or cx.timer.after() triggered from StageView that mutates root Routing state (popovers, menus) MUST pass { owner: this } (root Routing) so cx.notify() redraws Routing instead of StageView.
 
 ## Testing & Fixtures
 

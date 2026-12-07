@@ -5,11 +5,12 @@ import {
   VersionedIconMap, parseGatewayInfo, loopbackBaseAliases, isDefaultLocalLoopback, isLoopbackOrigin,
   urlSchemeOf, validateHerdrHost, parseDirectGatewayUrl, parseRemoteGatewayEndpoint, createLocalGateway, nonLoopbackGatewayHost,
   parseHcMachines, normalizeGatewaysConfig, parseCurlJsonResponse,
-  redactDiagnosticText, resolveCliAgent, agentLabel, stripAnsi, shellQuote,
+  redactDiagnosticText, resolveCliAgent, agentLabel, shortModelName, stripAnsi, shellQuote,
   isSafeCliToken, parseAgentStatus, parseAgentModels, hueOf,
 } from "./utils.js";
 
 const GATEWAYS_STORAGE_KEY = "routing.gateways";
+const AGENT_MENU_FRESH_MS = 15000;
 
 /**
  * Gateway discovery, config/demo loading, trace long-polling, and Magpie CLI controls.
@@ -1876,6 +1877,64 @@ export const gatewayMethods = {
     }
   },
 
+  async _curlJson(url, maxTime = 4, timeout = 5000) {
+    try {
+      const r = await exec(
+        "curl",
+        ["-g", "--proto", "=http,https", "--proto-redir", "=http,https", "-sS", "--max-time", String(maxTime), "--", url],
+        this.execOpts(timeout),
+      );
+      if (r?.code !== 0 || !r?.stdout) return null;
+      return JSON.parse(String(r.stdout));
+    } catch (_) {
+      return null;
+    }
+  },
+
+  async fetchAgentMenuFast(cliAgent) {
+    if (this._closed || this.demo || this.offline) return null;
+    const parsedBase = parseDirectGatewayUrl(this.baseUrl);
+    if (!parsedBase.ok) return null;
+    const baseUrl = parsedBase.baseUrl;
+    const [agentModelsJson, modelsJson] = await Promise.all([
+      this._curlJson(`${baseUrl}/v1/magpie/agent-models`, 4, 5000),
+      this._curlJson(`${baseUrl}/v1/models`, 4, 5000),
+    ]);
+    if (!agentModelsJson && !modelsJson) return null;
+    const rawModel = agentModelsJson?.agents?.[cliAgent]?.model;
+    const currentModel = typeof rawModel === "string" ? rawModel.trim().replace(/^magpie\//, "") : "";
+    const rawData = Array.isArray(modelsJson?.data) ? modelsJson.data : [];
+    const normEfforts = (arr) => {
+      if (!Array.isArray(arr)) return [];
+      const out = [];
+      const seen = new Set();
+      for (const item of arr) {
+        const raw = typeof item === "string" ? item : (typeof item?.effort === "string" ? item.effort : "");
+        const e = raw.trim().toLowerCase();
+        if (!e || seen.has(e)) continue;
+        seen.add(e);
+        out.push(e);
+      }
+      return out;
+    };
+    const models = [];
+    const seen = new Set();
+    for (const m of rawData) {
+      const id = typeof m?.id === "string" ? m.id.trim() : "";
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      const supportedEfforts = normEfforts(m.supported_reasoning_levels);
+      const efforts = supportedEfforts.length ? supportedEfforts : normEfforts(m.reasoning_levels);
+      models.push({
+        id,
+        label: m.magpie_label || m.display_name || shortModelName(id),
+        efforts,
+      });
+    }
+    if (!currentModel && !models.length) return null;
+    return { currentModel, models };
+  },
+
   fetchAgentMenuData(cliAgent) {
     const startEpoch = this.targetEpoch;
     const key = `${startEpoch}:${cliAgent}`;
@@ -1966,7 +2025,7 @@ export const gatewayMethods = {
         const curFailAt = this._agentMenuFailAt?.get(key);
         if (curFailAt && curNow >= curFailAt && (curNow - curFailAt) < 30000) return;
         this.fetchAgentMenuData(cliAgent).catch(() => {});
-      });
+      }, { owner: this });
     } catch (_) {
       this._agentPrefetchTimer = null;
     }
@@ -1979,6 +2038,8 @@ export const gatewayMethods = {
     this.cancelAgentMenuPrefetch();
     const key = `${this.targetEpoch}:${cliAgent}`;
     const cached = this._agentMenuCache.get(key);
+    const now = Date.now();
+    const isFresh = Boolean(cached && now >= cached.fetchedAt && (now - cached.fetchedAt) < AGENT_MENU_FRESH_MS);
     const gen = ++this.agentMenuGen;
     const startWriteSeq = this.agentWriteDoneSeq.get(cliAgent) || 0;
     this.gatewayMenuOpen = false;
@@ -2007,17 +2068,51 @@ export const gatewayMethods = {
         if (this.agentMenu || (this.gatewayMenuOpen && !this.addGatewayOpen)) {
           try { this._menuFocus?.focus?.(); } catch (_) {}
         }
-      });
+      }, { owner: this });
     } catch (_) {}
+    if (isFresh) return;
+    let fastApplied = false;
+    const cliPromise = this.fetchAgentMenuData(cliAgent);
+    if (!cached) {
+      void this.fetchAgentMenuFast(cliAgent).then((fast) => {
+        if (!fast || (!fast.currentModel && !fast.models.length)) return;
+        if (this._closed || !this.agentMenu || this.agentMenu.gen !== gen) return;
+        if (!this.agentMenu.loading || !this.cliControlState().writable) return;
+        const wroteDuringLoad = (this.agentWriteDoneSeq.get(cliAgent) || 0) !== startWriteSeq;
+        if (wroteDuringLoad) return;
+        fastApplied = true;
+        this.agentMenu = {
+          ...this.agentMenu,
+          loading: false,
+          busy: this.agentWrites.get(cliAgent)?.op || "",
+          currentModel: fast.currentModel || this.agentMenu.currentModel,
+          models: fast.models,
+        };
+        try { cx?.notify?.(); } catch (_) {}
+      }).catch(() => {});
+    }
     try {
-      const fresh = await this.fetchAgentMenuData(cliAgent);
+      const fresh = await cliPromise;
       if (this._closed || !this.agentMenu || this.agentMenu.gen !== gen || !this.cliControlState().writable) return;
       const wroteDuringLoad = (this.agentWriteDoneSeq.get(cliAgent) || 0) !== startWriteSeq;
       if (cached && wroteDuringLoad) return;
       const curModel = wroteDuringLoad ? (this.agentMenu.currentModel || fresh.currentModel) : fresh.currentModel;
       const curEffort = wroteDuringLoad ? (this.agentMenu.currentEffort || fresh.currentEffort) : fresh.currentEffort;
       const models = fresh.models;
-      if (cached && !curModel && !models.length) return;
+      if (!curModel && !models.length) {
+        if (cached) return;
+        if (fastApplied) {
+          this.agentMenu = {
+            ...this.agentMenu,
+            error: this.agentMenu.error || "CLI sync unavailable; showing gateway models.",
+          };
+          if (!this._closed) {
+            try { cx?.notify?.(); } catch (_) {}
+          }
+          return;
+        }
+        if (!this.agentMenu.loading) return;
+      }
       this.agentMenu = {
         ...this.agentMenu,
         loading: false,
@@ -2031,14 +2126,18 @@ export const gatewayMethods = {
       };
     } catch (e) {
       if (this._closed || !this.agentMenu || this.agentMenu.gen !== gen) return;
-      if (cached) return;
+      if (cached || (!fastApplied && !this.agentMenu.loading)) return;
       this.agentMenu = {
         ...this.agentMenu,
         loading: false,
         busy: this.agentWrites.get(cliAgent)?.op || "",
-        error: this.masked
-          ? "Failed to load agent status"
-          : String(/** @type {any} */ (e)?.message || e).slice(0, 140),
+        error: fastApplied
+          ? (this.masked
+            ? "Failed to sync CLI status"
+            : String(/** @type {any} */ (e)?.message || e).slice(0, 140))
+          : (this.masked
+            ? "Failed to load agent status"
+            : String(/** @type {any} */ (e)?.message || e).slice(0, 140)),
       };
     }
     if (!this._closed) {
@@ -2065,10 +2164,22 @@ export const gatewayMethods = {
       if (this._closed || this.targetEpoch !== startEpoch) return;
       if (r?.code === 0) {
         if (!this.cliControlState().targetOk) return;
-        const stRes = await this.runMagpieCli([cliAgent], 8000).catch(/** @returns {null} */ () => null);
-        if (this._closed || this.targetEpoch !== startEpoch) return;
-        const st = parseAgentStatus(stRes?.stdout || "");
-        const resolvedModel = st.model || modelId.replace(/^magpie\//, "");
+        let httpModel = "";
+        let httpEffort = "";
+        if (!this.demo && !this.offline) {
+          const parsedBase = parseDirectGatewayUrl(this.baseUrl);
+          if (parsedBase.ok) {
+            const am = await this._curlJson(`${parsedBase.baseUrl}/v1/magpie/agent-models`, 3, 4000);
+            if (this._closed || this.targetEpoch !== startEpoch || !this.cliControlState().targetOk) return;
+            const rawM = am?.agents?.[cliAgent]?.model;
+            if (typeof rawM === "string") httpModel = rawM.trim().replace(/^magpie\//, "");
+            const rawE = am?.agents?.[cliAgent]?.effort;
+            if (typeof rawE === "string") httpEffort = rawE.trim().toLowerCase();
+          }
+        }
+        const stFromWrite = (!httpModel || !httpEffort) ? parseAgentStatus(r?.stdout || "") : { model: "", effort: "" };
+        const resolvedModel = httpModel || stFromWrite.model || shortModelName(modelId.replace(/^magpie\//, ""), cliAgent, agentId);
+        const resolvedEffort = httpEffort || stFromWrite.effort;
         this.agentWriteDoneSeq.set(cliAgent, seq);
         const cacheKey = `${startEpoch}:${cliAgent}`;
         this._agentMenuFailAt?.delete(cacheKey);
@@ -2077,14 +2188,14 @@ export const gatewayMethods = {
           this._agentMenuCache.set(cacheKey, {
             ...cached,
             currentModel: resolvedModel,
-            currentEffort: st.effort || cached.currentEffort,
+            currentEffort: resolvedEffort || cached.currentEffort,
           });
         }
         if (this.agentMenu?.cliAgent === cliAgent) {
           this.agentMenu = {
             ...this.agentMenu,
             currentModel: resolvedModel,
-            currentEffort: st.effort || this.agentMenu.currentEffort,
+            currentEffort: resolvedEffort || this.agentMenu.currentEffort,
           };
         }
         notify({ title: agentLabel(agentId), level: "success", timeout: 3500, body: `Model → ${modelId}` });

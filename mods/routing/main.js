@@ -823,7 +823,7 @@ export default class Routing extends View {
         if (!this._closed) throw e;
       }
     };
-    if (typeof cx?.spawn === "function") cx.spawn(run);
+    if (typeof cx?.spawn === "function") cx.spawn(run, { owner: this });
     else run(cx);
   }
 
