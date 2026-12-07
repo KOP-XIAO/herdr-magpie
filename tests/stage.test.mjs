@@ -8916,10 +8916,20 @@ test("agent menu SWR cache, in-flight dedup, write sync, targetEpoch isolation, 
     assert.equal(o.agentMenu.currentEffort, "max");
     assert.equal(o.agentMenu.models.length, 2);
 
-    // 3. Second open hits SWR cache immediately with loading: false, then refreshes silently in background
+    // 2b. Reopening within 15s fresh TTL opens 0ms from cache without spawning CLI
     o.closeMenus(m.cx);
+    now += 5_000;
     modelReply = "gpt-6-astra";
     effortReply = "high";
+    await o.openAgentMenu("codex", 0, m.cx);
+    assert.equal(statusCalls, 1, "fresh cache within 15s skips status CLI");
+    assert.equal(modelsCalls, 1, "fresh cache within 15s skips models CLI");
+    assert.equal(o.agentMenu.loading, false);
+    assert.equal(o.agentMenu.currentModel, "gpt-6.2-sol");
+
+    // 3. Reopening after 15s hits SWR cache immediately with loading: false, then refreshes silently in background
+    o.closeMenus(m.cx);
+    now += 11_000;
     gate = deferred();
     const swrOpen = o.openAgentMenu("codex", 0, m.cx);
     assert.equal(o.agentMenu.loading, false, "SWR cache opens interactively at 0ms without loading placeholder");
@@ -8935,6 +8945,7 @@ test("agent menu SWR cache, in-flight dedup, write sync, targetEpoch isolation, 
 
     // 4. Background SWR failure does not clobber cached menu with an error
     o.closeMenus(m.cx);
+    now += 16_000;
     failRefresh = true;
     await o.openAgentMenu("codex", 0, m.cx);
     assert.equal(o.agentMenu.loading, false);
@@ -9102,6 +9113,374 @@ test("long agent pill name yields width to flow ⋯ button on hover without over
     assert.equal(menuBtn.methods.has("absolute"), false);
     assert.ok(menuBtn.methods.has("flex_none"));
   }
+
+  o.close();
+});
+
+test("StageView cross-view owner isolation routes spawnAction and timers to root Routing view", async () => {
+  const m = await loadMod({
+    home: ROOT,
+    exec: async (_cmd, args = []) => {
+      const raw = args.join(" ");
+      if (raw.includes("'models' 'codex'")) {
+        return { code: 0, stdout: "  Codex\n  codex/gpt-6.2-sol  GPT-6.2 Sol  medium/high\n" };
+      }
+      if (raw.includes("'codex'")) {
+        return { code: 0, stdout: "  Codex  gpt-6.2-sol  ·  effort high\n" };
+      }
+      return { code: 0, stdout: "" };
+    },
+  });
+
+  const stageEnts = [];
+  const afterOwners = [];
+  let rootNotifies = 0;
+  let stageEntityNotifies = 0;
+  let stageOwnNotifies = 0;
+  const rootCx = m.cx;
+  const origAfter = rootCx.timer.after;
+  rootCx.timer.after = (ms, fn, opts) => {
+    afterOwners.push(opts?.owner);
+    return origAfter(ms, fn, opts);
+  };
+  rootCx.notify = (target) => {
+    if (target && stageEnts.includes(target)) stageEntityNotifies += 1;
+    else { rootNotifies += 1; rootCx.redraws += 1; }
+  };
+  let stageCx;
+  rootCx.new = (Cls, initProps) => {
+    const view = new Cls(initProps);
+    view.init?.(initProps, stageCx);
+    const ent = { view, set_props(p) { view.update?.(p); }, release: () => true };
+    stageEnts.push(ent);
+    return ent;
+  };
+
+  let o;
+  stageCx = {
+    spawns: [],
+    stops: 0,
+    stop_propagation() { this.stops += 1; },
+    notify(target) {
+      if (target && stageEnts.includes(target)) stageEntityNotifies += 1;
+      else stageOwnNotifies += 1;
+    },
+    spawn(fn, opts) {
+      const targetCx = opts?.owner === o ? rootCx : stageCx;
+      stageCx.spawns.push(() => fn(targetCx));
+    },
+    timer: {
+      every: rootCx.timer.every,
+      after: (ms, fn, opts) => {
+        afterOwners.push(opts?.owner);
+        return origAfter(ms, () => fn(opts?.owner === o ? rootCx : stageCx), opts);
+      },
+    },
+  };
+
+  o = m.make({ loaded: true, offline: "", configReady: true, size: { width: 336, height: 600 } });
+  o.agents = [{ id: "codex", color: "#5e95d7" }];
+
+  // Hover in StageView passes { owner: o } to prefetch timer
+  o.hoveredAgent = "codex";
+  let stageTree = o._stageEntity.view.render(stageCx);
+  find(stageTree, "agent-pill-codex").__node.args.on_hover(true, stageCx);
+  assert.equal(afterOwners.at(-1), o, "hover prefetch timer binds owner to root Routing view");
+  o.cancelAgentMenuPrefetch();
+
+  // Left-click ⋯ in StageView binds spawnAction to rootCx so openAgentMenu immediately redraws Routing
+  const btn = find(stageTree, "agent-menu-btn-codex").__node;
+  const rBeforeClick = rootNotifies;
+  const sBeforeClick = stageOwnNotifies;
+  btn.args.on_click({}, stageCx);
+  assert.equal(stageCx.spawns.length, 1, "StageView click dispatches through stageCx.spawn");
+  const clickTask = stageCx.spawns.shift()();
+  assert.ok(rootNotifies > rBeforeClick, "openAgentMenu notifies root Routing view at 0ms");
+  assert.equal(stageOwnNotifies, sBeforeClick, "openAgentMenu does not notify only StageView");
+  assert.equal(afterOwners.at(-1), o, "focus timer in openAgentMenu binds owner to root Routing view");
+  assert.notEqual(find(o.render(rootCx), "agent-menu-popover"), null, "root Routing view draws #agent-menu-popover immediately");
+  await clickTask;
+  assert.equal(o.agentMenu.currentModel, "gpt-6.2-sol");
+  assert.equal(stageOwnNotifies, sBeforeClick, "post-load notify still targets root Routing view");
+
+  // Right-click agent pill in StageView also routes to rootCx immediately
+  o.closeMenus(rootCx);
+  o._agentMenuCache.clear();
+  o.hoveredAgent = "codex";
+  stageTree = o._stageEntity.view.render(stageCx);
+  const rBeforeRight = rootNotifies;
+  const sBeforeRight = stageOwnNotifies;
+  find(stageTree, "agent-pill-codex").__node.args.on_mouse_down({}, stageCx);
+  assert.equal(stageCx.spawns.length, 1);
+  const rightTask = stageCx.spawns.shift()();
+  assert.ok(rootNotifies > rBeforeRight, "right-click openAgentMenu notifies root Routing view at 0ms");
+  assert.equal(stageOwnNotifies, sBeforeRight);
+  assert.notEqual(find(o.render(rootCx), "agent-menu-popover"), null);
+  await rightTask;
+  o.close();
+});
+
+test("HTTP fast path unlocks cold agent menu before CLI settles, then CLI calibrates effort/visibility without clobbering writes", async () => {
+  let cliGate = null;
+  let fastGate = null;
+  let cliStatusCalls = 0;
+  let cliModelsCalls = 0;
+  let fastAgentModelsCalls = 0;
+  let fastModelsCalls = 0;
+  let fastModel = "gpt-6-astra";
+  const curlCalls = [];
+
+  const m = await loadMod({
+    home: ROOT,
+    exec: async (cmd, args = []) => {
+      const raw = args.join(" ");
+      if (cmd === "curl") {
+        curlCalls.push(args);
+        const url = String(args.at(-1) || "");
+        if (url.endsWith("/v1/magpie/agent-models")) {
+          fastAgentModelsCalls += 1;
+          if (fastGate) await fastGate.promise;
+          return { code: 0, stdout: JSON.stringify({ agents: { codex: { model: fastModel } } }) };
+        }
+        if (url.endsWith("/v1/models")) {
+          fastModelsCalls += 1;
+          if (fastGate) await fastGate.promise;
+          return {
+            code: 0,
+            stdout: JSON.stringify({
+              data: [
+                { id: "codex/gpt-6-astra", magpie_label: "GPT-6 Astra", supported_reasoning_levels: [{ effort: "low" }, { effort: "high" }] },
+                { id: "codex/hidden-model", display_name: "Hidden Model", reasoning_levels: ["medium"] },
+              ],
+            }),
+          };
+        }
+      }
+      if (raw.includes("'codex' 'codex/hidden-model'")) {
+        fastModel = "hidden-model";
+        return { code: 0, stdout: "  Codex  hidden-model  ·  effort medium\n" };
+      }
+      if (raw.includes("'models' 'codex'")) {
+        cliModelsCalls += 1;
+        if (cliGate) await cliGate.promise;
+        return {
+          code: 0,
+          stdout: "  Codex\n  codex/gpt-6-astra  GPT-6 Astra  low/medium/high\n",
+        };
+      }
+      if (raw.includes("'codex'")) {
+        cliStatusCalls += 1;
+        if (cliGate) await cliGate.promise;
+        return { code: 0, stdout: "  Codex  gpt-6-astra  ·  effort high\n" };
+      }
+      return { code: 0, stdout: "" };
+    },
+  });
+
+  const o = m.make({ loaded: true, offline: "", configReady: true, size: { width: 368, height: 600 } });
+  o.agents = [{ id: "codex", color: "#5e95d7" }];
+
+  // 1. Cold start: HTTP fast path resolves while CLI is still running
+  cliGate = deferred();
+  const openP = o.openAgentMenu("codex", 0, m.cx);
+  assert.equal(o.agentMenu.loading, true);
+  await flushMicrotasks();
+  assert.equal(fastAgentModelsCalls, 1);
+  assert.equal(fastModelsCalls, 1);
+  assert.ok(curlCalls.every((a) => a.includes("--proto") && a.includes("=http,https") && a.includes("--proto-redir")));
+  assert.equal(o.agentMenu.loading, false, "HTTP fast path clears loading placeholder before CLI resolves");
+  assert.equal(o.agentMenu.currentModel, "gpt-6-astra");
+  assert.deepEqual(o.agentMenu.models.map((x) => x.id), ["codex/gpt-6-astra", "codex/hidden-model"]);
+  assert.deepEqual(o.agentMenu.models.map((x) => x.efforts), [["low", "high"], ["medium"]]);
+  assert.equal(texts(find(o.render(m.cx), "agent-menu-popover")).includes("Loading agent config…"), false);
+  assert.notEqual(find(o.render(m.cx), "pick-model-codex/gpt-6-astra"), null);
+
+  // Authoritative CLI settles: effort and per-agent visibility are calibrated silently
+  cliGate.resolve();
+  cliGate = null;
+  await openP;
+  assert.equal(cliStatusCalls, 1);
+  assert.equal(cliModelsCalls, 1);
+  assert.equal(o.agentMenu.currentEffort, "high", "CLI calibrates effort");
+  assert.deepEqual(o.agentMenu.models.map((x) => x.id), ["codex/gpt-6-astra"], "CLI calibrates per-agent visible models");
+
+  // 2. Concurrent write after fast path renders is preserved when CLI finishes
+  o.closeMenus(m.cx);
+  o._agentMenuCache.clear();
+  cliGate = deferred();
+  const raceOpen = o.openAgentMenu("codex", 0, m.cx);
+  await flushMicrotasks();
+  assert.equal(o.agentMenu.loading, false);
+  await o.setAgentModel("codex", "codex/hidden-model", m.cx);
+  assert.equal(o.agentMenu.currentModel, "hidden-model");
+  cliGate.resolve();
+  cliGate = null;
+  await raceOpen;
+  assert.equal(o.agentMenu.currentModel, "hidden-model", "CLI completion does not roll back write made during fast load");
+  assert.equal(o.agentMenu.currentEffort, "medium");
+
+  // 3. Slow fast-path resolving after CLI never overwrites authoritative CLI list
+  o.closeMenus(m.cx);
+  o._agentMenuCache.clear();
+  fastGate = deferred();
+  await o.openAgentMenu("codex", 0, m.cx);
+  assert.deepEqual(o.agentMenu.models.map((x) => x.id), ["codex/gpt-6-astra"]);
+  fastGate.resolve();
+  fastGate = null;
+  await flushMicrotasks();
+  assert.deepEqual(o.agentMenu.models.map((x) => x.id), ["codex/gpt-6-astra"], "late fast-path never clobbers CLI result");
+
+  o.close();
+});
+
+test("setAgentModel skips redundant second CLI by preferring HTTP agent-models, write stdout, or normalized modelId", async () => {
+  let httpAgentModel = { model: "gpt-6-astra", effort: "high" };
+  let httpOk = true;
+  let writeStdout = "";
+  const magpieCalls = [];
+  const curlUrls = [];
+
+  const m = await loadMod({
+    home: ROOT,
+    exec: async (cmd, args = []) => {
+      const raw = args.join(" ");
+      if (cmd === "curl") {
+        const url = String(args.at(-1) || "");
+        curlUrls.push(url);
+        if (url.endsWith("/v1/magpie/agent-models")) {
+          if (!httpOk) return { code: 7, stdout: "", stderr: "refused" };
+          return { code: 0, stdout: JSON.stringify({ agents: { codex: httpAgentModel } }) };
+        }
+        return { code: 0, stdout: "" };
+      }
+      if (raw.includes("magpie")) {
+        magpieCalls.push(raw);
+        if (raw.includes("'codex' 'codex/")) return { code: 0, stdout: writeStdout };
+      }
+      return { code: 0, stdout: "" };
+    },
+  });
+
+  const o = m.make({ loaded: true, offline: "", configReady: true, size: { width: 368, height: 600 } });
+  o.agentMenu = { agent: "codex", cliAgent: "codex", gen: 1, loading: false, busy: "", error: "", currentModel: "gpt-6.2-sol", currentEffort: "low", models: [] };
+
+  // 1. HTTP agent-models available -> prefers HTTP over write stdout, 1 CLI call + 1 fast curl, 0 status CLI
+  writeStdout = "  Codex  stale-stdout  ·  effort low\n";
+  await o.setAgentModel("codex", "codex/gpt-6-astra", m.cx);
+  assert.equal(magpieCalls.length, 1, "only the write CLI command runs");
+  assert.ok(curlUrls.some((u) => u.endsWith("/v1/magpie/agent-models")));
+  assert.equal(o.agentMenu.currentModel, "gpt-6-astra");
+  assert.equal(o.agentMenu.currentEffort, "high");
+
+  // 2. HTTP unreachable + write stdout carries status -> falls back to write stdout, 1 CLI call, 0 status CLI
+  magpieCalls.length = 0;
+  curlUrls.length = 0;
+  httpOk = false;
+  writeStdout = "  Codex  gpt-6.2-sol  ·  effort max\n";
+  await o.setAgentModel("codex", "codex/gpt-6.2-sol", m.cx);
+  assert.equal(magpieCalls.length, 1);
+  assert.equal(curlUrls.length, 1);
+  assert.equal(o.agentMenu.currentModel, "gpt-6.2-sol");
+  assert.equal(o.agentMenu.currentEffort, "max");
+
+  // 3. HTTP unreachable and write stdout empty -> 1 CLI call, normalized modelId fallback
+  magpieCalls.length = 0;
+  writeStdout = "";
+  httpOk = false;
+  await o.setAgentModel("codex", "codex/gpt-6-astra", m.cx);
+  assert.equal(magpieCalls.length, 1, "unreachable HTTP never falls back to a second 108MB CLI");
+  assert.equal(o.agentMenu.currentModel, "gpt-6-astra");
+
+  o.close();
+});
+
+test("fetchAgentMenuFast normalizes efforts and preserves fast models with diagnostic error on CLI empty or masked failure", async () => {
+  let cliGate = null;
+  let cliMode = "empty";
+
+  const m = await loadMod({
+    home: ROOT,
+    exec: async (cmd, args = []) => {
+      const raw = args.join(" ");
+      if (cmd === "curl") {
+        const url = String(args.at(-1) || "");
+        if (url.endsWith("/v1/magpie/agent-models")) {
+          return { code: 0, stdout: JSON.stringify({ agents: { codex: { model: "gpt-6-astra" } } }) };
+        }
+        if (url.endsWith("/v1/models")) {
+          return {
+            code: 0,
+            stdout: JSON.stringify({
+              data: [
+                {
+                  id: "codex/gpt-6-astra",
+                  magpie_label: "GPT-6 Astra",
+                  supported_reasoning_levels: [{ effort: "HIGH" }, { bad: 1 }, { effort: " low " }, { effort: "high" }, { effort: "" }],
+                },
+                {
+                  id: "codex/gpt-6.2-sol",
+                  magpie_label: "GPT-6.2 Sol",
+                  supported_reasoning_levels: [],
+                  reasoning_levels: ["medium", "max"],
+                },
+              ],
+            }),
+          };
+        }
+      }
+      if (raw.includes("'models' 'codex'") || raw.includes("'codex'")) {
+        if (cliGate) await cliGate.promise;
+        if (cliMode === "throw") throw new Error("secret-host.internal CLI crash");
+        return { code: 0, stdout: "" };
+      }
+      return { code: 0, stdout: "" };
+    },
+  });
+
+  const o = m.make({ loaded: true, offline: "", configReady: true, masked: false, size: { width: 368, height: 600 } });
+  o.agents = [{ id: "codex", color: "#5e95d7" }];
+
+  // 1. efforts normalization + fastApplied with empty CLI keeps fast list and sets diagnostic error
+  cliGate = deferred();
+  const pEmpty = o.openAgentMenu("codex", 0, m.cx);
+  await flushMicrotasks();
+  assert.equal(o.agentMenu.loading, false);
+  assert.deepEqual(o.agentMenu.models[0].efforts, ["high", "low"]);
+  assert.deepEqual(o.agentMenu.models[1].efforts, ["medium", "max"]);
+  const redrawsBeforeSettle = m.cx.redraws;
+  cliGate.resolve();
+  cliGate = null;
+  await pEmpty;
+  assert.deepEqual(o.agentMenu.models.map((x) => x.id), ["codex/gpt-6-astra", "codex/gpt-6.2-sol"], "fast list stays clickable after empty CLI");
+  assert.ok(o.agentMenu.error.length > 0, "empty CLI sets diagnostic error when fast path applied");
+  assert.ok(m.cx.redraws > redrawsBeforeSettle, "cx.notify runs after empty CLI updates diagnostic error");
+  assert.notEqual(find(o.render(m.cx), "pick-model-codex/gpt-6-astra"), null);
+
+  // 2. fastApplied + CLI throw in unmasked and masked modes
+  o.closeMenus(m.cx);
+  o._agentMenuCache.clear();
+  cliMode = "throw";
+  cliGate = deferred();
+  const pUnmaskedErr = o.openAgentMenu("codex", 0, m.cx);
+  await flushMicrotasks();
+  cliGate.resolve();
+  cliGate = null;
+  await pUnmaskedErr;
+  assert.deepEqual(o.agentMenu.models.map((x) => x.id), ["codex/gpt-6-astra", "codex/gpt-6.2-sol"], "fast list stays clickable on unmasked CLI error");
+  assert.match(o.agentMenu.error, /secret-host\.internal CLI crash/);
+
+  o.closeMenus(m.cx);
+  o._agentMenuCache.clear();
+  o.masked = true;
+  cliGate = deferred();
+  const pMaskedErr = o.openAgentMenu("codex", 0, m.cx);
+  await flushMicrotasks();
+  cliGate.resolve();
+  cliGate = null;
+  await pMaskedErr;
+  assert.deepEqual(o.agentMenu.models.map((x) => x.id), ["codex/gpt-6-astra", "codex/gpt-6.2-sol"], "fast list stays clickable on masked CLI error");
+  assert.equal(o.agentMenu.error, "Failed to sync CLI status");
+  assert.equal(o.agentMenu.error.includes("secret-host.internal"), false);
 
   o.close();
 });
