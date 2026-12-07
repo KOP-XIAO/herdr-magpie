@@ -9135,6 +9135,8 @@ test("StageView cross-view owner isolation routes spawnAction and timers to root
 
   const stageEnts = [];
   const afterOwners = [];
+  const spawnOwners = [];
+  const rootSpawnCalls = [];
   let rootNotifies = 0;
   let stageEntityNotifies = 0;
   let stageOwnNotifies = 0;
@@ -9143,6 +9145,10 @@ test("StageView cross-view owner isolation routes spawnAction and timers to root
   rootCx.timer.after = (ms, fn, opts) => {
     afterOwners.push(opts?.owner);
     return origAfter(ms, fn, opts);
+  };
+  rootCx.spawn = (fn, opts) => {
+    spawnOwners.push(opts?.owner);
+    rootSpawnCalls.push(() => fn(rootCx));
   };
   rootCx.notify = (target) => {
     if (target && stageEnts.includes(target)) stageEntityNotifies += 1;
@@ -9181,21 +9187,25 @@ test("StageView cross-view owner isolation routes spawnAction and timers to root
 
   o = m.make({ loaded: true, offline: "", configReady: true, size: { width: 336, height: 600 } });
   o.agents = [{ id: "codex", color: "#5e95d7" }];
+  rootSpawnCalls.length = 0;
+  spawnOwners.length = 0;
 
-  // Hover in StageView passes { owner: o } to prefetch timer
+  // Hover in StageView routes prefetch via o._asyncCx (rootCx) and binds { owner: o }
   o.hoveredAgent = "codex";
   let stageTree = o._stageEntity.view.render(stageCx);
   find(stageTree, "agent-pill-codex").__node.args.on_hover(true, stageCx);
   assert.equal(afterOwners.at(-1), o, "hover prefetch timer binds owner to root Routing view");
   o.cancelAgentMenuPrefetch();
 
-  // Left-click ⋯ in StageView binds spawnAction to rootCx so openAgentMenu immediately redraws Routing
+  // Left-click ⋯ in StageView dispatches via o._asyncCx (rootCx) with { owner: o } so openAgentMenu immediately redraws Routing
   const btn = find(stageTree, "agent-menu-btn-codex").__node;
   const rBeforeClick = rootNotifies;
   const sBeforeClick = stageOwnNotifies;
   btn.args.on_click({}, stageCx);
-  assert.equal(stageCx.spawns.length, 1, "StageView click dispatches through stageCx.spawn");
-  const clickTask = stageCx.spawns.shift()();
+  assert.equal(stageCx.spawns.length, 0, "StageView click dispatches via o._asyncCx instead of stageCx.spawn");
+  assert.equal(rootSpawnCalls.length, 1, "StageView click dispatches through rootCx.spawn");
+  assert.equal(spawnOwners.at(-1), o, "spawnAction binds owner to root Routing view");
+  const clickTask = rootSpawnCalls.shift()();
   assert.ok(rootNotifies > rBeforeClick, "openAgentMenu notifies root Routing view at 0ms");
   assert.equal(stageOwnNotifies, sBeforeClick, "openAgentMenu does not notify only StageView");
   assert.equal(afterOwners.at(-1), o, "focus timer in openAgentMenu binds owner to root Routing view");
@@ -9204,7 +9214,7 @@ test("StageView cross-view owner isolation routes spawnAction and timers to root
   assert.equal(o.agentMenu.currentModel, "gpt-6.2-sol");
   assert.equal(stageOwnNotifies, sBeforeClick, "post-load notify still targets root Routing view");
 
-  // Right-click agent pill in StageView also routes to rootCx immediately
+  // Right-click agent pill in StageView also dispatches via o._asyncCx (rootCx) and redraws Routing immediately
   o.closeMenus(rootCx);
   o._agentMenuCache.clear();
   o.hoveredAgent = "codex";
@@ -9212,8 +9222,10 @@ test("StageView cross-view owner isolation routes spawnAction and timers to root
   const rBeforeRight = rootNotifies;
   const sBeforeRight = stageOwnNotifies;
   find(stageTree, "agent-pill-codex").__node.args.on_mouse_down({}, stageCx);
-  assert.equal(stageCx.spawns.length, 1);
-  const rightTask = stageCx.spawns.shift()();
+  assert.equal(stageCx.spawns.length, 0, "StageView right-click dispatches via o._asyncCx instead of stageCx.spawn");
+  assert.equal(rootSpawnCalls.length, 1);
+  assert.equal(spawnOwners.at(-1), o);
+  const rightTask = rootSpawnCalls.shift()();
   assert.ok(rootNotifies > rBeforeRight, "right-click openAgentMenu notifies root Routing view at 0ms");
   assert.equal(stageOwnNotifies, sBeforeRight);
   assert.notEqual(find(o.render(rootCx), "agent-menu-popover"), null);
@@ -9482,6 +9494,131 @@ test("fetchAgentMenuFast normalizes efforts and preserves fast models with diagn
   assert.deepEqual(o.agentMenu.models.map((x) => x.id), ["codex/gpt-6-astra", "codex/gpt-6.2-sol"], "fast list stays clickable on masked CLI error");
   assert.equal(o.agentMenu.error, "Failed to sync CLI status");
   assert.equal(o.agentMenu.error.includes("secret-host.internal"), false);
+
+  o.close();
+});
+
+test("spawnAction, scheduleAgentMenuPrefetch, and openAgentMenu fall back cleanly when host spawn/timer.after reject { owner }", async () => {
+  let cliModelsCalls = 0;
+  let cliGate = null;
+  const m = await loadMod({
+    home: ROOT,
+    exec: async (_cmd, args = []) => {
+      const raw = args.join(" ");
+      if (raw.includes("'models' 'codex'")) {
+        cliModelsCalls += 1;
+        if (cliGate) await cliGate.promise;
+        return { code: 0, stdout: "  Codex\n  codex/gpt-6.2-sol  GPT-6.2 Sol  medium/high\n" };
+      }
+      if (raw.includes("'codex'")) {
+        return { code: 0, stdout: "  Codex  gpt-6.2-sol  ·  effort high\n" };
+      }
+      return { code: 0, stdout: "" };
+    },
+  });
+
+  const rootCx = m.cx;
+  const origAfter = rootCx.timer.after;
+  const strictSpawnCalls = [];
+  const fallbackSpawnCalls = [];
+  const strictAfterCalls = [];
+  const fallbackAfterCalls = [];
+  const spawnedCxNotifies = [];
+  let stageCx;
+
+  rootCx.new = (Cls, initProps) => {
+    const view = new Cls(initProps);
+    view.init?.(initProps, stageCx);
+    return { view, set_props(p) { view.update?.(p); }, release: () => true };
+  };
+
+  const makeStrictTimerAfter = (delegate) => function after(ms, fn, opts) {
+    if (arguments.length >= 3 && opts !== undefined) {
+      strictAfterCalls.push({ ms, opts });
+      throw new TypeError("timer.after() expected 2 arguments, got 3");
+    }
+    fallbackAfterCalls.push(ms);
+    return delegate(ms, fn);
+  };
+
+  rootCx.timer.after = makeStrictTimerAfter(origAfter);
+
+  const spawnedCx = {
+    notify() { spawnedCxNotifies.push(true); },
+    timer: {
+      every: rootCx.timer.every,
+      after: makeStrictTimerAfter(origAfter),
+    },
+  };
+
+  rootCx.spawn = function spawn(fn, opts) {
+    if (arguments.length >= 2 && opts !== undefined) {
+      strictSpawnCalls.push(opts);
+      throw new TypeError("spawn() expected 1 argument, got 2");
+    }
+    fallbackSpawnCalls.push(() => fn(spawnedCx));
+  };
+
+  stageCx = {
+    stops: 0,
+    stop_propagation() { this.stops += 1; },
+    notify() {},
+    spawn() { throw new Error("StageView spawn should not be used when _asyncCx exists"); },
+    timer: { every: rootCx.timer.every, after: makeStrictTimerAfter(origAfter) },
+  };
+
+  const o = m.make({ loaded: true, offline: "", configReady: true, size: { width: 336, height: 600 } });
+  o.agents = [{ id: "codex", color: "#5e95d7" }];
+  o._menuFocus = { calls: 0, focus() { this.calls += 1; } };
+  fallbackSpawnCalls.length = 0;
+
+  // 1. scheduleAgentMenuPrefetch falls back from 3-arg timer.after(..., { owner }) to 2-arg timer.after
+  o.hoveredAgent = "codex";
+  let stageTree = o._stageEntity.view.render(stageCx);
+  find(stageTree, "agent-pill-codex").__node.args.on_hover(true, stageCx);
+  assert.equal(strictAfterCalls.length, 1);
+  assert.deepEqual(fallbackAfterCalls, [120], "prefetch timer falls back to 2-arg timer.after(120, cb)");
+  rootCx.advance(120);
+  await flushMicrotasks();
+  assert.equal(cliModelsCalls, 1, "2-arg fallback prefetch timer runs fetchAgentMenuData");
+  assert.ok(o._agentMenuCache.size > 0);
+
+  // 2. Click ⋯: spawnAction falls back to 1-arg spawn, openAgentMenu focus timer falls back to 2-arg timer.after,
+  //    and notifyMenu redraws root Routing via this._asyncCx.notify() at 0ms and after async load
+  o._agentMenuCache.clear();
+  cliGate = deferred();
+  const redrawsBefore = rootCx.redraws;
+  const btn = find(stageTree, "agent-menu-btn-codex").__node;
+  btn.args.on_click({}, stageCx);
+  assert.equal(strictSpawnCalls.length, 1);
+  assert.equal(fallbackSpawnCalls.length, 1, "spawnAction falls back to 1-arg cx.spawn(run)");
+  const openTask = fallbackSpawnCalls.shift()();
+  assert.ok(rootCx.redraws > redrawsBefore, "openAgentMenu calls this._asyncCx.notify() immediately");
+  assert.ok(spawnedCxNotifies.length >= 1, "openAgentMenu also notifies spawned cx");
+  assert.equal(strictAfterCalls.length, 2);
+  assert.deepEqual(fallbackAfterCalls, [120, 0], "openAgentMenu focus timer falls back to 2-arg timer.after(0, cb)");
+  assert.notEqual(find(o.render(rootCx), "agent-menu-popover"), null, "#agent-menu-popover opens under fallback");
+
+  rootCx.advance(0);
+  assert.equal(o._menuFocus.calls, 1, "2-arg fallback focus timer focuses menu");
+
+  const redrawsMid = rootCx.redraws;
+  cliGate.resolve();
+  cliGate = null;
+  await openTask;
+  assert.equal(o.agentMenu.currentModel, "gpt-6.2-sol");
+  assert.ok(rootCx.redraws > redrawsMid, "openAgentMenu notifies this._asyncCx after CLI settle");
+
+  // 3. Direct run(cx) fallback when even 1-arg spawn throws
+  o.closeMenus(rootCx);
+  o._agentMenuCache.clear();
+  rootCx.spawn = () => { throw new TypeError("spawn disabled"); };
+  const redrawsDirectBefore = rootCx.redraws;
+  stageTree = o._stageEntity.view.render(stageCx);
+  find(stageTree, "agent-pill-codex").__node.args.on_mouse_down({}, stageCx);
+  assert.ok(rootCx.redraws > redrawsDirectBefore, "direct run(cx) fallback opens popover and notifies root Routing");
+  assert.notEqual(find(o.render(rootCx), "agent-menu-popover"), null);
+  await flushMicrotasks();
 
   o.close();
 });
