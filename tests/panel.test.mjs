@@ -552,7 +552,7 @@ test("the demo still shows cache hits, tok/s and a multi-account two-window quot
 
   o.quotaOpen = false;
   const strip = texts(o.render(cx)).join(" ");
-  assert.match(strip, /×2/, "the summary chip carries the account count");
+  assert.match(strip, /x2/, "the summary chip carries the account count");
 });
 
 // the Agent Quota block as drawn: icons by their file name, everything up to the Requests header
@@ -562,7 +562,7 @@ const quota = (drawn) => drawn.slice(drawn.indexOf("Agent Quota"), drawn.indexOf
 test("the demo stage shows the current quota designs", async () => {
   const { o, draw } = await demo();
   // folded away: one number per provider, at most four of them
-  assert.ok(quota(draw()).includes("[antigravity-color] Antigravity ×3 99% [claudecode-color] Claude ×2 88% [codex-color] OpenAI Codex 18% [cursor] Cursor 0%"), quota(draw()));
+  assert.ok(quota(draw()).includes("[antigravity-color] Antigravity x3 99% [claudecode-color] Claude x2 88% [codex-color] OpenAI Codex 18% [cursor] Cursor 0%"), quota(draw()));
 
   o.quotaOpen = true;
   const q = quota(draw());
