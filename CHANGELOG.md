@@ -9,6 +9,10 @@ together at one version.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Multi-account `xN` badge vertical alignment & width budget (`mods/routing/quota.js`, `mods/routing/popovers.js`)**: replaced bare Unicode `×N` text in collapsed `quota-chip-*` summary pills with centered, borderless compact micro-badges (`px(2)`, `rounded(3)`) and in `quota-hover-card` titles with centered, bordered micro-badges (`px(4)`, `py(0.5)`, `rounded(4)`, `border(1)`), both using pure ASCII `xN` (`items_center`, `justify_center`, `flex_none`, `whitespace_nowrap`), and added the `+2px` width allowance to `quotaPanelModel()` chip width estimation.
+
 ## [0.16.4] - 2026-12-07
 
 ### Changed

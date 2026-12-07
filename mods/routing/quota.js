@@ -531,7 +531,7 @@ export const quotaMethods = {
       const read = this.quotaRead(s.allow, true, t);
       const statusTxt = read ? read.segs.map((/** @type {any} */ g) => g.text).join("") : (s.bestBalance ? String(s.bestBalance) : (s.allErr ? "Error" : "Ready"));
       return 11 + 4 + Math.round(this.estTextW(nameTxt, 9, false) * 0.74)
-        + (s.count > 1 ? 4 + Math.round(this.estTextW("×" + s.count, 8, false) * 0.74) : 0)
+        + (s.count > 1 ? 4 + 2 + Math.round(this.estTextW("x" + s.count, 8, false) * 0.74) : 0)
         + 4 + Math.round(this.estTextW(statusTxt, 9, true) * 0.74);
     });
     const totalChipsW = estChipW.reduce((acc, w, i) => acc + (i > 0 ? 8 : 0) + w, 0);
@@ -1393,7 +1393,9 @@ export const quotaMethods = {
             })
             .child(iconEl(id, 11, t.muted, this.providerIcons))
             .child(div().text_size(9).text_color(t.muted).overflow_hidden().whitespace_nowrap().child(nameTxt))
-            .when(s.count > 1, (el) => el.child(div().text_size(8).text_color(t.dim).child(`×${s.count}`)))
+            .when(s.count > 1, (el) => el.child(h_flex().items_center().justify_center().flex_none()
+              .px(2).rounded(3).bg(sf.innerChipBg)
+              .text_size(8).text_color(t.dim).whitespace_nowrap().child(`x${s.count}`)))
             .child(statusEl(s.allow, s.bestBalance, s.allErr, 9, true));
         });
         return h_flex().id("quota-summary").px(10).pt(4).pb(6).gap(6).rounded_b(9).items_center().cursor_pointer()

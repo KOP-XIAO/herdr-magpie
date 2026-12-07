@@ -201,7 +201,7 @@ test("the note on how a provider is reached is not drawn; a region is", async ()
   p.quotaOpen = false;
   p.quotas = { "agy-cli": p.quotas["agy-cli"] };
   const strip = texts(p.render(cx)).join(" ");
-  assert.ok(strip.includes("Antigravity ×2") && !/local agy/i.test(strip), strip);
+  assert.ok(strip.includes("Antigravity x2") && !/local agy/i.test(strip), strip);
 });
 
 test("an expanded provider lists each account with its own reading", async () => {
@@ -250,7 +250,7 @@ test("the summary strip gives one number per provider", async () => {
   // a provider with two model families is one number there too, with no family
   // icons: the tightest long window among the pools it would read as a pair
   p.quotas = { "agy-cli": p.quotas["agy-cli"] };
-  assert.ok(strip().includes("Antigravity ×2 24%"), strip());
+  assert.ok(strip().includes("Antigravity x2 24%"), strip());
   assert.ok(!strip().includes(GEM) && !strip().includes(CLA), "no family icons in the strip");
 });
 
@@ -892,5 +892,44 @@ test("pack 2 UX polish: short viewport shrinks quotaBodyMaxH below 110px to keep
   p.quotasAt = Date.now();
   const emptyTxt = texts(find(p.quotaPanel(t, sf, cx), "quota-summary-clip")).join("");
   assert.equal(emptyTxt, "No quota reported yet.");
+  p.close();
+});
+
+test("multi-account xN badges on collapsed quota-chip and quota-hover-card use ASCII xN and centered badge styling", async () => {
+  const { p, cx } = await panel({ quotaOpen: false });
+  p.quotas = { "agy-cli": p.quotas["agy-cli"] };
+  const findBadge = (root, text) => {
+    if (!root || !root.__node) return null;
+    if (root.__node.kids.includes(text)) return root;
+    for (const k of root.__node.kids) {
+      const hit = findBadge(k, text);
+      if (hit) return hit;
+    }
+    return null;
+  };
+  const assertBadge = (badge, label, withBorder) => {
+    assert.ok(badge, `${label} renders ASCII x2 badge`);
+    for (const m of ["items_center", "justify_center", "flex_none", "bg", "whitespace_nowrap"]) {
+      assert.ok(badge.__node.methods.has(m), `${label} badge calls ${m}()`);
+    }
+    if (withBorder) {
+      assert.ok(badge.__node.methods.has("border"), `${label} badge calls border()`);
+    } else {
+      assert.ok(!badge.__node.methods.has("border"), `${label} badge omits border()`);
+    }
+  };
+
+  const chipTree = p.render(cx);
+  const chip = find(chipTree, "quota-chip-agy-cli");
+  assert.ok(chip, "collapsed multi-account chip renders");
+  assert.ok(!texts(chip).includes("\u00d72"), "collapsed chip drops Unicode multiplication sign");
+  assertBadge(findBadge(chip, "x2"), "collapsed quota-chip", false);
+
+  p.hoveredQuotaProv = "agy-cli";
+  const hoverTree = p.render(cx);
+  const hoverCard = find(hoverTree, "quota-hover-card");
+  assert.ok(hoverCard, "quota-hover-card renders for multi-account provider");
+  assert.ok(!texts(hoverCard).includes("\u00d72"), "hover card drops Unicode multiplication sign");
+  assertBadge(findBadge(hoverCard, "x2"), "quota-hover-card", true);
   p.close();
 });
