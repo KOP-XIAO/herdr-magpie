@@ -320,9 +320,7 @@ export const stageMethods = {
     const selected = this.selectedAgent === a.id;
     let hint;
     if (canCli) {
-      hint = selected
-        ? "Click pill to clear filter · Right-click to switch model / effort"
-        : "Click pill to filter · Right-click to switch model / effort";
+      hint = selected ? "Click pill to clear filter" : "Click pill to filter";
     } else if (cliAgent && pillCli.reason) {
       hint = selected ? `Click pill to clear filter · ${pillCli.reason}` : `Click pill to filter · ${pillCli.reason}`;
     } else {
