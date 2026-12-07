@@ -9,6 +9,8 @@ together at one version.
 
 ## [Unreleased]
 
+## [0.16.1] - 2026-12-07
+
 ### Performance
 
 - **Single-object quota signature, bounded caches & stage fast-paths (`mods/routing/quota.js`, `mods/routing/main.js`, `mods/routing/stage.js`, `mods/routing/utils.js`)**: replaced test-specific `trackQuotaMut` property hooks and incomplete `_quotaVer` invalidation on in-place quota mutations, accepting one O(data) signature pass per frame for correctness, in `quotaPanelModel()` with `hashQuotaInputs()`, a single-object structural signature (no per-field allocation) covering all consumed fields and order arrays (while ignoring hover/drag/busy UI churn); switched `rgba()` memoization to a 4096-entry FIFO `Map` to eliminate 1024-slot saturation lockup, and added >50%-capacity LRU touch in `VersionedIconMap.get()` without bumping `_hmVer`; removed per-frame allocations in `recompute()` / `stable()` and `derivedViews()` (6-slot flat reference snapshot comparison), and keyed `_seatMemo` by try object (`{ r, out }`) to stop multi-try single-slot thrashing.
