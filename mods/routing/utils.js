@@ -972,6 +972,16 @@ export class VersionedIconMap extends Map {
 
   get _hmVer() { return this.__v; }
 
+  /** @param {any} key */
+  get(key) {
+    if (this.size <= (this.max >> 1)) return super.get(key);
+    const val = super.get(key);
+    if (val === undefined && !super.has(key)) return undefined;
+    super.delete(key);
+    super.set(key, val);
+    return val;
+  }
+
   /**
    * @param {any} key
    * @param {any} val
@@ -1375,7 +1385,13 @@ export const rgba = (hex, a) => {
   const hit = memo.get(key);
   if (hit !== undefined) return hit;
   const out = /** @type {import("gpui-kit").Color} */ (`${rgb6}${alphaByte.toString(16).padStart(2, "0")}`);
-  if (isHex && memo.size < 1024) memo.set(key, out);
+  if (isHex) {
+    if (memo.size >= 4096) {
+      const eldest = memo.keys().next();
+      if (!eldest.done) memo.delete(eldest.value);
+    }
+    memo.set(key, out);
+  }
   return out;
 };
 /** @param {any} hex */
