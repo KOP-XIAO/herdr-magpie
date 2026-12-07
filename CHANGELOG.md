@@ -9,6 +9,8 @@ together at one version.
 
 ## [Unreleased]
 
+## [0.16.3] - 2026-12-07
+
 ### Fixed
 
 - **Cross-view `owner` binding, HTTP fast path & single-CLI model switch (`mods/routing/main.js`, `mods/routing/gateway.js`, `mods/routing/stage.js`)**: passed `{ owner: this }` in `Routing.spawnAction()` and agent-menu `timer.after()` calls (with live event `cx2` forwarded from `StageView`) so `#agent-menu-popover` redraws the root `Routing` view at 0ms; added a 15s fresh-cache window (`AGENT_MENU_FRESH_MS`), concurrent HTTP `/v1/magpie/agent-models` + `/v1/models` fast path (`fetchAgentMenuFast()`) with authoritative CLI calibration, and single-CLI `setAgentModel()` resolution without spawning a second `magpie <agent>` status process.
