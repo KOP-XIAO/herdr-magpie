@@ -582,7 +582,7 @@ export const stageMethods = {
       bird: null, birdT0: 0, awayT0: null, awayDir: 1,
       back: false, err: false, held: false, swapped: false,
     });
-    if (this.isPanelVisible() && this.needsFrameLoop?.()) this.ensureFrameTimer?.(this._asyncCx);
+    if (this.isPanelVisible() && this.needsFrameLoop?.()) this.ensureFrameTimer?.();
   },
 
   segsOf(f) { return (typeof f.segs === "function" ? f.segs() : f.segs) || []; },
@@ -603,7 +603,7 @@ export const stageMethods = {
       }
       if (!busy) { f.bird = bird; f.birdT0 = Date.now(); f.awayT0 = null; }
     }
-    if (this.isPanelVisible() && this.needsFrameLoop?.()) this.ensureFrameTimer?.(this._asyncCx);
+    if (this.isPanelVisible() && this.needsFrameLoop?.()) this.ensureFrameTimer?.();
   },
 
   advance(f, now) {
@@ -1036,7 +1036,7 @@ export const stageMethods = {
             if (!this.hoveredAgent) this.cancelAgentMenuPrefetch?.();
           }
           if (prev !== this.hoveredAgent) {
-            if (this.stageStyle === "stream" && this.isPanelVisible()) this.ensureFrameTimer(this._rootCx || this._pollCx || this._asyncCx);
+            if (this.stageStyle === "stream" && this.isPanelVisible()) this.ensureFrameTimer();
             this.notifyAll(cx2, Boolean(this._stageEntity));
           }
         })
@@ -1050,7 +1050,7 @@ export const stageMethods = {
           this.selectedAgent = next;
           this.selectedAcct = null;
           this.selectedSource = null;
-          if (changed && this.stageStyle === "stream" && this.isPanelVisible()) this.ensureFrameTimer(this._rootCx || this._pollCx || this._asyncCx);
+          if (changed && this.stageStyle === "stream" && this.isPanelVisible()) this.ensureFrameTimer();
           this.notifyAll(cx2, Boolean(this._stageEntity));
         })
         .child(leading)
@@ -1101,7 +1101,7 @@ export const stageMethods = {
           if (isOn) this.hoveredAcct = a.key;
           else if (prev === a.key) this.hoveredAcct = null;
           if (prev !== this.hoveredAcct) {
-            if (this.stageStyle === "stream" && this.isPanelVisible()) this.ensureFrameTimer(this._rootCx || this._pollCx || this._asyncCx);
+            if (this.stageStyle === "stream" && this.isPanelVisible()) this.ensureFrameTimer();
             this.notifyAll(cx2, Boolean(this._stageEntity));
           }
         })
@@ -1111,7 +1111,7 @@ export const stageMethods = {
           this.selectedAcct = next;
           this.selectedAgent = null;
           this.selectedSource = null;
-          if (changed && this.stageStyle === "stream" && this.isPanelVisible()) this.ensureFrameTimer(this._rootCx || this._pollCx || this._asyncCx);
+          if (changed && this.stageStyle === "stream" && this.isPanelVisible()) this.ensureFrameTimer();
           this.notifyAll(cx2, Boolean(this._stageEntity));
         })
         .when(Boolean(nameTxt), el => el

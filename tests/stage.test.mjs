@@ -10160,6 +10160,9 @@ test("agent-menu-popover scrolls cleanly on short viewports and spawnAction/rgba
   o.agents = [{ id: "codex", color: "#39fc" }];
   const pill4Bg = find(o.render(m.cx), "agent-pill-codex").__node.args.bg;
   assert.match(pill4Bg, /^#3399ff[0-9a-f]{2}$/i, `short hex #39fc expands to #rrggbbaa, got ${pill4Bg}`);
+  o.agents = [{ id: "codex", color: "#39f   " }];
+  const pillPadBg = find(o.render(m.cx), "agent-pill-codex").__node.args.bg;
+  assert.match(pillPadBg, /^#3399ff[0-9a-f]{2}$/i, `padded short hex #39f expands via fallback, got ${pillPadBg}`);
 
   // 2. Short viewport with efforts + error + models switches #agent-menu-popover to outer scroll + flex_none list
   o.agentMenu = {
@@ -10206,4 +10209,3 @@ test("agent-menu-popover scrolls cleanly on short viewports and spawnAction/rgba
     o.close();
   }
 });
-

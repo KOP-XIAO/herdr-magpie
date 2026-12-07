@@ -225,7 +225,7 @@ export const gatewayMethods = {
         if (!this._stageStyleTouched && parsedCfg?.stageStyle && STAGE_STYLES.includes(parsedCfg.stageStyle)) {
           this.stageStyle = parsedCfg.stageStyle;
           if (this.stageStyle !== "minimal" && this.isPanelVisible()) {
-            this.ensureFrameTimer(this._rootCx || this._pollCx || this._asyncCx);
+            this.ensureFrameTimer();
           }
         }
         if (!this._bgPollingTouched && parsedCfg?.backgroundPolling && BACKGROUND_POLL_MODES.includes(parsedCfg.backgroundPolling)) {
@@ -693,7 +693,7 @@ export const gatewayMethods = {
       this._stageDirtyOnShow = true;
     }
     if (panelVisible && this.needsFrameLoop?.()) {
-      this.ensureFrameTimer?.(this._rootCx || this._pollCx || this._asyncCx);
+      this.ensureFrameTimer?.();
     }
     return true;
   },
@@ -861,7 +861,7 @@ export const gatewayMethods = {
     this.stageStyle = STAGE_STYLES[(i + 1) % STAGE_STYLES.length];
     this.saveStagePrefs();
     if (this.stageStyle !== "minimal" && this.isPanelVisible()) {
-      this.ensureFrameTimer(this._asyncCx);
+      this.ensureFrameTimer();
     }
     this.notifyAll(cx);
   },

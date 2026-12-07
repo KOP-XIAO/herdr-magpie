@@ -368,9 +368,9 @@ export default class Routing extends View {
     return false;
   }
 
-  /** @param {any} [cx] */
-  ensureFrameTimer(cx) {
-    const hostCx = this._rootCx || this._pollCx || cx || this._asyncCx;
+  /** @param {any} [fallbackCx] */
+  ensureFrameTimer(fallbackCx) {
+    const hostCx = this._rootCx || this._pollCx || fallbackCx || this._asyncCx;
     if (this._closed || this.demo || this.offline || !hostCx?.timer?.every || this._frameTimerActive) return;
     const onTick = (/** @type {any} */ cx2) => {
       if (!this._rootCx) this._rootCx = cx2;
@@ -612,7 +612,7 @@ export default class Routing extends View {
       this.notifyAll(cx2);
     }
     if (panelVisible && this.needsFrameLoop()) {
-      this.ensureFrameTimer(cx2 || this._asyncCx);
+      this.ensureFrameTimer(cx2);
     }
   }
 
