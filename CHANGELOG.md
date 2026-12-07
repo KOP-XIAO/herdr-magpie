@@ -9,6 +9,13 @@ together at one version.
 
 ## [Unreleased]
 
+## [0.16.2] - 2026-12-07
+
+### Fixed
+
+- **Agent quick-switch menu SWR caching, in-flight deduplication & hover prefetch (`mods/routing/main.js`, `mods/routing/gateway.js`, `mods/routing/stage.js`)**: added a 32-entry `(targetEpoch, cliAgent)` SWR cache (`_agentMenuCache`), 30s failure negative cache (`_agentMenuFailAt`), shared `fetchAgentMenuData()` in-flight deduplication (`_agentMenuInflight`), `setAgentModel()`/`setAgentEffort()` cache synchronization, and 120ms debounced hover prefetch (`scheduleAgentMenuPrefetch()`) so opening `#agent-menu-popover` renders cached models and effort immediately without blocking on cold CLI launches.
+- **Agent pill `⋯` button flow layout & hover name truncation (`mods/routing/stage.js`)**: converted `agent-menu-btn-*` from an overlapping `.absolute().right(3)` overlay to a `.flex_none()` flex child, added `.flex_1()` to the label container, boosted `⋯` contrast, reserved `22px` for writable CLI agents in pill width calculation so short names do not collapse on hover, and reserved `22px` from the hover label width budget so long agent names truncate cleanly without overlapping `⋯`.
+
 ## [0.16.1] - 2026-12-07
 
 ### Performance
@@ -17,8 +24,6 @@ together at one version.
 
 ### Fixed
 
-- **Agent quick-switch menu SWR caching, in-flight deduplication & hover prefetch (`mods/routing/main.js`, `mods/routing/gateway.js`, `mods/routing/stage.js`)**: added a 32-entry `(targetEpoch, cliAgent)` SWR cache (`_agentMenuCache`), shared `fetchAgentMenuData()` in-flight deduplication (`_agentMenuInflight`), `setAgentModel()`/`setAgentEffort()` cache synchronization, and 120ms debounced hover prefetch (`scheduleAgentMenuPrefetch()`) so opening `#agent-menu-popover` renders cached models and effort immediately without blocking on cold CLI launches.
-- **Agent pill `⋯` button flow layout & hover name truncation (`mods/routing/stage.js`)**: converted `agent-menu-btn-*` from an overlapping `.absolute().right(3)` overlay to a `.flex_none()` flex child, added `.flex_1()` to the label container, boosted `⋯` contrast, and reserved `22px` from the hover label width budget so long agent names truncate cleanly without overlapping `⋯`.
 - **Multi-window `tabs-routing` panel cache & write merging (`mods/tabs-routing/main.js`)**: kept zero-`localStorage` cached reads on steady-state renders via `getSavedPanels(fresh = false)` while updating `savePanel()` to check `checking()`, merge against `getSavedPanels(true)`, and update `_panelsRaw` / `_panelsCache` only after `localStorage.setItem()` succeeds, preventing cross-window clobbering and cache divergence on storage errors (and refreshing on space switches in `syncPanel()` without per-frame `getItem` overhead).
 
 ## [0.16.0] - 2026-12-06
