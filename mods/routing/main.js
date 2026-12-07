@@ -72,12 +72,17 @@ class StageView extends View {
       const hadErr = Boolean(host._stageRenderError);
       host._stageRenderError = err || new Error("Stage render error");
       if (!hadErr) {
+        const retryRender = (/** @type {any} */ cx2) => {
+          if (host._closed) return;
+          try { (host._asyncCx || cx2)?.notify?.(); } catch (_) {}
+        };
         try {
-          host._asyncCx?.timer?.after?.(0, (/** @type {any} */ cx2) => {
-            if (host._closed) return;
-            try { (host._asyncCx || cx2)?.notify?.(); } catch (_) {}
-          }, { owner: host });
-        } catch (_) {}
+          host._asyncCx?.timer?.after?.(0, retryRender, { owner: host });
+        } catch (_) {
+          try {
+            host._asyncCx?.timer?.after?.(0, retryRender);
+          } catch (_) {}
+        }
       }
       return div().relative().size_full();
     }
@@ -823,8 +828,19 @@ export default class Routing extends View {
         if (!this._closed) throw e;
       }
     };
-    if (typeof cx?.spawn === "function") cx.spawn(run, { owner: this });
-    else run(cx);
+    if (typeof cx?.spawn === "function") {
+      try {
+        cx.spawn(run, { owner: this });
+      } catch (_) {
+        try {
+          cx.spawn(run);
+        } catch (_) {
+          run(cx);
+        }
+      }
+    } else {
+      run(cx);
+    }
   }
 
   /** @param {any} cx */

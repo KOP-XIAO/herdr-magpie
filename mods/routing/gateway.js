@@ -2005,29 +2005,34 @@ export const gatewayMethods = {
     if (this._agentMenuInflight.has(key)) return;
     this.cancelAgentMenuPrefetch();
     const seq = this._agentPrefetchSeq;
-    try {
-      this._agentPrefetchTimer = timerCx.timer.after(120, () => {
-        if (this._agentPrefetchSeq !== seq) return;
-        this._agentPrefetchTimer = null;
-        if (
-          this._closed ||
-          this.demo ||
-          this.offline ||
-          this.targetEpoch !== startEpoch ||
-          this.hoveredAgent !== agentId ||
-          this.agentMenu ||
-          this.gatewayMenuOpen ||
-          !this.cliControlState().writable
-        ) {
-          return;
-        }
-        const curNow = Date.now();
-        const curFailAt = this._agentMenuFailAt?.get(key);
-        if (curFailAt && curNow >= curFailAt && (curNow - curFailAt) < 30000) return;
-        this.fetchAgentMenuData(cliAgent).catch(() => {});
-      }, { owner: this });
-    } catch (_) {
+    const onPrefetch = () => {
+      if (this._agentPrefetchSeq !== seq) return;
       this._agentPrefetchTimer = null;
+      if (
+        this._closed ||
+        this.demo ||
+        this.offline ||
+        this.targetEpoch !== startEpoch ||
+        this.hoveredAgent !== agentId ||
+        this.agentMenu ||
+        this.gatewayMenuOpen ||
+        !this.cliControlState().writable
+      ) {
+        return;
+      }
+      const curNow = Date.now();
+      const curFailAt = this._agentMenuFailAt?.get(key);
+      if (curFailAt && curNow >= curFailAt && (curNow - curFailAt) < 30000) return;
+      this.fetchAgentMenuData(cliAgent).catch(() => {});
+    };
+    try {
+      this._agentPrefetchTimer = timerCx.timer.after(120, onPrefetch, { owner: this });
+    } catch (_) {
+      try {
+        this._agentPrefetchTimer = timerCx.timer.after(120, onPrefetch);
+      } catch (_) {
+        this._agentPrefetchTimer = null;
+      }
     }
   },
 
@@ -2061,15 +2066,29 @@ export const gatewayMethods = {
       currentEffort: cached ? cached.currentEffort : "",
       models: cached ? cached.models : [],
     };
-    this.notifyAll(cx);
-    try {
-      cx?.timer?.after?.(0, () => {
-        if (this._closed) return;
-        if (this.agentMenu || (this.gatewayMenuOpen && !this.addGatewayOpen)) {
-          try { this._menuFocus?.focus?.(); } catch (_) {}
-        }
-      }, { owner: this });
-    } catch (_) {}
+    const notifyMenu = () => {
+      if (this._closed) return;
+      this.notifyAll(cx);
+      if (this._asyncCx && this._asyncCx !== cx) {
+        try { this._asyncCx.notify?.(); } catch (_) {}
+      }
+    };
+    notifyMenu();
+    const focusMenu = () => {
+      if (this._closed) return;
+      if (this.agentMenu || (this.gatewayMenuOpen && !this.addGatewayOpen)) {
+        try { this._menuFocus?.focus?.(); } catch (_) {}
+      }
+    };
+    if (typeof cx?.timer?.after === "function") {
+      try {
+        cx.timer.after(0, focusMenu, { owner: this });
+      } catch (_) {
+        try {
+          cx.timer.after(0, focusMenu);
+        } catch (_) {}
+      }
+    }
     if (isFresh) return;
     let fastApplied = false;
     const cliPromise = this.fetchAgentMenuData(cliAgent);
@@ -2088,7 +2107,7 @@ export const gatewayMethods = {
           currentModel: fast.currentModel || this.agentMenu.currentModel,
           models: fast.models,
         };
-        try { cx?.notify?.(); } catch (_) {}
+        notifyMenu();
       }).catch(() => {});
     }
     try {
@@ -2106,9 +2125,7 @@ export const gatewayMethods = {
             ...this.agentMenu,
             error: this.agentMenu.error || "CLI sync unavailable; showing gateway models.",
           };
-          if (!this._closed) {
-            try { cx?.notify?.(); } catch (_) {}
-          }
+          notifyMenu();
           return;
         }
         if (!this.agentMenu.loading) return;
@@ -2140,9 +2157,7 @@ export const gatewayMethods = {
             : String(/** @type {any} */ (e)?.message || e).slice(0, 140)),
       };
     }
-    if (!this._closed) {
-      try { cx?.notify?.(); } catch (_) {}
-    }
+    notifyMenu();
   },
 
   async setAgentModel(agentId, modelId, cx) {

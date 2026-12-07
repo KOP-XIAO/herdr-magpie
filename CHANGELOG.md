@@ -13,6 +13,10 @@ together at one version.
 
 - **Stage agent hover card footer hint (`mods/routing/stage.js`)**: dropped the redundant `Right-click to switch model / effort` suffix, keeping only `Click pill to filter` / `Click pill to clear filter`.
 
+### Fixed
+
+- **Agent menu `_asyncCx` dispatch, `{ owner }` compatibility fallback & root redraw (`mods/routing/main.js`, `mods/routing/stage.js`, `mods/routing/gateway.js`)**: restored `this._asyncCx || cx2` dispatch for `StageView` agent hover prefetch, right-click, and `⋯` triggers so `#agent-menu-popover` does not fail on short-lived `StageView` contexts; added automatic fallback from `{ owner }` options to 1-arg `spawn()` / 2-arg `timer.after()` (plus direct `run(cx)` fallback) on hosts that reject options objects, and added `this._asyncCx.notify()` fallback redraws in `openAgentMenu()`.
+
 ## [0.16.3] - 2026-12-07
 
 ### Fixed
