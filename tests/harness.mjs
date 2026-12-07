@@ -321,7 +321,7 @@ function hostModules(env, paths, shared, themeOverride) {
     }),
     herdr: {
       theme: () => activePalette,
-      settings: env.settings ?? {},
+      settings: env.settings ?? (() => ({ zoom: 1 })),
       exec: (...a) => env.exec(...a),
       hc: (args) => env.hc(args),
       appHome: () => env.appHome(),

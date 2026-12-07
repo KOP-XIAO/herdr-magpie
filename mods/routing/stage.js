@@ -1036,7 +1036,7 @@ export const stageMethods = {
             if (!this.hoveredAgent) this.cancelAgentMenuPrefetch?.();
           }
           if (prev !== this.hoveredAgent) {
-            if (this.stageStyle === "stream" && this.isPanelVisible()) this.ensureFrameTimer(this._asyncCx);
+            if (this.stageStyle === "stream" && this.isPanelVisible()) this.ensureFrameTimer(this._rootCx || this._pollCx || this._asyncCx);
             this.notifyAll(cx2, Boolean(this._stageEntity));
           }
         })
@@ -1050,7 +1050,7 @@ export const stageMethods = {
           this.selectedAgent = next;
           this.selectedAcct = null;
           this.selectedSource = null;
-          if (changed && this.stageStyle === "stream" && this.isPanelVisible()) this.ensureFrameTimer(this._asyncCx);
+          if (changed && this.stageStyle === "stream" && this.isPanelVisible()) this.ensureFrameTimer(this._rootCx || this._pollCx || this._asyncCx);
           this.notifyAll(cx2, Boolean(this._stageEntity));
         })
         .child(leading)
@@ -1101,7 +1101,7 @@ export const stageMethods = {
           if (isOn) this.hoveredAcct = a.key;
           else if (prev === a.key) this.hoveredAcct = null;
           if (prev !== this.hoveredAcct) {
-            if (this.stageStyle === "stream" && this.isPanelVisible()) this.ensureFrameTimer(this._asyncCx);
+            if (this.stageStyle === "stream" && this.isPanelVisible()) this.ensureFrameTimer(this._rootCx || this._pollCx || this._asyncCx);
             this.notifyAll(cx2, Boolean(this._stageEntity));
           }
         })
@@ -1111,7 +1111,7 @@ export const stageMethods = {
           this.selectedAcct = next;
           this.selectedAgent = null;
           this.selectedSource = null;
-          if (changed && this.stageStyle === "stream" && this.isPanelVisible()) this.ensureFrameTimer(this._asyncCx);
+          if (changed && this.stageStyle === "stream" && this.isPanelVisible()) this.ensureFrameTimer(this._rootCx || this._pollCx || this._asyncCx);
           this.notifyAll(cx2, Boolean(this._stageEntity));
         })
         .when(Boolean(nameTxt), el => el

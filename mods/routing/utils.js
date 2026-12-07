@@ -1376,8 +1376,19 @@ export const easeIO = (k) => (1 - Math.cos(Math.PI * k)) / 2;
 /** @type {((hex: any, a: number) => import("gpui-kit").Color) & { __memo?: Map<string, import("gpui-kit").Color> }} */
 export const rgba = (hex, a) => {
   if (typeof hex !== "string") return /** @type {import("gpui-kit").Color} */ ("#00000000");
-  const isHex = hex[0] === "#" && (hex.length === 7 || hex.length === 9);
-  const rgb6 = isHex ? hex.slice(0, 7) : `#${hex.slice(1)}`;
+  const trimmed = hex.trim();
+  const hexMatch = /^#([0-9a-f]{3}|[0-9a-f]{4}|[0-9a-f]{6}|[0-9a-f]{8})$/i.exec(trimmed);
+  let rgb6 = "";
+  let isHex = false;
+  if (hexMatch) {
+    isHex = true;
+    const h = hexMatch[1];
+    rgb6 = (h.length === 3 || h.length === 4)
+      ? `#${h[0]}${h[0]}${h[1]}${h[1]}${h[2]}${h[2]}`
+      : `#${h.slice(0, 6)}`;
+  } else {
+    rgb6 = `#${trimmed.slice(1)}`;
+  }
   const numA = Number(a);
   const alphaByte = Math.round(Math.max(0, Math.min(1, Number.isFinite(numA) ? numA : 0)) * 255);
   const memo = rgba.__memo ??= new Map();
