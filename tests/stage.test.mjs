@@ -513,7 +513,8 @@ test("account pills stay text-only without dots or icons, favor models on custom
   assert.match(agentCardTxt, /Active/);
   assert.match(agentCardTxt, /ChatGPT · codex\/gpt-6\.1-sol/);
   assert.match(agentCardTxt, /1 active/);
-  assert.match(agentCardTxt, /Right-click to switch model \/ effort/);
+  assert.match(agentCardTxt, /Click pill to filter/);
+  assert.doesNotMatch(agentCardTxt, /Right-click to switch/);
   assert.ok(agentCardTxt.includes("mods/routing/icons/codex-color.png"));
 
   // Hovering acct-pill-codex takes priority over agent-hover-card and shows masked account placeholder

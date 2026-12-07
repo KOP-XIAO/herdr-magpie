@@ -9,6 +9,10 @@ together at one version.
 
 ## [Unreleased]
 
+### Changed
+
+- **Stage agent hover card footer hint (`mods/routing/stage.js`)**: dropped the redundant `Right-click to switch model / effort` suffix, keeping only `Click pill to filter` / `Click pill to clear filter`.
+
 ## [0.16.3] - 2026-12-07
 
 ### Fixed
