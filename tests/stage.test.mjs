@@ -551,11 +551,15 @@ test("account pills stay text-only without dots or icons, favor models on custom
   o.hoveredAcct = null;
   o.masked = true;
 
-  // gpt-6.2-astra also fits 100% untruncated alongside ChatGPT at W=246
+  // gpt-6.2-astra fits 100% untruncated alongside ChatGPT at W=246 before writable CLI ⋯ reserve widens Codex to 76px,
+  // and keeps the model untruncated once writable CLI controls are active
   o.accounts = [
     { key: "codex", provider: "codex", icon: "codex-color", name: "ChatGPT", who: "user@example.invalid", model: "codex/gpt-6.2-astra" },
   ];
+  o.configReady = false;
   assert.deepEqual(texts(find(o.render(m.cx), "acct-pill-codex")), ["ChatGPT", "gpt-6.2-astra"]);
+  o.configReady = true;
+  assert.deepEqual(texts(find(o.render(m.cx), "acct-pill-codex")), ["Chat…", "gpt-6.2-astra"]);
 
   // Multiple seats on stage remain distinguishable
   o.accounts = [
@@ -8822,5 +8826,282 @@ test("pack 2 UX polish: agent ⋯ left-click opens menu, Add Gateway Tab/Shift+T
   assert.equal(o._pendingDeleteGatewayId, "remote-a");
   o.closeMenus(m.cx);
   assert.equal(o._pendingDeleteGatewayId, null);
+  o.close();
+});
+
+test("agent menu SWR cache, in-flight dedup, write sync, targetEpoch isolation, and 120ms hover prefetch", async () => {
+  let now = 1_700_000_000_000;
+  const realNow = Date.now;
+  Date.now = () => now;
+  try {
+    let statusCalls = 0;
+    let modelsCalls = 0;
+    let claudeCalls = 0;
+    let claudeEmpty = true;
+    let modelReply = "gpt-6.2-sol";
+    let effortReply = "max";
+    let failRefresh = false;
+    let gate = null;
+    let modelsGate = null;
+
+    const m = await loadMod({
+      home: ROOT,
+      exec: async (_cmd, args = []) => {
+        const raw = args.join(" ");
+        if (raw.includes("'codex' 'effort'")) {
+          effortReply = /'effort' '([^']+)'/.exec(raw)?.[1] || effortReply;
+          return { code: 0, stdout: "" };
+        }
+        if (raw.includes("'codex' 'codex/")) {
+          modelReply = /'codex' '(codex\/[^']+)'/.exec(raw)?.[1].replace(/^codex\//, "") || modelReply;
+          return { code: 0, stdout: "" };
+        }
+        if (raw.includes("'models' 'codex'")) {
+          modelsCalls += 1;
+          if (gate) await gate.promise;
+          if (modelsGate) await modelsGate.promise;
+          if (failRefresh) throw new Error("transient refresh error");
+          return {
+            code: 0,
+            stdout: "  Codex\n  codex/gpt-6.2-sol  GPT-6.2 Sol  medium/high/max\n  codex/gpt-6-astra  GPT-6 Astra  low/medium/high\n",
+          };
+        }
+        if (raw.includes("'codex'")) {
+          statusCalls += 1;
+          if (gate) await gate.promise;
+          if (failRefresh) throw new Error("transient status error");
+          return { code: 0, stdout: `  Codex  ${modelReply}  ·  effort ${effortReply}  ~/.codex/config.toml\n` };
+        }
+        if (raw.includes("'models' 'claude'")) {
+          if (claudeEmpty) return { code: 0, stdout: "" };
+          return { code: 0, stdout: "  Claude\n  claude/sonnet-4  Sonnet 4\n" };
+        }
+        if (raw.includes("'claude'")) {
+          claudeCalls += 1;
+          if (claudeEmpty) return { code: 0, stdout: "" };
+          return { code: 0, stdout: "  Claude  sonnet-4\n" };
+        }
+        return { code: 0, stdout: "" };
+      },
+    });
+    const o = m.make({ loaded: true, offline: "", configReady: true, size: { width: 336, height: 600 } });
+    o.agents = [{ id: "codex", color: "#5e95d7" }, { id: "claude", color: "#d97757" }];
+
+    // 1. Hovering < 120ms or leaving before 120ms never spawns CLI processes
+    const pill = find(o.render(m.cx), "agent-pill-codex").__node;
+    pill.args.on_hover(true, m.cx);
+    m.cx.advance(100);
+    assert.equal(statusCalls, 0);
+    assert.equal(modelsCalls, 0);
+    pill.args.on_hover(false, m.cx);
+    m.cx.advance(100);
+    assert.equal(statusCalls, 0, "cancelled hover prefetch never triggers CLI");
+
+    // 2. Staying hovered >= 120ms warms in-flight fetch; opening menu concurrently deduplicates CLI calls
+    gate = deferred();
+    pill.args.on_hover(true, m.cx);
+    m.cx.advance(120);
+    assert.equal(statusCalls, 1);
+    assert.equal(modelsCalls, 1);
+    const openWhilePrefetch = o.openAgentMenu("codex", 0, m.cx);
+    const openDup = o.openAgentMenu("codex", 0, m.cx);
+    assert.equal(statusCalls, 1, "in-flight deduplication reuses pending status CLI call");
+    assert.equal(modelsCalls, 1, "in-flight deduplication reuses pending models CLI call");
+    assert.equal(o.agentMenu.loading, true);
+    gate.resolve();
+    gate = null;
+    await Promise.all([openWhilePrefetch, openDup]);
+    assert.equal(o.agentMenu.loading, false);
+    assert.equal(o.agentMenu.currentModel, "gpt-6.2-sol");
+    assert.equal(o.agentMenu.currentEffort, "max");
+    assert.equal(o.agentMenu.models.length, 2);
+
+    // 3. Second open hits SWR cache immediately with loading: false, then refreshes silently in background
+    o.closeMenus(m.cx);
+    modelReply = "gpt-6-astra";
+    effortReply = "high";
+    gate = deferred();
+    const swrOpen = o.openAgentMenu("codex", 0, m.cx);
+    assert.equal(o.agentMenu.loading, false, "SWR cache opens interactively at 0ms without loading placeholder");
+    assert.equal(o.agentMenu.currentModel, "gpt-6.2-sol");
+    assert.equal(o.agentMenu.currentEffort, "max");
+    assert.equal(o.agentMenu.models.length, 2);
+    assert.notEqual(find(o.render(m.cx), "pick-model-codex/gpt-6.2-sol"), null);
+    gate.resolve();
+    gate = null;
+    await swrOpen;
+    assert.equal(o.agentMenu.currentModel, "gpt-6-astra", "background refresh updates model silently");
+    assert.equal(o.agentMenu.currentEffort, "high");
+
+    // 4. Background SWR failure does not clobber cached menu with an error
+    o.closeMenus(m.cx);
+    failRefresh = true;
+    await o.openAgentMenu("codex", 0, m.cx);
+    assert.equal(o.agentMenu.loading, false);
+    assert.equal(o.agentMenu.error, "", "SWR keeps cached menu usable when background refresh throws");
+    assert.equal(o.agentMenu.currentModel, "gpt-6-astra");
+    failRefresh = false;
+
+    // 5. setAgentEffort / setAgentModel sync cached state immediately on next open
+    await o.setAgentEffort("codex", "medium", m.cx);
+    await o.setAgentModel("codex", "codex/gpt-6.2-sol", m.cx);
+    o.closeMenus(m.cx);
+    gate = deferred();
+    const afterWriteOpen = o.openAgentMenu("codex", 0, m.cx);
+    assert.equal(o.agentMenu.loading, false);
+    assert.equal(o.agentMenu.currentModel, "gpt-6.2-sol");
+    assert.equal(o.agentMenu.currentEffort, "medium");
+    gate.resolve();
+    gate = null;
+    await afterWriteOpen;
+
+    // 6. switchTarget isolates cache by targetEpoch
+    o.switchTarget("http://127.0.0.1:3425", m.cx);
+    o.offline = "";
+    o.loaded = true;
+    assert.equal(o._agentMenuCache.size, 0, "switchTarget clears old target cache");
+    gate = deferred();
+    const postSwitchOpen = o.openAgentMenu("codex", 0, m.cx);
+    assert.equal(o.agentMenu.loading, true, "new targetEpoch does not reuse previous target cache");
+    gate.resolve();
+    gate = null;
+    await postSwitchOpen;
+
+    // 7. Hover prefetch applies 30s negative cache on empty/failing CLI, while explicit openAgentMenu still retries
+    const flushMicrotasks = async () => {
+      for (let i = 0; i < 8; i++) await Promise.resolve();
+    };
+    o.closeMenus(m.cx);
+    o.agents = [{ id: "codex", color: "#5e95d7" }, { id: "claude", color: "#d97757" }];
+    const claudePill = find(o.render(m.cx), "agent-pill-claude").__node;
+    claudePill.args.on_hover(true, m.cx);
+    m.cx.advance(120);
+    await flushMicrotasks();
+    assert.equal(claudeCalls, 1, "first hover prefetch runs CLI for claude");
+    assert.equal(o._agentMenuInflight.size, 0);
+    assert.equal(o._agentMenuFailAt.has(`${o.targetEpoch}:claude`), true);
+    claudePill.args.on_hover(false, m.cx);
+    now += 10_000;
+    claudePill.args.on_hover(true, m.cx);
+    m.cx.advance(120);
+    assert.equal(claudeCalls, 1, "empty CLI response triggers 30s hover negative cache");
+    claudePill.args.on_hover(false, m.cx);
+    claudeEmpty = false;
+    await o.openAgentMenu("claude", 1, m.cx);
+    assert.equal(claudeCalls, 2, "explicit openAgentMenu retries even within 30s fail window");
+    assert.equal(o.agentMenu.currentModel, "sonnet-4");
+    assert.equal(o._agentMenuFailAt.has(`${o.targetEpoch}:claude`), false, "successful retry clears negative cache");
+    o.closeMenus(m.cx);
+
+    o._agentMenuCache.clear();
+    o._agentMenuFailAt.clear();
+    const codexBeforeErr = statusCalls;
+    failRefresh = true;
+    const codexPill = find(o.render(m.cx), "agent-pill-codex").__node;
+    codexPill.args.on_hover(true, m.cx);
+    m.cx.advance(120);
+    await flushMicrotasks();
+    assert.equal(statusCalls, codexBeforeErr + 1);
+    assert.equal(o._agentMenuInflight.size, 0);
+    assert.equal(o._agentMenuFailAt.has(`${o.targetEpoch}:codex`), true);
+    codexPill.args.on_hover(false, m.cx);
+    now += 10_000;
+    codexPill.args.on_hover(true, m.cx);
+    m.cx.advance(120);
+    assert.equal(statusCalls, codexBeforeErr + 1, "CLI rejection triggers 30s hover negative cache");
+    codexPill.args.on_hover(false, m.cx);
+    failRefresh = false;
+    await o.openAgentMenu("codex", 0, m.cx);
+    assert.equal(statusCalls, codexBeforeErr + 2, "explicit openAgentMenu retries after CLI rejection");
+
+    // 8. Concurrent write while cache is empty skips writing stale pre-write fetch into _agentMenuCache
+    o.closeMenus(m.cx);
+    o._agentMenuCache.clear();
+    modelsGate = deferred();
+    const raceFetch = o.fetchAgentMenuData("codex");
+    await o.setAgentModel("codex", "codex/gpt-6.2-sol", m.cx);
+    modelsGate.resolve();
+    modelsGate = null;
+    await raceFetch;
+    assert.equal(o._agentMenuCache.has(`${o.targetEpoch}:codex`), false, "stale pre-write fetch does not populate empty cache");
+
+    o.close();
+  } finally {
+    Date.now = realNow;
+  }
+});
+
+test("long agent pill name yields width to flow ⋯ button on hover without overlap while narrow Magpie stays untruncated", async () => {
+  const m = await loadMod({
+    home: ROOT,
+    theme: { foreground: "#f4f4f5", muted: "#71717a", raised: "#27272a", hover: "#3f3f46", selected: "#1d4ed8", border: "#3f3f46", canvas: "#18181b", surface: "#18181b", background: "#09090b", accent: "#60a5fa" },
+  });
+  const o = m.make({ loaded: true, offline: "", configReady: true, size: { width: 336, height: 600 } });
+  o.agents = [
+    { id: "antigravity", color: "#5aa66c" },
+    { id: "magpie", color: "#00a6b0" },
+  ];
+  o.accounts = [{ key: "codex", name: "Codex", model: "gpt-6.2-sol" }];
+
+  // Resting state: Antigravity fits cleanly and label container uses flex_1
+  const restTree = o.render(m.cx);
+  const restPillEl = find(restTree, "agent-pill-antigravity");
+  const restPill = restPillEl.__node;
+  const restLabelNode = restPill.kids[1].__node;
+  assert.ok(restLabelNode.methods.has("flex_1"), "agent name container uses flex_1");
+  assert.ok(restLabelNode.methods.has("min_w") && restLabelNode.methods.has("overflow_hidden") && restLabelNode.methods.has("whitespace_nowrap"));
+  const restText = texts(restPillEl).find((s) => s.startsWith("Anti"));
+  assert.equal(restText, "Antigravity");
+  assert.equal(find(restTree, "agent-menu-btn-antigravity"), null);
+
+  // Hovered CLI pill: flow ⋯ button appears without absolute/right and shortens name budget
+  o.hoveredAgent = "antigravity";
+  const hoverTree = o.render(m.cx);
+  const hoverPill = find(hoverTree, "agent-pill-antigravity").__node;
+  const btn = find(hoverTree, "agent-menu-btn-antigravity").__node;
+  assert.equal(btn.methods.has("absolute"), false, "⋯ button is a flex child, not absolute");
+  assert.equal(btn.methods.has("right"), false, "⋯ button does not use right() offset");
+  assert.ok(btn.methods.has("flex_none"), "⋯ button uses flex_none");
+  assert.equal(btn.args.text_color, "#f4f4f5", "⋯ button uses foreground text_color for contrast");
+  const hoverText = texts(hoverPill.kids[1])[0];
+  assert.ok(hoverText.endsWith("\u2026") && hoverText.length < restText.length, `expected truncated label < ${restText}, got ${hoverText}`);
+
+  // Narrow W=251 resting Magpie stays untruncated, while hovered Antigravity elides with flow ⋯
+  o.hoveredAgent = null;
+  o.size = { width: 251, height: 600 };
+  const narrowRestTree = o.render(m.cx);
+  assert.ok(texts(find(narrowRestTree, "agent-pill-magpie")).includes("Magpie"), "Magpie remains untruncated at W=251");
+  const narrowRestAnti = texts(find(narrowRestTree, "agent-pill-antigravity").__node.kids[1])[0];
+  o.hoveredAgent = "antigravity";
+  const narrowHoverTree = o.render(m.cx);
+  const narrowBtn = find(narrowHoverTree, "agent-menu-btn-antigravity").__node;
+  const narrowHoverAnti = texts(find(narrowHoverTree, "agent-pill-antigravity").__node.kids[1])[0];
+  assert.equal(narrowBtn.methods.has("absolute"), false, "narrow ⋯ button uses flex layout, not absolute");
+  assert.ok(narrowBtn.methods.has("flex_none"), "narrow ⋯ button uses flex_none");
+  assert.ok(narrowHoverAnti.endsWith("\u2026") && narrowHoverAnti.length < narrowRestAnti.length, `expected narrow hovered Antigravity truncated < ${narrowRestAnti}, got ${narrowHoverAnti}`);
+
+  // Short-name CLI agents (Claude / Codex) at W=336 keep full names on hover without collapsing to 1-2 chars
+  o.hoveredAgent = null;
+  o.size = { width: 336, height: 600 };
+  o.agents = [
+    { id: "claude", color: "#d97757" },
+    { id: "codex", color: "#5e95d7" },
+  ];
+  o.offline = "Connecting to Magpie…";
+  const roW = o.geometry().agentW;
+  o.offline = "";
+  const rwW = o.geometry().agentW;
+  assert.ok(rwW > roW, `expected writable geoCache invalidation to widen agentW (${rwW} > ${roW})`);
+
+  for (const [id, expectedLabel] of [["claude", "Claude"], ["codex", "Codex"]]) {
+    o.hoveredAgent = id;
+    const t = o.render(m.cx);
+    const pill = find(t, `agent-pill-${id}`).__node;
+    const menuBtn = find(t, `agent-menu-btn-${id}`).__node;
+    assert.equal(texts(pill.kids[1])[0], expectedLabel, `${expectedLabel} stays untruncated on hover at W=336`);
+    assert.equal(menuBtn.methods.has("absolute"), false);
+    assert.ok(menuBtn.methods.has("flex_none"));
+  }
+
   o.close();
 });
