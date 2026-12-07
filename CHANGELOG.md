@@ -9,6 +9,10 @@ together at one version.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Root `Routing` redraw from `StageView` via task-bound `_rootCx` (`mods/routing/main.js`, `mods/routing/stage.js`, `mods/routing/gateway.js`)**: captured the `Routing`-owned `AsyncContext` (`this._rootCx`) from `Routing.init()`'s `cx.spawn(...)` task (with `_frameTimer` / `_idleTimer` fallback) instead of relying on the unbound dynamic `initCx` (`this._asyncCx`) which resolves `StageView` during child view callbacks; updated `notifyStage()`, `notifyAll()`, `StageView` agent menu triggers (`scheduleAgentMenuPrefetch` and `openAgentMenu`), and `openAgentMenu`'s `notifyMenu()` to prefer `this._rootCx || this._pollCx || this._asyncCx`, ensuring clicking `⋯` or right-clicking an agent pill opens `#agent-menu-popover` at 0ms without requiring mouse movement.
+
 ## [0.16.5] - 2026-12-07
 
 ### Fixed

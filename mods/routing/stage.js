@@ -1029,7 +1029,7 @@ export const stageMethods = {
           if (isOn) {
             this.hoveredAgent = a.id;
             if (canCli && (prev !== a.id || !this._agentPrefetchTimer)) {
-              this.scheduleAgentMenuPrefetch?.(a.id, this._asyncCx || cx2);
+              this.scheduleAgentMenuPrefetch?.(a.id, this._rootCx || this._pollCx || this._asyncCx || cx2);
             }
           } else {
             if (prev === a.id) this.hoveredAgent = null;
@@ -1042,7 +1042,7 @@ export const stageMethods = {
         })
         .when(canCli, el => el.on_mouse_down("right", (_e, cx2) => {
           cx2.stop_propagation();
-          this.spawnAction(this._asyncCx || cx2, (/** @type {any} */ cx3) => this.openAgentMenu(a.id, i, cx3));
+          this.spawnAction(this._rootCx || this._pollCx || this._asyncCx || cx2, (/** @type {any} */ cx3) => this.openAgentMenu(a.id, i, cx3));
         }))
         .on_click((_, cx2) => {
           const next = selected ? null : a.id;
@@ -1067,7 +1067,7 @@ export const stageMethods = {
           .on_mouse_down("left", (_e, cx2) => cx2.stop_propagation())
           .on_click((_, cx2) => {
             cx2.stop_propagation();
-            this.spawnAction(this._asyncCx || cx2, (/** @type {any} */ cx3) => this.openAgentMenu(a.id, i, cx3));
+            this.spawnAction(this._rootCx || this._pollCx || this._asyncCx || cx2, (/** @type {any} */ cx3) => this.openAgentMenu(a.id, i, cx3));
           })
           .child("⋯"))));
     }

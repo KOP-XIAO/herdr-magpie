@@ -9622,3 +9622,240 @@ test("spawnAction, scheduleAgentMenuPrefetch, and openAgentMenu fall back cleanl
 
   o.close();
 });
+
+test("StageView click ⋯ and right-click redraw root Routing via _rootCx at 0ms under real gpui-kit dynamic initCx semantics", async () => {
+  let cliGate = null;
+  const bootGate = deferred();
+  const m = await loadMod({
+    home: ROOT,
+    exec: async (_cmd, args = []) => {
+      const raw = args.join(" ");
+      if (raw.includes("'models' 'codex'")) {
+        if (cliGate) await cliGate.promise;
+        return { code: 0, stdout: "  Codex\n  codex/gpt-6.2-sol  GPT-6.2 Sol  medium/high\n" };
+      }
+      if (raw.includes("'codex'")) {
+        if (cliGate) await cliGate.promise;
+        return { code: 0, stdout: "  Codex  gpt-6.2-sol  ·  effort high\n" };
+      }
+      return { code: 0, stdout: "" };
+    },
+  });
+  m.env.readTextFile = async () => {
+    await bootGate.promise;
+    throw new Error("ENOENT");
+  };
+
+  // Model gpui-kit.d.ts:401-407:
+  // - initCx (_asyncCx) is unbound and resolves whichever view is currently running.
+  // - A task cx created via cx.spawn(cb) inside Routing.init() is permanently owned by Routing.
+  let runningView = "Routing";
+  const runAs = (view, fn) => {
+    const prev = runningView;
+    runningView = view;
+    try { return fn(); } finally { runningView = prev; }
+  };
+
+  let routingRedraws = 0;
+  let rootTaskNotifies = 0;
+  let stageRedraws = 0;
+  let latestRoutingTree = null;
+  let latestStageTree = null;
+  const stageEnts = [];
+  const rootTaskSpawns = [];
+  const stageTaskSpawns = [];
+  const initCx = m.cx;
+  const origAfter = initCx.timer.after;
+  let o = null;
+  let stageDynamicCx = null;
+
+  const makeBoundCx = (ownerView) => {
+    const boundCx = {
+      stops: 0,
+      stop_propagation() { this.stops += 1; },
+      sleep: async () => {},
+      notify(target) {
+        if (target && stageEnts.includes(target)) {
+          stageRedraws += 1;
+          if (target._mounted) {
+            latestStageTree = runAs("StageView", () => target.view.render(stageDynamicCx));
+          }
+          return;
+        }
+        if (ownerView === "Routing") {
+          rootTaskNotifies += 1;
+          routingRedraws += 1;
+          if (o && !o._closed) {
+            latestRoutingTree = runAs("Routing", () => o.render(initCx));
+          }
+        } else {
+          stageRedraws += 1;
+          if (stageEnts[0]?._mounted) {
+            latestStageTree = runAs("StageView", () => stageEnts[0].view.render(stageDynamicCx));
+          }
+        }
+      },
+      spawn(fn) {
+        const childCx = makeBoundCx(ownerView);
+        const queue = ownerView === "Routing" ? rootTaskSpawns : stageTaskSpawns;
+        queue.push(() => runAs(ownerView, () => fn(childCx)));
+      },
+      timer: {
+        every: initCx.timer.every,
+        after(ms, cb) {
+          return origAfter(ms, () => runAs(ownerView, () => cb(boundCx)));
+        },
+      },
+    };
+    return boundCx;
+  };
+
+  initCx.notify = (target) => {
+    if (target && stageEnts.includes(target)) {
+      stageRedraws += 1;
+      if (target._mounted) {
+        latestStageTree = runAs("StageView", () => target.view.render(stageDynamicCx));
+      }
+      return;
+    }
+    if (runningView === "Routing") {
+      routingRedraws += 1;
+      if (o && !o._closed) {
+        latestRoutingTree = runAs("Routing", () => o.render(initCx));
+      }
+    } else {
+      stageRedraws += 1;
+    }
+  };
+  initCx.spawn = (fn) => {
+    const ownerAtSpawn = runningView;
+    const taskCx = makeBoundCx(ownerAtSpawn);
+    const queue = ownerAtSpawn === "Routing" ? rootTaskSpawns : stageTaskSpawns;
+    queue.push(() => runAs(ownerAtSpawn, () => fn(taskCx)));
+  };
+  initCx.timer.after = (ms, cb) => {
+    const ownerAtSchedule = runningView;
+    const taskCx = makeBoundCx(ownerAtSchedule);
+    return origAfter(ms, () => runAs(ownerAtSchedule, () => cb(taskCx)));
+  };
+
+  stageDynamicCx = {
+    stops: 0,
+    stop_propagation() { this.stops += 1; },
+    notify(target) {
+      if (target && stageEnts.includes(target)) {
+        stageRedraws += 1;
+        if (target._mounted) {
+          latestStageTree = runAs("StageView", () => target.view.render(stageDynamicCx));
+        }
+        return;
+      }
+      if (runningView === "Routing") {
+        routingRedraws += 1;
+        if (o && !o._closed) latestRoutingTree = runAs("Routing", () => o.render(initCx));
+      } else {
+        stageRedraws += 1;
+      }
+    },
+    spawn(fn) {
+      const ownerAtSpawn = runningView;
+      const taskCx = makeBoundCx(ownerAtSpawn);
+      const queue = ownerAtSpawn === "Routing" ? rootTaskSpawns : stageTaskSpawns;
+      queue.push(() => runAs(ownerAtSpawn, () => fn(taskCx)));
+    },
+    timer: {
+      every: initCx.timer.every,
+      after(ms, cb) {
+        const ownerAtSchedule = runningView;
+        const taskCx = makeBoundCx(ownerAtSchedule);
+        return origAfter(ms, () => runAs(ownerAtSchedule, () => cb(taskCx)));
+      },
+    },
+  };
+
+  initCx.new = (Cls, initProps) => {
+    const view = new Cls(initProps);
+    runAs("StageView", () => view.init?.(initProps, stageDynamicCx));
+    const ent = {
+      view,
+      _mounted: false,
+      set_props(p) { runAs("StageView", () => view.update?.(p)); },
+      release: () => true,
+    };
+    stageEnts.push(ent);
+    return ent;
+  };
+
+  o = runAs("Routing", () => m.make({ loaded: true, offline: "", configReady: true, size: { width: 336, height: 600 } }));
+  // Run Routing.init()'s spawned boot task synchronously up to its first await so _rootCx is captured.
+  assert.ok(rootTaskSpawns.length >= 1, "Routing.init() spawns boot task");
+  const bootTaskPromise = rootTaskSpawns.shift()();
+  o.agents = [{ id: "codex", color: "#5e95d7" }];
+  o.offline = "";
+  latestRoutingTree = runAs("Routing", () => o.render(initCx));
+  o._stageEntity._mounted = true;
+  latestStageTree = runAs("StageView", () => o._stageEntity.view.render(stageDynamicCx));
+
+  // Hover pill inside StageView only (never move mouse over root Routing view).
+  runAs("StageView", () => {
+    find(latestStageTree, "agent-pill-codex").__node.args.on_hover(true, stageDynamicCx);
+  });
+  o.cancelAgentMenuPrefetch();
+  latestStageTree = runAs("StageView", () => o._stageEntity.view.render(stageDynamicCx));
+
+  // 1. Left-click ⋯ in StageView without any mouse movement / root hover.
+  cliGate = deferred();
+  const rBeforeClick = routingRedraws;
+  const rtBeforeClick = rootTaskNotifies;
+  runAs("StageView", () => {
+    find(latestStageTree, "agent-menu-btn-codex").__node.args.on_click({}, stageDynamicCx);
+  });
+  const clickTasks = [...rootTaskSpawns.splice(0), ...stageTaskSpawns.splice(0)];
+  assert.equal(clickTasks.length, 1);
+  const clickDone = clickTasks[0]();
+  assert.ok(routingRedraws > rBeforeClick, "clicking ⋯ in StageView triggers root Routing redraw at 0ms without mouse move");
+  assert.ok(rootTaskNotifies > rtBeforeClick, "clicking ⋯ in StageView calls rootTaskCx.notify() at 0ms");
+  assert.notEqual(find(latestRoutingTree, "agent-menu-popover"), null, "root Routing renders #agent-menu-popover at 0ms");
+
+  const rAfterClick0ms = routingRedraws;
+  const rtAfterClick0ms = rootTaskNotifies;
+  cliGate.resolve();
+  cliGate = null;
+  await clickDone;
+  assert.ok(routingRedraws > rAfterClick0ms, "CLI settle redraws root Routing view without mouse move");
+  assert.ok(rootTaskNotifies > rtAfterClick0ms, "CLI settle calls rootTaskCx.notify()");
+  assert.equal(o.agentMenu.currentModel, "gpt-6.2-sol");
+
+  // 2. Right-click agent-pill in StageView without any mouse movement / root hover.
+  runAs("Routing", () => o.closeMenus(initCx));
+  o._agentMenuCache.clear();
+  o.hoveredAgent = "codex";
+  latestRoutingTree = runAs("Routing", () => o.render(initCx));
+  latestStageTree = runAs("StageView", () => o._stageEntity.view.render(stageDynamicCx));
+
+  cliGate = deferred();
+  const rBeforeRight = routingRedraws;
+  const rtBeforeRight = rootTaskNotifies;
+  runAs("StageView", () => {
+    find(latestStageTree, "agent-pill-codex").__node.args.on_mouse_down({}, stageDynamicCx);
+  });
+  const rightTasks = [...rootTaskSpawns.splice(0), ...stageTaskSpawns.splice(0)];
+  assert.equal(rightTasks.length, 1);
+  const rightDone = rightTasks[0]();
+  assert.ok(routingRedraws > rBeforeRight, "right-clicking agent-pill in StageView triggers root Routing redraw at 0ms without mouse move");
+  assert.ok(rootTaskNotifies > rtBeforeRight, "right-clicking agent-pill calls rootTaskCx.notify() at 0ms");
+  assert.notEqual(find(latestRoutingTree, "agent-menu-popover"), null, "root Routing renders #agent-menu-popover on right-click at 0ms");
+
+  const rAfterRight0ms = routingRedraws;
+  const rtAfterRight0ms = rootTaskNotifies;
+  cliGate.resolve();
+  cliGate = null;
+  await rightDone;
+  assert.ok(routingRedraws > rAfterRight0ms, "CLI settle after right-click redraws root Routing view");
+  assert.ok(rootTaskNotifies > rtAfterRight0ms, "CLI settle after right-click calls rootTaskCx.notify()");
+  assert.equal(o.agentMenu.currentModel, "gpt-6.2-sol");
+
+  o.close();
+  bootGate.resolve();
+  await bootTaskPromise.catch(() => {});
+});
