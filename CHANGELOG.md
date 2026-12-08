@@ -9,6 +9,8 @@ together at one version.
 
 ## [Unreleased]
 
+## [0.16.7] - 2026-12-08
+
 ### Fixed
 
 - **Agent menu fast-path/CLI race hardening & short-viewport scrolling (`mods/routing/gateway.js`, `mods/routing/popovers.js`)**: hydrated `currentEffort` from `agents[cliAgent].effort` in `fetchAgentMenuFast()`, passed provider prefixes to `shortModelName()` fallbacks, checked `statusRes`/`modelsRes` exit codes in `fetchAgentMenuData()` to preserve prior cached fields on partial failure without poisoning `_agentMenuCache` with empty `models: []`, cleared `_agentMenuInflight` on successful `setAgentModel()`/`setAgentEffort()` writes with `fetchWriteSeq` stale-read rejection, and switched `#agent-menu-popover` to outer vertical scroll when `agentPos.maxH < agentChromeH + 48`.
