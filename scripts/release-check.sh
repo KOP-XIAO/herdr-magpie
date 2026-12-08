@@ -307,7 +307,7 @@ function walk(dir, res = []) {
   }
   return res.sort();
 }
-const re = /\bfrom\s*["\x27]node:|(?<![.\w$])import\s*(?:\(\s*["\x27`]|["\x27])node:|(?<![.\w$])require\s*\(|\bBuffer\b/g;
+const re = /\bfrom\s*["\x27]node:|(?<![.\w$])import\s*(?:\(\s*["\x27`]|["\x27])node:|(?<![.\w$])require\s*\(|\bBuffer\b|\boverflow_(?:[xy]_)?scrollbar\s*\(/g;
 const hits = [];
 for (const f of walk("mods")) {
   const clean = stripComments(fs.readFileSync(f, "utf8"));
@@ -318,11 +318,11 @@ for (const f of walk("mods")) {
 }
 if (hits.length) { console.log(hits.join("\n")); process.exit(1); }
 ' 2>&1); then
-  ok "mods/*.js stay pure QuickJS ESM (no node:, require(), or Buffer)"
+  ok "mods/*.js stay pure QuickJS ESM (no node:, require(), Buffer, or overflow_*_scrollbar())"
 else
   PURITY_LINES=()
   while IFS= read -r l; do [ -n "$l" ] && PURITY_LINES+=("$l"); done <<<"$PURITY_HITS"
-  bad "mods/*.js stay pure QuickJS ESM (no node:, require(), or Buffer)" "${PURITY_LINES[@]}"
+  bad "mods/*.js stay pure QuickJS ESM (no node:, require(), Buffer, or overflow_*_scrollbar())" "${PURITY_LINES[@]}"
 fi
 for f in layouts/Magpie.json mods/routing/mod.json mods/tabs-routing/mod.json mods/routing/demo.json mods/routing/config.example.json; do
   check "$f is valid JSON" node -e 'JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"))' "$f"

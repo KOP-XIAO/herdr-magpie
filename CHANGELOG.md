@@ -11,6 +11,7 @@ together at one version.
 
 ### Changed
 
+- **GPUI `overflow_*_scrollbar()` footgun guard (`scripts/release-check.sh`, `tests/harness.mjs`, `tests/quota.test.mjs`)**: enforced the `AGENTS.md` scrollbar redline structurally by rejecting uncommented `overflow_y_scrollbar()`, `overflow_x_scrollbar()`, and `overflow_scrollbar()` calls in `scripts/release-check.sh`'s `mods/*.js` purity scan and throwing immediately in the `tests/harness.mjs` GPUI element recorder.
 - **Internal cleanliness pass (`mods/routing/main.js`, `mods/routing/gateway.js`, `mods/routing/stage.js`, `mods/routing/quota.js`)**: pure internal equivalence convergence with all pixel budgets and dispatch behavior 100% unchanged. Merged the cx-resolution chains onto one `Routing.rootCx(fallbackCx = null)` method preserving the same `_rootCx > _pollCx > fallback > _asyncCx` priority at every site; the two `spawnAction(_rootCx || _pollCx || _asyncCx || cx2, ...)` menu call sites in `stage.js` keep their inline resolution to maintain `_asyncCx` priority over the event `cx2`, and the polling-specific `_pollCx || cx || _asyncCx` chains are untouched. Removed the local `AGENT_CHROME` shadow inside `acctPillLayout()` in favor of the module constant; extracted `QUOTA_CHIP_COUNT_PAD_X` / `QUOTA_CHIP_COUNT_EST_EXTRA` named constants for the collapsed `xN` badge width budget and `QUOTA_MORE_BADGE_RESERVE` for the `+N` overflow badge reserve, keeping all estimated chip widths and pixel budgets identical to before; added a `rootCx()` 4-level priority unit test.
 
 ## [0.16.7] - 2026-12-08

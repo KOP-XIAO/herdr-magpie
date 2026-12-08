@@ -933,3 +933,14 @@ test("multi-account xN badges on collapsed quota-chip and quota-hover-card use A
   assertBadge(findBadge(hoverCard, "x2"), "quota-hover-card", true);
   p.close();
 });
+
+test("GPUI scrollbar footgun guard rejects overflow_*_scrollbar() in harness and release-check", async () => {
+  const { p, cx } = await panel({ quotaOpen: false });
+  const rootEl = p.render(cx);
+  for (const m of ["overflow_y_scrollbar", "overflow_x_scrollbar", "overflow_scrollbar"]) {
+    assert.throws(() => rootEl[m](), /breaks max_h in GPUI/);
+  }
+  p.close();
+  const rc = fs.readFileSync(path.join(ROOT, "scripts/release-check.sh"), "utf8");
+  assert.match(rc, /overflow_\(\?:\[xy\]_\)\?scrollbar/);
+});
