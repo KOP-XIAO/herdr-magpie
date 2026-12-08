@@ -2088,7 +2088,7 @@ export const gatewayMethods = {
     const notifyMenu = () => {
       if (this._closed) return;
       this.notifyAll(cx);
-      const rootCx = this._rootCx || this._pollCx || this._asyncCx;
+      const rootCx = this.rootCx();
       if (rootCx && rootCx !== cx) {
         try { rootCx.notify?.(); } catch (_) {}
       }

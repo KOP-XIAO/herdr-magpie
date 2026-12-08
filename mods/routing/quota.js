@@ -10,6 +10,16 @@ import {
 } from "./utils.js";
 
 /**
+ * Collapsed-state multi-account "xN" badge metrics in the folded summary:
+ * horizontal padding per side (px(2)) and the estimate slack reserved for the
+ * count segment beyond its status segment.
+ */
+const QUOTA_CHIP_COUNT_PAD_X = 2;
+const QUOTA_CHIP_COUNT_EST_EXTRA = 2;
+// Fixed reserve for the "+N" overflow badge's estimated width slack.
+const QUOTA_MORE_BADGE_RESERVE = 16;
+
+/**
  * Format an unexpected quotaPanel render error safely under `masked`.
  * @param {import("./main.js").RoutingInstance} app
  * @param {any} e
@@ -531,7 +541,7 @@ export const quotaMethods = {
       const read = this.quotaRead(s.allow, true, t);
       const statusTxt = read ? read.segs.map((/** @type {any} */ g) => g.text).join("") : (s.bestBalance ? String(s.bestBalance) : (s.allErr ? "Error" : "Ready"));
       return 11 + 4 + Math.round(this.estTextW(nameTxt, 9, false) * 0.74)
-        + (s.count > 1 ? 4 + 2 + Math.round(this.estTextW("x" + s.count, 8, false) * 0.74) : 0)
+        + (s.count > 1 ? 4 + QUOTA_CHIP_COUNT_EST_EXTRA + Math.round(this.estTextW("x" + s.count, 8, false) * 0.74) : 0)
         + 4 + Math.round(this.estTextW(statusTxt, 9, true) * 0.74);
     });
     const totalChipsW = estChipW.reduce((acc, w, i) => acc + (i > 0 ? 8 : 0) + w, 0);
@@ -540,7 +550,8 @@ export const quotaMethods = {
     if (totalChipsW <= availW) {
       chipIds = orderedWithMetrics.map(([id]) => id);
     } else {
-      const badgeReserve = Math.ceil(this.estTextW("+" + orderedWithMetrics.length, 8, false) + 16);
+      // Fixed slack reserved for the "+N" overflow badge estimate.
+      const badgeReserve = Math.ceil(this.estTextW("+" + orderedWithMetrics.length, 8, false) + QUOTA_MORE_BADGE_RESERVE);
       const picked = [];
       let usedW = 0;
       for (let i = 0; i < orderedWithMetrics.length; i++) {
@@ -1394,7 +1405,7 @@ export const quotaMethods = {
             .child(iconEl(id, 11, t.muted, this.providerIcons))
             .child(div().text_size(9).text_color(t.muted).overflow_hidden().whitespace_nowrap().child(nameTxt))
             .when(s.count > 1, (el) => el.child(h_flex().items_center().justify_center().flex_none()
-              .px(2).rounded(3).bg(sf.innerChipBg)
+              .px(QUOTA_CHIP_COUNT_PAD_X).rounded(3).bg(sf.innerChipBg)
               .text_size(8).text_color(t.dim).whitespace_nowrap().child(`x${s.count}`)))
             .child(statusEl(s.allow, s.bestBalance, s.allErr, 9, true));
         });
