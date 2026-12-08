@@ -490,10 +490,14 @@ export const popoverMethods = {
         : (m.currentEffort ? ["low", "medium", "high", "xhigh", "max"] : []);
       const desiredTop = Math.min(240, 88 + dy + (m.rowIndex || 0) * 28);
       const agentPos = clampPopoverLayout(panelH, desiredTop, 260, 34 + dy);
+      const agentChromeH = (efforts.length ? 112 : 64) + (m.error ? 28 : 0);
+      const agentCompactOverflow = Boolean(agentPos.maxH != null && agentPos.maxH < agentChromeH + 48);
       const modelsMaxH = agentPos.maxH != null
         ? Math.min(190, Math.max(48, agentPos.maxH - (efforts.length ? 112 : 64) - (m.error ? 22 : 0)))
         : 190;
-      out.push(v_flex().id("agent-menu-popover").absolute().left(10).right(10).max_w(312).top(agentPos.top).overflow_hidden()
+      out.push(v_flex().id("agent-menu-popover").absolute().left(10).right(10).max_w(312).top(agentPos.top)
+        .when(agentCompactOverflow, el => el.overflow_y_scroll().overflow_x_hidden())
+        .when(!agentCompactOverflow, el => el.overflow_hidden())
         .when(agentPos.maxH != null, el => el.max_h(agentPos.maxH))
         .p(8).gap(6).rounded(8).bg(sf.popBg).border(1).border_color(t.accent)
         .when(Boolean(this._menuFocus), el => el.track_focus(this._menuFocus))
@@ -533,11 +537,17 @@ export const popoverMethods = {
                   .child(eff);
               })))))
         .when(!m.loading && models.length > 0, el => el
-          .child(v_flex().gap(3).min_h(0).flex_shrink(1)
+          .child(v_flex().gap(3)
+            .when(!agentCompactOverflow, c => c.min_h(0).flex_shrink(1))
+            .when(agentCompactOverflow, c => c.flex_none())
             .child(div().text_size(9).text_color(t.dim).child("Model"))
-            .child(v_flex().id("agent-models-list").max_h(modelsMaxH).min_h(0).flex_shrink(1).overflow_y_scroll().gap(2)
+            .child(v_flex().id("agent-models-list").gap(2)
+              .when(!agentCompactOverflow, lst => lst.max_h(modelsMaxH).min_h(0).flex_shrink(1).overflow_y_scroll())
+              .when(agentCompactOverflow, lst => lst.flex_none())
               .children(models.map((/** @type {any} */ mod) => {
                 const isCur = Boolean(m.currentModel && (mod.id === m.currentModel || mod.id.endsWith(`/${m.currentModel}`)));
+                const slash = typeof mod.id === "string" ? mod.id.indexOf("/") : -1;
+                const fallbackLabel = slash > 0 ? shortModelName(mod.id, mod.id.slice(0, slash)) : (mod.id || "");
                 return h_flex().id(`pick-model-${mod.id}`).flex_none().px(6).py(4).gap(6).rounded(5).items_center()
                   .bg(isCur ? t.selected : sf.popWellBg)
                   .border(1).border_color(isCur ? t.accent : t.border)
@@ -546,7 +556,7 @@ export const popoverMethods = {
                     .on_click((_, cx2) => { cx2.stop_propagation(); this.spawnAction(cx2, (/** @type {any} */ cx3) => this.setAgentModel(m.agent, mod.id, cx3)); }))
                   .child(div().size(5).rounded(2.5).bg(isCur ? t.accent : t.dim).flex_none())
                   .child(div().text_size(10).when(isCur, e => e.font_semibold()).text_color(isCur ? t.foreground : t.muted).truncate().flex_1().min_w(0)
-                    .child(mod.label || shortModelName(mod.id)))
+                    .child(mod.label || fallbackLabel))
                   .child(div().text_size(8.5).text_color(t.dim).max_w(118).truncate().flex_none().child(mod.id));
               }))))));
     }

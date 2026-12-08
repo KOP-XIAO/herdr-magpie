@@ -9859,3 +9859,353 @@ test("StageView click ⋯ and right-click redraw root Routing via _rootCx at 0ms
   bootGate.resolve();
   await bootTaskPromise.catch(() => {});
 });
+
+test("agent menu preserves post-write model/effort across inflight close+reopen, partial CLI failures, fast effort, and short model labels", async () => {
+  let cliGate = null;
+  let statusRes = { code: 0, stdout: "  Codex  gpt-6-astra  ·  effort low\n" };
+  let modelsRes = { code: 0, stdout: "  Codex\n  codex/gpt-6-astra  GPT-6 Astra  low/high\n  codex/gpt-6.2-sol  GPT-6.2 Sol  medium/high\n" };
+  let fastModel = "gpt-6-astra";
+  let fastEffort = "low";
+  let includeLabels = false;
+  let cliStatusCalls = 0;
+
+  const m = await loadMod({
+    home: ROOT,
+    exec: async (cmd, args = []) => {
+      const raw = args.join(" ");
+      if (cmd === "curl") {
+        const url = String(args.at(-1) || "");
+        if (url.endsWith("/v1/magpie/agent-models")) {
+          return { code: 0, stdout: JSON.stringify({ agents: { codex: { model: fastModel, effort: fastEffort } } }) };
+        }
+        if (url.endsWith("/v1/models")) {
+          return {
+            code: 0,
+            stdout: JSON.stringify({
+              data: includeLabels
+                ? [
+                    { id: "codex/gpt-6-astra", magpie_label: "GPT-6 Astra", supported_reasoning_levels: ["low", "high"] },
+                    { id: "codex/gpt-6.2-sol", magpie_label: "GPT-6.2 Sol", supported_reasoning_levels: ["medium", "high"] },
+                  ]
+                : [
+                    { id: "codex/gpt-6-astra", supported_reasoning_levels: ["low", "high"] },
+                    { id: "codex/gpt-6.2-sol", supported_reasoning_levels: ["medium", "high"] },
+                  ],
+            }),
+          };
+        }
+      }
+      if (raw.includes("'codex' 'codex/gpt-6.2-sol'")) {
+        fastModel = "gpt-6.2-sol";
+        fastEffort = "medium";
+        return { code: 0, stdout: "  Codex  gpt-6.2-sol  ·  effort medium\n" };
+      }
+      if (raw.includes("'models' 'codex'")) {
+        if (cliGate) await cliGate.promise;
+        return modelsRes;
+      }
+      if (raw.includes("'codex'")) {
+        cliStatusCalls += 1;
+        if (cliGate) await cliGate.promise;
+        return statusRes;
+      }
+      return { code: 0, stdout: "" };
+    },
+  });
+
+  const o = m.make({ loaded: true, offline: "", configReady: true, masked: false, size: { width: 368, height: 600 } });
+  o.agents = [{ id: "codex", color: "#5e95d7" }];
+
+  // 1. Fast path sets currentEffort from agent-models and strips provider/ via shortModelName fallback
+  cliGate = deferred();
+  const open1 = o.openAgentMenu("codex", 0, m.cx);
+  await flushMicrotasks();
+  assert.equal(o.agentMenu.loading, false);
+  assert.equal(o.agentMenu.currentModel, "gpt-6-astra");
+  assert.equal(o.agentMenu.currentEffort, "low");
+  assert.equal(o.agentMenu.models[0].label, "gpt-6-astra");
+  assert.deepEqual(texts(find(o.render(m.cx), "pick-model-codex/gpt-6-astra")), ["gpt-6-astra", "codex/gpt-6-astra"]);
+
+  // Write succeeds while CLI 1 is still in flight; close and reopen before CLI 1 settles
+  await o.setAgentModel("codex", "codex/gpt-6.2-sol", m.cx);
+  assert.equal(o.agentMenu.currentModel, "gpt-6.2-sol");
+  assert.equal(o.agentMenu.currentEffort, "medium");
+  assert.equal(o._agentMenuInflight.has(`${o.targetEpoch}:codex`), false, "successful write invalidates stale inflight entry");
+
+  // Reopen with stale CLI gate simulated on second load while first pre-write promise resolves
+  const oldGate = cliGate;
+  cliGate = deferred();
+  o.closeMenus(m.cx);
+  const open2 = o.openAgentMenu("codex", 0, m.cx);
+  await flushMicrotasks();
+  assert.equal(o.agentMenu.currentModel, "gpt-6.2-sol");
+  assert.equal(o.agentMenu.currentEffort, "medium");
+  oldGate.resolve();
+  await open1;
+  assert.equal(o.agentMenu.currentModel, "gpt-6.2-sol", "settling pre-write CLI never rolls back post-write menu");
+  assert.equal(o.agentMenu.currentEffort, "medium");
+  statusRes = { code: 0, stdout: "  Codex  gpt-6.2-sol  ·  effort medium\n" };
+  cliGate.resolve();
+  cliGate = null;
+  await open2;
+  assert.ok(cliStatusCalls >= 2);
+
+  // 2. Partial CLI failure (status exit 0, models exit 1) preserves fast-loaded models & does not poison cache
+  o.closeMenus(m.cx);
+  o._agentMenuCache.clear();
+  o._agentMenuFailAt.clear();
+  includeLabels = true;
+  fastModel = "gpt-6-astra";
+  fastEffort = "high";
+  statusRes = { code: 0, stdout: "  Codex  gpt-6-astra  ·  effort high\n" };
+  modelsRes = { code: 1, stdout: "", stderr: "models lookup failed" };
+  await o.openAgentMenu("codex", 0, m.cx);
+  assert.deepEqual(o.agentMenu.models.map((x) => x.id), ["codex/gpt-6-astra", "codex/gpt-6.2-sol"]);
+  assert.equal(o.agentMenu.error, "CLI sync unavailable; showing gateway models.");
+  assert.equal(o._agentMenuCache.has(`${o.targetEpoch}:codex`), false, "partial CLI failure does not poison cache with models: []");
+  assert.equal(o._agentMenuFailAt.has(`${o.targetEpoch}:codex`), true);
+
+  // 3. Both CLI commands exiting non-zero rejects cleanly and keeps fast models clickable with diagnostic error
+  o.closeMenus(m.cx);
+  o._agentMenuCache.clear();
+  o._agentMenuFailAt.clear();
+  statusRes = { code: 1, stdout: "", stderr: "status crashed" };
+  modelsRes = { code: 1, stdout: "", stderr: "models crashed" };
+  await o.openAgentMenu("codex", 0, m.cx);
+  assert.deepEqual(o.agentMenu.models.map((x) => x.id), ["codex/gpt-6-astra", "codex/gpt-6.2-sol"]);
+  assert.equal(o.agentMenu.error, "status crashed");
+
+  // 4. Cold fast-path + concurrent write + empty CLI (code 0, stdout "") preserves fast models
+  o.closeMenus(m.cx);
+  o._agentMenuCache.clear();
+  o._agentMenuFailAt.clear();
+  statusRes = { code: 0, stdout: "" };
+  modelsRes = { code: 0, stdout: "" };
+  cliGate = deferred();
+  const raceEmptyP = o.openAgentMenu("codex", 0, m.cx);
+  await flushMicrotasks();
+  await o.setAgentModel("codex", "codex/gpt-6.2-sol", m.cx);
+  cliGate.resolve();
+  cliGate = null;
+  await raceEmptyP;
+  assert.equal(o.agentMenu.currentModel, "gpt-6.2-sol");
+  assert.deepEqual(o.agentMenu.models.map((x) => x.id), ["codex/gpt-6-astra", "codex/gpt-6.2-sol"]);
+
+  o.close();
+});
+
+test("StageView error boundary and stream frame timer bind to root Routing via _rootCx on 2-arg hosts", async () => {
+  const m = await loadMod({
+    home: ROOT,
+    exec: async () => ({ code: 0, stdout: JSON.stringify({ object: "trace", seq: 1, routes: [] }) }),
+  });
+  const initCx = m.cx;
+  const origAfter = initCx.timer.after.bind(initCx.timer);
+  const origEvery = initCx.timer.every.bind(initCx.timer);
+
+  let runningView = "Routing";
+  let routingRedraws = 0;
+  let stageRedraws = 0;
+  let o = null;
+  let stageDynamicCx = null;
+  const stageEnts = [];
+  const rootTaskSpawns = [];
+  const afterOwners = [];
+  const everyOwners = [];
+
+  const runAs = (viewName, fn) => {
+    const prev = runningView;
+    runningView = viewName;
+    try { return fn(); } finally { runningView = prev; }
+  };
+
+  const makeBoundCx = (ownerView) => {
+    const bound = {
+      stops: 0,
+      stop_propagation() { this.stops += 1; },
+      notify(target) {
+        if (target && stageEnts.includes(target)) {
+          stageRedraws += 1;
+          if (target._mounted) runAs("StageView", () => target.view.render(stageDynamicCx));
+          return;
+        }
+        if (ownerView === "Routing") {
+          routingRedraws += 1;
+          if (o && !o._closed) runAs("Routing", () => o.render(initCx));
+        } else {
+          stageRedraws += 1;
+        }
+      },
+      spawn(fn, opts) {
+        if (arguments.length >= 2 && opts !== undefined) throw new TypeError("spawn() expected 1 arg");
+        const child = makeBoundCx(ownerView);
+        rootTaskSpawns.push(() => runAs(ownerView, () => fn(child)));
+      },
+      sleep: async () => {},
+      timer: {
+        every(ms, cb, opts) {
+          if (arguments.length >= 3 && opts !== undefined) throw new TypeError("every() expected 2 args");
+          everyOwners.push(ownerView);
+          return origEvery(ms, (cxArg) => runAs(ownerView, () => cb(makeBoundCx(ownerView) || cxArg)));
+        },
+        after(ms, cb, opts) {
+          if (arguments.length >= 3 && opts !== undefined) throw new TypeError("after() expected 2 args");
+          afterOwners.push(ownerView);
+          return origAfter(ms, () => runAs(ownerView, () => cb(makeBoundCx(ownerView))));
+        },
+      },
+    };
+    return bound;
+  };
+
+  initCx.notify = (target) => {
+    if (target && stageEnts.includes(target)) {
+      stageRedraws += 1;
+      if (target._mounted) runAs("StageView", () => target.view.render(stageDynamicCx));
+      return;
+    }
+    if (runningView === "Routing") {
+      routingRedraws += 1;
+      if (o && !o._closed) runAs("Routing", () => o.render(initCx));
+    } else {
+      stageRedraws += 1;
+    }
+  };
+  initCx.spawn = function (fn, opts) {
+    if (arguments.length >= 2 && opts !== undefined) throw new TypeError("spawn() expected 1 arg");
+    const ownerAtSpawn = runningView;
+    const taskCx = makeBoundCx(ownerAtSpawn);
+    rootTaskSpawns.push(() => runAs(ownerAtSpawn, () => fn(taskCx)));
+  };
+  initCx.timer.every = function (ms, cb, opts) {
+    if (arguments.length >= 3 && opts !== undefined) throw new TypeError("every() expected 2 args");
+    const ownerAtSchedule = runningView;
+    everyOwners.push(ownerAtSchedule);
+    const taskCx = makeBoundCx(ownerAtSchedule);
+    return origEvery(ms, () => runAs(ownerAtSchedule, () => cb(taskCx)));
+  };
+  initCx.timer.after = function (ms, cb, opts) {
+    if (arguments.length >= 3 && opts !== undefined) throw new TypeError("after() expected 2 args");
+    const ownerAtSchedule = runningView;
+    afterOwners.push(ownerAtSchedule);
+    const taskCx = makeBoundCx(ownerAtSchedule);
+    return origAfter(ms, () => runAs(ownerAtSchedule, () => cb(taskCx)));
+  };
+
+  stageDynamicCx = {
+    stops: 0,
+    stop_propagation() { this.stops += 1; },
+    notify: initCx.notify,
+    spawn: initCx.spawn,
+    timer: initCx.timer,
+  };
+
+  initCx.new = (Cls, initProps) => {
+    const view = new Cls(initProps);
+    runAs("StageView", () => view.init?.(initProps, stageDynamicCx));
+    const ent = { view, _mounted: false, set_props(p) { runAs("StageView", () => view.update?.(p)); }, release: () => true };
+    stageEnts.push(ent);
+    return ent;
+  };
+
+  o = runAs("Routing", () => m.make({ loaded: true, offline: "", configReady: true, size: { width: 336, height: 600 } }));
+  assert.ok(rootTaskSpawns.length >= 1);
+  const bootTask = rootTaskSpawns.shift()();
+  o.agents = [{ id: "codex", color: "#5e95d7" }];
+  o.stageStyle = "stream";
+  o.stopFrameTimer();
+  everyOwners.length = 0;
+
+  runAs("Routing", () => o.render(initCx));
+  o._stageEntity._mounted = true;
+  const stageTree = runAs("StageView", () => o._stageEntity.view.render(stageDynamicCx));
+
+  // 1. Hovering agent pill in stream mode restarts frame timer owned by Routing, not StageView
+  runAs("StageView", () => {
+    find(stageTree, "agent-pill-codex").__node.args.on_hover(true, stageDynamicCx);
+  });
+  assert.equal(o._frameTimerActive, true);
+  assert.deepEqual(everyOwners, ["Routing"], "ensureFrameTimer from StageView binds to root Routing view");
+
+  // 2. StageView render throw schedules 2-arg retry timer via _rootCx and renders Routing error boundary
+  afterOwners.length = 0;
+  o.geometry = () => { throw new Error("boom in stage"); };
+  const errStageTree = runAs("StageView", () => o._stageEntity.view.render(stageDynamicCx));
+  assert.equal(errStageTree.__node.kids.length, 0);
+  assert.deepEqual(afterOwners, ["Routing"], "StageView error retry timer binds to Routing instead of StageView");
+
+  const redrawsBeforeRetry = routingRedraws;
+  const stagesBeforeRetry = stageRedraws;
+  initCx.advance(0);
+  assert.ok(routingRedraws > redrawsBeforeRetry, "retryRender notifies root Routing");
+  assert.equal(stageRedraws, stagesBeforeRetry, "retryRender does not spin StageView");
+  const boundaryTree = runAs("Routing", () => o.render(initCx));
+  assert.notEqual(find(boundaryTree, "routing-error-boundary"), null);
+
+  o.close();
+  await bootTask.catch(() => {});
+});
+
+test("agent-menu-popover scrolls cleanly on short viewports and spawnAction/rgba handle edge cases", async () => {
+  const m = await loadMod({ home: ROOT });
+  const o = m.make({ loaded: true, offline: "", configReady: true, size: { width: 336, height: 160 }, panelHeight: 160 });
+  o.agents = [{ id: "codex", color: "#39f" }];
+  o.routes.set(1, { id: 1, agent: "codex", done: false, status: 0, ms: 0, tokens: 0, tries: [] });
+
+  // 1. rgba expands #rgb and #rgba shorthand hex instead of emitting invalid 5-char hex
+  const pill = find(o.render(m.cx), "agent-pill-codex").__node;
+  const pillBg = pill.args.bg;
+  assert.match(pillBg, /^#3399ff[0-9a-f]{2}$/i, `short hex #39f expands to #rrggbbaa, got ${pillBg}`);
+  assert.match(pill.args.border_color, /^#3399ff[0-9a-f]{2}$/i);
+  o.agents = [{ id: "codex", color: "#39fc" }];
+  const pill4Bg = find(o.render(m.cx), "agent-pill-codex").__node.args.bg;
+  assert.match(pill4Bg, /^#3399ff[0-9a-f]{2}$/i, `short hex #39fc expands to #rrggbbaa, got ${pill4Bg}`);
+  o.agents = [{ id: "codex", color: "#39f   " }];
+  const pillPadBg = find(o.render(m.cx), "agent-pill-codex").__node.args.bg;
+  assert.match(pillPadBg, /^#3399ff[0-9a-f]{2}$/i, `padded short hex #39f expands via fallback, got ${pillPadBg}`);
+
+  // 2. Short viewport with efforts + error + models switches #agent-menu-popover to outer scroll + flex_none list
+  o.agentMenu = {
+    agent: "codex", cliAgent: "codex", rowIndex: 0, gen: 1, loading: false, busy: "",
+    error: "switch failed with long message",
+    currentModel: "m0", currentEffort: "medium",
+    models: Array.from({ length: 6 }, (_, i) => ({ id: `codex/m${i}`, efforts: ["low", "medium", "high", "xhigh", "max"] })),
+  };
+  const shortTree = o.render(m.cx);
+  const shortPop = find(shortTree, "agent-menu-popover");
+  const shortList = find(shortPop, "agent-models-list");
+  assert.ok(shortPop.__node.methods.has("overflow_y_scroll"), "short viewport enables outer popover vertical scroll");
+  assert.ok(shortList.__node.methods.has("flex_none"), "short viewport preserves clickable rows via flex_none");
+  assert.equal(shortList.__node.args.flex_shrink, undefined);
+
+  o.panelHeight = 360;
+  o.size = { width: 336, height: 360 };
+  const tallTree = o.render(m.cx);
+  const tallPop = find(tallTree, "agent-menu-popover");
+  const tallList = find(tallPop, "agent-models-list");
+  assert.ok(tallPop.__node.methods.has("overflow_hidden"), "tall viewport keeps outer overflow_hidden");
+  assert.equal(tallList.__node.args.flex_shrink, 1);
+
+  // 3. spawnAction falls back to _rootCx.spawn and suppresses unhandled rejections on direct run fallback
+  const unhandled = [];
+  const onRej = (e) => unhandled.push(e);
+  process.on("unhandledRejection", onRej);
+  try {
+    let rootSpawns = 0;
+    o._rootCx = { spawn(fn) { rootSpawns += 1; Promise.resolve(fn(o._rootCx)).catch(() => {}); } };
+    let ran = false;
+    o.spawnAction({ spawn() { throw new Error("dead event cx"); } }, async () => { ran = true; });
+    await flushMicrotasks();
+    assert.equal(rootSpawns, 1);
+    assert.equal(ran, true);
+
+    // Both event cx and _rootCx lack working spawn: direct fallback catches async error cleanly
+    o._rootCx = { spawn() { throw new Error("dead root cx"); } };
+    o.spawnAction({ spawn() { throw new Error("dead event cx"); } }, async () => { throw new Error("async action failed"); });
+    await flushMicrotasks();
+    assert.equal(unhandled.length, 0, "direct run fallback must not produce unhandled rejections");
+  } finally {
+    process.off("unhandledRejection", onRej);
+    o.close();
+  }
+});

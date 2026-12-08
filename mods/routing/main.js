@@ -72,15 +72,17 @@ class StageView extends View {
       const hadErr = Boolean(host._stageRenderError);
       host._stageRenderError = err || new Error("Stage render error");
       if (!hadErr) {
+        const scheduleCx = host._rootCx || host._pollCx || host._asyncCx;
         const retryRender = (/** @type {any} */ cx2) => {
           if (host._closed) return;
-          try { (host._asyncCx || cx2)?.notify?.(); } catch (_) {}
+          const notifyCx = host._rootCx || host._pollCx || cx2 || host._asyncCx;
+          try { notifyCx?.notify?.(); } catch (_) {}
         };
         try {
-          host._asyncCx?.timer?.after?.(0, retryRender, { owner: host });
+          scheduleCx?.timer?.after?.(0, retryRender, { owner: host });
         } catch (_) {
           try {
-            host._asyncCx?.timer?.after?.(0, retryRender);
+            scheduleCx?.timer?.after?.(0, retryRender);
           } catch (_) {}
         }
       }
@@ -366,19 +368,25 @@ export default class Routing extends View {
     return false;
   }
 
-  /** @param {any} [cx] */
-  ensureFrameTimer(cx) {
-    const hostCx = cx || this._asyncCx;
+  /** @param {any} [fallbackCx] */
+  ensureFrameTimer(fallbackCx) {
+    const hostCx = this._rootCx || this._pollCx || fallbackCx || this._asyncCx;
     if (this._closed || this.demo || this.offline || !hostCx?.timer?.every || this._frameTimerActive) return;
+    const onTick = (/** @type {any} */ cx2) => {
+      if (!this._rootCx) this._rootCx = cx2;
+      this.onFrameTick(cx2);
+    };
     try {
-      const task = hostCx.timer.every(FRAME, (/** @type {any} */ cx2) => {
-        this.onFrameTick(cx2);
-      });
-      this._frameTimer = task;
+      this._frameTimer = hostCx.timer.every(FRAME, onTick, { owner: this });
       this._frameTimerActive = true;
     } catch (_) {
-      this._frameTimer = null;
-      this._frameTimerActive = false;
+      try {
+        this._frameTimer = hostCx.timer.every(FRAME, onTick);
+        this._frameTimerActive = true;
+      } catch (_) {
+        this._frameTimer = null;
+        this._frameTimerActive = false;
+      }
     }
   }
 
@@ -604,7 +612,7 @@ export default class Routing extends View {
       this.notifyAll(cx2);
     }
     if (panelVisible && this.needsFrameLoop()) {
-      this.ensureFrameTimer(cx2 || this._asyncCx);
+      this.ensureFrameTimer(cx2);
     }
   }
 
@@ -839,19 +847,29 @@ export default class Routing extends View {
         if (!this._closed) throw e;
       }
     };
-    if (typeof cx?.spawn === "function") {
-      try {
-        cx.spawn(run, { owner: this });
-      } catch (_) {
+    /**
+     * @param {any} cand
+     * @param {boolean} tryOwner
+     */
+    const trySpawn = (cand, tryOwner) => {
+      if (typeof cand?.spawn !== "function") return false;
+      if (tryOwner) {
         try {
-          cx.spawn(run);
-        } catch (_) {
-          run(cx);
-        }
+          cand.spawn(run, { owner: this });
+          return true;
+        } catch (_) {}
       }
-    } else {
-      run(cx);
-    }
+      try {
+        cand.spawn(run);
+        return true;
+      } catch (_) {
+        return false;
+      }
+    };
+    if (trySpawn(cx, true)) return;
+    const fallbackCx = this._rootCx || this._pollCx || this._asyncCx;
+    if (fallbackCx && fallbackCx !== cx && trySpawn(fallbackCx, true)) return;
+    void run(fallbackCx || cx).catch(() => {});
   }
 
   /** @param {any} cx */
