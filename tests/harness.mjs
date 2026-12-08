@@ -76,6 +76,11 @@ function recorder(label, seed) {
       if (k === "children") return (cs) => { for (const c of cs || []) node.kids.push(c); return p; };
       if (k === "when") return (cond, f) => { if (cond && typeof f === "function") f(p); return p; };
       if (k === "when_some") return (v, f) => { if (v != null && typeof f === "function") f(p, v); return p; };
+      if (k === "overflow_y_scrollbar" || k === "overflow_x_scrollbar" || k === "overflow_scrollbar") {
+        return () => {
+          throw new Error(`.${k}() breaks max_h in GPUI (AGENTS.md); use .overflow_y_scroll() + Scrollbar.vertical(...) instead`);
+        };
+      }
       // every other builder method writes down that it ran — the styling and
       // event wiring that draw no text, but say whether a control was wired
       // live (on_click) or greyed (opacity). opacity()/cursor_pointer() keep
