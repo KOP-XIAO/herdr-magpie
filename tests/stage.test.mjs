@@ -552,15 +552,50 @@ test("account pills stay text-only without dots or icons, favor models on custom
   o.hoveredAcct = null;
   o.masked = true;
 
-  // gpt-6.2-astra fits 100% untruncated alongside ChatGPT at W=246 before writable CLI ⋯ reserve widens Codex to 76px,
-  // and keeps the model untruncated once writable CLI controls are active
+  // gpt-6.2-astra and ChatGPT at W=246: calibrated pillTextW + water-filling fair share + native GPUI .truncate()
+  // keeps ChatGPT untruncated even when writable CLI controls widen Codex to 76px, and omits max_w on the flex_1 model
+  // child so no trailing dead space is left on the right edge.
   o.accounts = [
     { key: "codex", provider: "codex", icon: "codex-color", name: "ChatGPT", who: "user@example.invalid", model: "codex/gpt-6.2-astra" },
   ];
   o.configReady = false;
   assert.deepEqual(texts(find(o.render(m.cx), "acct-pill-codex")), ["ChatGPT", "gpt-6.2-astra"]);
   o.configReady = true;
-  assert.deepEqual(texts(find(o.render(m.cx), "acct-pill-codex")), ["Chat…", "gpt-6.2-astra"]);
+  const narrowAstraTree = o.render(m.cx);
+  const narrowAstraPill = find(narrowAstraTree, "acct-pill-codex");
+  assert.deepEqual(texts(narrowAstraPill), ["ChatGPT", "gpt-6.2-astra"]);
+  const astraSpec = o.geometry().acctLayout.rows[0];
+  assert.ok(astraSpec.rowNameMax >= astraSpec.pillNameW, `W=246 preserves full ChatGPT budget (${astraSpec.rowNameMax} >= ${astraSpec.pillNameW})`);
+  const [astraNameNode, , astraModelNode] = narrowAstraPill.__node.kids.map((k) => k.__node);
+  assert.equal(astraNameNode.methods.has("truncate"), true, "seat name child uses native GPUI .truncate()");
+  assert.equal(astraNameNode.args.min_w, 0);
+  assert.equal(astraNameNode.args.max_w, astraSpec.rowNameMax);
+  assert.equal(astraModelNode.methods.has("truncate"), true, "model child uses native GPUI .truncate()");
+  assert.equal(astraModelNode.args.min_w, 0);
+  assert.equal(astraModelNode.methods.has("max_w"), false, "flex_1 model child omits max_w so it fills to the right padding");
+
+  // The model child must keep real pixels after the name cap: rowNameMax is
+  // already budgeted against rowInnerW (divider included), so the rendered
+  // name cap must equal the spec and leave positive model room without
+  // subtracting DIVIDER_W again. The model holds at least its own pillTextW
+  // budget whenever name+model both fit.
+  const astraLayout = o.geometry().acctLayout;
+  assert.equal(astraNameNode.args.max_w, astraSpec.rowNameMax, "rendered name cap equals the spec budget");
+  const astraInnerW = astraLayout.acctW - astraLayout.BORDER - astraLayout.PAD_X * 2 - astraLayout.DIVIDER_W;
+  assert.ok(astraInnerW - astraSpec.rowNameMax > 0,
+    `name cap leaves positive model room at W=246 (${astraInnerW} - ${astraSpec.rowNameMax} > 0)`);
+  assert.equal(astraModelNode.methods.has("flex_1"), true, "model child stays flex_1 so it fills the remaining room");
+  if (astraSpec.pillNameW + astraSpec.pillModelW <= astraInnerW) {
+    assert.ok(astraSpec.rowModelMax >= astraSpec.pillModelW,
+      `fitting model keeps at least its pillTextW budget (${astraSpec.rowModelMax} >= ${astraSpec.pillModelW})`);
+  }
+
+  // Ultra-narrow W=216: water-filling splits rowInnerW fairly so neither side starves the other
+  o.size = { width: 216, height: 600 };
+  const ultraSpec = o.geometry().acctLayout.rows[0];
+  assert.ok(Math.abs(ultraSpec.rowNameMax - ultraSpec.rowModelMax) <= 1,
+    `W=216 splits budget evenly (${ultraSpec.rowNameMax} vs ${ultraSpec.rowModelMax})`);
+  o.size = { width: 246, height: 600 };
 
   // Multiple seats on stage remain distinguishable
   o.accounts = [
@@ -575,17 +610,43 @@ test("account pills stay text-only without dots or icons, favor models on custom
   assert.ok(dupA[0].startsWith("Work"), `Expected Work prefix to stay visible, got ${JSON.stringify(dupA)}`);
   assert.ok(dupB[0].startsWith("Home"), `Expected Home prefix to stay visible, got ${JSON.stringify(dupB)}`);
 
-  // Custom long relay preserves full model and readable relay prefix without icon or dot
+  // Custom long relay preserves full model budget while capping the long relay name via GPUI .truncate()
   o.accounts = [
     { key: "myrelay", name: "MyLongRelaySite", who: "", model: "gpt-6.1-sol" },
   ];
   const relayTree = o.render(m.cx);
   assert.equal(find(relayTree, "acct-icon-myrelay"), null);
   assert.equal(find(relayTree, "acct-dot-myrelay"), null);
-  const relayTexts = texts(find(relayTree, "acct-pill-myrelay"));
-  assert.equal(relayTexts.length, 2);
-  assert.ok(relayTexts[0].startsWith("MyLon") && relayTexts[0].length < "MyLongRelaySite".length);
-  assert.equal(relayTexts[1], "gpt-6.1-sol");
+  const relayPill = find(relayTree, "acct-pill-myrelay");
+  assert.deepEqual(texts(relayPill), ["MyLongRelaySite", "gpt-6.1-sol"]);
+  const relaySpec = o.geometry().acctLayout.rows[0];
+  assert.equal(relaySpec.rowModelMax, relaySpec.pillModelW, "short model keeps full budget");
+  assert.ok(relaySpec.rowNameMax < relaySpec.pillNameW && relaySpec.rowNameMax >= 40,
+    `long relay name caps cleanly at ${relaySpec.rowNameMax}px (< ${relaySpec.pillNameW}px) for CoreText .truncate()`);
+  assert.equal(relayPill.__node.kids[0].__node.args.max_w, relaySpec.rowNameMax);
+  assert.equal(relayPill.__node.kids[0].__node.methods.has("truncate"), true);
+
+  // Counter-example: 24 'W' name + short 'o1' model at W=400 (76px left column).
+  // The name cap may never over-consume the inner width, or the flex_1 model
+  // starves to ~0px while the over-wide name still claims the full cap.
+  o.accounts = [{ key: "wide", name: "W".repeat(24), who: "u@example.invalid", model: "o1" }];
+  o.size = { width: 400, height: 600 };
+  o.render(m.cx);
+  const wideSpec = o.geometry().acctLayout.rows[0];
+  const wideLayout = o.geometry().acctLayout;
+  const wideInnerW = wideLayout.acctW - wideLayout.BORDER - wideLayout.PAD_X * 2 - wideLayout.DIVIDER_W;
+  assert.ok(wideSpec.rowNameMax <= wideInnerW - wideSpec.pillModelW,
+    `name cap stays within the model reserve (${wideSpec.rowNameMax} <= ${wideInnerW - wideSpec.pillModelW})`);
+  assert.ok(wideSpec.rowNameMax + wideSpec.rowModelMax <= wideInnerW,
+    `name + model budgets fit rowInnerW (${wideSpec.rowNameMax} + ${wideSpec.rowModelMax} <= ${wideInnerW})`);
+  const widePill = find(o.render(m.cx), "acct-pill-wide");
+  const wideNameMax = widePill.__node.kids[0].__node.args.max_w;
+  assert.equal(wideNameMax, wideSpec.rowNameMax, "rendered name cap equals the spec budget (no min() masking)");
+  const wideModelRoom = wideInnerW - wideNameMax;
+  assert.ok(wideModelRoom >= wideSpec.pillModelW,
+    `flex_1 model keeps at least its pillTextW budget, never 0px (${wideModelRoom}px >= ${wideSpec.pillModelW}px)`);
+  assert.ok(wideSpec.rowModelMax >= wideSpec.pillModelW,
+    `short model keeps its full pillTextW budget (${wideSpec.rowModelMax} >= ${wideSpec.pillModelW})`);
 });
 
 test("two-line request rows render route badge on line 1, live telemetry phases on active line 2, and compact metrics on done rows", async () => {
@@ -3036,6 +3097,101 @@ test("full light-theme render() handles short/alpha/invalid hexes, narrow fallba
   const hintKid = codexPill.kids.find((k) => texts(k).includes("⋯"));
   assert.ok(hintKid, "selected + hovered CLI agent pill renders ⋯ hint");
   assert.equal(hintKid.__node.args.bg, "#dbeafe", "⋯ badge background matches t.selected when pill is selected");
+
+  // Light-theme green dots use harmonized pal.okDot (#16a34a) while text keeps AA pal.ok (#15803d),
+  // and non-routing kind badges (e.g. "guardian") use high-contrast indigo accents in row and detail drawer
+  o.routes.set(3, {
+    id: 3, agent: "codex", kind: "guardian", model: "gpt-6.2-sol", served: "gpt-6.2-sol",
+    provider: "ChatGPT", time: new Date().toISOString(), done: true, status: 200, tokens: 1200, ms: 500,
+    tries: [{ id: "codex", name: "ChatGPT", status: 200, ms: 500, done: true }],
+  });
+  o.routes.set(4, {
+    id: 4, agent: "codex", kind: "routing", model: "gpt-6.2-astra", served: "gpt-6.2-astra",
+    provider: "ChatGPT", time: new Date().toISOString(), done: true, status: 200, tokens: 1500, ms: 600,
+    tries: [{ id: "codex", name: "ChatGPT", status: 200, ms: 600, done: true }],
+  });
+  o.selectedAgent = null;
+  o.hoveredAgent = null;
+  o.expandedRouteId = 3;
+  const lightDotTree = o.render(m.cx);
+  assert.equal(find(lightDotTree, "req-dot-3").__node.args.bg, "#16a34a", "light theme ok req-dot uses #16a34a");
+  assert.equal(find(lightDotTree, "gateway-toggle-dot").__node.args.bg, "#16a34a", "light theme gateway dot uses #16a34a");
+  const reqKind3 = find(lightDotTree, "req-kind-3");
+  assert.ok(reqKind3, "guardian row renders #req-kind-3");
+  assert.deepEqual(texts(reqKind3), ["guardian"]);
+  assert.equal(reqKind3.__node.args.text_color, "#4338CA");
+  assert.equal(reqKind3.__node.methods.has("font_medium"), true);
+  const detailKind3 = find(lightDotTree, "detail-kind-3");
+  assert.ok(detailKind3, "expanded guardian detail renders #detail-kind-3");
+  assert.equal(detailKind3.__node.args.text_color, "#4338CA");
+  assert.equal(detailKind3.__node.methods.has("font_medium"), true);
+  assert.equal(find(lightDotTree, "req-kind-4"), null, "plain routing row omits #req-kind-4");
+  o.expandedRouteId = 4;
+  const routingDetailTree = o.render(m.cx);
+  const detailKind4 = find(routingDetailTree, "detail-kind-4");
+  assert.ok(detailKind4, "expanded routing detail renders #detail-kind-4");
+  assert.equal(detailKind4.__node.args.text_color, "#18181b", "plain routing detail badge uses t.foreground");
+
+  // Dark theme keeps #34d399 dots and uses #A5B4FC indigo for guardian kind badges
+  const mDark = await loadMod({ home: ROOT });
+  const oDark = mDark.make({ loaded: true, offline: "", configReady: true, size: { width: 320, height: 600 } });
+  oDark.routes.set(3, {
+    id: 3, agent: "codex", kind: "guardian", model: "gpt-6.2-sol", served: "gpt-6.2-sol",
+    provider: "ChatGPT", time: new Date().toISOString(), done: true, status: 200, tokens: 1200, ms: 500,
+    tries: [{ id: "codex", name: "ChatGPT", status: 200, ms: 500, done: true }],
+  });
+  oDark.expandedRouteId = 3;
+  const darkTree = oDark.render(mDark.cx);
+  assert.equal(find(darkTree, "req-dot-3").__node.args.bg, "#34d399", "dark theme ok req-dot stays #34d399");
+  assert.equal(find(darkTree, "req-kind-3").__node.args.text_color, "#A5B4FC", "dark theme guardian row badge uses #A5B4FC");
+  assert.equal(find(darkTree, "detail-kind-3").__node.args.text_color, "#A5B4FC", "dark theme guardian detail badge uses #A5B4FC");
+
+  // Light-theme quota windows: a healthy window fills with pal.okDot (#16a34a)
+  // and prints its percentage in AA pal.ok text (#15803d), while a 10 <= left
+  // < 30 warning window keeps pal.warn (#b45309) — never the pulse yellow.
+  o.quotaOpen = true;
+  o.expandedProviders = new Set(["codex"]);
+  o.expandedAccounts = new Set(["codex::u:w"]);
+  const mkWarnQuotas = (left) => ({
+    codex: {
+      name: "Codex",
+      accounts: [{ key: "u:w", num: 1, left, windows: [{ name: "5h", left, remaining: left }], allow: [{ label: "5h", left }] }],
+    },
+  });
+  o.quotas = mkWarnQuotas(80);
+  const okBars = o.render(m.cx);
+  const okFill = collectBgs(find(okBars, "quota-body"));
+  assert.ok(okFill.includes("#16a34a"), `light theme left=80 window bar fills with pal.okDot #16a34a: ${okFill.join(",")}`);
+  assert.ok(texts(okBars).includes("80%"), "light theme left=80 window prints 80%");
+  const pctNode = (() => {
+    const out = [];
+    const walk = (n) => {
+      const nd = n?.__node;
+      if (!nd) return;
+      if (nd.args?.text_color === "#15803d" && texts(n).join(" ").includes("80%")) out.push(nd.args.text_color);
+      for (const k of nd.kids || []) walk(k);
+    };
+    walk(find(okBars, "quota-body"));
+    return out;
+  })();
+  assert.deepEqual(pctNode, ["#15803d"], "light theme window percentage text uses AA pal.ok #15803d");
+
+  o.quotas = mkWarnQuotas(20);
+  const warnBars = o.render(m.cx);
+  assert.ok(collectBgs(find(warnBars, "quota-body")).includes("#b45309"),
+    "light theme left=20 window bar warns with pal.warn #b45309, not the pulse color");
+  assert.equal(collectBgs(find(warnBars, "quota-body")).includes("#d97706"), false,
+    "light theme warn window never uses the dark-theme pulse #d97706");
+
+  // Dark theme: left=20 bar fill and warning text stay pal.warn (#d4b06a)
+  oDark.quotaOpen = true;
+  oDark.expandedProviders = new Set(["codex"]);
+  oDark.expandedAccounts = new Set(["codex::u:w"]);
+  oDark.quotas = mkWarnQuotas(20);
+  const darkWarnTree = oDark.render(mDark.cx);
+  const darkWarnBgs = collectBgs(darkWarnTree);
+  assert.ok(darkWarnBgs.includes("#d4b06a"), "dark theme left=20 window bar warns with pal.warn #d4b06a, not pal.pulse #facc15");
+  assert.equal(darkWarnBgs.includes("#facc15"), false, "dark theme warn window never switches to the pulse color");
 });
 
 test("checking() guard suppresses spawns, timers, and exec calls during herdr-app check", async () => {

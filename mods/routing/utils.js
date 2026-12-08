@@ -1565,7 +1565,7 @@ export const isLightTheme = (t, keys = ["surface", "canvas", "raised", "backgrou
 };
 /** @type {any} */
 let paletteMemoT = null;
-/** @type {{ ok: import("gpui-kit").Color, warn: import("gpui-kit").Color, pulse: import("gpui-kit").Color, err: import("gpui-kit").Color, light: boolean } | null} */
+/** @type {{ ok: import("gpui-kit").Color, okDot: import("gpui-kit").Color, warn: import("gpui-kit").Color, pulse: import("gpui-kit").Color, err: import("gpui-kit").Color, light: boolean } | null} */
 let paletteMemoVal = null;
 /** @param {any} t */
 export const statusPalette = (t) => {
@@ -1577,11 +1577,11 @@ export const statusPalette = (t) => {
 };
 /**
  * @param {any} t
- * @returns {{ ok: import("gpui-kit").Color, warn: import("gpui-kit").Color, pulse: import("gpui-kit").Color, err: import("gpui-kit").Color, light: boolean }}
+ * @returns {{ ok: import("gpui-kit").Color, okDot: import("gpui-kit").Color, warn: import("gpui-kit").Color, pulse: import("gpui-kit").Color, err: import("gpui-kit").Color, light: boolean }}
  */
 const statusPaletteRaw = (t) => (isLightTheme(t)
-  ? { ok: "#15803d", warn: "#b45309", pulse: "#d97706", err: "#dc2626", light: true }
-  : { ok: "#34d399", warn: "#d4b06a", pulse: "#facc15", err: "#e26a6a", light: false });
+  ? { ok: "#15803d", okDot: "#16a34a", warn: "#b45309", pulse: "#d97706", err: "#dc2626", light: true }
+  : { ok: "#34d399", okDot: "#34d399", warn: "#d4b06a", pulse: "#facc15", err: "#e26a6a", light: false });
 
 /** @param {any} hex */
 export const hexRgb = (hex) => {
@@ -1825,13 +1825,15 @@ export function winLeftValue(w) {
 /**
  * Build unified progress-bar visuals for both the expanded quota panel and collapsed hover card.
  * @param {any} w
- * @param {{ ok: import("gpui-kit").Color, warn: import("gpui-kit").Color, err: import("gpui-kit").Color }} pal
+ * @param {{ ok: import("gpui-kit").Color, okDot?: import("gpui-kit").Color, warn: import("gpui-kit").Color, err: import("gpui-kit").Color }} pal
  */
 export function quotaWindowBarSpec(w, pal) {
   const left = winLeftValue(w);
   const frac = w?.unlimited ? 1 : Math.max(0, Math.min(1, left / 100));
   const exhausted = !w?.unlimited && Math.round(left) <= 0;
   const color = w?.unlimited ? pal.ok : left < 10 ? pal.err : left < 30 ? pal.warn : pal.ok;
+  const okFill = pal.okDot || pal.ok;
+  const barColor = w?.unlimited ? okFill : left < 10 ? pal.err : left < 30 ? pal.warn : okFill;
   const valText = w?.unlimited ? "Unlimited" : exhausted ? "Exhausted" : `${Math.round(left)}%`;
-  return { left, frac, exhausted, color, valText };
+  return { left, frac, exhausted, color, barColor, valText };
 }

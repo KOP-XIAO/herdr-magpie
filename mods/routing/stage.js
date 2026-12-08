@@ -13,6 +13,44 @@ import {
 const AGENT_CHROME = 29;
 const AGENT_MENU_BTN_RESERVE = 22;
 
+/**
+ * Calibrated CoreText width estimate for stage seat pills. Keeps `estTextW()`
+ * untouched for quota/request budgets while trimming bold ASCII overestimation
+ * so pill boxes hug content without trailing whitespace.
+ * @param {any} s
+ * @param {number} px
+ * @param {boolean} [bold]
+ */
+function pillTextW(s, px, bold = false) {
+  const str = String(s || "");
+  if (!str) return 0;
+  let asciiW = 0, wideW = 0;
+  for (let i = 0; i < str.length; i++) {
+    const c = str.charCodeAt(i);
+    if (c >= 0xd800 && c <= 0xdbff && i + 1 < str.length) {
+      const lo = str.charCodeAt(i + 1);
+      if (lo >= 0xdc00 && lo <= 0xdfff) { wideW += px * 1.00; i++; continue; }
+    }
+    if (c === 0x2026) { asciiW += px * 0.56; continue; }
+    if (c > 255) { wideW += px * 1.00; continue; }
+    const ch = str[i];
+    if (ch === "m" || ch === "w") asciiW += px * 0.80;
+    else if (ch === "M" || ch === "W" || ch === "G" || ch === "O" || ch === "Q" || ch === "D" || ch === "%") asciiW += px * 0.78;
+    else if (c >= 65 && c <= 90) asciiW += px * 0.67;
+    else if (c >= 48 && c <= 57) asciiW += px * 0.56;
+    else if (ch === "-") asciiW += px * 0.38;
+    else if (
+      ch === "i" || ch === "I" || ch === "l" || ch === "." || ch === "," ||
+      ch === ":" || ch === ";" || ch === "|" || ch === "!" || ch === "(" ||
+      ch === ")" || ch === "[" || ch === "]" || ch === " " || ch === "t" ||
+      ch === "f" || ch === "r" || ch === "j"
+    ) asciiW += px * 0.33;
+    else asciiW += px * 0.53;
+  }
+  const total = (bold ? asciiW * 0.96 : asciiW) + wideW;
+  return total > 0 ? Math.ceil(total) + 1 : 0;
+}
+
 export const stageMethods = {
   recompute() {
     const all = [...this.routes.values()].sort((a, b) => b.id - a.id);
@@ -123,8 +161,10 @@ export const stageMethods = {
       const name = this.seatDisplayName(a);
       const nameW = this.estTextW(name, 11, true);
       const modelW = model ? this.estTextW(model, 9.5, false) : 0;
-      const fullNeed = BORDER + PAD_X * 2 + nameW + (model ? DIVIDER_W + modelW : 0);
-      return { a, name, model, nameW, modelW, fullNeed };
+      const pillNameW = pillTextW(name, 11, true);
+      const pillModelW = model ? pillTextW(model, 9.5, false) : 0;
+      const fullNeed = BORDER + PAD_X * 2 + pillNameW + (model ? DIVIDER_W + pillModelW : 0);
+      return { a, name, model, nameW, modelW, pillNameW, pillModelW, fullNeed };
     });
 
     const minSky = Math.max(48, Math.round(W * 0.18));
@@ -134,27 +174,33 @@ export const stageMethods = {
     const sx = Math.max(ax + agentW + minSky, W - ax - pillW);
     const acctW = Math.max(64, Math.min(pillW, W - ax - sx));
     for (const spec of rows) {
-      let rowNameMax = 0, rowModelMax = 0, nameTxt = "", modelTxt = "";
+      let rowNameMax = 0, rowModelMax = 0;
       if (!spec.model) {
         rowNameMax = Math.max(0, acctW - BORDER - PAD_X * 2);
-        nameTxt = this.fitText(spec.name, 11, rowNameMax, true);
       } else {
         const rowInnerW = Math.max(0, acctW - BORDER - PAD_X * 2 - DIVIDER_W);
-        if (spec.nameW + spec.modelW <= rowInnerW) {
-          rowNameMax = spec.nameW;
-          rowModelMax = spec.modelW;
+        if (spec.pillNameW + spec.pillModelW <= rowInnerW) {
+          rowModelMax = spec.pillModelW;
+          rowNameMax = Math.max(0, rowInnerW - rowModelMax);
         } else {
-          const minNameW = Math.min(spec.nameW, Math.max(28, Math.round(rowInnerW * 0.30)));
-          rowModelMax = Math.min(spec.modelW, Math.max(0, rowInnerW - minNameW));
-          rowNameMax = Math.min(spec.nameW, Math.max(0, rowInnerW - rowModelMax));
+          const halfModel = Math.ceil(rowInnerW * 0.50);
+          const halfName = Math.max(0, rowInnerW - halfModel);
+          if (spec.pillNameW <= halfName) {
+            rowNameMax = spec.pillNameW;
+            rowModelMax = Math.max(0, rowInnerW - rowNameMax);
+          } else if (spec.pillModelW <= halfModel) {
+            rowModelMax = spec.pillModelW;
+            rowNameMax = Math.max(0, rowInnerW - rowModelMax);
+          } else {
+            rowNameMax = halfName;
+            rowModelMax = halfModel;
+          }
         }
-        nameTxt = this.fitText(spec.name, 11, rowNameMax, true);
-        modelTxt = this.fitText(spec.model, 9.5, rowModelMax, false);
       }
       spec.rowNameMax = rowNameMax;
       spec.rowModelMax = rowModelMax;
-      spec.nameTxt = nameTxt;
-      spec.modelTxt = modelTxt;
+      spec.nameTxt = spec.name;
+      spec.modelTxt = spec.model;
     }
     return {
       BORDER, PAD_X, SEP_GAP, SEP_W, DIVIDER_W,
@@ -1086,7 +1132,7 @@ export const stageMethods = {
       const errShake = this.shakes.has(a.key);
       const hotColor = errShake ? pal.err : hot;
 
-      const { rowNameMax, rowModelMax, nameTxt, modelTxt } = spec;
+      const { rowNameMax, nameTxt, modelTxt } = spec;
 
       children.push(h_flex().id(`acct-pill-${a.key}`).absolute().left(b.x1 + shake(a.key)).top(b.cy - 13)
         .w(pillW).h(26).overflow_hidden()
@@ -1115,15 +1161,15 @@ export const stageMethods = {
         })
         .when(Boolean(nameTxt), el => el
           .child(div().text_size(11).font_semibold().flex_none().min_w(0).max_w(rowNameMax)
-            .overflow_hidden().whitespace_nowrap()
+            .truncate()
             .text_color((hot || hovered || selected) ? t.foreground : t.muted)
             .child(nameTxt)))
         .when(Boolean(nameTxt && modelTxt), el => el
           .child(div().mx(SEP_GAP).w(SEP_W).h(10).flex_none()
             .bg(hot ? rgba(hotColor, 0.35) : t.border)))
         .when(Boolean(modelTxt), el => el
-          .child(div().text_size(9.5).text_color(t.dim).flex_1().min_w(0).max_w(rowModelMax)
-            .overflow_hidden().whitespace_nowrap()
+          .child(div().text_size(9.5).text_color(t.dim).flex_1().min_w(0)
+            .truncate()
             .child(modelTxt))));
     }
 
