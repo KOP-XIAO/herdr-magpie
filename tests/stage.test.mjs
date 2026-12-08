@@ -10146,6 +10146,31 @@ test("StageView error boundary and stream frame timer bind to root Routing via _
   await bootTask.catch(() => {});
 });
 
+test("rootCx() resolves host context in strict _rootCx > _pollCx > fallbackCx > _asyncCx priority", async () => {
+  const m = await loadMod({ home: ROOT });
+  const o = m.make({ loaded: true, offline: "" });
+
+  const root = { tag: "root" };
+  const poll = { tag: "poll" };
+  const fallback = { tag: "fallback" };
+  const asyncCx = { tag: "async" };
+
+  o._rootCx = null; o._pollCx = null; o._asyncCx = asyncCx;
+  assert.equal(o.rootCx(fallback), fallback, "fallbackCx outranks _asyncCx");
+
+  o._pollCx = poll;
+  assert.equal(o.rootCx(fallback), poll, "_pollCx outranks fallbackCx");
+
+  o._rootCx = root;
+  assert.equal(o.rootCx(fallback), root, "_rootCx outranks everything");
+
+  // Without a fallback the chain skips straight to _asyncCx.
+  o._rootCx = null; o._pollCx = null;
+  assert.equal(o.rootCx(), asyncCx, "no fallback means _asyncCx");
+
+  o.close();
+});
+
 test("agent-menu-popover scrolls cleanly on short viewports and spawnAction/rgba handle edge cases", async () => {
   const m = await loadMod({ home: ROOT });
   const o = m.make({ loaded: true, offline: "", configReady: true, size: { width: 336, height: 160 }, panelHeight: 160 });

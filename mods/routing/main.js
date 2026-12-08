@@ -72,10 +72,10 @@ class StageView extends View {
       const hadErr = Boolean(host._stageRenderError);
       host._stageRenderError = err || new Error("Stage render error");
       if (!hadErr) {
-        const scheduleCx = host._rootCx || host._pollCx || host._asyncCx;
+        const scheduleCx = host.rootCx();
         const retryRender = (/** @type {any} */ cx2) => {
           if (host._closed) return;
-          const notifyCx = host._rootCx || host._pollCx || cx2 || host._asyncCx;
+          const notifyCx = host.rootCx(cx2);
           try { notifyCx?.notify?.(); } catch (_) {}
         };
         try {
@@ -368,9 +368,18 @@ export default class Routing extends View {
     return false;
   }
 
+  /**
+   * Single resolution point for the context used to drive root-level work:
+   * root view cx, then poll cx, then an optional fallback, then async cx.
+   * @param {any} [fallbackCx]
+   */
+  rootCx(fallbackCx = null) {
+    return this._rootCx || this._pollCx || fallbackCx || this._asyncCx;
+  }
+
   /** @param {any} [fallbackCx] */
   ensureFrameTimer(fallbackCx) {
-    const hostCx = this._rootCx || this._pollCx || fallbackCx || this._asyncCx;
+    const hostCx = this.rootCx(fallbackCx);
     if (this._closed || this.demo || this.offline || !hostCx?.timer?.every || this._frameTimerActive) return;
     const onTick = (/** @type {any} */ cx2) => {
       if (!this._rootCx) this._rootCx = cx2;
@@ -504,7 +513,7 @@ export default class Routing extends View {
   notifyStage(cx) {
     if (this._closed || !this._stageEntity) return false;
     try {
-      const hostCx = this._rootCx || this._pollCx || cx || this._asyncCx;
+      const hostCx = this.rootCx(cx);
       if (typeof hostCx?.notify !== "function") return false;
       hostCx.notify(this._stageEntity);
       return true;
@@ -520,7 +529,7 @@ export default class Routing extends View {
    */
   notifyAll(cx, fromStage = false) {
     if (this._closed) return;
-    const rootCx = this._rootCx || this._pollCx || this._asyncCx;
+    const rootCx = this.rootCx();
     if (fromStage) {
       try { cx?.notify?.(); } catch (_) {}
       if (rootCx && rootCx !== cx) {
@@ -867,7 +876,7 @@ export default class Routing extends View {
       }
     };
     if (trySpawn(cx, true)) return;
-    const fallbackCx = this._rootCx || this._pollCx || this._asyncCx;
+    const fallbackCx = this.rootCx();
     if (fallbackCx && fallbackCx !== cx && trySpawn(fallbackCx, true)) return;
     void run(fallbackCx || cx).catch(() => {});
   }

@@ -112,7 +112,6 @@ export const stageMethods = {
     if (W === undefined) W = this.size.width || 336;
     const ax = W < 280 ? 2 : 5;
     if (agentW == null) {
-      const AGENT_CHROME = 29;
       const agentNeed = (this.agents || []).reduce(
         (m, a) => Math.max(m, AGENT_CHROME + this.estTextW(agentLabel(a?.id), 11, true)), 56);
       const agentMax = Math.min(104, Math.max(76, Math.round(W * 0.28)));
@@ -1029,7 +1028,7 @@ export const stageMethods = {
           if (isOn) {
             this.hoveredAgent = a.id;
             if (canCli && (prev !== a.id || !this._agentPrefetchTimer)) {
-              this.scheduleAgentMenuPrefetch?.(a.id, this._rootCx || this._pollCx || this._asyncCx || cx2);
+              this.scheduleAgentMenuPrefetch?.(a.id, this.rootCx() || cx2);
             }
           } else {
             if (prev === a.id) this.hoveredAgent = null;
