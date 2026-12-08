@@ -9,6 +9,14 @@ together at one version.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Icon parity audit follow-ups (`mods/routing/utils.js`, `tests/stage.test.mjs`, `tests/quota.test.mjs`)**: `pi-desktop` is no longer a `CLI_AGENT_ALIASES` entry pointing at `pi`, so it stays its own CLI (`resolveCliAgent("pi-desktop") === "pi-desktop"`) with its own `pi-desktop.png` icon and a distinct `Pi Desktop` label instead of borrowing Pi's model list and config; the client/relay display regexes added with the icon backfill (`deepseek-harness`, `qwenpaw`, `cherrystudio`, `302ai`, `lmstudio`, …) moved out of the exported `ICON_PATTERNS` into an internal `EXTRA_ICON_PATTERNS` consulted only as the last step of `resolveIconNameRaw()`, so `quotaFamilies()` aggregates pools over the pre-backfill model-family baseline again and `DeepSeek`/`DeepSeek-Harness` (and `Qwen`/`QwenPaw`) pools no longer split into separate families; the alias fallback in `resolveIconNameRaw()` is now reachable because the same-target `BUILTIN_ICONS` duplicate entries (`claude-code`, `claudecode`, `cc`, `gemini-cli`, `agy-cli`, `deepseek-harness`, `oc`, `factory`) were removed — all alias results are unchanged; `kirocrew` no longer forces `kiro-color` and follows upstream Magpie's `generic` mapping (`kiro` keeps its own icon); the icon asset regression test now also walks `mods/routing/icons/` in reverse (every disk `.png` in `PNG_ICONS`, every disk `.svg` in `MONO_SVGS`, a same-named PNG colour source, or a known panel UI glyph).
+
+### Added
+
+- **DeepSeek Harness (`dsh`) client icon & full Magpie agent/provider icon parity (`mods/routing/icons/*`, `mods/routing/utils.js`)**: added a dedicated `64×64` `dsh-color.png` app icon for DeepSeek Harness (`dsh` / `deepseek-harness`) and backfilled 146 missing Magpie agent and provider icons (90 `64×64` color PNGs + 56 monochrome SVGs) covering CLI agents (`zed`, `vscode`, `raycast`, `obsidian`, `hermes`, `droid`, `qoder`, `cherrystudio`, `deveco`, `mimocode`, `commandcode`, `openclaw`, `qwenpaw`, etc.) and vendor/relay/local presets (`302ai`, `lmstudio`, `llamacpp`, `nebius`, `zai`, `modelscope`, etc.); added `CLI_AGENT_ALIASES` fallback in `resolveIconName()` so aliases (`cc`, `oc`, `claudecode`, `gemini-cli`) resolve to their canonical icons, and expanded `AGENT_LABELS` and `CLI_AGENTS` to match current Magpie agents.
+
 ## [0.16.8] - 2026-12-08
 
 ### Performance

@@ -133,6 +133,19 @@ test("nothing to tell apart: the plain reading stays", () => {
   assert.equal(fams([W("gemini-4-carbon", 0, "t"), W("claude-opus", 100, "t")]), null, "per-model meters are not pools");
 });
 
+test("client display rules never split a model family into two pools", () => {
+  // A DeepSeek-Harness client or a QwenPaw client beside its own vendor stays one
+  // family: the display-only regexes are never consulted for pool aggregation.
+  const ds = fams([...pool("DeepSeek", 97, 87), ...pool("DeepSeek-Harness", 90, 80)]);
+  assert.equal(ds, null, "DeepSeek + DeepSeek-Harness stay one family, not two");
+  const qw = fams([...pool("Qwen", 97, 87), ...pool("QwenPaw", 90, 80)]);
+  assert.equal(qw, null, "Qwen + QwenPaw stay one family, not two");
+  // A distinct family still reads as a pair beside one of these pools.
+  assert.deepEqual(fams([...pool("DeepSeek", 97, 87), ...pool("DeepSeek-Harness", 90, 80), ...pool("Gemini", 60, 40)]),
+    [[G, "60% · 40%"], ["deepseek-color", "90% · 80%"]],
+    "Gemini first, DeepSeek family one entry read by its tightest pool");
+});
+
 // --- the gateway's reply, through the panel ------------------------------------
 
 const reply = fs.readFileSync(path.join(ROOT, "tests/fixtures/quotas.json"), "utf8");

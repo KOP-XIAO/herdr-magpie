@@ -1613,6 +1613,42 @@ test("CLI controls enforce configReady, loopback baseUrl/remote target, and CLI 
   await slowOpen;
   assert.equal(o.agentMenu, currentMenu);
   assert.equal(o.agentMenu.cliAgent, "claude");
+
+  // 4. "pi-desktop" is its own CLI, not an alias of "pi": the pill's ⋯ click
+  // passes the agent id through to the real CLI token 'pi-desktop', for both the
+  // model read and the model write, never the bare 'pi' token. One panel and one
+  // command recorder cover both directions.
+  const piDesktopCmds = [];
+  const mPi = await loadMod({
+    home: ROOT,
+    exec: async (_cmd, args) => {
+      const raw = args.join(" ");
+      piDesktopCmds.push(raw);
+      if (raw.includes("'models' 'pi-desktop'")) {
+        return { code: 0, stdout: "  Pi Desktop\n  pi-desktop/sonnet  Pi Sonnet  low/high\n" };
+      }
+      if (raw.includes("'pi-desktop' 'pi-desktop/sonnet'")) return { code: 0, stdout: "" };
+      if (raw.includes("'pi-desktop'")) return { code: 0, stdout: "  Pi Desktop  sonnet  ·  effort high  ~/.pi/config.json\n" };
+      return { code: 0, stdout: "" };
+    },
+  });
+  const oPi = mPi.make({ loaded: true, offline: "", configReady: true, size: { width: 320, height: 480 } });
+  oPi.agents = [{ id: "pi-desktop", color: "#849e4a" }];
+  oPi.hoveredAgent = "pi-desktop";
+  mPi.cx.spawns.length = 0; // drop the boot poll task; it can reset an opened menu
+  const pillTree = oPi.render(mPi.cx);
+  const menuBtn = find(pillTree, "agent-menu-btn-pi-desktop");
+  assert.notEqual(menuBtn, null, "the hovered pi-desktop pill carries the ⋯ quick-switch button");
+  menuBtn.__node.args.on_click({}, mPi.cx);
+  while (mPi.cx.spawns.length) await mPi.cx.spawns.shift()(mPi.cx);
+  assert.equal(oPi.agentMenu?.cliAgent, "pi-desktop", "clicking ⋯ opens the menu for pi-desktop itself");
+  assert.ok(piDesktopCmds.some((s) => s.includes("'models' 'pi-desktop'")), "the clicked pill reads pi-desktop's models, not pi's");
+
+  // Same panel, same recorder: the write also targets pi-desktop, never bare pi
+  await oPi.setAgentModel("pi-desktop", "pi-desktop/sonnet", mPi.cx);
+  assert.ok(piDesktopCmds.some((s) => s.includes("'pi-desktop' 'pi-desktop/sonnet'")), "the model write goes to pi-desktop");
+  assert.equal(piDesktopCmds.some((s) => /'pi'/.test(s)), false, "no CLI call ever targets bare 'pi'");
+  oPi.close();
 });
 
 test("a failed busy-state sleep clears the quota refresh slot and permits a retry", async () => {
@@ -10233,4 +10269,115 @@ test("agent-menu-popover scrolls cleanly on short viewports and spawnAction/rgba
     process.off("unhandledRejection", onRej);
     o.close();
   }
+});
+
+test("DeepSeek Harness (dsh) and backfilled Magpie agent/provider icons resolve cleanly to bundled assets", async () => {
+  const utilsSrc = fs.readFileSync(path.join(ROOT, "mods/routing/utils.js"), "utf8")
+    .replace(/^import .*$/m, "const div=()=>{}, svg=()=>{}, image=()=>{};");
+  const u = await import(`data:text/javascript;base64,${Buffer.from(utilsSrc).toString("base64")}`);
+  const iconDir = path.join(ROOT, "mods/routing/icons");
+
+  // 1. Every registered icon asset exists on disk
+  for (const name of u.PNG_ICONS) {
+    assert.ok(fs.existsSync(path.join(iconDir, `${name}.png`)), `missing PNG asset for PNG_ICONS entry: ${name}.png`);
+  }
+  for (const name of u.MONO_SVGS) {
+    assert.ok(fs.existsSync(path.join(iconDir, `${name}.svg`)), `missing SVG asset for MONO_SVGS entry: ${name}.svg`);
+  }
+
+  // 1b. Reverse walk: every asset on disk is registered. A .png basename must be
+  // in PNG_ICONS; a .svg basename must be in MONO_SVGS or be the colour source
+  // draft of a same-named PNG (kept for iconNamed()), or be one of the panel's
+  // UI glyphs (bell/eye/chevron/sync/refresh/magpie-l), which are chrome, not
+  // provider icons and are never in either registry.
+  const UI_GLYPH_SVGS = new Set(["bell", "bell-off", "chevron-down", "eye", "eye-off", "magpie-l", "refresh", "server", "sync", "update"]);
+  for (const file of fs.readdirSync(iconDir)) {
+    if (file.endsWith(".png")) {
+      assert.ok(u.PNG_ICONS.has(file.slice(0, -4)), `unregistered PNG on disk: ${file}`);
+    } else if (file.endsWith(".svg")) {
+      const base = file.slice(0, -4);
+      assert.ok(u.MONO_SVGS.has(base) || u.PNG_ICONS.has(base) || UI_GLYPH_SVGS.has(base),
+        `unregistered SVG on disk: ${file}`);
+    }
+  }
+
+  // 2. Every BUILTIN_ICONS & ICON_PATTERNS target is registered in PNG_ICONS or MONO_SVGS
+  for (const [k, target] of Object.entries(u.BUILTIN_ICONS)) {
+    assert.ok(u.PNG_ICONS.has(target) || u.MONO_SVGS.has(target), `BUILTIN_ICONS[${k}] -> ${target} not registered`);
+  }
+  for (const [re, target] of u.ICON_PATTERNS) {
+    assert.ok(u.PNG_ICONS.has(target) || u.MONO_SVGS.has(target), `ICON_PATTERNS[${re}] -> ${target} not registered`);
+  }
+
+  // 2b. EXTRA_ICON_PATTERNS is private (split out of ICON_PATTERNS) but its display
+  // rules must still resolve via the public resolveIconName() and land on a
+  // registered icon. Prefix each client id so a broad ICON_PATTERNS rule (e.g.
+  // /deepseek/ or /qwen/) cannot mask them; EXTRA_ICON_PATTERNS must win.
+  // This keeps EXTRA_ICON_PATTERNS private and the ICON_PATTERNS baseline above
+  // unchanged while restoring coverage of these display-rule targets.
+  for (const [id, expected] of [
+    ["my-deepseek-harness", "dsh-color"],
+    ["my-qwenpaw", "qwenpaw"],
+    ["my-cherrystudio", "cherrystudio-color"],
+    ["my-cherryin", "cherryin-color"],
+    ["my-302ai", "ai302-color"],
+    ["my-modelscope", "modelscope-color"],
+    ["my-lmstudio", "lmstudio"],
+    ["my-llamacpp", "llamacpp"],
+    ["my-nebius", "nebius"],
+    ["my-huaweicloud", "huaweicloud-color"],
+    ["my-baiducloud", "baiducloud-color"],
+    ["my-voyage", "voyage-color"],
+    ["my-vllm", "vllm-color"],
+    ["my-xinference", "xinference-color"],
+    ["my-upstage", "upstage-color"],
+    ["my-venice", "venice-color"],
+    ["my-gmicloud", "gmicloud"],
+    ["my-gpustack", "gpustack"],
+    ["my-mlx-serve", "mlx-serve"],
+    ["my-omlx", "omlx"],
+  ]) {
+    const resolved = u.resolveIconName(id);
+    assert.equal(resolved, expected, `resolveIconName(${id}) should hit EXTRA_ICON_PATTERNS target ${expected}`);
+    assert.ok(u.PNG_ICONS.has(resolved) || u.MONO_SVGS.has(resolved),
+      `EXTRA_ICON_PATTERNS target for ${id} (${resolved}) not registered`);
+  }
+
+  // 3. All CLI_AGENTS and CLI_AGENT_ALIASES except the 6 upstream-generic tools resolve to non-generic icons
+  // (kirocrew joins the set: upstream Magpie maps it to `generic` explicitly)
+  const upstreamGeneric = new Set(["ante", "kirocrew", "newmax", "openpencil", "paseo", "pencil"]);
+  for (const id of [...u.CLI_AGENTS, ...Object.keys(u.CLI_AGENT_ALIASES)]) {
+    if (upstreamGeneric.has(id)) continue;
+    const resolved = u.resolveIconName(id);
+    assert.notEqual(resolved, "generic", `CLI agent "${id}" should resolve to a bundled icon`);
+  }
+  assert.equal(u.resolveIconName("kirocrew"), "generic", "kirocrew follows upstream Magpie's generic mapping");
+  assert.equal(u.resolveIconName("kiro-crew"), "generic", "kiro-crew follows kirocrew to generic");
+  assert.equal(u.resolveIconName("kiro"), "kiro-color", "kiro keeps its own icon");
+  assert.equal(u.resolveIconName("pi-desktop"), "pi-desktop", "pi-desktop is its own CLI with its own icon, not an alias of pi");
+  assert.equal(u.resolveCliAgent("pi-desktop"), "pi-desktop");
+  assert.equal(u.resolveCliAgent("pi"), "pi");
+  assert.notEqual(u.AGENT_LABELS["pi-desktop"], u.AGENT_LABELS["pi"], "Pi Desktop and Pi are distinguishable labels");
+  assert.equal(u.resolveIconName("dsh"), "dsh-color");
+  assert.equal(u.resolveIconName("deepseek-harness"), "dsh-color");
+  assert.equal(u.resolveIconName("my-deepseek-harness"), "dsh-color", "prefixed deepseek-harness is not stolen by /deepseek/");
+  assert.equal(u.resolveIconName("ds-bot"), "deepseek-color");
+  assert.equal(u.resolveIconName("cc"), "claudecode-color");
+  assert.equal(u.resolveIconName("oc"), "opencode");
+  assert.equal(u.resolveIconName("zed"), "zed");
+  assert.equal(u.resolveIconName("qwenpaw"), "qwenpaw");
+  assert.equal(u.resolveIconName("302ai"), "ai302-color");
+  assert.equal(u.resolveIconName("lmstudio"), "lmstudio");
+  assert.equal(u.resolveIconName("zai"), "zai");
+
+  // 4. Stage left-column pill renders dsh-color.png and DSH label
+  const m = await loadMod();
+  const o = m.make({ loaded: true, offline: "", size: { width: 320, height: 480 } });
+  o.agents = [{ id: "dsh", color: "#00a6b0" }];
+  o.accounts = [{ key: "kimi", name: "Kimi Code", model: "k3.1-pro" }];
+  o.routes.set(1, { id: 1, agent: "dsh", model: "k3.1-pro", done: false, tries: [{ id: "kimi", name: "Kimi Code", done: false }] });
+  const tree = o.render(m.cx);
+  assert.deepEqual(texts(find(tree, "agent-icon-dsh")), ["mods/routing/icons/dsh-color.png"]);
+  assert.ok(texts(find(tree, "agent-pill-dsh")).includes("DSH"));
+  o.close();
 });
