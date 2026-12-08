@@ -1471,3 +1471,129 @@ test("pack 2 UX polish: narrow Requests header keeps toggle-masked unclipped, of
   assert.deepEqual(texts(find(o.render(cx), "start-magpie-error")), ["/Users/alice/secret boom"]);
   o.close();
 });
+
+test("retained RequestsView skips row rebuilds and layout() FFI on quota hover/menu toggles while updating immediately on routes, pill/source/status filters, and row expand", async () => {
+  let layoutCalls = 0;
+  const layoutDoc = {
+    id: "root",
+    children: [{ id: "panel", hidden: false, children: [{ id: "body", type: "stack", active: "routing", children: [{ id: "routing", content: { mod: "routing" } }] }] }],
+  };
+  const m = await loadMod({
+    home: ROOT,
+    window: () => ({ platform: "linux", visible: true, active: true }),
+    layout: () => { layoutCalls += 1; return layoutDoc; },
+    exec: async (_cmd, args = []) => {
+      const s = args.join(" ");
+      if (s.includes("'models' 'codex'")) return { code: 0, stdout: "  codex/gpt-5  GPT-5  low/high\n", stderr: "" };
+      if (s.includes("'codex'")) return { code: 0, stdout: "  Codex  gpt-5  ·  effort high\n", stderr: "" };
+      return { code: 0, stdout: "", stderr: "" };
+    },
+  });
+
+  const ents = [];
+  let rootTree = null, rootRenders = 0, stageRenders = 0, reqRenders = 0, released = 0;
+  let o = null;
+  const makeChildCx = (ent) => ({
+    stops: 0,
+    stop_propagation() { this.stops += 1; },
+    write_to_clipboard: (txt) => m.cx.write_to_clipboard(txt),
+    notify: (target) => (target ? m.cx.notify(target) : ent.rerender()),
+    spawn: (fn, opts) => m.cx.spawn(fn, opts),
+    timer: m.cx.timer,
+  });
+  m.cx.new_view = (Cls, initProps) => {
+    const ent = {
+      view: null,
+      cx: null,
+      tree: null,
+      set_props(nextProps) { this.view.update?.(nextProps); },
+      rerender() {
+        if (Cls.name === "StageView") stageRenders += 1;
+        if (Cls.name === "RequestsView") reqRenders += 1;
+        this.tree = this.view.render(this.cx);
+        return this.tree;
+      },
+      release() { released += 1; return true; },
+    };
+    ent.cx = makeChildCx(ent);
+    ent.view = new Cls(initProps);
+    ent.view.init?.(initProps, ent.cx);
+    ents.push(ent);
+    return ent;
+  };
+  const renderRoot = () => {
+    rootRenders += 1;
+    rootTree = o.render(m.cx);
+    return rootTree;
+  };
+  m.cx.notify = (target) => {
+    if (target && ents.includes(target)) target.rerender();
+    else { m.cx.redraws += 1; if (o) renderRoot(); }
+  };
+
+  o = m.make({ loaded: true, configReady: true, offline: "", pid: 77, seq: 1, quotaOpen: false });
+  assert.ok(o._stageEntity && o._requestsEntity, "init() mounts retained StageView and RequestsView");
+  o.quotas = o.groupQuotaEntries([
+    { provider: "codex", name: "Codex", user: "a@ex.com", windows: [{ name: "5 hours", remaining: 82 }] },
+  ], Date.now());
+
+  // 1. Route snapshot arrival updates StageView + RequestsView + root immediately.
+  o.applyTraceSnapshot({
+    object: "trace",
+    pid: 77,
+    seq: 2,
+    totals: { requests: 2, rerouted: 0, errors: 1 },
+    routes: [
+      { id: 11, agent: "codex", provider: "openai", model: "gpt-5", conv: "conv-a", done: true, status: 200, ms: 420, tokens: 120, time: new Date().toISOString(), tries: [{ id: "openai", name: "OpenAI", done: true, status: 200 }] },
+      { id: 12, agent: "claude", provider: "anthropic", model: "claude-4", conv: "conv-b", done: true, status: 502, ms: 900, tokens: 30, time: new Date().toISOString(), tries: [{ id: "anthropic", name: "Anthropic", done: true, status: 502 }] },
+    ],
+  }, m.cx);
+  assert.ok(find(o._requestsEntity.tree, "req-row-11") && find(o._requestsEntity.tree, "req-row-12"));
+  assert.equal(layoutCalls, 1, "initial render probes layout() once and populates _visCache");
+
+  // 2. Quota hover and opening/closing menus redraw root Routing without rebuilding RequestsView or calling layout().
+  const reqMark = reqRenders, rootMark = rootRenders;
+  find(rootTree, "quota-chip-codex").__node.args.on_hover(true, m.cx);
+  assert.notEqual(find(rootTree, "quota-hover-card"), null);
+  find(rootTree, "quota-chip-codex").__node.args.on_hover(false, m.cx);
+  assert.equal(find(rootTree, "quota-hover-card"), null);
+  find(rootTree, "gateway-toggle").__node.args.on_click({ stop_propagation() {} }, m.cx);
+  assert.notEqual(find(rootTree, "gateway-menu-popover"), null);
+  o.closeMenus(m.cx);
+  assert.equal(find(rootTree, "gateway-menu-popover"), null);
+  await o.openAgentMenu("codex", 0, m.cx);
+  assert.notEqual(find(rootTree, "agent-menu-popover"), null);
+  o.closeMenus(m.cx);
+  assert.ok(rootRenders >= rootMark + 6, "quota hover and menu toggles redraw root Routing");
+  assert.equal(reqRenders, reqMark, "RequestsView rows are never rebuilt on quota hover or menu open/close");
+  assert.equal(layoutCalls, 1, "root redraws reuse _visCache without synchronous layout() FFI calls");
+
+  // 3. Stage pill click, header status filter click, and source bar click immediately update #requests-list.
+  find(o._stageEntity.tree, "agent-pill-codex").__node.args.on_click({}, o._stageEntity.cx);
+  assert.ok(find(o._requestsEntity.tree, "req-row-11") && !find(o._requestsEntity.tree, "req-row-12"));
+  assert.deepEqual(texts(find(rootTree, "clear-filter")), ["Codex", "×"]);
+  find(rootTree, "clear-filter").__node.args.on_click({}, m.cx);
+  assert.ok(find(o._requestsEntity.tree, "req-row-11") && find(o._requestsEntity.tree, "req-row-12"));
+
+  find(rootTree, "filter-errors").__node.args.on_click({}, m.cx);
+  assert.ok(!find(o._requestsEntity.tree, "req-row-11") && find(o._requestsEntity.tree, "req-row-12"));
+  find(rootTree, "filter-errors").__node.args.on_click({}, m.cx);
+
+  find(o._requestsEntity.tree, "req-src-11").__node.args.on_click({ stop_propagation() {} }, o._requestsEntity.cx);
+  assert.ok(find(o._requestsEntity.tree, "req-row-11") && !find(o._requestsEntity.tree, "req-row-12"));
+  assert.notEqual(find(rootTree, "clear-filter-source-swatch"), null);
+  find(rootTree, "clear-filter").__node.args.on_click({}, m.cx);
+
+  // 4. Row expand click locally redraws RequestsView only (zero root redraw), and detail Copy timer resets in RequestsView.
+  const rootBeforeExpand = rootRenders;
+  find(o._requestsEntity.tree, "req-row-11").__node.args.on_click({}, o._requestsEntity.cx);
+  assert.equal(rootRenders, rootBeforeExpand, "expanding a request row does not redraw root Routing");
+  assert.notEqual(find(o._requestsEntity.tree, "req-detail-11"), null);
+  find(o._requestsEntity.tree, "detail-copy-11").__node.args.on_click({ stop_propagation() {} }, o._requestsEntity.cx);
+  assert.equal(texts(find(o._requestsEntity.tree, "detail-copy-11")).join(""), "Copied");
+  m.cx.advance(1500);
+  assert.equal(texts(find(o._requestsEntity.tree, "detail-copy-11")).join(""), "Copy");
+
+  o.close();
+  assert.equal(released, 2);
+});

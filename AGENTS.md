@@ -1,4 +1,5 @@
 # herdr-magpie Rules
+档位：L2
 
 ## Release & Versioning
 

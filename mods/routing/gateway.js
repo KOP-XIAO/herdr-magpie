@@ -362,6 +362,7 @@ export const gatewayMethods = {
       const errText = this.masked ? redactDiagnosticText(rawErr) : rawErr;
       this.offline = `demo.json: ${errText.slice(0, 160)}`;
       this._stageRenderError = null;
+      this._requestsRenderError = null;
       try { cx?.notify?.(); } catch (_) {}
       return;
     }
@@ -451,6 +452,7 @@ export const gatewayMethods = {
     this.offline = "";
     this.startGatewayError = null;
     this._stageRenderError = null;
+    this._requestsRenderError = null;
     this.notifyAll(cx);
   },
 
@@ -514,9 +516,10 @@ export const gatewayMethods = {
     this.pid = null;
     this.loaded = false;
     this.failCount = 0;
-    const hadStageErr = Boolean(this._stageRenderError);
+    const hadStageErr = Boolean(this._stageRenderError || this._requestsRenderError);
     this.offline = "Connecting to Magpie…";
     this._stageRenderError = null;
+    this._requestsRenderError = null;
     this.startGatewayError = null;
     this.providerIcons = new VersionedIconMap(this.localProviderIcons);
     this.dragProvider = null;
@@ -558,6 +561,7 @@ export const gatewayMethods = {
     this.wakeBackoff();
     this.wakeQuotaSleep();
     this.notifyStage(cx);
+    this.notifyRequests?.(cx);
     if (hadStageErr && !this._closed) {
       try { cx?.notify?.(); } catch (_) {}
     }
@@ -686,6 +690,7 @@ export const gatewayMethods = {
       || toStart.length > 0;
     if (reconnected || snapshotMoved) {
       this._stageRenderError = null;
+      this._requestsRenderError = null;
     }
     if (panelVisible) {
       this.notifyAll(cx);
@@ -722,6 +727,7 @@ export const gatewayMethods = {
         if (this.configError || !parseDirectGatewayUrl(this.baseUrl).ok) {
           this.offline = "Invalid gateway configuration";
           this._stageRenderError = null;
+          this._requestsRenderError = null;
           this.loaded = false;
           if (this.agentMenu) {
             this.agentMenuGen += 1;
@@ -787,6 +793,7 @@ export const gatewayMethods = {
             }
             this.offline = `${scope} trace error: ${String(detail).slice(0, 240)}`;
             this._stageRenderError = null;
+            this._requestsRenderError = null;
             this.loaded = false;
             if (this.agentMenu) {
               this.agentMenuGen += 1;
@@ -930,6 +937,7 @@ export const gatewayMethods = {
         await this.loadDemo(cx3);
         if (this._closed) return;
         this._stageRenderError = null;
+        this._requestsRenderError = null;
         this.notifyAll(cx3);
       });
       return;
@@ -940,6 +948,7 @@ export const gatewayMethods = {
         const res = await this.retryGateway(cx3);
         if (this._closed) return;
         this._stageRenderError = null;
+        this._requestsRenderError = null;
         this.notifyAll(cx3);
         return res;
       });
@@ -950,6 +959,7 @@ export const gatewayMethods = {
       await Promise.allSettled([this.refreshAll(cx3), this.fetchQuotas(cx3)]);
       if (this._closed) return;
       this._stageRenderError = null;
+      this._requestsRenderError = null;
       this.notifyAll(cx3);
     });
   },
@@ -1034,7 +1044,7 @@ export const gatewayMethods = {
     } else if (!this.demo) {
       this.spawnAction(cx, (/** @type {any} */ cx3) => this.loadHcMachines(cx3));
     }
-    if (stageHoverCleared) this.notifyAll(cx);
+    if (stageHoverCleared) this.notifyRootAndStage(cx);
     else {
       try { cx?.notify?.(); } catch (_) {}
     }
@@ -1643,6 +1653,7 @@ export const gatewayMethods = {
     this.failCount = 0;
     this.offline = "Connecting to Magpie…";
     this._stageRenderError = null;
+    this._requestsRenderError = null;
     if (!this._closed) {
       try { cx?.notify?.(); } catch (_) {}
     }
@@ -2087,11 +2098,7 @@ export const gatewayMethods = {
     };
     const notifyMenu = () => {
       if (this._closed) return;
-      this.notifyAll(cx);
-      const rootCx = this.rootCx();
-      if (rootCx && rootCx !== cx) {
-        try { rootCx.notify?.(); } catch (_) {}
-      }
+      this.notifyRootAndStage(cx);
     };
     notifyMenu();
     const focusMenu = () => {

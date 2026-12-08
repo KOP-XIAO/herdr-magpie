@@ -1036,7 +1036,7 @@ export const stageMethods = {
           }
           if (prev !== this.hoveredAgent) {
             if (this.stageStyle === "stream" && this.isPanelVisible()) this.ensureFrameTimer();
-            this.notifyAll(cx2, Boolean(this._stageEntity));
+            this.notifyRootAndStage(cx2, Boolean(this._stageEntity));
           }
         })
         .when(canCli, el => el.on_mouse_down("right", (_e, cx2) => {
@@ -1101,7 +1101,7 @@ export const stageMethods = {
           else if (prev === a.key) this.hoveredAcct = null;
           if (prev !== this.hoveredAcct) {
             if (this.stageStyle === "stream" && this.isPanelVisible()) this.ensureFrameTimer();
-            this.notifyAll(cx2, Boolean(this._stageEntity));
+            this.notifyRootAndStage(cx2, Boolean(this._stageEntity));
           }
         })
         .on_click((_, cx2) => {
