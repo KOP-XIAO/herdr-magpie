@@ -493,7 +493,7 @@ export const quotaMethods = {
           acctPlan,
           acctLabel: (labelCounts.get(baseLbl) || 0) > 1 ? `${baseLbl} #${seenIdx}` : baseLbl,
           dotColor: q.left != null
-            ? (q.left < 10 ? pal.err : q.left < 30 ? pal.pulse : pal.okDot)
+            ? (q.left < 10 ? pal.err : q.left < 30 ? pal.warn : pal.okDot)
             : (q.error && !q.balance ? pal.err : pal.okDot),
           safeAlias: this.safeAcctAlias(q),
           badge: (() => {

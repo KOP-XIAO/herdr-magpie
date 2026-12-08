@@ -181,13 +181,13 @@ export const stageMethods = {
         const rowInnerW = Math.max(0, acctW - BORDER - PAD_X * 2 - DIVIDER_W);
         if (spec.pillNameW + spec.pillModelW <= rowInnerW) {
           rowModelMax = spec.pillModelW;
-          rowNameMax = Math.max(spec.nameW, rowInnerW - spec.pillModelW);
+          rowNameMax = Math.max(0, rowInnerW - rowModelMax);
         } else {
           const halfModel = Math.ceil(rowInnerW * 0.50);
           const halfName = Math.max(0, rowInnerW - halfModel);
           if (spec.pillNameW <= halfName) {
-            rowNameMax = Math.min(spec.nameW, halfName);
-            rowModelMax = Math.max(0, rowInnerW - spec.pillNameW);
+            rowNameMax = spec.pillNameW;
+            rowModelMax = Math.max(0, rowInnerW - rowNameMax);
           } else if (spec.pillModelW <= halfModel) {
             rowModelMax = spec.pillModelW;
             rowNameMax = Math.max(0, rowInnerW - rowModelMax);

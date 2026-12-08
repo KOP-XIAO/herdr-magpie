@@ -510,8 +510,16 @@ export const requestMethods = {
     const plW = gW < 270 ? 15 : 17;
     const srcFilteredRow = Boolean(base.src.rawId && this.selectedSource === base.src.rawId);
     const showSrcBar = showRowSourceBar && Boolean(base.src.rawId);
-    const srcTagW = (showSrcBar ? 8 : 0)
-      + (base.src.kindLabel ? (this.estTextW(base.src.kindLabel, 8.5, true) + 13) : 0);
+    // Source badge row width, counted from the outer container gap through the
+    // actual children: 5px gap to the badge group, src bar (3px inner bar /
+    // 4px when selected + px(2) padding = 7/8px), kind chip (text px(4.5)
+    // padding + 2px border + 5px gap to the next node), and 3px group gap when
+    // both are present. No badges -> 0; src only -> 12/13; kind only ->
+    // textW + 16; both -> textW + 27 (selected bar) / 26.
+    const srcTagW = (!showSrcBar && !base.src.kindLabel) ? 0
+      : 5 + (showSrcBar ? (srcFilteredRow ? 8 : 7) : 0)
+        + (base.src.kindLabel ? (this.estTextW(base.src.kindLabel, 8.5, true) + 11) : 0)
+        + (showSrcBar && base.src.kindLabel ? 3 : 0);
     const line2AvailW = Math.max(76, Math.max(100, rowInnerW - plW) - srcTagW);
     const statW = this.estTextW(base.statDone, 10, false);
     const remShown = (!masked && base.shown) ? (line2AvailW - statW - 8) : 0;
@@ -618,8 +626,12 @@ export const requestMethods = {
       const line2W = Math.max(100, rowInnerW - plW);
       srcFilteredRow = Boolean(src.rawId && this.selectedSource === src.rawId);
       showSrcBar = showRowSourceBar && Boolean(src.rawId);
-      const srcTagW = (showSrcBar ? 8 : 0)
-        + (src.kindLabel ? (this.estTextW(src.kindLabel, 8.5, true) + 13) : 0);
+      // Same per-combination badge-row width as doneRowModel (5px outer gap,
+      // src bar 7/8px, kind chip textW + 11 + 5px next-node gap, 3px group gap).
+      const srcTagW = (!showSrcBar && !src.kindLabel) ? 0
+        : 5 + (showSrcBar ? (srcFilteredRow ? 8 : 7) : 0)
+          + (src.kindLabel ? (this.estTextW(src.kindLabel, 8.5, true) + 11) : 0)
+          + (showSrcBar && src.kindLabel ? 3 : 0);
       const line2AvailW = Math.max(76, line2W - srcTagW);
       const statW = this.estTextW(stat, 10, false);
       const fbRem = line2AvailW - statW - 14;

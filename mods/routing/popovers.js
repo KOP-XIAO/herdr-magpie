@@ -778,7 +778,7 @@ export const popoverMethods = {
         const planTxt = q.plan ? String(q.plan).replace(/\b([a-z])([a-z]*)\b/g, (_, a, b) => a.toUpperCase() + b) : "";
         const showPlan = planTxt && planTxt.toLowerCase() !== lbl.toLowerCase();
         const dotCol = q.left != null
-          ? (q.left < 10 ? pal.err : q.left < 30 ? pal.pulse : pal.okDot)
+          ? (q.left < 10 ? pal.err : q.left < 30 ? pal.warn : pal.okDot)
           : (q.error && !q.balance ? pal.err : pal.okDot);
         const wins = (q.windows || []).filter((/** @type {any} */ w) => !w.text).slice(0, 4);
         const winRows = wins.map((/** @type {any} */ w) => {

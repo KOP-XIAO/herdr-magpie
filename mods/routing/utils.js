@@ -1825,7 +1825,7 @@ export function winLeftValue(w) {
 /**
  * Build unified progress-bar visuals for both the expanded quota panel and collapsed hover card.
  * @param {any} w
- * @param {{ ok: import("gpui-kit").Color, okDot?: import("gpui-kit").Color, warn: import("gpui-kit").Color, pulse?: import("gpui-kit").Color, err: import("gpui-kit").Color }} pal
+ * @param {{ ok: import("gpui-kit").Color, okDot?: import("gpui-kit").Color, warn: import("gpui-kit").Color, err: import("gpui-kit").Color }} pal
  */
 export function quotaWindowBarSpec(w, pal) {
   const left = winLeftValue(w);
@@ -1833,8 +1833,7 @@ export function quotaWindowBarSpec(w, pal) {
   const exhausted = !w?.unlimited && Math.round(left) <= 0;
   const color = w?.unlimited ? pal.ok : left < 10 ? pal.err : left < 30 ? pal.warn : pal.ok;
   const okFill = pal.okDot || pal.ok;
-  const warnFill = pal.pulse || pal.warn;
-  const barColor = w?.unlimited ? okFill : left < 10 ? pal.err : left < 30 ? warnFill : okFill;
+  const barColor = w?.unlimited ? okFill : left < 10 ? pal.err : left < 30 ? pal.warn : okFill;
   const valText = w?.unlimited ? "Unlimited" : exhausted ? "Exhausted" : `${Math.round(left)}%`;
   return { left, frac, exhausted, color, barColor, valText };
 }
