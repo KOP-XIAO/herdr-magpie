@@ -447,7 +447,7 @@ export const popoverMethods = {
     const { compact, shortLabel, tooltip } = this.gatewayToggleSpec(g);
     const open = Boolean(this.gatewayMenuOpen);
     const tone = this.configError ? pal.err : (open ? t.foreground : (compact ? t.dim : t.foreground));
-    const dotColor = this.configError ? pal.err : (this.offline ? t.dim : pal.ok);
+    const dotColor = this.configError ? pal.err : (this.offline ? t.dim : pal.okDot);
     const btn = compact
       ? h_flex().id("gateway-toggle").h_full().px(5).gap(3).items_center().flex_none()
       : h_flex().id("gateway-toggle").h_full().px(6).gap(4).items_center().min_w(0);
@@ -778,16 +778,16 @@ export const popoverMethods = {
         const planTxt = q.plan ? String(q.plan).replace(/\b([a-z])([a-z]*)\b/g, (_, a, b) => a.toUpperCase() + b) : "";
         const showPlan = planTxt && planTxt.toLowerCase() !== lbl.toLowerCase();
         const dotCol = q.left != null
-          ? (q.left < 10 ? pal.err : q.left < 30 ? pal.warn : pal.ok)
-          : (q.error && !q.balance ? pal.err : pal.ok);
+          ? (q.left < 10 ? pal.err : q.left < 30 ? pal.pulse : pal.okDot)
+          : (q.error && !q.balance ? pal.err : pal.okDot);
         const wins = (q.windows || []).filter((/** @type {any} */ w) => !w.text).slice(0, 4);
         const winRows = wins.map((/** @type {any} */ w) => {
-          const { frac, color: col, valText: valTxt } = quotaWindowBarSpec(w, pal);
+          const { frac, color: col, barColor: barCol, valText: valTxt } = quotaWindowBarSpec(w, pal);
           const resetTxt = w.resetsAt ? this.fmtUntil(w.resetsAt) : "";
           return h_flex().items_center().gap(5)
             .child(div().w(68).text_size(8.5).text_color(t.muted).flex_none().truncate().child(w.name || "Window"))
             .child(div().w(64).h(4).rounded(2).bg(t.border).flex_none()
-              .when(frac > 0, (el) => el.child(div().h_full().rounded(2).w(Math.max(2, Math.round(64 * frac))).bg(col))))
+              .when(frac > 0, (el) => el.child(div().h_full().rounded(2).w(Math.max(2, Math.round(64 * frac))).bg(barCol || col))))
             .child(div().text_size(8.5).font_semibold().text_color(col).flex_none().child(valTxt))
             .child(div().flex_1().min_w(2))
             .when(Boolean(resetTxt), (el) => el.child(div().text_size(8).text_color(t.dim).flex_none().child(resetTxt)));

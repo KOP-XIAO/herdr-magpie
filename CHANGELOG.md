@@ -9,6 +9,10 @@ together at one version.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Narrow stage seat-pill truncation, request source-kind contrast & light-theme green status dots (`mods/routing/stage.js`, `mods/routing/requests.js`, `mods/routing/utils.js`, `mods/routing/popovers.js`, `mods/routing/quota.js`)**: calibrated stage seat-pill CoreText sizing via `pillTextW()`, switched `acctPillLayout()` narrow allocation to ~50/50 water-filling fair share, and replaced manual JS `fitText()` + right-side `.max_w()` clipping on `#acct-pill-*` with native GPUI `.truncate()` + flexible `flex_1()` model fill so short seat names like `ChatGPT` stay intact at narrow widths without stranding trailing whitespace. Upgraded non-routing request source-kind chips (`guardian`, `sys`, etc.) in both request rows (`#req-kind-*`) and expanded details (`#detail-kind-*`) to theme-aware high-contrast indigo accents (`#4338CA` light / `#A5B4FC` dark, `8.5px` medium). Added `pal.okDot` (`#16a34a` light / `#34d399` dark) to `statusPalette()` and `barColor` to `quotaWindowBarSpec()` so `4–5px` status dots (`#req-dot-*`, `#gateway-toggle-dot`, try dots, quota dots) and quota bar fills match the rest of the light-theme green palette while keeping `#15803d` WCAG AA text contrast.
+
 ### Changed
 
 - **GPUI `overflow_*_scrollbar()` footgun guard (`scripts/release-check.sh`, `tests/harness.mjs`, `tests/quota.test.mjs`)**: enforced the `AGENTS.md` scrollbar redline structurally by rejecting uncommented `overflow_y_scrollbar()`, `overflow_x_scrollbar()`, and `overflow_scrollbar()` calls in `scripts/release-check.sh`'s `mods/*.js` purity scan and throwing immediately in the `tests/harness.mjs` GPUI element recorder.
