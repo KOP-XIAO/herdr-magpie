@@ -9,6 +9,10 @@ together at one version.
 
 ## [Unreleased]
 
+### Added
+
+- **DeepSeek Harness (`dsh`) client icon & full Magpie agent/provider icon parity (`mods/routing/icons/*`, `mods/routing/utils.js`)**: added a dedicated `64×64` `dsh-color.png` app icon for DeepSeek Harness (`dsh` / `deepseek-harness`) and backfilled 146 missing Magpie agent and provider icons (90 `64×64` color PNGs + 56 monochrome SVGs) covering CLI agents (`zed`, `vscode`, `raycast`, `obsidian`, `hermes`, `droid`, `qoder`, `cherrystudio`, `deveco`, `mimocode`, `commandcode`, `openclaw`, `qwenpaw`, etc.) and vendor/relay/local presets (`302ai`, `lmstudio`, `llamacpp`, `nebius`, `zai`, `modelscope`, etc.); added `CLI_AGENT_ALIASES` fallback in `resolveIconName()` so aliases (`cc`, `oc`, `claudecode`, `gemini-cli`) resolve to their canonical icons, and expanded `AGENT_LABELS` and `CLI_AGENTS` to match current Magpie agents.
+
 ### Changed
 
 - **Internal cleanliness pass (`mods/routing/main.js`, `mods/routing/gateway.js`, `mods/routing/stage.js`, `mods/routing/quota.js`)**: pure internal equivalence convergence with all pixel budgets and dispatch behavior 100% unchanged. Merged the cx-resolution chains onto one `Routing.rootCx(fallbackCx = null)` method preserving the same `_rootCx > _pollCx > fallback > _asyncCx` priority at every site; the two `spawnAction(_rootCx || _pollCx || _asyncCx || cx2, ...)` menu call sites in `stage.js` keep their inline resolution to maintain `_asyncCx` priority over the event `cx2`, and the polling-specific `_pollCx || cx || _asyncCx` chains are untouched. Removed the local `AGENT_CHROME` shadow inside `acctPillLayout()` in favor of the module constant; extracted `QUOTA_CHIP_COUNT_PAD_X` / `QUOTA_CHIP_COUNT_EST_EXTRA` named constants for the collapsed `xN` badge width budget and `QUOTA_MORE_BADGE_RESERVE` for the `+N` overflow badge reserve, keeping all estimated chip widths and pixel budgets identical to before; added a `rootCx()` 4-level priority unit test.

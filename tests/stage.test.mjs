@@ -10234,3 +10234,55 @@ test("agent-menu-popover scrolls cleanly on short viewports and spawnAction/rgba
     o.close();
   }
 });
+
+test("DeepSeek Harness (dsh) and backfilled Magpie agent/provider icons resolve cleanly to bundled assets", async () => {
+  const utilsSrc = fs.readFileSync(path.join(ROOT, "mods/routing/utils.js"), "utf8")
+    .replace(/^import .*$/m, "const div=()=>{}, svg=()=>{}, image=()=>{};");
+  const u = await import(`data:text/javascript;base64,${Buffer.from(utilsSrc).toString("base64")}`);
+  const iconDir = path.join(ROOT, "mods/routing/icons");
+
+  // 1. Every registered icon asset exists on disk
+  for (const name of u.PNG_ICONS) {
+    assert.ok(fs.existsSync(path.join(iconDir, `${name}.png`)), `missing PNG asset for PNG_ICONS entry: ${name}.png`);
+  }
+  for (const name of u.MONO_SVGS) {
+    assert.ok(fs.existsSync(path.join(iconDir, `${name}.svg`)), `missing SVG asset for MONO_SVGS entry: ${name}.svg`);
+  }
+
+  // 2. Every BUILTIN_ICONS & ICON_PATTERNS target is registered in PNG_ICONS or MONO_SVGS
+  for (const [k, target] of Object.entries(u.BUILTIN_ICONS)) {
+    assert.ok(u.PNG_ICONS.has(target) || u.MONO_SVGS.has(target), `BUILTIN_ICONS[${k}] -> ${target} not registered`);
+  }
+  for (const [re, target] of u.ICON_PATTERNS) {
+    assert.ok(u.PNG_ICONS.has(target) || u.MONO_SVGS.has(target), `ICON_PATTERNS[${re}] -> ${target} not registered`);
+  }
+
+  // 3. All CLI_AGENTS and CLI_AGENT_ALIASES except the 5 upstream-generic tools resolve to non-generic icons
+  const upstreamGeneric = new Set(["ante", "newmax", "openpencil", "paseo", "pencil"]);
+  for (const id of [...u.CLI_AGENTS, ...Object.keys(u.CLI_AGENT_ALIASES)]) {
+    if (upstreamGeneric.has(id)) continue;
+    const resolved = u.resolveIconName(id);
+    assert.notEqual(resolved, "generic", `CLI agent "${id}" should resolve to a bundled icon`);
+  }
+  assert.equal(u.resolveIconName("dsh"), "dsh-color");
+  assert.equal(u.resolveIconName("deepseek-harness"), "dsh-color");
+  assert.equal(u.resolveIconName("ds-bot"), "deepseek-color");
+  assert.equal(u.resolveIconName("cc"), "claudecode-color");
+  assert.equal(u.resolveIconName("oc"), "opencode");
+  assert.equal(u.resolveIconName("zed"), "zed");
+  assert.equal(u.resolveIconName("qwenpaw"), "qwenpaw");
+  assert.equal(u.resolveIconName("302ai"), "ai302-color");
+  assert.equal(u.resolveIconName("lmstudio"), "lmstudio");
+  assert.equal(u.resolveIconName("zai"), "zai");
+
+  // 4. Stage left-column pill renders dsh-color.png and DSH label
+  const m = await loadMod();
+  const o = m.make({ loaded: true, offline: "", size: { width: 320, height: 480 } });
+  o.agents = [{ id: "dsh", color: "#00a6b0" }];
+  o.accounts = [{ key: "kimi", name: "Kimi Code", model: "k3.1-pro" }];
+  o.routes.set(1, { id: 1, agent: "dsh", model: "k3.1-pro", done: false, tries: [{ id: "kimi", name: "Kimi Code", done: false }] });
+  const tree = o.render(m.cx);
+  assert.deepEqual(texts(find(tree, "agent-icon-dsh")), ["mods/routing/icons/dsh-color.png"]);
+  assert.ok(texts(find(tree, "agent-pill-dsh")).includes("DSH"));
+  o.close();
+});
