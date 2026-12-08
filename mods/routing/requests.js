@@ -310,10 +310,20 @@ function renderExpandedDetail(app, r, state) {
       .child("Fast"));
   }
   if (src.kind) {
-    bList.push(div().px(5).py(1).rounded(4).text_size(8.5)
-      .bg(sf.innerChipBg).border(1).border_color(t.border)
-      .text_color(t.muted)
-      .child(src.kind));
+    if (src.kindLabel) {
+      /** @type {import("gpui-kit").Color} */
+      const kindCol = pal.light ? "#4338CA" : "#A5B4FC";
+      bList.push(div().id(`detail-kind-${r.id}`).px(5).py(1).rounded(4).text_size(8.5).font_medium()
+        .bg(rgba(kindCol, pal.light ? 0.10 : 0.14))
+        .border(1).border_color(rgba(kindCol, pal.light ? 0.32 : 0.38))
+        .text_color(kindCol)
+        .child(src.kind));
+    } else {
+      bList.push(div().id(`detail-kind-${r.id}`).px(5).py(1).rounded(4).text_size(8.5)
+        .bg(sf.innerChipBg).border(1).border_color(t.border)
+        .text_color(t.foreground)
+        .child(src.kind));
+    }
   }
   if (src.rawId) {
     const srcFiltered = app.selectedSource === src.rawId;
@@ -345,7 +355,7 @@ function renderExpandedDetail(app, r, state) {
     const tSeat = (entry?.key ? app.acctOf(entry.key) : app.acctOf(tr.id)) || entry;
     const tName = tSeat ? app.seatDisplayName(tSeat) : app.seatDisplayName(null, provLabel(tr.name || tr.id || "?"));
     const tFail = tr.done && tr.status && tr.status >= 400;
-    const tCol = !tr.done ? pal.pulse : tFail ? pal.err : pal.ok;
+    const tCol = !tr.done ? pal.pulse : tFail ? pal.err : pal.okDot;
     const tStat = !tr.done ? "active" : `${tr.status || "ok"}${tr.ms ? ` · ${app.fmtMs(tr.ms)}` : ""}`;
     return h_flex().gap(6).items_center().text_size(9.5).min_w(0)
       .child(div().text_color(t.dim).flex_none().child(`#${idx + 1}`))
@@ -501,7 +511,7 @@ export const requestMethods = {
     const srcFilteredRow = Boolean(base.src.rawId && this.selectedSource === base.src.rawId);
     const showSrcBar = showRowSourceBar && Boolean(base.src.rawId);
     const srcTagW = (showSrcBar ? 8 : 0)
-      + (base.src.kindLabel ? (this.estTextW(base.src.kindLabel, 8, false) + 12) : 0);
+      + (base.src.kindLabel ? (this.estTextW(base.src.kindLabel, 8.5, true) + 13) : 0);
     const line2AvailW = Math.max(76, Math.max(100, rowInnerW - plW) - srcTagW);
     const statW = this.estTextW(base.statDone, 10, false);
     const remShown = (!masked && base.shown) ? (line2AvailW - statW - 8) : 0;
@@ -570,7 +580,7 @@ export const requestMethods = {
       ? doneModel.stat
       : (r.done ? liveBase.statDone : `${retry}${this.fmtElapsed(elapsedSinceIso(now, r.time))}`);
     const whoColor = !r.done ? pal.warn : failed ? pal.err : pal.ok;
-    const dotColor = !r.done ? pal.pulse : failed ? pal.err : pal.ok;
+    const dotColor = !r.done ? pal.pulse : failed ? pal.err : pal.okDot;
     const modelLabel = doneModel ? doneModel.modelLabel : liveBase.modelLabel;
     const metrics = doneModel ? doneModel.metrics : liveBase.metrics;
     const detailRuleText = doneModel ? doneModel.detailRuleText : liveBase.detailRuleText;
@@ -609,7 +619,7 @@ export const requestMethods = {
       srcFilteredRow = Boolean(src.rawId && this.selectedSource === src.rawId);
       showSrcBar = showRowSourceBar && Boolean(src.rawId);
       const srcTagW = (showSrcBar ? 8 : 0)
-        + (src.kindLabel ? (this.estTextW(src.kindLabel, 8, false) + 12) : 0);
+        + (src.kindLabel ? (this.estTextW(src.kindLabel, 8.5, true) + 13) : 0);
       const line2AvailW = Math.max(76, line2W - srcTagW);
       const statW = this.estTextW(stat, 10, false);
       const fbRem = line2AvailW - statW - 14;
@@ -658,11 +668,16 @@ export const requestMethods = {
               this.notifyAll(cx2);
             })
             .child(div().w(srcFilteredRow ? 4 : 3).h(10).rounded(2).bg(src.color).flex_none())))
-        .when(Boolean(src.kindLabel), el => el.child(
-          div().px(4).py(0.5).rounded(3).text_size(8).flex_none()
-            .bg(sf.chipBg).border(1).border_color(t.border)
-            .text_color(t.muted)
-            .child(src.kindLabel)))
+        .when(Boolean(src.kindLabel), el => {
+          /** @type {import("gpui-kit").Color} */
+          const kindCol = pal.light ? "#4338CA" : "#A5B4FC";
+          return el.child(
+            div().id(`req-kind-${r.id}`).px(4.5).py(0.5).rounded(3.5).text_size(8.5).font_medium().flex_none()
+              .bg(rgba(kindCol, pal.light ? 0.10 : 0.14))
+              .border(1).border_color(rgba(kindCol, pal.light ? 0.32 : 0.38))
+              .text_color(kindCol)
+              .child(src.kindLabel));
+        })
       : null;
 
     return v_flex().id(`req-row-${r.id}`).flex_none().w_full().gap(3).px(2).py(7).min_w(0).overflow_hidden().border_b(1).border_color(t.border)

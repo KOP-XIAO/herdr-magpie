@@ -458,8 +458,8 @@ export const quotaMethods = {
       const nextReset = q.leftResetsAt || wins.map((/** @type {any} */ x) => x.w.resetsAt).filter(Boolean).sort()[0];
       const bars = wins.map((/** @type {any} */ { w }) => {
         const label = titleCase(w.name);
-        const { frac, color, valText } = quotaWindowBarSpec(w, pal);
-        return { label, frac, color, valText };
+        const { frac, color, barColor, valText } = quotaWindowBarSpec(w, pal);
+        return { label, frac, color, barColor, valText };
       });
       let foot = null;
       if (wins.length && q.balance) foot = { text: `Balance: ${q.balance}`, color: t.muted, size: 8.5 };
@@ -467,7 +467,7 @@ export const quotaMethods = {
       else if (!wins.length && q.balance) foot = { text: `${q.balance} left`, color: pal.ok, size: 9.5 };
       else if (!wins.length && q.error) foot = { text: `Balance: ${shortQuotaError(q.error, this.masked)}`, color: t.dim, size: 8.5 };
       else if (!wins.length && typeof q.left === "number" && Number.isFinite(q.left) && Math.round(q.left) <= 0) foot = { text: "Exhausted", color: pal.err, size: 9, dot: true, bold: true };
-      else if (!wins.length) foot = { text: "Plenty Of Juice — Build On.", color: pal.ok, size: 9, dot: true };
+      else if (!wins.length) foot = { text: "Plenty Of Juice — Build On.", color: pal.ok, dotColor: pal.okDot, size: 9, dot: true };
       return { bars, foot, nextReset };
     };
     const provModels = providers.map((/** @type {any} */ [id, group]) => {
@@ -493,8 +493,8 @@ export const quotaMethods = {
           acctPlan,
           acctLabel: (labelCounts.get(baseLbl) || 0) > 1 ? `${baseLbl} #${seenIdx}` : baseLbl,
           dotColor: q.left != null
-            ? (q.left < 10 ? pal.err : q.left < 30 ? pal.warn : pal.ok)
-            : (q.error && !q.balance ? pal.err : pal.ok),
+            ? (q.left < 10 ? pal.err : q.left < 30 ? pal.pulse : pal.okDot)
+            : (q.error && !q.balance ? pal.err : pal.okDot),
           safeAlias: this.safeAcctAlias(q),
           badge: (() => {
             const parts = [];
@@ -1165,12 +1165,12 @@ export const quotaMethods = {
         const barRows = bars.map((/** @type {any} */ b) => h_flex().items_center().gap(5)
           .child(div().w(wName).text_size(8.5).text_color(t.muted).flex_none().truncate().child(b.label))
           .child(div().w(barW).h(3).rounded(2).bg(t.border).flex_none()
-            .when(b.frac > 0, (el) => el.child(div().h_full().rounded(2).w(Math.max(2, Math.round(barW * b.frac))).bg(b.color))))
+            .when(b.frac > 0, (el) => el.child(div().h_full().rounded(2).w(Math.max(2, Math.round(barW * b.frac))).bg(b.barColor || b.color))))
           .child(div().text_size(8.5).text_color(b.color).flex_none().child(b.valText)));
         if (foot) {
           if (foot.dot) {
             barRows.push(h_flex().items_center().gap(6)
-              .child(div().size(5).rounded(2.5).bg(foot.color).flex_none())
+              .child(div().size(5).rounded(2.5).bg(foot.dotColor || foot.color).flex_none())
               .child(div().text_size(foot.size).when(Boolean(foot.bold), (el) => el.font_semibold()).text_color(foot.color).child(foot.text)));
           } else {
             barRows.push(div().text_size(foot.size).text_color(foot.color).child(foot.text));
