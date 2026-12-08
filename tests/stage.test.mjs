@@ -6748,7 +6748,7 @@ test("StageView retained entity stays synchronized across hover-clear, hidden re
   assert.equal(o.brandStage, "");
   assert.equal(scrollReleased, 1);
   assert.equal(focusReleased, 1);
-  assert.equal(released, 1);
+  assert.equal(released, 2);
 });
 
 test("short viewports keep passive hover cards strictly disjoint from triggers without scroll wrappers and clamp click menus", async () => {
@@ -7044,7 +7044,7 @@ test("StageView owner timer, remote profile tooltip, tight hover bounds, steady 
   const entBeforeIcon = entRedraws;
   await o.fetchQuotas(m.cx);
   await o.fetchQuotas(m.cx);
-  assert.equal(entRedraws, entBeforeIcon + 1);
+  assert.equal(entRedraws, entBeforeIcon + 2);
 
   const unhandled = [], onRej = (e) => unhandled.push(e);
   process.on("unhandledRejection", onRej);

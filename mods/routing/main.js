@@ -37,6 +37,8 @@ import { requestMethods } from "./requests.js";
 
 /** @type {Map<number, RoutingInstance>} */
 const STAGE_HOSTS = new Map();
+/** @type {Map<number, RoutingInstance>} */
+const REQUESTS_HOSTS = new Map();
 let nextStageHostId = 1;
 
 /** Retained nested view so 30 FPS stage animations do not rebuild Quota/Requests rows. */
@@ -87,6 +89,50 @@ class StageView extends View {
         }
       }
       return div().relative().size_full();
+    }
+  }
+}
+
+/** Retained nested view so root hover/menu/popover redraws do not rebuild Requests rows. */
+class RequestsView extends View {
+  /** @param {any} initProps */
+  init(initProps) {
+    this.hostId = Number(initProps?.hostId || 0);
+    this.bare = Boolean(initProps?.bare);
+  }
+
+  /** @param {any} nextProps */
+  update(nextProps) {
+    if (nextProps?.hostId != null) this.hostId = Number(nextProps.hostId);
+    if (typeof nextProps?.bare === "boolean") this.bare = nextProps.bare;
+  }
+
+  render() {
+    const host = REQUESTS_HOSTS.get(this.hostId);
+    if (!host || host._closed || host.offline) return div().id("requests-wrap").relative().flex_1().min_h(0);
+    try {
+      const section = host.renderRequestsSection();
+      host._requestsRenderError = null;
+      return section;
+    } catch (err) {
+      const hadErr = Boolean(host._requestsRenderError);
+      host._requestsRenderError = err || new Error("Requests render error");
+      if (!hadErr) {
+        const scheduleCx = host.rootCx();
+        const retryRender = (/** @type {any} */ cx2) => {
+          if (host._closed) return;
+          const notifyCx = host.rootCx(cx2);
+          try { notifyCx?.notify?.(); } catch (_) {}
+        };
+        try {
+          scheduleCx?.timer?.after?.(0, retryRender, { owner: host });
+        } catch (_) {
+          try {
+            scheduleCx?.timer?.after?.(0, retryRender);
+          } catch (_) {}
+        }
+      }
+      return div().id("requests-wrap").relative().flex_1().min_h(0);
     }
   }
 }
@@ -302,10 +348,14 @@ export default class Routing extends View {
     this._hostId = nextStageHostId++;
     /** @type {any} */
     this._stageEntity = null;
+    /** @type {any} */
+    this._requestsEntity = null;
     this._stageDirtyOnShow = false;
     this._closed = false;
     /** @type {any} */
     this._stageRenderError = null;
+    /** @type {any} */
+    this._requestsRenderError = null;
     this.panelHeight = 0;
     this._rawPanelWidth = 0;
     this._rawPanelHeight = 0;
@@ -316,14 +366,27 @@ export default class Routing extends View {
 
     if (checking?.()) return;
 
-    if (typeof cx?.new === "function") {
+    const newChildView = typeof cx?.new === "function"
+      ? (/** @type {any} */ Cls, /** @type {any} */ p) => cx.new(Cls, p)
+      : (typeof cx?.new_view === "function"
+        ? (/** @type {any} */ Cls, /** @type {any} */ p) => cx.new_view(Cls, p)
+        : null);
+    if (newChildView) {
       STAGE_HOSTS.set(this._hostId, this);
       try {
-        this._stageEntity = cx.new(StageView, { hostId: this._hostId, bare: this.bare });
+        this._stageEntity = newChildView(StageView, { hostId: this._hostId, bare: this.bare }) || null;
       } catch (_) {
         this._stageEntity = null;
-        STAGE_HOSTS.delete(this._hostId);
       }
+      if (!this._stageEntity) STAGE_HOSTS.delete(this._hostId);
+
+      REQUESTS_HOSTS.set(this._hostId, this);
+      try {
+        this._requestsEntity = newChildView(RequestsView, { hostId: this._hostId, bare: this.bare }) || null;
+      } catch (_) {
+        this._requestsEntity = null;
+      }
+      if (!this._requestsEntity) REQUESTS_HOSTS.delete(this._hostId);
     }
 
     cx.spawn(async (/** @type {any} */ cx2) => {
@@ -486,6 +549,9 @@ export default class Routing extends View {
     STAGE_HOSTS.delete(this._hostId);
     try { this._stageEntity?.release?.(); } catch (_) {}
     this._stageEntity = null;
+    REQUESTS_HOSTS.delete(this._hostId);
+    try { this._requestsEntity?.release?.(); } catch (_) {}
+    this._requestsEntity = null;
   }
 
   viewportWidth() {
@@ -522,8 +588,36 @@ export default class Routing extends View {
     }
   }
 
+  /** @param {any} [cx] */
+  notifyRequests(cx) {
+    if (this._closed || !this._requestsEntity) return false;
+    try {
+      const hostCx = this.rootCx(cx);
+      if (typeof hostCx?.notify !== "function") return false;
+      hostCx.notify(this._requestsEntity);
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
   /**
-   * Notify both the root panel view and retained stage child entity.
+   * Notify the root panel view and retained stage child entity without rebuilding RequestsView.
+   * @param {any} [cx]
+   * @param {boolean} [fromStage]
+   */
+  notifyRootAndStage(cx, fromStage = false) {
+    if (this._closed) return;
+    const rootCx = this.rootCx();
+    try { cx?.notify?.(); } catch (_) {}
+    if (rootCx && rootCx !== cx) {
+      try { rootCx.notify?.(); } catch (_) {}
+    }
+    if (!fromStage && this._stageEntity) this.notifyStage(rootCx || cx);
+  }
+
+  /**
+   * Notify the root panel view and retained stage/requests child entities.
    * @param {any} [cx]
    * @param {boolean} [fromStage]
    */
@@ -535,6 +629,7 @@ export default class Routing extends View {
       if (rootCx && rootCx !== cx) {
         try { rootCx.notify?.(); } catch (_) {}
       }
+      if (this._requestsEntity) this.notifyRequests(rootCx || cx);
       return;
     }
     try { cx?.notify?.(); } catch (_) {}
@@ -542,6 +637,7 @@ export default class Routing extends View {
       try { rootCx.notify?.(); } catch (_) {}
     }
     if (this._stageEntity) this.notifyStage(rootCx || cx);
+    if (this._requestsEntity) this.notifyRequests(rootCx || cx);
   }
 
   stopFrameTimer() {
@@ -657,6 +753,14 @@ export default class Routing extends View {
         } catch (_) {}
       }
       if (!synced) this.notifyStage(cx);
+      let reqSynced = false;
+      if (typeof this._requestsEntity?.set_props === "function") {
+        try {
+          this._requestsEntity.set_props({ hostId: this._hostId, bare: this.bare });
+          reqSynced = true;
+        } catch (_) {}
+      }
+      if (!reqSynced) this.notifyRequests(cx);
     }
   }
 
@@ -1131,16 +1235,99 @@ export default class Routing extends View {
     return { liveAgents, liveSeats, hasLive, hovering, focusAgent, focusAcct };
   }
 
+  /**
+   * Resolve filtered request slices and header summary state.
+   * @param {ReturnType<Routing["derivedViews"]>} [views]
+   */
+  requestsFilterState(views = this.derivedViews()) {
+    const inFlightAllUnfiltered = views.inFlightAll;
+    const distinctSources = views.distinctSources;
+    const showRowSourceBar = distinctSources.size > 1 || Boolean(this.selectedSource);
+    const filtering = Boolean(this.selectedAgent || this.selectedAcct || this.selectedSource);
+    /** @param {any} r */
+    const matchesFilter = (r) => {
+      if (this.selectedAgent && r.agent !== this.selectedAgent) return false;
+      if (this.selectedAcct) {
+        const hit = (r.tries || []).some((/** @type {any} */ tr) =>
+          tr.id === this.selectedAcct || this.seatEntry(r, tr)?.key === this.selectedAcct);
+        if (!hit) return false;
+      }
+      if (this.selectedSource && normalizeSourceId(r) !== this.selectedSource) return false;
+      return true;
+    };
+    const routes = filtering ? views.sortedRoutes.filter(matchesFilter) : views.sortedRoutes;
+    const inFlightAll = filtering ? routes.filter((r) => !r.done) : inFlightAllUnfiltered;
+    const recentAll = filtering ? routes.filter((r) => r.done).slice(0, 40) : views.recentAll;
+    const errorRoutes = recentAll === views.recentAll
+      ? views.errorRoutes
+      : recentAll.filter((r) => r.status && r.status >= 400);
+    if ((this.statusFilter === "active" && !inFlightAll.length) || (this.statusFilter === "error" && !errorRoutes.length)) {
+      this.statusFilter = null;
+    }
+    const activeFilter = this.statusFilter;
+    const inFlight = activeFilter === "error" ? [] : inFlightAll;
+    const recent = activeFilter === "active" ? [] : (activeFilter === "error" ? errorRoutes : recentAll);
+    const filterLabel = this.selectedAgent ? agentLabel(this.selectedAgent) : (this.selectedAcct
+      ? this.seatDisplayName(this.acctOf(this.selectedAcct) || { key: this.selectedAcct })
+      : "");
+    const sourceOnlyFilter = !this.selectedAgent && !this.selectedAcct && Boolean(this.selectedSource);
+    const hasFilter = Boolean(filterLabel) || sourceOnlyFilter;
+    return {
+      showRowSourceBar,
+      inFlightAll,
+      recentAll,
+      errorRoutes,
+      activeFilter,
+      inFlight,
+      recent,
+      filterLabel,
+      sourceOnlyFilter,
+      hasFilter,
+    };
+  }
+
+  /**
+   * Render `#requests-wrap` with `#requests-list` and `Scrollbar.vertical("requests-list")`.
+   * @param {any} [opts]
+   */
+  renderRequestsSection(opts = null) {
+    const t = opts?.t || /** @type {Record<string, import("gpui-kit").Color>} */ (theme());
+    const pal = opts?.pal || statusPalette(t);
+    const bare = typeof opts?.bare === "boolean" ? opts.bare : this.isBare();
+    const sf = opts?.sf || surfaceTokens(t, bare);
+    const g = opts?.g || this.geometry();
+    const now = opts?.now ?? Date.now();
+    const reqState = opts?.reqState || this.requestsFilterState();
+    const { showRowSourceBar, activeFilter, inFlight, recent, hasFilter } = reqState;
+    const rowCtx = { t, pal, sf, g, now, showRowSourceBar };
+    /** @type {import("gpui-kit").Element[]} */
+    const listRows = [];
+    for (const r of inFlight) listRows.push(this.renderRequestRow(r, rowCtx));
+    for (const r of recent) listRows.push(this.renderRequestRow(r, rowCtx));
+    if (!inFlight.length && !recent.length) {
+      listRows.push(div().flex_none().px(2).py(12).text_size(11).text_color(t.dim).child((hasFilter || activeFilter) ? "No matching requests." : "No request yet."));
+    }
+    return div().id("requests-wrap").relative().flex_1().min_h(0)
+      .child(
+        v_flex().id("requests-list").absolute().inset_0()
+          .overflow_y_scroll().when(Boolean(this.requestsScroll), el => el.track_scroll(this.requestsScroll))
+          .px(10).pb(4).gap(0)
+          .children(listRows),
+      )
+      .child(Scrollbar.vertical("requests-list").absolute().inset_0());
+  }
+
   renderBody() {
-    const { winVisible, panelVisible } = this.readVisibility(true);
+    const { winVisible, panelVisible } = this.readVisibility(this._visCache?.panelVisible === false);
     if (!this.demo) {
       this.syncVisibility(winVisible, panelVisible);
-      if (panelVisible && this._stageDirtyOnShow && this._stageEntity) {
+      if (panelVisible && this._stageDirtyOnShow && (this._stageEntity || this._requestsEntity)) {
         if (typeof this._asyncCx?.timer?.after === "function") {
           try {
             this._asyncCx.timer.after(0, (/** @type {any} */ cx3) => {
               if (this._closed) return;
               this.notifyStage(cx3);
+              this.notifyRequests(cx3);
             });
             this._stageDirtyOnShow = false;
           } catch (_) {}
@@ -1154,60 +1341,19 @@ export default class Routing extends View {
     const now = Date.now();
     const g = this.geometry();
     const views = this.derivedViews();
-    const inFlightAllUnfiltered = views.inFlightAll;
     const animNow = this.demo ? 620 : now;
     const stageChild = this._stageEntity
       ? this._stageEntity
       : this.renderStageChildren({ t, pal, sf, g, ...this.stageRenderState(), animNow, now });
 
-    /** @param {any} r */
-    const matchesFilter = (r) => {
-      if (this.selectedAgent && r.agent !== this.selectedAgent) return false;
-      if (this.selectedAcct) {
-        const hit = (r.tries || []).some((/** @type {any} */ tr) =>
-          tr.id === this.selectedAcct || this.seatEntry(r, tr)?.key === this.selectedAcct);
-        if (!hit) return false;
-      }
-      if (this.selectedSource && normalizeSourceId(r) !== this.selectedSource) return false;
-      return true;
-    };
-    const distinctSources = views.distinctSources;
-    const showRowSourceBar = distinctSources.size > 1 || Boolean(this.selectedSource);
-    const filtering = Boolean(this.selectedAgent || this.selectedAcct || this.selectedSource);
-    const routes = filtering ? views.sortedRoutes.filter(matchesFilter) : views.sortedRoutes;
-    const inFlightAll = filtering ? routes.filter((r) => !r.done) : inFlightAllUnfiltered;
-    const recentAll = filtering ? routes.filter((r) => r.done).slice(0, 40) : views.recentAll;
-    const errorRoutes = recentAll === views.recentAll
-      ? views.errorRoutes
-      : recentAll.filter((r) => r.status && r.status >= 400);
-    if ((this.statusFilter === "active" && !inFlightAll.length) || (this.statusFilter === "error" && !errorRoutes.length)) {
-      this.statusFilter = null;
-    }
-    const activeFilter = this.statusFilter;
-    const inFlight = activeFilter === "error" ? [] : inFlightAll;
-    const recent = activeFilter === "active" ? [] : (activeFilter === "error" ? errorRoutes : recentAll);
-    const rowCtx = { t, pal, sf, g, now, showRowSourceBar };
-
-    const filterLabel = this.selectedAgent ? agentLabel(this.selectedAgent) : (this.selectedAcct
-      ? this.seatDisplayName(this.acctOf(this.selectedAcct) || { key: this.selectedAcct })
-      : "");
-    const sourceOnlyFilter = !this.selectedAgent && !this.selectedAcct && Boolean(this.selectedSource);
-    const hasFilter = Boolean(filterLabel) || sourceOnlyFilter;
-    /** @type {import("gpui-kit").Element[]} */
-    const listRows = [];
-    for (const r of inFlight) listRows.push(this.renderRequestRow(r, rowCtx));
-    for (const r of recent) listRows.push(this.renderRequestRow(r, rowCtx));
-    if (!inFlight.length && !recent.length) {
-      listRows.push(div().flex_none().px(2).py(12).text_size(11).text_color(t.dim).child((hasFilter || activeFilter) ? "No matching requests." : "No request yet."));
-    }
-    const list = div().id("requests-wrap").relative().flex_1().min_h(0)
-      .child(
-        v_flex().id("requests-list").absolute().inset_0()
-          .overflow_y_scroll().when(Boolean(this.requestsScroll), el => el.track_scroll(this.requestsScroll))
-          .px(10).pb(4).gap(0)
-          .children(listRows),
-      )
-      .child(Scrollbar.vertical("requests-list").absolute().inset_0());
+    const reqState = this.requestsFilterState(views);
+    const {
+      inFlightAll, recentAll, errorRoutes, activeFilter,
+      filterLabel, sourceOnlyFilter, hasFilter,
+    } = reqState;
+    const list = this._requestsEntity
+      ? this._requestsEntity
+      : this.renderRequestsSection({ t, pal, sf, g, bare, now, reqState });
 
     const cliCtrl = this.cliControlState();
     const rawRemote = this.safeHeaderTargetLabel();
@@ -1257,7 +1403,7 @@ export default class Routing extends View {
           if (this.hoveredQuotaProv !== null) { this.hoveredQuotaProv = null; changed = true; }
           if (this.brandStage || this.brandHovered.size) { this.resetBrandZone(); changed = true; }
           if (changed) {
-            if (stageChanged) this.notifyAll(cx2);
+            if (stageChanged) this.notifyRootAndStage(cx2);
             else cx2.notify();
           }
         }
@@ -1346,7 +1492,7 @@ export default class Routing extends View {
                 if (this.hoveredAcct !== null) { this.hoveredAcct = null; changed = true; stageChanged = true; }
               }
               if (changed) {
-                if (stageChanged) this.notifyAll(cx2);
+                if (stageChanged) this.notifyRootAndStage(cx2);
                 else cx2.notify();
               }
             })
@@ -1404,7 +1550,7 @@ export default class Routing extends View {
                     .border(1).border_color(activeFilter === "active" ? pal.warn : rgba(pal.warn, 0.28))
                     .text_color(pal.warn)
                     .hover(s => s.opacity(0.85))
-                    .on_click((_, cx2) => { this.statusFilter = activeFilter === "active" ? null : "active"; cx2.notify(); })
+                    .on_click((_, cx2) => { this.statusFilter = activeFilter === "active" ? null : "active"; cx2.notify(); this.notifyRequests(cx2); })
                     .child(`${inFlightAll.length} active`)))
                 .when(showRecentCount, el => el
                   .child(div().text_size(9.5).text_color(t.dim).flex_none().child(`${recentAll.length} recent`)))
@@ -1414,7 +1560,7 @@ export default class Routing extends View {
                     .border(1).border_color(activeFilter === "error" ? pal.err : rgba(pal.err, 0.28))
                     .text_color(pal.err)
                     .hover(s => s.opacity(0.85))
-                    .on_click((_, cx2) => { this.statusFilter = activeFilter === "error" ? null : "error"; cx2.notify(); })
+                    .on_click((_, cx2) => { this.statusFilter = activeFilter === "error" ? null : "error"; cx2.notify(); this.notifyRequests(cx2); })
                     .child(`${errorRoutes.length} err`))))
               .child(this.renderMaskedToggle(t));
           })())
@@ -1458,6 +1604,7 @@ export default class Routing extends View {
     this.addGatewayError = "";
     this.blurAndClearGatewayInputs?.();
     this._stageRenderError = null;
+    this._requestsRenderError = null;
     this.clearCopiedState();
     this.stageHovered = false;
     this.hoveredAgent = null;
@@ -1508,11 +1655,13 @@ export default class Routing extends View {
 
   render() {
     if (this._closed) return div().size_full();
-    if (this.offline && this._stageRenderError) {
+    if (this.offline && (this._stageRenderError || this._requestsRenderError)) {
       this._stageRenderError = null;
+      this._requestsRenderError = null;
     }
-    if (this._stageRenderError && !this.offline) {
-      return this.renderErrorFallback(this._stageRenderError);
+    const childErr = this._stageRenderError || this._requestsRenderError;
+    if (childErr && !this.offline) {
+      return this.renderErrorFallback(childErr);
     }
     try {
       return this.renderBody();

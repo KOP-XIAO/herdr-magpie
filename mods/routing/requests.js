@@ -373,10 +373,13 @@ function renderExpandedDetail(app, r, state) {
         .tooltip(copied ? "Copied to clipboard" : "Copy diagnostic summary")
         .on_click((_e, cx2) => {
           cx2.stop_propagation();
-          if (typeof cx2?.write_to_clipboard !== "function") return;
+          const clipCx = typeof cx2?.write_to_clipboard === "function"
+            ? cx2
+            : app.rootCx?.(cx2);
+          if (typeof clipCx?.write_to_clipboard !== "function") return;
           const summary = formatRouteDiagnostic(app, r, state, phases);
           try {
-            cx2.write_to_clipboard(summary);
+            clipCx.write_to_clipboard(summary);
           } catch (_) {
             return;
           }
@@ -386,12 +389,30 @@ function renderExpandedDetail(app, r, state) {
             try { app._copiedTimer.cancel(); } catch (_) {}
           }
           app._copiedRouteId = r.id;
-          app._copiedTimer = cx2?.timer?.after?.(1500, (/** @type {any} */ cx3) => {
+          const timerCx = app.rootCx?.(cx2) || cx2;
+          const onExpire = (/** @type {any} */ cx3) => {
+            if (app._closed) return;
             if (app._copiedRouteId === r.id) app._copiedRouteId = null;
             app._copiedTimer = null;
-            cx3?.notify?.();
-          }) || null;
-          cx2.notify();
+            if (!app.notifyRequests?.(cx3)) {
+              try { (app.rootCx?.(cx3) || cx3)?.notify?.(); } catch (_) {}
+            }
+          };
+          let timer = null;
+          if (typeof timerCx?.timer?.after === "function") {
+            try {
+              timer = timerCx.timer.after(1500, onExpire, { owner: app });
+            } catch (_) {
+              try {
+                timer = timerCx.timer.after(1500, onExpire);
+              } catch (_) {}
+            }
+          }
+          app._copiedTimer = timer || null;
+          try { cx2?.notify?.(); } catch (_) {}
+          if (app._requestsEntity && cx2 === app.rootCx?.()) {
+            app.notifyRequests?.(cx2);
+          }
         })
         .child(copied ? "Copied" : "Copy")))
     .when(Boolean(metrics), el => el.child(div().text_size(9.5).text_color(t.dim).min_w(0).truncate().child(metrics)))
