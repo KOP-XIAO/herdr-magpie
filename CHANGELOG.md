@@ -9,6 +9,10 @@ together at one version.
 
 ## [Unreleased]
 
+### Changed
+
+- **Release gate triggers (`.github/workflows/release-gate.yml`)**: `on.push` now also matches `tags: ['v*']`. Pull requests and pushes to `main` run `scripts/release-check.sh --ci` (new mode: JS syntax, JSON validity, README/RECIPE release-version pins, mods QuickJS purity and the no-scrollbar-API scan, and `tests/*.test.mjs` with updaters required, zero failures and zero skips — no release-state checks, so an unbumped VERSION and a dirty tree no longer go red on ordinary `main` pushes). `v*` tag pushes now first run a "Verify release tag" step that checks the tag matches `VERSION` (`v$(cat VERSION)`), is an annotated tag, and sits on the `origin/main` ancestor chain, then run the full `release-check.sh --out dist` and upload the four release assets. `workflow_dispatch` is unchanged: `mode != 'published'` runs `release-check.sh --out dist` plus upload, `mode == 'published'` runs `release-check.sh --published` (optionally with an explicit version). `windows-gate` steps are unchanged and now also run on `v*` tag pushes.
+
 ## [0.16.9] - 2026-12-09
 
 ### Fixed

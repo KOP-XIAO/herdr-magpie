@@ -3,6 +3,7 @@ name: Release Gate
 on:
   push:
     branches: [main]
+    tags: ['v*']
   pull_request:
     branches: [main]
   workflow_dispatch:
@@ -37,23 +38,39 @@ jobs:
         with:
           node-version: "22"
 
-      - name: Run PR checks (syntax, JSON, tests)
-        if: ${{ github.event_name == 'pull_request' }}
+      - name: Run CI checks (syntax, JSON, docs, QuickJS purity, tests)
+        if: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && !startsWith(github.ref, 'refs/tags/v')) }}
+        run: bash scripts/release-check.sh --ci
+
+      - name: Verify release tag
+        if: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
         run: |
-          for f in mods/routing/*.js mods/tabs-routing/*.js; do
-            node --check "$f"
-          done
-          for f in layouts/Magpie.json mods/routing/mod.json mods/tabs-routing/mod.json mods/routing/demo.json mods/routing/config.example.json; do
-            node -e 'JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"))' "$f"
-          done
-          HM_REQUIRE_UPDATERS=1 node --test --test-reporter=spec tests/*.test.mjs
+          VERSION=$(cat VERSION)
+          if [ "$GITHUB_REF_NAME" != "v$VERSION" ]; then
+            echo "tag $GITHUB_REF_NAME does not match VERSION v$VERSION: refusing to export release assets for the wrong version"
+            exit 1
+          fi
+          git fetch --no-tags --force origin "+refs/tags/${GITHUB_REF_NAME}:refs/tags/${GITHUB_REF_NAME}"
+          if [ "$(git cat-file -t "refs/tags/${GITHUB_REF_NAME}")" != tag ]; then
+            echo "tag $GITHUB_REF_NAME is not annotated: git tag -a $GITHUB_REF_NAME -m $GITHUB_REF_NAME"
+            exit 1
+          fi
+          if [ "$(git rev-parse "refs/tags/${GITHUB_REF_NAME}^{commit}")" != "$(git rev-parse HEAD)" ]; then
+            echo "tag $GITHUB_REF_NAME does not point at this checkout's HEAD: the pushed tag and the checked-out commit differ"
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor HEAD refs/remotes/origin/main; then
+            echo "HEAD of $GITHUB_REF_NAME is not on origin/main: a release tag must sit on the main line"
+            exit 1
+          fi
+          echo "tag $GITHUB_REF_NAME matches VERSION, is annotated, points at HEAD, and is on origin/main"
 
       - name: Run release-check (--out dist)
-        if: ${{ github.event_name != 'pull_request' && (github.event_name != 'workflow_dispatch' || inputs.mode != 'published') }}
+        if: ${{ (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || (github.event_name == 'workflow_dispatch' && inputs.mode != 'published') }}
         run: bash scripts/release-check.sh --out dist
 
       - name: Upload release assets
-        if: ${{ github.event_name != 'pull_request' && (github.event_name != 'workflow_dispatch' || inputs.mode != 'published') }}
+        if: ${{ (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || (github.event_name == 'workflow_dispatch' && inputs.mode != 'published') }}
         uses: actions/upload-artifact@v4
         with:
           name: release-assets
