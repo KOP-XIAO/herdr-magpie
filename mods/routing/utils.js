@@ -1695,16 +1695,59 @@ export const EFFORT_STYLES_DARK = {
   ultra: { color: "#F4434A", bold: true },
 };
 
+/** @param {any} effort */
+export function normEffortKey(effort) {
+  const raw = String(effort || "").trim().toLowerCase();
+  return raw ? (EFFORT_ALIASES[raw] || raw) : "";
+}
+
 /**
  * @param {any} effort
  * @param {boolean} [light]
  * @returns {{ color: import("gpui-kit").Color, bold: boolean }}
  */
 export function effortTone(effort, light) {
-  const raw = String(effort || "").trim().toLowerCase();
-  const norm = raw ? (EFFORT_ALIASES[raw] || raw) : "";
+  const norm = normEffortKey(effort);
   const table = light ? EFFORT_STYLES_LIGHT : EFFORT_STYLES_DARK;
   return table[norm] || { color: light ? "#64748B" : "#8B949E", bold: false };
+}
+
+/** @type {Record<string, string>} */
+export const KIND_SHORT_LABELS = {
+  system: "sys",
+  ambient_suggestions: "ambient",
+  ambient_suggestion: "ambient",
+  ambient_suggestion_safety: "amb·safe",
+  title_generation: "title",
+  compaction: "compact",
+  subagent: "sub",
+};
+
+/** @type {Record<string, string>} */
+const KIND_DESCRIPTIONS = {
+  routing: "Primary routed request",
+  guardian: "Safety / policy guardian check",
+  system: "Internal system helper request",
+  ambient_suggestions: "Background ambient suggestion generation",
+  ambient_suggestion: "Background ambient suggestion generation",
+  ambient_suggestion_safety: "Safety check for ambient suggestions",
+  title_generation: "Conversation title generation",
+  compaction: "Context compaction / summarization",
+  subagent: "Delegated subagent turn",
+};
+
+/** @param {any} kind */
+export function shortKindLabel(kind) {
+  const k = String(kind || "").trim().toLowerCase();
+  if (!k || k === "routing") return "";
+  return KIND_SHORT_LABELS[k] || k;
+}
+
+/** @param {any} kind */
+export function describeRouteKind(kind) {
+  const k = String(kind || "").trim().toLowerCase();
+  if (!k) return "";
+  return KIND_DESCRIPTIONS[k] || "Request category";
 }
 
 /** @param {any} r */
@@ -1721,11 +1764,60 @@ export function routeSourceInfo(r) {
   /** @type {import("gpui-kit").Color} */
   const color = rawId ? hueOf(rawId) : "#64748B";
   const kind = String(r?.kind || "").trim().toLowerCase();
-  const kindLabel = kind === "system" ? "sys" : (kind && kind !== "routing" ? kind : "");
+  const kindLabel = shortKindLabel(kind);
   const tierRaw = String(r?.tier || "").trim().toLowerCase();
   const isFast = tierRaw === "priority" || tierRaw === "fast";
   const turn = Number(r?.affinity?.turn || 0);
   return { rawId, isSession, color, kind, kindLabel, isFast, turn };
+}
+
+/**
+ * @param {any} r
+ * @param {string | null | undefined} tag
+ */
+export function matchesRouteTag(r, tag) {
+  const raw = String(tag || "").trim();
+  if (!raw) return true;
+  const idx = raw.indexOf(":");
+  if (idx <= 0) return true;
+  const ns = raw.slice(0, idx);
+  const val = raw.slice(idx + 1).trim().toLowerCase();
+  if (!val) return true;
+  if (ns === "kind") {
+    return String(r?.kind || "").trim().toLowerCase() === val;
+  }
+  if (ns === "affinity") {
+    if (!r?.affinity) return false;
+    if (val === "kept") return Boolean(r.affinity.kept);
+    return !r.affinity.kept && String(r.affinity.why || "rerouted").trim().toLowerCase() === val;
+  }
+  if (ns === "effort") {
+    return Boolean(r?.effort) && normEffortKey(r.effort) === val;
+  }
+  if (ns === "tier") {
+    return val === "fast" ? routeSourceInfo(r).isFast : String(r?.tier || "").trim().toLowerCase() === val;
+  }
+  if (ns === "masked") {
+    return Number(r?.masked?.n || 0) > 0;
+  }
+  return true;
+}
+
+/** @param {string | null | undefined} tag */
+export function formatRouteTagLabel(tag) {
+  const raw = String(tag || "").trim();
+  if (!raw) return "";
+  const idx = raw.indexOf(":");
+  if (idx <= 0) return "";
+  const ns = raw.slice(0, idx);
+  const val = raw.slice(idx + 1).trim().toLowerCase();
+  if (!val) return "";
+  if (ns === "kind") return val === "routing" ? "routing" : (KIND_SHORT_LABELS[val] || val);
+  if (ns === "affinity") return val === "kept" ? "Affinity kept" : `Affinity: ${val}`;
+  if (ns === "effort") return `effort ${val}`;
+  if (ns === "tier") return val === "fast" ? "Fast" : val;
+  if (ns === "masked") return "masked";
+  return "";
 }
 
 /** @param {any} n */

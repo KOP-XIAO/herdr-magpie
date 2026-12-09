@@ -2,8 +2,8 @@ import { div } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import {
   HTTP_REASONS, PROMPT_PART_COLORS, PROMPT_PART_NAMES,
-  iconEl, agentLabel, shortModelName,
-  computeTimingPhases, rgba, effortTone, routeSourceInfo, provLabel,
+  iconEl, agentLabel, shortModelName, hueOf,
+  computeTimingPhases, rgba, effortTone, normEffortKey, routeSourceInfo, describeRouteKind, provLabel,
   fmtRouteTime, elapsedSinceIso, redactDiagnosticText, nonLoopbackGatewayHost,
 } from "./utils.js";
 
@@ -20,7 +20,7 @@ import {
  * @param {string} badgeRaw
  */
 function layoutRowHeader(app, rowInnerW, time, agentDisp, acct, cleanModel, group, badgeRaw) {
-  const timeW = app.estTextW(time, 10, false);
+  const timeW = typeof app.timeTextW === "function" ? app.timeTextW(time) : app.estTextW(time, 10, false);
   const topAvail = Math.max(80, rowInnerW - 48 - timeW);
   const agentMax = Math.min(84, Math.max(32, Math.floor(topAvail * 0.34)));
   const agentTxt = app.fitText(agentDisp, 11.5, agentMax, true);
@@ -274,54 +274,121 @@ function renderExpandedDetail(app, r, state) {
 
   const bList = [];
   if (r.affinity) {
+    const affWhy = String(r.affinity.why || "rerouted").trim().toLowerCase();
+    const affTag = r.affinity.kept ? "affinity:kept" : `affinity:${affWhy}`;
+    const affSel = app.selectedTag === affTag;
+    const affCol = r.affinity.kept ? pal.ok : pal.warn;
     const affText = r.affinity.kept
       ? `Affinity kept${r.affinity.cacheRead > 0 ? ` (${app.fmtTok(r.affinity.cacheRead)})` : ""}`
       : `Affinity: ${r.affinity.why || "rerouted"}`;
-    bList.push(div().px(5).py(1).rounded(4).text_size(8.5)
-      .bg(sf.innerChipBg).border(1).border_color(t.border)
-      .text_color(r.affinity.kept ? pal.ok : pal.warn)
+    const affExplain = r.affinity.kept
+      ? `Sticky seat preserved for prompt cache${r.affinity.cacheRead > 0 ? ` (${app.fmtTok(r.affinity.cacheRead)} read)` : ""}`
+      : (affWhy === "first"
+        ? "First turn in session — initial seat assignment"
+        : `Sticky seat rerouted (${r.affinity.why || "rerouted"})`);
+    const affTip = `${affExplain} (${affSel ? "click to clear filter" : "click to filter"})`;
+    bList.push(div().id(`detail-affinity-${r.id}`).px(5).py(1).rounded(4).text_size(8.5).cursor_pointer()
+      .bg(affSel ? rgba(affCol, pal.light ? 0.16 : 0.22) : sf.innerChipBg)
+      .border(1).border_color(affSel ? rgba(affCol, 0.80) : t.border)
+      .text_color(affCol)
+      .when(affSel, el => el.font_semibold())
+      .hover(s => s.opacity(0.85))
+      .tooltip(affTip)
+      .on_click((_e, cx2) => {
+        cx2.stop_propagation();
+        app.toggleTagFilter(affTag, cx2);
+      })
       .child(affText));
   }
   if (r.masked?.n > 0) {
     const kinds = Object.entries(r.masked.kinds || {})
       .sort((a, b) => b[1] - a[1]).slice(0, 2)
       .map(([k, v]) => `${v} ${k}`).join(" · ");
-    bList.push(div().px(5).py(1).rounded(4).text_size(8.5)
-      .bg(sf.innerChipBg).border(1).border_color(t.border)
+    const maskTag = "masked:true";
+    const maskSel = app.selectedTag === maskTag;
+    const maskTip = `${r.masked.n} sensitive ${r.masked.n === 1 ? "entity" : "entities"} redacted before upstream send (${maskSel ? "click to clear filter" : "click to filter"})`;
+    bList.push(div().id(`detail-masked-${r.id}`).px(5).py(1).rounded(4).text_size(8.5).cursor_pointer()
+      .bg(maskSel ? rgba(t.accent, pal.light ? 0.16 : 0.22) : sf.innerChipBg)
+      .border(1).border_color(maskSel ? rgba(t.accent, 0.80) : t.border)
       .text_color(t.accent)
+      .when(maskSel, el => el.font_semibold())
+      .hover(s => s.opacity(0.85))
+      .tooltip(maskTip)
+      .on_click((_e, cx2) => {
+        cx2.stop_propagation();
+        app.toggleTagFilter(maskTag, cx2);
+      })
       .child(`${r.masked.n} masked${kinds ? ` (${kinds})` : ""}`));
   }
   if (r.effort) {
     const eff = effortTone(r.effort, pal.light);
-    bList.push(div().id(`detail-effort-${r.id}`).px(5).py(1).rounded(4).text_size(8.5)
-      .bg(rgba(eff.color, pal.light ? 0.08 : 0.14))
-      .border(1).border_color(rgba(eff.color, pal.light ? 0.34 : 0.44))
+    const effNorm = normEffortKey(r.effort);
+    const effTag = `effort:${effNorm}`;
+    const effSel = app.selectedTag === effTag;
+    const effTip = `Reasoning effort: ${r.effort} (${effSel ? "click to clear filter" : "click to filter"})`;
+    bList.push(div().id(`detail-effort-${r.id}`).px(5).py(1).rounded(4).text_size(8.5).cursor_pointer()
+      .bg(rgba(eff.color, effSel ? (pal.light ? 0.18 : 0.26) : (pal.light ? 0.08 : 0.14)))
+      .border(1).border_color(rgba(eff.color, effSel ? 0.82 : (pal.light ? 0.34 : 0.44)))
       .text_color(eff.color)
-      .when(eff.bold, el => el.font_semibold())
+      .when(eff.bold || effSel, el => el.font_semibold())
+      .hover(s => s.opacity(0.85))
+      .tooltip(effTip)
+      .on_click((_e, cx2) => {
+        cx2.stop_propagation();
+        app.toggleTagFilter(effTag, cx2);
+      })
       .child(`effort ${r.effort}`));
   }
   if (src.isFast) {
     /** @type {import("gpui-kit").Color} */
     const fastCol = pal.light ? "#0891B2" : "#22D3EE";
-    bList.push(div().px(5).py(1).rounded(4).text_size(8.5).font_semibold()
-      .bg(rgba(fastCol, pal.light ? 0.08 : 0.14))
-      .border(1).border_color(rgba(fastCol, pal.light ? 0.34 : 0.44))
+    const fastTag = "tier:fast";
+    const fastSel = app.selectedTag === fastTag;
+    const fastTip = `Priority / fast service tier (${String(r.tier || "fast")}) (${fastSel ? "click to clear filter" : "click to filter"})`;
+    bList.push(div().id(`detail-fast-${r.id}`).px(5).py(1).rounded(4).text_size(8.5).font_semibold().cursor_pointer()
+      .bg(rgba(fastCol, fastSel ? (pal.light ? 0.18 : 0.26) : (pal.light ? 0.08 : 0.14)))
+      .border(1).border_color(rgba(fastCol, fastSel ? 0.82 : (pal.light ? 0.34 : 0.44)))
       .text_color(fastCol)
+      .hover(s => s.opacity(0.85))
+      .tooltip(fastTip)
+      .on_click((_e, cx2) => {
+        cx2.stop_propagation();
+        app.toggleTagFilter(fastTag, cx2);
+      })
       .child("Fast"));
   }
   if (src.kind) {
+    const kindTag = `kind:${src.kind}`;
+    const kindSel = app.selectedTag === kindTag;
+    const kindDesc = describeRouteKind(src.kind);
+    const kindTip = `${kindDesc ? `${kindDesc} [${src.kind}]` : `Kind: ${src.kind}`} (${kindSel ? "click to clear filter" : "click to filter"})`;
     if (src.kindLabel) {
       /** @type {import("gpui-kit").Color} */
       const kindCol = pal.light ? "#4338CA" : "#A5B4FC";
-      bList.push(div().id(`detail-kind-${r.id}`).px(5).py(1).rounded(4).text_size(8.5).font_medium()
-        .bg(rgba(kindCol, pal.light ? 0.10 : 0.14))
-        .border(1).border_color(rgba(kindCol, pal.light ? 0.32 : 0.38))
+      bList.push(div().id(`detail-kind-${r.id}`).px(5).py(1).rounded(4).text_size(8.5).font_medium().cursor_pointer()
+        .bg(rgba(kindCol, kindSel ? (pal.light ? 0.20 : 0.26) : (pal.light ? 0.10 : 0.14)))
+        .border(1).border_color(rgba(kindCol, kindSel ? 0.82 : (pal.light ? 0.32 : 0.38)))
         .text_color(kindCol)
+        .when(kindSel, el => el.font_semibold())
+        .hover(s => s.opacity(0.85))
+        .tooltip(kindTip)
+        .on_click((_e, cx2) => {
+          cx2.stop_propagation();
+          app.toggleTagFilter(kindTag, cx2);
+        })
         .child(src.kind));
     } else {
-      bList.push(div().id(`detail-kind-${r.id}`).px(5).py(1).rounded(4).text_size(8.5)
-        .bg(sf.innerChipBg).border(1).border_color(t.border)
-        .text_color(t.foreground)
+      bList.push(div().id(`detail-kind-${r.id}`).px(5).py(1).rounded(4).text_size(8.5).cursor_pointer()
+        .bg(kindSel ? rgba(t.accent, pal.light ? 0.14 : 0.20) : sf.innerChipBg)
+        .border(1).border_color(kindSel ? rgba(t.accent, 0.75) : t.border)
+        .text_color(kindSel ? t.accent : t.foreground)
+        .when(kindSel, el => el.font_semibold())
+        .hover(s => s.opacity(0.85))
+        .tooltip(kindTip)
+        .on_click((_e, cx2) => {
+          cx2.stop_propagation();
+          app.toggleTagFilter(kindTag, cx2);
+        })
         .child(src.kind));
     }
   }
@@ -343,6 +410,7 @@ function renderExpandedDetail(app, r, state) {
         app.selectedSource = srcFiltered ? null : src.rawId;
         app.selectedAgent = null;
         app.selectedAcct = null;
+        app.selectedTag = null;
         app.notifyAll(cx2);
       })
       .child(div().w(3).h(9).rounded(2).bg(src.color).flex_none())
@@ -453,6 +521,7 @@ export const requestMethods = {
     const acctModel = acctRow?.model;
     const acctProvider = acctRow?.provider;
     const acctNameIsId = acctRow?.nameIsIdentity;
+    const timeFont = typeof this.timeFontSpec === "function" ? this.timeFontSpec().family : "";
     const cache = this._rowModelCache;
     const hit = cache.get(r);
     if (hit
@@ -461,6 +530,8 @@ export const requestMethods = {
       && hit.masked === masked
       && hit.srcBar === showRowSourceBar
       && hit.selectedSource === this.selectedSource
+      && hit.selectedTag === this.selectedTag
+      && hit.timeFont === timeFont
       && hit.expanded === (this.expandedRouteId === r.id)
       && (hit.acctRow === acctRow || (
         hit.hasAcctRow === hasAcctRow
@@ -494,6 +565,9 @@ export const requestMethods = {
       && hit.srcKind === r.kind
       && hit.srcTier === r.tier
       && hit.srcTurn === r.affinity?.turn
+      && hit.affinity === r.affinity
+      && hit.effort === r.effort
+      && hit.maskedN === r.masked?.n
       && hit.routeOrder === r.order
       && hit.routeOrderLen === (r.order ? r.order.length : 0)
       && hit.triesLen === (r.tries ? r.tries.length : 0)
@@ -508,17 +582,18 @@ export const requestMethods = {
     );
 
     const plW = gW < 270 ? 15 : 17;
+    const kindMaxW = gW < 270 ? 64 : 80;
     const srcFilteredRow = Boolean(base.src.rawId && this.selectedSource === base.src.rawId);
     const showSrcBar = showRowSourceBar && Boolean(base.src.rawId);
     // Source badge row width, counted from the outer container gap through the
     // actual children: 5px gap to the badge group, src bar (3px inner bar /
-    // 4px when selected + px(2) padding = 7/8px), kind chip (text px(4.5)
-    // padding + 2px border + 5px gap to the next node), and 3px group gap when
-    // both are present. No badges -> 0; src only -> 12/13; kind only ->
-    // textW + 16; both -> textW + 27 (selected bar) / 26.
+    // 4px when selected + px(2) padding = 7/8px), kind chip (capped at
+    // kindMaxW, with text + px(4.5)*2 + 2px border = textW + 11), and 3px
+    // group gap when both are present.
+    const kindChipW = base.src.kindLabel ? Math.min(kindMaxW, this.estTextW(base.src.kindLabel, 8.5, true) + 11) : 0;
     const srcTagW = (!showSrcBar && !base.src.kindLabel) ? 0
       : 5 + (showSrcBar ? (srcFilteredRow ? 8 : 7) : 0)
-        + (base.src.kindLabel ? (this.estTextW(base.src.kindLabel, 8.5, true) + 11) : 0)
+        + kindChipW
         + (showSrcBar && base.src.kindLabel ? 3 : 0);
     const line2AvailW = Math.max(76, Math.max(100, rowInnerW - plW) - srcTagW);
     const statW = this.estTextW(base.statDone, 10, false);
@@ -532,6 +607,8 @@ export const requestMethods = {
       rowInnerW, gW, masked, srcBar: showRowSourceBar, expanded,
       acctRow, hasAcctRow, acctKey, acctName, acctWho, acctModel, acctProvider, acctNameIsId,
       selectedSource: this.selectedSource,
+      selectedTag: this.selectedTag,
+      timeFont,
       status: r.status, ms: r.ms, out: r.out, in: r.in, cached: r.cached,
       tokens: r.tokens, ttft: r.ttft, routeTime: r.time,
       agent: base.agent, routeAgent: r.agent,
@@ -539,7 +616,8 @@ export const requestMethods = {
       routeGroup: r.group, routeTries: r.tries, usage: r.usage,
       rule: r.rule, ruleN: r.rule?.n, ruleIntent: r.rule?.classified?.intent,
       srcSession: r.session, srcConv: r.conv, srcKind: r.kind, srcTier: r.tier,
-      srcTurn: r.affinity?.turn, routeOrder: r.order,
+      srcTurn: r.affinity?.turn, affinity: r.affinity, effort: r.effort, maskedN: r.masked?.n,
+      routeOrder: r.order,
       routeOrderLen: r.order ? r.order.length : 0,
       triesLen: r.tries ? r.tries.length : 0,
       usageLen: r.usage ? r.usage.length : 0,
@@ -623,14 +701,16 @@ export const requestMethods = {
       badgeTxt = hdr.badgeTxt;
 
       plW = g.W < 270 ? 15 : 17;
+      const kindMaxW = g.W < 270 ? 64 : 80;
       const line2W = Math.max(100, rowInnerW - plW);
       srcFilteredRow = Boolean(src.rawId && this.selectedSource === src.rawId);
       showSrcBar = showRowSourceBar && Boolean(src.rawId);
       // Same per-combination badge-row width as doneRowModel (5px outer gap,
-      // src bar 7/8px, kind chip textW + 11 + 5px next-node gap, 3px group gap).
+      // src bar 7/8px, kind chip capped at kindMaxW, 3px group gap).
+      const kindChipW = src.kindLabel ? Math.min(kindMaxW, this.estTextW(src.kindLabel, 8.5, true) + 11) : 0;
       const srcTagW = (!showSrcBar && !src.kindLabel) ? 0
         : 5 + (showSrcBar ? (srcFilteredRow ? 8 : 7) : 0)
-          + (src.kindLabel ? (this.estTextW(src.kindLabel, 8.5, true) + 11) : 0)
+          + kindChipW
           + (showSrcBar && src.kindLabel ? 3 : 0);
       const line2AvailW = Math.max(76, line2W - srcTagW);
       const statW = this.estTextW(stat, 10, false);
@@ -666,6 +746,10 @@ export const requestMethods = {
         : `${src.isSession ? "Session" : "Conv"}: ${src.rawId} (${srcFilteredRow ? "click to clear filter" : "click to filter"})`;
     }
 
+    const kindMaxW = g.W < 270 ? 64 : 80;
+    const tf = typeof this.timeFontSpec === "function"
+      ? this.timeFontSpec()
+      : { family: "JetBrains Mono", size: 9.5 };
     const rowSrcBadges = (showSrcBar || src.kindLabel)
       ? h_flex().gap(3).items_center().flex_none()
         .when(showSrcBar, el => el.child(
@@ -677,17 +761,31 @@ export const requestMethods = {
               this.selectedSource = srcFilteredRow ? null : src.rawId;
               this.selectedAgent = null;
               this.selectedAcct = null;
+              this.selectedTag = null;
               this.notifyAll(cx2);
             })
             .child(div().w(srcFilteredRow ? 4 : 3).h(10).rounded(2).bg(src.color).flex_none())))
         .when(Boolean(src.kindLabel), el => {
           /** @type {import("gpui-kit").Color} */
           const kindCol = pal.light ? "#4338CA" : "#A5B4FC";
+          const kindTag = `kind:${src.kind}`;
+          const kindFiltered = this.selectedTag === kindTag;
+          const kindDesc = describeRouteKind(src.kind);
+          const kindTip = `${kindDesc ? `${kindDesc} [${src.kind}]` : `Kind: ${src.kind}`} (${kindFiltered ? "click to clear filter" : "click to filter"})`;
           return el.child(
             div().id(`req-kind-${r.id}`).px(4.5).py(0.5).rounded(3.5).text_size(8.5).font_medium().flex_none()
-              .bg(rgba(kindCol, pal.light ? 0.10 : 0.14))
-              .border(1).border_color(rgba(kindCol, pal.light ? 0.32 : 0.38))
+              .max_w(kindMaxW).min_w(0).truncate()
+              .cursor_pointer()
+              .bg(rgba(kindCol, kindFiltered ? (pal.light ? 0.20 : 0.26) : (pal.light ? 0.10 : 0.14)))
+              .border(1).border_color(rgba(kindCol, kindFiltered ? 0.82 : (pal.light ? 0.32 : 0.38)))
               .text_color(kindCol)
+              .when(kindFiltered, el2 => el2.font_semibold())
+              .hover(s => s.opacity(0.85))
+              .tooltip(kindTip)
+              .on_click((_e, cx2) => {
+                cx2.stop_propagation();
+                this.toggleTagFilter(kindTag, cx2);
+              })
               .child(src.kindLabel));
         })
       : null;
@@ -699,7 +797,7 @@ export const requestMethods = {
         cx2.notify();
       })
       .child(h_flex().items_center().gap(3).min_w(0).overflow_hidden()
-        .child(iconEl(agent, 13, t.muted, this.providerIcons))
+        .child(iconEl(agent, 13, hueOf(agent), this.providerIcons))
         .child(div().text_size(11.5).font_semibold().text_color(t.foreground).flex_none().whitespace_nowrap().child(agentTxt))
         .child(div().text_size(10).text_color(t.dim).flex_none().child("→"))
         .when(Boolean(acctTxt), row => row.child(
@@ -714,7 +812,7 @@ export const requestMethods = {
         .child(div().flex_1().min_w(2))
         .child(div().id(`req-dot-${r.id}`).size(5).rounded(3).bg(dotColor).flex_none()
           .when(!r.done, el => el.loop("opacity", { from: 1, to: .35, period: 1100 })))
-        .child(div().text_size(10).text_color(t.dim).flex_none().whitespace_nowrap().child(time)))
+        .child(div().id(`req-time-${r.id}`).font_family(tf.family).text_size(tf.size).text_color(t.dim).flex_none().whitespace_nowrap().child(time)))
       .when(r.done, el => el.child(h_flex().items_center().gap(5).pl(plW).min_w(0).overflow_hidden()
         .when(Boolean(rowSrcBadges), row => row.child(rowSrcBadges))
         .child(div().text_size(10).text_color(failed ? pal.err : t.dim).min_w(0).truncate().child(stat))

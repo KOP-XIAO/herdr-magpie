@@ -1597,3 +1597,154 @@ test("retained RequestsView skips row rebuilds and layout() FFI on quota hover/m
   o.close();
   assert.equal(released, 2);
 });
+
+test("request list compact kind chips, monochrome icon hue, interactive detail tag filters, and JetBrains Mono timestamp font", async () => {
+  // 1. Compact kind labels + max_w cap + tooltip + full kind in expanded detail
+  const m = await loadMod({
+    theme: { surface: "#ffffff", canvas: "#f8fafc", foreground: "#111827", muted: "#586070", dim: "#626d7e", border: "#d8dee6", accent: "#2d6cdf" },
+    window: () => ({ platform: "macos" }),
+  });
+  const o = m.make({ loaded: true, offline: "", configReady: true, size: { width: 320, height: 640 } });
+  const t0 = "2026-12-09T09:20:13.000Z";
+  o.applyTraceSnapshot({
+    object: "trace",
+    seq: 1,
+    totals: { requests: 5, rerouted: 0, errors: 0 },
+    routes: [
+      {
+        id: 701, agent: "codex", kind: "ambient_suggestion_safety", tier: "priority", effort: "low",
+        session: "sess-a", model: "gpt-6.2-sol", served: "gpt-6.2-sol", provider: "ChatGPT",
+        time: t0, done: true, status: 200, tokens: 19000, in: 18500, out: 500, ms: 3500,
+        affinity: { kept: false, why: "first", turn: 1 },
+        masked: { n: 2, kinds: { key: 2 } },
+        tries: [{ id: "codex", name: "ChatGPT", status: 200, ms: 3200, done: true }],
+      },
+      {
+        id: 702, agent: "codex", kind: "ambient_suggestions", effort: "high",
+        session: "sess-b", model: "gpt-6.2-sol", served: "gpt-6.2-sol", provider: "ChatGPT",
+        time: "2026-12-09T09:20:00.000Z", done: true, status: 200, tokens: 71000, in: 70000, out: 1000, ms: 10400,
+        affinity: { kept: true, cacheRead: 64000, turn: 3 },
+        tries: [{ id: "codex", name: "ChatGPT", status: 200, ms: 10000, done: true }],
+      },
+      {
+        id: 703, agent: "memory", kind: "routing",
+        session: "sess-c", model: "k3.1-pro", served: "k3.1-pro", provider: "Kimi Code",
+        time: "2026-12-09T09:01:27.000Z", done: true, status: 200, tokens: 9000, in: 8500, out: 500, ms: 72000,
+        tries: [{ id: "kimi", name: "Kimi Code", status: 200, ms: 70000, done: true }],
+      },
+      {
+        id: 704, agent: "codex", kind: "very_long_custom_background_kind_name",
+        session: "sess-d", model: "gpt-6.2-sol", served: "gpt-6.2-sol", provider: "ChatGPT",
+        time: "2026-12-09T08:59:00.000Z", done: true, status: 200, tokens: 12000, in: 11500, out: 500, ms: 2100,
+        tries: [{ id: "codex", name: "ChatGPT", status: 200, ms: 2000, done: true }],
+      },
+    ],
+  });
+
+  o.expandedRouteId = 701;
+  let tree = o.render(m.cx);
+
+  // Issue 1: Compact kind labels on collapsed rows + hard max_w + full kind in detail
+  const rk701 = find(tree, "req-kind-701");
+  assert.deepEqual(texts(rk701), ["amb·safe"]);
+  assert.equal(rk701.__node.args.max_w, 80);
+  assert.ok(rk701.__node.methods.has("truncate"));
+  assert.ok(String(rk701.__node.args.tooltip).includes("ambient_suggestion_safety"));
+  assert.deepEqual(texts(find(tree, "req-kind-702")), ["ambient"]);
+  assert.equal(find(tree, "req-kind-703"), null, "plain routing omits collapsed row kind chip");
+  const rk704 = find(tree, "req-kind-704");
+  assert.equal(rk704.__node.args.max_w, 80, "unknown custom kind is width-capped on collapsed row");
+  assert.ok(rk704.__node.methods.has("truncate"));
+  assert.deepEqual(texts(find(tree, "detail-kind-701")), ["ambient_suggestion_safety"], "expanded detail keeps full kind name");
+
+  // Narrow width tightens kindMaxW to 64
+  o.size = { width: 250, height: 640 };
+  const narrowTree = o.render(m.cx);
+  assert.equal(find(narrowTree, "req-kind-704").__node.args.max_w, 64);
+  o.size = { width: 320, height: 640 };
+  tree = o.render(m.cx);
+
+  // Issue 2: Monochrome agent SVG icon color in request row matches Stage pill hueOf("memory")
+  const stageMemIcon = find(tree, "agent-icon-memory");
+  const stageMemSvg = stageMemIcon?.__node?.kids?.[0] || stageMemIcon;
+  const rowMem = find(tree, "req-row-703");
+  const rowMemIcon = rowMem.__node.kids[0].__node.kids[0];
+  assert.ok(stageMemSvg && rowMemIcon, "stage and request row render Memory icon");
+  assert.equal(rowMemIcon.__node.args.text_color, stageMemSvg.__node.args.text_color, "Memory icon color matches Stage pill");
+  assert.equal(rowMemIcon.__node.args.text_color, "#25a98f", "Memory request row icon uses hueOf('memory') teal");
+
+  // Issue 3: Hover tooltips and click-to-filter on all diagnostic chips
+  for (const [id, tagLabel, expectRows] of [
+    ["detail-affinity-701", "Affinity: first", [701]],
+    ["detail-masked-701", "masked", [701]],
+    ["detail-effort-701", "effort low", [701]],
+    ["detail-fast-701", "Fast", [701]],
+    ["detail-kind-701", "amb·safe", [701]],
+  ]) {
+    const chip = find(tree, id);
+    assert.ok(chip, `${id} renders`);
+    assert.ok(chip.__node.methods.has("cursor_pointer"), `${id} is interactive`);
+    assert.ok(String(chip.__node.args.tooltip || "").includes("click to filter"), `${id} has hover tooltip`);
+    chip.__node.args.on_click({}, m.cx);
+    const filtered = o.render(m.cx);
+    assert.deepEqual(texts(find(filtered, "clear-filter")), [tagLabel, "×"], `${id} updates #clear-filter`);
+    for (const rid of [701, 702, 703, 704]) {
+      assert.equal(Boolean(find(filtered, `req-row-${rid}`)), expectRows.includes(rid), `${id} filter keeps only matching routes`);
+    }
+    const activeChip = find(filtered, id);
+    assert.ok(String(activeChip.__node.args.tooltip || "").includes("click to clear filter"), `${id} tooltip reflects active state`);
+    // Clicking again clears the filter
+    activeChip.__node.args.on_click({}, m.cx);
+    tree = o.render(m.cx);
+    assert.equal(find(tree, "clear-filter"), null, `${id} second click clears filter`);
+  }
+
+  // Collapsed row #req-kind-* also filters, and #clear-filter clears it
+  find(tree, "req-kind-702").__node.args.on_click({}, m.cx);
+  let filteredKind = o.render(m.cx);
+  assert.deepEqual(texts(find(filteredKind, "clear-filter")), ["ambient", "×"]);
+  assert.ok(find(filteredKind, "req-row-702") && !find(filteredKind, "req-row-701"));
+  find(filteredKind, "clear-filter").__node.args.on_click({}, m.cx);
+  tree = o.render(m.cx);
+  assert.ok(find(tree, "req-row-701") && find(tree, "req-row-702") && find(tree, "req-row-703"));
+
+  // Expanded routing kind + affinity:kept also filter cleanly
+  o.expandedRouteId = 702;
+  tree = o.render(m.cx);
+  find(tree, "detail-affinity-702").__node.args.on_click({}, m.cx);
+  const keptTree = o.render(m.cx);
+  assert.deepEqual(texts(find(keptTree, "clear-filter")), ["Affinity kept", "×"]);
+  assert.ok(find(keptTree, "req-row-702") && !find(keptTree, "req-row-701"));
+  // Selecting a source filter clears selectedTag (mutually exclusive)
+  find(keptTree, "detail-src-702").__node.args.on_click({}, m.cx);
+  assert.equal(o.selectedTag, null);
+  assert.equal(o.selectedSource, "sess-b");
+  // Selecting routing detail kind clears selectedSource
+  o.selectedSource = null;
+  o.expandedRouteId = 703;
+  tree = o.render(m.cx);
+  find(tree, "detail-kind-703").__node.args.on_click({}, m.cx);
+  const routingTree = o.render(m.cx);
+  assert.deepEqual(texts(find(routingTree, "clear-filter")), ["routing", "×"]);
+  assert.ok(find(routingTree, "req-row-703") && !find(routingTree, "req-row-701"));
+
+  // Issue 4: Bundled JetBrains Mono timestamp font & exact monospace width budget across platforms
+  const macTime = find(routingTree, "req-time-703");
+  assert.equal(macTime.__node.args.font_family, "JetBrains Mono");
+  assert.equal(macTime.__node.args.text_size, 9.5);
+  assert.equal(o.timeTextW("10:31:14"), 46, "JetBrains Mono 9.5px reserves exact 46px width for 8-char timestamp");
+
+  const mWin = await loadMod({ window: () => ({ platform: "windows" }) });
+  const oWin = mWin.make({ loaded: true, offline: "", configReady: true });
+  oWin.routes.set(1, { id: 1, agent: "codex", time: t0, done: true, status: 200, tries: [{ id: "codex", name: "ChatGPT", done: true, status: 200 }] });
+  const winTime = find(oWin.render(mWin.cx), "req-time-1");
+  assert.equal(winTime.__node.args.font_family, "JetBrains Mono");
+  assert.equal(winTime.__node.args.text_size, 9.5);
+
+  const mLin = await loadMod({ window: () => null });
+  const oLin = mLin.make({ loaded: true, offline: "", configReady: true });
+  oLin.routes.set(1, { id: 1, agent: "codex", time: t0, done: true, status: 200, tries: [{ id: "codex", name: "ChatGPT", done: true, status: 200 }] });
+  const linTime = find(oLin.render(mLin.cx), "req-time-1");
+  assert.equal(linTime.__node.args.font_family, "JetBrains Mono");
+  assert.equal(linTime.__node.args.text_size, 9.5);
+});

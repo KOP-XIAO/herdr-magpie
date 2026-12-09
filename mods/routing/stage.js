@@ -1091,10 +1091,11 @@ export const stageMethods = {
         }))
         .on_click((_, cx2) => {
           const next = selected ? null : a.id;
-          const changed = next !== this.selectedAgent || this.selectedAcct !== null || this.selectedSource !== null;
+          const changed = next !== this.selectedAgent || this.selectedAcct !== null || this.selectedSource !== null || this.selectedTag !== null;
           this.selectedAgent = next;
           this.selectedAcct = null;
           this.selectedSource = null;
+          this.selectedTag = null;
           if (changed && this.stageStyle === "stream" && this.isPanelVisible()) this.ensureFrameTimer();
           this.notifyAll(cx2, Boolean(this._stageEntity));
         })
@@ -1152,10 +1153,11 @@ export const stageMethods = {
         })
         .on_click((_, cx2) => {
           const next = selected ? null : a.key;
-          const changed = next !== this.selectedAcct || this.selectedAgent !== null || this.selectedSource !== null;
+          const changed = next !== this.selectedAcct || this.selectedAgent !== null || this.selectedSource !== null || this.selectedTag !== null;
           this.selectedAcct = next;
           this.selectedAgent = null;
           this.selectedSource = null;
+          this.selectedTag = null;
           if (changed && this.stageStyle === "stream" && this.isPanelVisible()) this.ensureFrameTimer();
           this.notifyAll(cx2, Boolean(this._stageEntity));
         })

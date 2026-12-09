@@ -542,6 +542,7 @@ export const gatewayMethods = {
     this.selectedAgent = null;
     this.selectedAcct = null;
     this.selectedSource = null;
+    this.selectedTag = null;
     this.expandedRouteId = null;
     this.clearCopiedState?.();
     this.quotas = {};
