@@ -6,7 +6,7 @@ import {
   hashCreate, hashNum, hashStr, hashVal, parseCurlJsonResponse, parseDirectGatewayUrl,
   winLeftValue, quotaWindowBarSpec, nonLoopbackGatewayHost, redactDiagnosticText,
   iconNamed, iconEl, provLabel, safeProviderName, titleCase, agentLabel, shortQuotaError,
-  statusPalette, surfaceTokens,
+  statusPalette, surfaceTokens, resolveEffectivePlan, planTierSpec, renderPlanBadge,
 } from "./utils.js";
 
 /**
@@ -82,6 +82,7 @@ function hashQuotaInputs(quotas, providerOrder, accountOrder) {
         hashVal(st, a?.user);
         hashVal(st, a?.num);
         hashVal(st, a?.plan);
+        hashVal(st, a?.kind);
         hashVal(st, a?.left);
         hashVal(st, a?.balance);
         hashVal(st, a?.balanceError);
@@ -474,7 +475,12 @@ export const quotaMethods = {
       const rawAccounts = group.accounts || [];
       const accounts = this.orderedAccounts(id, rawAccounts);
       const summary = summarizeGroup(group);
-      const plans = accounts.map((/** @type {any} */ a) => a.plan ? titleCase(a.plan) : "").filter(Boolean);
+      const fmtEffPlan = (/** @type {any} */ q) => {
+        if (this.masked) return "";
+        const eff = resolveEffectivePlan(q?.plan, q?.kind, Boolean(String(q?.user || "").trim()));
+        return !eff ? "" : (/^api$/i.test(eff) ? "API" : titleCase(eff));
+      };
+      const plans = accounts.map((/** @type {any} */ a) => fmtEffPlan(a)).filter(Boolean);
       const sharedPlan = plans.length === accounts.length && new Set(plans).size === 1 ? plans[0] : "";
       const baseLabels = accounts.map((/** @type {any} */ q, /** @type {number} */ idx) => this.safeAcctAlias(q)
         ? (!this.masked && q.user ? `${q.alias} · ${q.user}` : q.alias)
@@ -483,7 +489,7 @@ export const quotaMethods = {
       for (const lbl of baseLabels) labelCounts.set(lbl, (labelCounts.get(lbl) || 0) + 1);
       const labelSeen = new Map();
       const acctPlans = accounts.map((/** @type {any} */ q, /** @type {number} */ idx) => {
-        const acctPlanRaw = q.plan ? titleCase(q.plan) : "";
+        const acctPlanRaw = fmtEffPlan(q);
         const acctPlan = acctPlanRaw && acctPlanRaw !== sharedPlan && acctPlanRaw.toLowerCase() !== String(q.alias || "").toLowerCase()
           ? acctPlanRaw : "";
         const baseLbl = baseLabels[idx];
@@ -491,6 +497,7 @@ export const quotaMethods = {
         labelSeen.set(baseLbl, seenIdx);
         return {
           acctPlan,
+          acctPlanSpec: acctPlan ? planTierSpec(acctPlan, pal.light) : null,
           acctLabel: (labelCounts.get(baseLbl) || 0) > 1 ? `${baseLbl} #${seenIdx}` : baseLbl,
           dotColor: q.left != null
             ? (q.left < 10 ? pal.err : q.left < 30 ? pal.warn : pal.okDot)
@@ -500,13 +507,18 @@ export const quotaMethods = {
             const parts = [];
             const safe = this.safeAcctAlias(q);
             if (safe) parts.push(safe);
-            if (q.plan && q.plan.toLowerCase() !== safe.toLowerCase()) parts.push(titleCase(q.plan));
+            if (acctPlanRaw && acctPlanRaw.toLowerCase() !== safe.toLowerCase()) parts.push(acctPlanRaw);
             return parts.join(" · ");
           })(),
           who: !this.masked && q.user ? q.user : "",
           subNameW: Math.max(64, nameW - 6),
         };
       });
+      const singleSafe = this.safeAcctAlias(accounts[0] || null);
+      const singlePlanRaw = fmtEffPlan(accounts[0]);
+      const singlePlanTxt = (singlePlanRaw && singlePlanRaw.toLowerCase() !== singleSafe.toLowerCase())
+        ? singlePlanRaw
+        : "";
       return {
         id, group, rawAccounts, accounts,
         acctKeys: accounts.map((/** @type {any} */ a) => a.key),
@@ -516,13 +528,15 @@ export const quotaMethods = {
         summary,
         rate: computeBurnRate(this.quotaHistory.get(id), now),
         bars: accounts.map((/** @type {any} */ q) => accountBarsModel(q)),
-        sharedPlan, acctPlans,
+        sharedPlan,
+        sharedPlanSpec: sharedPlan ? planTierSpec(sharedPlan, pal.light) : null,
+        acctPlans,
+        singleAlias: singleSafe,
+        singlePlanSpec: singlePlanTxt ? planTierSpec(singlePlanTxt, pal.light) : null,
         badge: (() => {
-          const safe = this.safeAcctAlias(accounts[0] || null);
           const parts = [];
-          if (safe) parts.push(safe);
-          const plan = accounts[0]?.plan;
-          if (plan && plan.toLowerCase() !== safe.toLowerCase()) parts.push(titleCase(plan));
+          if (singleSafe) parts.push(singleSafe);
+          if (singlePlanTxt) parts.push(singlePlanTxt);
           return parts.join(" · ");
         })(),
         who: !this.masked && accounts[0]?.user ? accounts[0].user : "",
@@ -823,12 +837,18 @@ export const quotaMethods = {
         }
         const qNow = Date.now();
         const iconsVerBefore = this.providerIcons?._hmVer ?? 0;
+        const plansSig = (/** @type {any} */ q) => Object.keys(q || {}).sort().map((p) => {
+          const accts = Array.isArray(q[p]?.accounts) ? q[p].accounts : (Array.isArray(q[p]) ? q[p] : []);
+          return `${p}:${accts.map((/** @type {any} */ a) => `${a.key || a.alias || a.user || ""}=${a.plan || ""}/${a.kind || ""}`).join(",")}`;
+        }).join("|");
+        const plansBefore = plansSig(this.quotas);
         this.quotas = this.groupQuotaEntries(d.data, qNow);
         this.quotasAt = qNow;
         this.recordQuotaTelemetry(qNow);
         const iconsChanged = (this.providerIcons?._hmVer ?? 0) !== iconsVerBefore;
+        const plansChanged = plansSig(this.quotas) !== plansBefore;
         if (this.isPanelVisible()) {
-          if (iconsChanged && this.notifyAll) this.notifyAll(cx);
+          if ((iconsChanged || plansChanged) && this.notifyAll) this.notifyAll(cx);
           else {
             try { cx?.notify?.(); } catch (_) {}
           }
@@ -866,6 +886,54 @@ export const quotaMethods = {
     return this.quotaInFlight;
   },
 
+  async fetchTodayUsage(cx) {
+    if (this._closed || this.demo || this.configError || !parseDirectGatewayUrl(this.baseUrl).ok) return null;
+    if (this.usageInFlight) return this.usageInFlight;
+    const mySeq = ++this.usageFetchSeq;
+    const startEpoch = this.targetEpoch;
+    this.usageInFlight = (async () => {
+      try {
+        const usageUrl = `${this.baseUrl}/v1/magpie/usage?period=today`;
+        const r = await exec(
+          "curl",
+          ["-g", "--proto", "=http,https", "-sS", "--max-time", "12", "-w", `${CURL_STATUS_MARKER}%{http_code}`, "--", usageUrl],
+          this.execOpts(15000),
+        );
+        if (this._closed || mySeq !== this.usageFetchSeq || startEpoch !== this.targetEpoch) return null;
+        const d = parseCurlJsonResponse(r);
+        if (!d || typeof d !== "object" || Array.isArray(d)) return null;
+        const hasUsageFields = d.period === "today"
+          || Number.isFinite(Number(d.calls))
+          || Number.isFinite(Number(d.input))
+          || Number.isFinite(Number(d.cost));
+        if (!hasUsageFields) return null;
+        const input = Math.max(0, Number(d.input) || 0);
+        const output = Math.max(0, Number(d.output) || 0);
+        const cacheRead = Math.max(0, Number(d.cache_read) || 0);
+        const cacheWrite = Math.max(0, Number(d.cache_write) || 0);
+        const totalTokens = input + output + cacheRead + cacheWrite;
+        const cost = Math.max(0, Number(d.cost) || 0);
+        const calls = Math.max(0, Number(d.calls) || 0);
+        this.todayUsage = { calls, input, output, cacheRead, cacheWrite, totalTokens, cost };
+        this.todayUsageAt = Date.now();
+        if (this.isPanelVisible()) {
+          try { cx?.notify?.(); } catch (_) {}
+        } else {
+          this._stageDirtyOnShow = true;
+        }
+        return this.todayUsage;
+      } catch (_) {
+        // Optional endpoint: gateways without /v1/magpie/usage fail silently.
+        return null;
+      } finally {
+        if (mySeq === this.usageFetchSeq) {
+          this.usageInFlight = null;
+        }
+      }
+    })();
+    return this.usageInFlight;
+  },
+
   async pollQuota(cx, opts = {}) {
     const myQuotaEpoch = Number.isInteger(opts?.epoch)
       ? opts.epoch
@@ -890,6 +958,7 @@ export const quotaMethods = {
         try { await this.fetchQuotas(cx); } catch (_) { /* keep the last numbers */ }
         if (this._closed || myQuotaEpoch !== this.quotaPollEpoch) return;
         if (this.targetEpoch !== fetchEpoch) continue;
+        void this.fetchTodayUsage(cx).catch(() => {});
         let sleepBase = 0;
         const panelVisible = this.isPanelVisible();
         let isBg = !panelVisible;
@@ -1231,7 +1300,10 @@ export const quotaMethods = {
               .child(div().w(8).text_size(9).text_color(t.dim).flex_none().child(provFolded ? "▸" : "▾"))
               .child(iconEl(id, 14, t.muted, this.providerIcons))
               .child(div().text_size(10.5).font_semibold().truncate().flex_1().min_w(0).child(pm.name))
-              .when(Boolean(badge), (el) => el.child(div().text_size(8.5).text_color(t.dim).flex_none().child(`· ${badge}`)))
+              .when(Boolean(pm.singleAlias), (el) => el.child(div().text_size(8.5).text_color(t.dim).flex_none().child(`· ${pm.singleAlias}`)))
+              .when(Boolean(pm.singlePlanSpec), (el) => el
+                .child(div().text_size(8.5).text_color(t.dim).flex_none().child("·"))
+                .child(renderPlanBadge(pm.singlePlanSpec, { mini: true, id: `quota-prov-plan-${id}` })))
               .when(Boolean(who), (el) => el.child(div().text_size(8.5).text_color(t.muted).flex_none().max_w(90).truncate().child(`· ${who}`)))
               .when(Boolean(provRate), (el) => el.child(div().px(4).py(0.5).rounded(4).bg(sf.innerChipBg).border(1).border_color(t.border)
                 .text_size(8).text_color(provRate.estHoursLeft < 4 ? pal.warn : t.accent).flex_none().child(`~${provRate.pctPerHr}%/h`)))
@@ -1291,7 +1363,9 @@ export const quotaMethods = {
               .child(div().w(7).text_size(8.5).text_color(t.dim).flex_none().child(acctFolded ? "▸" : "▾"))
               .child(div().size(5).rounded(2.5).bg(dotColor).flex_none())
               .child(div().text_size(9.5).font_semibold().text_color(t.foreground).truncate().flex_1().min_w(0).child(acctLabel))
-              .when(Boolean(acctPlan), (el) => el.child(div().text_size(8.5).text_color(t.dim).flex_none().child(`· ${acctPlan}`)))
+              .when(Boolean(info.acctPlanSpec), (el) => el
+                .child(div().text_size(8.5).text_color(t.dim).flex_none().child("·"))
+                .child(renderPlanBadge(info.acctPlanSpec, { mini: true, id: `quota-acct-plan-${id}-${q.key}` })))
               .when(Boolean(acctStatus), (el) => el.child(acctStatus))
               .child(div().text_size(8.5).text_color(t.dim).flex_none()
                 .child(nextReset ? `Resets ${this.fmtUntil(nextReset)}` : "")))
@@ -1348,7 +1422,9 @@ export const quotaMethods = {
             .child(div().w(8).text_size(9).text_color(t.dim).flex_none().child(provFolded ? "▸" : "▾"))
             .child(iconEl(id, 14, t.muted, this.providerIcons))
             .child(div().text_size(10.5).font_semibold().truncate().flex_1().min_w(0).child(pm.name))
-            .when(Boolean(sharedPlan), (el) => el.child(div().text_size(8.5).text_color(t.dim).flex_none().child(`· ${sharedPlan}`)))
+            .when(Boolean(pm.sharedPlanSpec), (el) => el
+              .child(div().text_size(8.5).text_color(t.dim).flex_none().child("·"))
+              .child(renderPlanBadge(pm.sharedPlanSpec, { mini: true, id: `quota-prov-plan-${id}` })))
             .when(Boolean(provRate), (el) => el.child(div().px(4).py(0.5).rounded(4).bg(sf.innerChipBg).border(1).border_color(t.border)
               .text_size(8).text_color(provRate.estHoursLeft < 4 ? pal.warn : t.accent).flex_none().child(`~${provRate.pctPerHr}%/h`)))
             .when(Boolean(grpEl), (el) => el.child(grpEl))
