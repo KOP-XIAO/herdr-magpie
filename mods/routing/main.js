@@ -20,7 +20,7 @@ import {
   fmtCheckAgo, fmtUntilText, isModVisibleInLayout,
   agentLabel,
   hueOf, rgba, statusPalette, surfaceTokens,
-  normalizeSourceId,
+  normalizeSourceId, matchesRouteTag, formatRouteTagLabel,
   fmtTokValue, fmtMsValue, fmtElapsedValue, toksPerSValue, cacheHitValue,
   redactDiagnosticText, nonLoopbackGatewayHost,
 } from "./utils.js";
@@ -190,6 +190,8 @@ export default class Routing extends View {
     this.selectedAcct = null;
     /** @type {string | null} */
     this.selectedSource = null;
+    /** @type {string | null} */
+    this.selectedTag = null;
     /** @type {any} */
     this.expandedRouteId = null;
     this.requestsScroll = ScrollHandle.new();
@@ -1079,6 +1081,37 @@ export default class Routing extends View {
     return res;
   }
 
+  /**
+   * Monospace font spec for request timestamps (Herdr's bundled JetBrains Mono:
+   * dotted zero and fixed tabular advance across macOS, Windows, and Linux).
+   * @returns {{ family: string, size: number }}
+   */
+  timeFontSpec() {
+    return { family: "JetBrains Mono", size: 9.5 };
+  }
+
+  /** @param {any} s */
+  timeTextW(s) {
+    const str = String(s || "");
+    if (!str) return 0;
+    const { size } = this.timeFontSpec();
+    return Math.max(this.estTextW(str, 10, false), Math.ceil(str.length * size * 0.60));
+  }
+
+  /**
+   * Toggle a request diagnostic tag filter (mutually exclusive with agent/account/source filters).
+   * @param {string} tag
+   * @param {any} [cx]
+   */
+  toggleTagFilter(tag, cx) {
+    if (!tag) return;
+    this.selectedTag = this.selectedTag === tag ? null : tag;
+    this.selectedAgent = null;
+    this.selectedAcct = null;
+    this.selectedSource = null;
+    this.notifyAll(cx);
+  }
+
   /** @param {any} t */
   renderMaskedToggle(t) {
     return h_flex().id("toggle-masked").px(5).py(1).gap(4).rounded(4).items_center().flex_none()
@@ -1243,7 +1276,7 @@ export default class Routing extends View {
     const inFlightAllUnfiltered = views.inFlightAll;
     const distinctSources = views.distinctSources;
     const showRowSourceBar = distinctSources.size > 1 || Boolean(this.selectedSource);
-    const filtering = Boolean(this.selectedAgent || this.selectedAcct || this.selectedSource);
+    const filtering = Boolean(this.selectedAgent || this.selectedAcct || this.selectedSource || this.selectedTag);
     /** @param {any} r */
     const matchesFilter = (r) => {
       if (this.selectedAgent && r.agent !== this.selectedAgent) return false;
@@ -1253,6 +1286,7 @@ export default class Routing extends View {
         if (!hit) return false;
       }
       if (this.selectedSource && normalizeSourceId(r) !== this.selectedSource) return false;
+      if (this.selectedTag && !matchesRouteTag(r, this.selectedTag)) return false;
       return true;
     };
     const routes = filtering ? views.sortedRoutes.filter(matchesFilter) : views.sortedRoutes;
@@ -1267,10 +1301,11 @@ export default class Routing extends View {
     const activeFilter = this.statusFilter;
     const inFlight = activeFilter === "error" ? [] : inFlightAll;
     const recent = activeFilter === "active" ? [] : (activeFilter === "error" ? errorRoutes : recentAll);
-    const filterLabel = this.selectedAgent ? agentLabel(this.selectedAgent) : (this.selectedAcct
-      ? this.seatDisplayName(this.acctOf(this.selectedAcct) || { key: this.selectedAcct })
-      : "");
-    const sourceOnlyFilter = !this.selectedAgent && !this.selectedAcct && Boolean(this.selectedSource);
+    const filterLabel = this.selectedAgent ? agentLabel(this.selectedAgent)
+      : (this.selectedAcct
+        ? this.seatDisplayName(this.acctOf(this.selectedAcct) || { key: this.selectedAcct })
+        : (this.selectedTag ? formatRouteTagLabel(this.selectedTag) : ""));
+    const sourceOnlyFilter = !this.selectedAgent && !this.selectedAcct && !this.selectedTag && Boolean(this.selectedSource);
     const hasFilter = Boolean(filterLabel) || sourceOnlyFilter;
     return {
       showRowSourceBar,
@@ -1535,7 +1570,8 @@ export default class Routing extends View {
                 .when(hasFilter, el => el.child(h_flex().id("clear-filter").px(narrowHeader ? 4 : 5).py(1).gap(3).rounded(4).min_w(0).flex_shrink(1).overflow_hidden()
                   .bg(sf.chipBg).border(1).border_color(t.border).items_center().cursor_pointer()
                   .hover(s => s.bg(t.hover))
-                  .on_click((_, cx2) => { this.selectedAgent = null; this.selectedAcct = null; this.selectedSource = null; this.statusFilter = null; this.notifyAll(cx2); })
+                  .when(Boolean(this.selectedTag), el2 => el2.tooltip(`Filter: ${filterLabel} (click to clear filter)`))
+                  .on_click((_, cx2) => { this.selectedAgent = null; this.selectedAcct = null; this.selectedSource = null; this.selectedTag = null; this.statusFilter = null; this.notifyAll(cx2); })
                   .when(!sourceOnlyFilter, chip => chip.child(
                     div().text_size(9.5).text_color(t.accent).max_w(narrowHeader ? 48 : 88).min_w(0).truncate().child(filterLabel)))
                   .when(sourceOnlyFilter, chip => chip.child(
@@ -1590,6 +1626,7 @@ export default class Routing extends View {
     this.selectedAgent = null;
     this.selectedAcct = null;
     this.selectedSource = null;
+    this.selectedTag = null;
     this.statusFilter = null;
     this.expandedRouteId = null;
     this.quotaOpen = false;
