@@ -6,11 +6,17 @@
 #   scripts/release-check.sh --published     after publishing: is v$(cat VERSION) on GitHub what was tagged,
 #                                            and does the update pill get a real install onto it?
 #   scripts/release-check.sh --published X.Y.Z
+#   scripts/release-check.sh --ci          quality only, no release state:
+#                                            Tools, Docs, Sources, Tests; the
+#                                            tree may be dirty and VERSION
+#                                            need not be bumped. For PR and
+#                                            main-branch CI, not for tagging.
 #
 # Exits 0 only when every check passed. The last line says what that means:
 #   READY           HEAD may be tagged vX.Y.Z
 #   NOTHING TO DO   vX.Y.Z is already out and nothing that gets installed changed since
 #   NOT READY       something failed; each failure is listed above
+#   CI OK           the quality gate passed (Tools, Docs, Sources, Tests)
 #
 # Needs git, node 22 or newer, curl and tar. `herdr-app check` runs when Herdr
 # is installed and is reported as skipped when it is not.
@@ -23,16 +29,20 @@ REPO="dorokuma/herdr-magpie"
 # what install.sh and the update pill put on a person's machine
 INSTALLED=(mods layouts install.sh install.ps1)
 
-MODE=gate OUT="" ASKED=""
+MODE=gate OUT="" ASKED="" SEEN_CI=0 SEEN_PUBLISHED=0
 while [ $# -gt 0 ]; do
   case "$1" in
-    --published) MODE=published; if [ $# -gt 1 ] && [[ "$2" != -* ]]; then ASKED="${2#v}"; shift; fi ;;
-    --out) [ $# -gt 1 ] || { echo "--out needs a folder" >&2; exit 2; }; OUT="$2"; shift ;;
-    -h|--help) sed -n '2,17p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    --published) MODE=published; SEEN_PUBLISHED=1; if [ $# -gt 1 ] && [[ "$2" != -* ]]; then ASKED="${2#v}"; shift; fi ;;
+    --out) [ $# -gt 1 ] && [ -n "$2" ] && [[ "$2" != -* ]] || { echo "--out needs a folder" >&2; exit 2; }; OUT="$2"; shift ;;
+    --ci) MODE=ci; SEEN_CI=1 ;;
+    -h|--help) sed -n '2,23p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "unknown argument: $1 (see --help)" >&2; exit 2 ;;
   esac
   shift
 done
+
+if [ "$SEEN_CI" -eq 1 ] && [ "$SEEN_PUBLISHED" -eq 1 ]; then echo "--ci and --published cannot be combined" >&2; exit 2; fi
+if [ "$MODE" = ci ] && [ -n "$OUT" ]; then echo "--ci does not take --out" >&2; exit 2; fi
 
 pass=0 fail=0 skip=0
 ok()      { printf '  ok    %s\n' "$1"; pass=$((pass + 1)); }
@@ -157,6 +167,7 @@ if [ "$MODE" = published ]; then
 fi
 
 # ------------------------------------------------------------------------------
+if [ "$MODE" != ci ]; then
 section "Tree"
 DIRTY=$(git status --porcelain)
 if [ -z "$DIRTY" ]; then ok "the working tree is clean"
@@ -206,6 +217,7 @@ UNREL=$(awk '/^## \[Unreleased\]/ {on = 1; next} on && /^## \[/ {exit} on && NF'
 if [ "$STATE" = candidate ] || [ "$STATE" = tagged ]; then
   if [ "$UNREL" -eq 0 ]; then ok "nothing is left under [Unreleased]"
   else bad "nothing is left under [Unreleased]" "move those $UNREL lines into the $V section: they ship with this release"; fi
+fi
 fi
 
 section "Docs"
@@ -335,32 +347,56 @@ else
   skipped "herdr-app check (Herdr is not installed here): run this gate once on a machine that has it"
 fi
 
-section "Archive"
-A="herdr-magpie-$V.tar.gz"
-if git -c core.autocrlf=false archive --format=tar.gz --prefix="herdr-magpie-$V/" -o "$WORK/$A" HEAD 2>"$WORK/err"; then
-  printf '%s  %s\n' "$(sha "$WORK/$A")" "$A" > "$WORK/$A.sha256"
-  ok "packed HEAD as $A, the way a release is packed ($(sha "$WORK/$A" | cut -c1-12)…)"
-  INV=$(tar xzOf "$WORK/$A" "herdr-magpie-$V/mods/routing/VERSION" 2>/dev/null | tr -d '[:space:]')
-  if [ "$INV" = "$V" ]; then ok "the archive's mods/routing/VERSION is $V"; else bad "the archive's mods/routing/VERSION is $V" "it is '${INV:-missing}': is the file committed?"; fi
-else
-  bad "git archive packs HEAD" "$(head -3 "$WORK/err")"
+if [ "$MODE" != ci ]; then
+  section "Archive"
+  A="herdr-magpie-$V.tar.gz"
+  if git -c core.autocrlf=false archive --format=tar.gz --prefix="herdr-magpie-$V/" -o "$WORK/$A" HEAD 2>"$WORK/err"; then
+    printf '%s  %s\n' "$(sha "$WORK/$A")" "$A" > "$WORK/$A.sha256"
+    ok "packed HEAD as $A, the way a release is packed ($(sha "$WORK/$A" | cut -c1-12)…)"
+    INV=$(tar xzOf "$WORK/$A" "herdr-magpie-$V/mods/routing/VERSION" 2>/dev/null | tr -d '[:space:]')
+    if [ "$INV" = "$V" ]; then ok "the archive's mods/routing/VERSION is $V"; else bad "the archive's mods/routing/VERSION is $V" "it is '${INV:-missing}': is the file committed?"; fi
+  else
+    bad "git archive packs HEAD" "$(head -3 "$WORK/err")"
+  fi
 fi
 
+# ------------------------------------------------------------------------------
 section "Tests"
 # HM_RELEASE_DIR: the update tests install the archive packed above rather than
-# packing the working tree again. HM_REQUIRE_UPDATERS: finding no released
-# updater in git history fails instead of being skipped.
-if HM_RELEASE_DIR="$WORK" HM_REQUIRE_UPDATERS=1 node --test --test-reporter=spec tests/*.test.mjs >"$WORK/tests" 2>&1; then
-  N=$(awk '$1 == "ℹ" && $2 == "pass" {print $3}' "$WORK/tests")
-  S=$(awk '$1 == "ℹ" && $2 == "skipped" {print $3}' "$WORK/tests")
-  grep -E '^ +✔ v[0-9]' "$WORK/tests" | sed -E 's/^ *✔ (v[0-9.]+) → ([0-9.]+).*/  ok    the updater shipped in \1 installs \2/'
-  if [ "${S:-0}" -eq 0 ]; then ok "node --test tests/*.test.mjs: $N passed"; else bad "no test is skipped under the gate" "$S skipped:" "$(grep -E '^﹣' "$WORK/tests" | head -5)"; fi
+# packing the working tree again. --ci packs no archive: the tests run against
+# the working tree. HM_REQUIRE_UPDATERS: finding no released updater in git
+# history fails instead of being skipped.
+if [ "$MODE" = ci ]; then
+  if env -u HM_RELEASE_DIR -u FORCE_COLOR NO_COLOR=1 HM_REQUIRE_UPDATERS=1 node --test --test-reporter=spec tests/*.test.mjs >"$WORK/tests" 2>&1; then
+    N=$(awk '$1 == "ℹ" && $2 == "pass" {print $3}' "$WORK/tests")
+    S=$(awk '$1 == "ℹ" && $2 == "skipped" {print $3}' "$WORK/tests")
+    if [[ "${N:-}" =~ ^[0-9]+$ ]] && [[ "${S:-}" =~ ^[0-9]+$ ]]; then
+      grep -E '^ +✔ v[0-9]' "$WORK/tests" | sed -E 's/^ *✔ (v[0-9.]+) → ([0-9.]+).*/  ok    the updater shipped in \1 installs \2/'
+      if [ "$S" -eq 0 ]; then ok "node --test tests/*.test.mjs: $N passed"; else bad "no test is skipped under the gate" "$S skipped:" "$(grep -E '^﹣' "$WORK/tests" | head -5)"; fi
+    else
+      bad "node --test summary was parsed" "expected numeric pass/skipped counts, got pass='${N:-}' skipped='${S:-}'"
+    fi
+  else
+    cat "$WORK/tests"
+    bad "node --test tests/*.test.mjs" "see the output above"
+  fi
 else
-  cat "$WORK/tests"
-  bad "node --test tests/*.test.mjs" "see the output above"
+  if env -u FORCE_COLOR NO_COLOR=1 HM_RELEASE_DIR="$WORK" HM_REQUIRE_UPDATERS=1 node --test --test-reporter=spec tests/*.test.mjs >"$WORK/tests" 2>&1; then
+    N=$(awk '$1 == "ℹ" && $2 == "pass" {print $3}' "$WORK/tests")
+    S=$(awk '$1 == "ℹ" && $2 == "skipped" {print $3}' "$WORK/tests")
+    if [[ "${N:-}" =~ ^[0-9]+$ ]] && [[ "${S:-}" =~ ^[0-9]+$ ]]; then
+      grep -E '^ +✔ v[0-9]' "$WORK/tests" | sed -E 's/^ *✔ (v[0-9.]+) → ([0-9.]+).*/  ok    the updater shipped in \1 installs \2/'
+      if [ "$S" -eq 0 ]; then ok "node --test tests/*.test.mjs: $N passed"; else bad "no test is skipped under the gate" "$S skipped:" "$(grep -E '^﹣' "$WORK/tests" | head -5)"; fi
+    else
+      bad "node --test summary was parsed" "expected numeric pass/skipped counts, got pass='${N:-}' skipped='${S:-}'"
+    fi
+  else
+    cat "$WORK/tests"
+    bad "node --test tests/*.test.mjs" "see the output above"
+  fi
 fi
 
-if [ -n "$OUT" ] && [ "$fail" -eq 0 ]; then
+if [ "$MODE" != ci ] && [ -n "$OUT" ] && [ "$fail" -eq 0 ]; then
   # every step of the export is checked on its own: a failed write must
   # never end up behind a READY verdict. install.sh and install.ps1 are
   # read out of the HEAD commit, not the working tree, so a dirty or
@@ -392,9 +428,13 @@ if [ -n "$OUT" ] && [ "$fail" -eq 0 ]; then
   fi
 fi
 
-case "$STATE" in
+if [ "$MODE" = ci ]; then
+  verdict "the quality gate found failures" "CI OK: syntax, JSON, docs and tests all pass"
+fi
+
+if [ "$MODE" != ci ]; then case "$STATE" in
   candidate) verdict "HEAD is not ready to be v$V" "READY: tag HEAD as v$V (git tag -a v$V -m v$V), publish, then run: scripts/release-check.sh --published" ;;
   tagged)    verdict "v$V is tagged here, but the tree it tags does not pass" "READY: HEAD is already tagged v$V. After publishing, run: scripts/release-check.sh --published" ;;
   same)      verdict "the tree does not pass" "NOTHING TO DO: v$V is already out and nothing that gets installed changed since. To release, bump VERSION first." ;;
   unbumped)  verdict "what gets installed changed since v$V, but VERSION is still $V" "" ;;
-esac
+esac; fi
