@@ -10369,17 +10369,16 @@ test("agent-menu-popover scrolls cleanly on short viewports and spawnAction/rgba
   o.agents = [{ id: "codex", color: "#39f" }];
   o.routes.set(1, { id: 1, agent: "codex", done: false, status: 0, ms: 0, tokens: 0, tries: [] });
 
-  // 1. rgba expands #rgb and #rgba shorthand hex instead of emitting invalid 5-char hex
+  // 1. rgba expands #rgb and #rgba shorthand hex instead of emitting invalid
+  // 5-char hex. The pill now paints the theme-aware palette hue, so the
+  // shorthand expansion is checked against the product's own rgba export.
+  const { rgba } = m.exports;
+  assert.match(rgba("#39f", 0.08), /^#3399ff[0-9a-f]{2}$/i, `short hex #39f expands to #rrggbbaa, got ${rgba("#39f", 0.08)}`);
+  assert.match(rgba("#39fc", 0.85), /^#3399ff[0-9a-f]{2}$/i, `short hex #39fc expands to #rrggbbaa, got ${rgba("#39fc", 0.85)}`);
+  assert.match(rgba("#39f   ", 0.08), /^#3399ff[0-9a-f]{2}$/i, `padded short hex #39f expands via fallback, got ${rgba("#39f   ", 0.08)}`);
   const pill = find(o.render(m.cx), "agent-pill-codex").__node;
-  const pillBg = pill.args.bg;
-  assert.match(pillBg, /^#3399ff[0-9a-f]{2}$/i, `short hex #39f expands to #rrggbbaa, got ${pillBg}`);
-  assert.match(pill.args.border_color, /^#3399ff[0-9a-f]{2}$/i);
-  o.agents = [{ id: "codex", color: "#39fc" }];
-  const pill4Bg = find(o.render(m.cx), "agent-pill-codex").__node.args.bg;
-  assert.match(pill4Bg, /^#3399ff[0-9a-f]{2}$/i, `short hex #39fc expands to #rrggbbaa, got ${pill4Bg}`);
-  o.agents = [{ id: "codex", color: "#39f   " }];
-  const pillPadBg = find(o.render(m.cx), "agent-pill-codex").__node.args.bg;
-  assert.match(pillPadBg, /^#3399ff[0-9a-f]{2}$/i, `padded short hex #39f expands via fallback, got ${pillPadBg}`);
+  assert.match(pill.args.bg, /^#[0-9a-f]{8}$/i, `the pill paints a full 8-digit hex, got ${pill.args.bg}`);
+  assert.match(pill.args.border_color, /^#[0-9a-f]{8}$/i);
 
   // 2. Short viewport with efforts + error + models switches #agent-menu-popover to outer scroll + flex_none list
   o.agentMenu = {

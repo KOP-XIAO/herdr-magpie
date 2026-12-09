@@ -96,7 +96,7 @@ function recorder(label, seed) {
         if (["opacity", "cursor_pointer", "text_color", "bg", "tooltip", "on_hover", "on_click",
           "on_mouse_down", "on_mouse_up", "on_window_mouse_up", "on_size_change", "on_key_down", "track_focus",
           "pt", "pb", "ml", "track_scroll", "flex_none", "overflow_y_scroll", "font_semibold",
-          "text_size", "font_medium",
+          "text_size", "font_medium", "font_family",
           "size", "left", "right", "top", "bottom", "h", "w", "min_w", "max_w", "min_h", "max_h", "flex_shrink", "border_color", "loop", "transition"].includes(k)) {
           // loop("opacity", {from,to}) keeps the whole spec, so a breathing
           // bound is the one the frame asked for rather than a test's guess.
@@ -522,8 +522,18 @@ export async function loadMod({ source, files, home, exec, hc: hcFn, writeTextFi
     fs.writeFileSync(dest, text);
   }
   let Routing;
+  let modExports = {};
   try {
     Routing = (await import(pathToFileURL(path.join(dir, "main.js")).href)).default;
+    // The rewritten sibling modules keep their real exports, so a test can
+    // import product constants (PALETTE_LIGHT, normEffortKey, ...) instead of
+    // copying them.
+    for (const rel of outFiles.keys()) {
+      if (rel === "main.js") continue;
+      try {
+        Object.assign(modExports, await import(pathToFileURL(path.join(dir, rel)).href));
+      } catch {}
+    }
   } finally {
     delete globalThis.__herdrMagpie?.[id];
   }
@@ -619,7 +629,7 @@ export async function loadMod({ source, files, home, exec, hc: hcFn, writeTextFi
     }
     return Object.assign(o, over);
   };
-  return { Routing, env, mods, notes, store: st, shared, cx, make, paths: pathBuilds, dispose };
+  return { Routing, env, mods, notes, store: st, shared, cx, make, paths: pathBuilds, dispose, exports: modExports };
 }
 
 // Load mods/tabs-routing (main.js + sidebar.js) outside Herdr, with the same
