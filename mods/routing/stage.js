@@ -1,10 +1,15 @@
 import { div, svg, PathBuilder } from "gpui-kit";
 import { h_flex } from "gpui-base";
+import { theme } from "herdr";
 import {
   PAD, ROW_H, MAX_AGENTS, MAX_ACCOUNTS, PNG_ICONS, MONO_SVGS,
   provLabel, resolveIconName, iconNamed, agentLabel, resolveCliAgent,
-  shortModelName, hueOf, easeIO, rgba,
+  shortModelName, hueOf, easeIO, rgba, isLightTheme,
 } from "./utils.js";
+
+// The key a missing agent hashes under, shared with the request list so both
+// never land in two different colour slots.
+export const FALLBACK_AGENT_KEY = "agent";
 
 /**
  * Stage layout, flight animation physics, wire geometry, and stage element builder.
@@ -65,7 +70,7 @@ export const stageMethods = {
     const ordered = [...liveRoutes, ...doneRoutes];
     const agents = [], seenA = new Set();
     for (const r of ordered) {
-      const id = r.agent || "agent";
+      const id = r.agent || FALLBACK_AGENT_KEY;
       if (!seenA.has(id)) { seenA.add(id); agents.push({ id, color: hueOf(id) }); }
       if (agents.length >= MAX_AGENTS) break;
     }
@@ -371,7 +376,9 @@ export const stageMethods = {
     } else {
       hint = selected ? "Click pill to clear filter" : "Click pill to filter requests";
     }
-    return { id: a.id, color: a.color, label, iconName, activeCount, statsTxt, routeTxt, hint };
+    // The stored hue stays theme-neutral; the hover card paints with the
+    // theme-aware companion so the card, pill, row and live-seat dot all agree.
+    return { id: a.id, color: hueOf(a.id, isLightTheme(theme())), label, iconName, activeCount, statsTxt, routeTxt, hint };
   },
 
   geometry() {
@@ -615,7 +622,7 @@ export const stageMethods = {
   },
 
   start(r) {
-    const id = r.agent || "agent";
+    const id = r.agent || FALLBACK_AGENT_KEY;
     if (this.agentIndex(id) < 0 && this.agents.length < MAX_AGENTS) {
       this.agents.push({ id, color: hueOf(id) });
       this._agentIdxCache = null;
@@ -874,7 +881,7 @@ export const stageMethods = {
       const c = this.curveBetween(this.agentIndex(w.agent), this.acctIndex(w.key), g);
       if (!c) continue;
       const shaking = this.shakes.has(w.key);
-      const color = shaking ? pal.err : hueOf(w.agent);
+      const color = shaking ? pal.err : hueOf(w.agent, pal.light);
       const matched = (focusAgent && w.agent === focusAgent) ||
         (focusAcct && w.key === focusAcct);
       const dimFactor = hovering ? (matched ? 1 : 0.16) : (hasLive && !w.live && !shaking ? 0.35 : 1);
@@ -1054,20 +1061,24 @@ export const stageMethods = {
       const cliAgent = resolveCliAgent(a.id);
       const canCli = Boolean(cliAgent && pillCli.writable);
       const iconName = resolveIconName(a.id, this.providerIcons);
+      // The stored hue stays theme-neutral; a light theme draws the darkened
+      // PALETTE_LIGHT companion, so pills, icons and generic dots switch live
+      // under the same theme check the hover card and request row use.
+      const aCol = hueOf(a.id, isLightTheme(t));
       const leading = iconName !== "generic"
         ? div().id(`agent-icon-${a.id}`).size(13).flex_none().flex().items_center().justify_center()
             .rounded(3).overflow_hidden()
-            .child(iconNamed(iconName, 13, a.color))
+            .child(iconNamed(iconName, 13, aCol))
         : div().id(`agent-icon-${a.id}`).size(13).flex_none().flex().items_center().justify_center()
-            .child(div().size(6).rounded(3).bg(a.color));
+            .child(div().size(6).rounded(3).bg(aCol));
       const showCliHint = hovered && canCli;
       const labelTxt = showCliHint
         ? this.fitText(agentLabel(a.id), 11, Math.max(12, g.agentW - AGENT_CHROME - AGENT_MENU_BTN_RESERVE), true)
         : (g.agentTxts?.[i] ?? this.fitText(agentLabel(a.id), 11, Math.max(12, g.agentW - AGENT_CHROME), true));
       children.push(h_flex().id(`agent-pill-${a.id}`).absolute().left(b.x1 + shake(a.id)).top(b.cy - 13).w(g.agentW).h(26)
         .items_center().gap(4).px(5).rounded(7).overflow_hidden().cursor_pointer()
-        .bg(selected ? t.selected : on ? rgba(a.color, 0.08) : hovered ? t.raised : sf.stagePillBg)
-        .border(1).border_color(selected ? t.accent : on ? rgba(a.color, 0.85) : hovered ? t.selected : t.border)
+        .bg(selected ? t.selected : on ? rgba(aCol, 0.08) : hovered ? t.raised : sf.stagePillBg)
+        .border(1).border_color(selected ? t.accent : on ? rgba(aCol, 0.85) : hovered ? t.selected : t.border)
         .when(!on && hasLive && !hovered && !selected, el => el.opacity(0.48))
         .on_hover((isOn, cx2) => {
           const prev = this.hoveredAgent;
@@ -1096,6 +1107,7 @@ export const stageMethods = {
           this.selectedAcct = null;
           this.selectedSource = null;
           this.selectedTag = null;
+          this.selectedTagMeta = null;
           if (changed && this.stageStyle === "stream" && this.isPanelVisible()) this.ensureFrameTimer();
           this.notifyAll(cx2, Boolean(this._stageEntity));
         })
@@ -1158,6 +1170,7 @@ export const stageMethods = {
           this.selectedAgent = null;
           this.selectedSource = null;
           this.selectedTag = null;
+          this.selectedTagMeta = null;
           if (changed && this.stageStyle === "stream" && this.isPanelVisible()) this.ensureFrameTimer();
           this.notifyAll(cx2, Boolean(this._stageEntity));
         })

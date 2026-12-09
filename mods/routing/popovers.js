@@ -509,7 +509,7 @@ export const popoverMethods = {
         })
         .on_mouse_down("left", (_e, cx2) => cx2.stop_propagation())
         .child(h_flex().items_center().gap(6)
-          .child(iconEl(m.agent, 13, hueOf(m.agent), this.providerIcons))
+          .child(iconEl(m.agent, 13, hueOf(m.agent, pal.light), this.providerIcons))
           .child(div().text_size(11).font_semibold().flex_1().truncate()
             .child(`${agentLabel(m.agent)} Quick Switch`))
           .when(isBusy, el => el.child(div().text_size(9).text_color(t.accent).child("Applying…")))
@@ -910,6 +910,9 @@ export const popoverMethods = {
           detailRows.push(infoRow("Traffic",
             div().text_size(9).text_color(t.muted).truncate().min_w(0).flex_1().child(info.statsTxt)));
         }
+        // agentHoverInfo already resolved the theme-aware hue (the stored one
+        // stays theme-neutral), so the card icon and dot match the pill, the
+        // request row and the live-seat dot in both themes.
         const leadIcon = info.iconName !== "generic"
           ? iconNamed(info.iconName, 13, info.color)
           : div().size(6).rounded(3).bg(info.color).flex_none();

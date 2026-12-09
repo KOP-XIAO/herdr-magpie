@@ -1671,12 +1671,14 @@ test("request list compact kind chips, monochrome icon hue, interactive detail t
   const rowMemIcon = rowMem.__node.kids[0].__node.kids[0];
   assert.ok(stageMemSvg && rowMemIcon, "stage and request row render Memory icon");
   assert.equal(rowMemIcon.__node.args.text_color, stageMemSvg.__node.args.text_color, "Memory icon color matches Stage pill");
-  assert.equal(rowMemIcon.__node.args.text_color, "#25a98f", "Memory request row icon uses hueOf('memory') teal");
+  assert.equal(rowMemIcon.__node.args.text_color, "#136551", "this light theme draws the darkened PALETTE_LIGHT teal, shared by row and Stage");
 
   // Issue 3: Hover tooltips and click-to-filter on all diagnostic chips
   for (const [id, tagLabel, expectRows] of [
     ["detail-affinity-701", "Affinity: first", [701]],
     ["detail-masked-701", "masked", [701]],
+    // The chip carries the "effort " category prefix plus the raw value as
+    // written (its own casing), never the lowercased filter key.
     ["detail-effort-701", "effort low", [701]],
     ["detail-fast-701", "Fast", [701]],
     ["detail-kind-701", "amb·safe", [701]],
@@ -1747,4 +1749,551 @@ test("request list compact kind chips, monochrome icon hue, interactive detail t
   const linTime = find(oLin.render(mLin.cx), "req-time-1");
   assert.equal(linTime.__node.args.font_family, "JetBrains Mono");
   assert.equal(linTime.__node.args.text_size, 9.5);
+});
+
+// Regression: prototype-chain keys (`constructor`, `__proto__`, `toString`,
+// `valueOf`) must fall back to safe strings on collapsed chips, expanded
+// detail chips and the #clear-filter label — never to a function or object.
+// The same holds for `effort`: a prototype-chain effort normalises to its own
+// string, draws safely and filters exactly.
+test("prototype-chain kind keys fall back to strings everywhere they are drawn", async () => {
+  const { m, o, draw } = await tracePanel([
+    srcRoute(401, { kind: "constructor" }),
+    srcRoute(402, { kind: "__proto__" }),
+    srcRoute(403, { kind: "toString" }),
+    srcRoute(404, { kind: "system", session: "sess-a" }),
+    srcRoute(405, { kind: "system", session: "sess-b" }),
+    srcRoute(406, { effort: "constructor" }),
+    srcRoute(407, { effort: "__proto__" }),
+  ]);
+
+  // Collapsed row: no kind chip renders (unknown kinds have no short label),
+  // and rendering does not throw on the way into .child().
+  let tree = draw();
+  for (const id of [401, 402, 403]) assert.ok(find(tree, `req-row-${id}`), `row ${id} draws`);
+
+  // Expanded detail: the raw key is drawn as its own string, not a function.
+  o.expandedRouteId = 401;
+  tree = draw();
+  assert.deepEqual(texts(find(tree, "detail-kind-401")), ["constructor"]);
+  assert.ok(String(find(tree, "detail-kind-401").__node.args.tooltip).includes("Request category"), "unknown kind gets the generic description");
+
+  // Clicking filters on the raw key, and the chip label is the plain string.
+  find(tree, "detail-kind-401").__node.args.on_click({}, m.cx);
+  assert.equal(o.selectedTag, "kind:constructor");
+  tree = draw();
+  assert.deepEqual(texts(find(tree, "clear-filter")), ["constructor", "×"]);
+  assert.ok(find(tree, "req-row-401") && !find(tree, "req-row-402") && !find(tree, "req-row-403"), "only the constructor-kind row survives");
+  find(tree, "clear-filter").__node.args.on_click({}, m.cx);
+
+  // __proto__ kind renders and filters without touching the prototype.
+  o.expandedRouteId = 402;
+  tree = draw();
+  assert.deepEqual(texts(find(tree, "detail-kind-402")), ["__proto__"]);
+  assert.equal({}.constructor, Object, "the object prototype itself is untouched");
+
+  // Tag-clears-source: with selectedSource pinned to sess-b, clicking that
+  // row's visible kind badge surfaces every same-kind row across sources and
+  // clears the source filter.
+  o.expandedRouteId = null;
+  o.selectedSource = "sess-b";
+  tree = draw();
+  assert.equal(find(tree, "req-row-404"), null, "the source filter hides sess-a's system row");
+  assert.ok(find(tree, "req-kind-405"), "the pinned source's own row draws its visible kind badge");
+  find(tree, "req-kind-405").__node.args.on_click({}, m.cx);
+  assert.equal(o.selectedSource, null, "the kind badge click clears the source filter");
+  assert.equal(o.selectedTag, "kind:system");
+  tree = draw();
+  assert.ok(find(tree, "req-row-404") && find(tree, "req-row-405"), "same-kind rows from other sources appear");
+  assert.equal(find(tree, "req-row-401"), null, "only kind:system rows survive");
+
+  // Prototype-chain effort: normEffortKey returns the plain string, the detail
+  // chip draws it as text, and clicking filters on the exact normalised key.
+  o.selectedTag = null;
+  o.selectedSource = null;
+  o.expandedRouteId = 406;
+  tree = draw();
+  const eff406 = find(tree, "detail-effort-406");
+  assert.ok(eff406, "the effort chip draws");
+  assert.deepEqual(texts(eff406), ["effort constructor"], "the prototype-chain effort draws as its own string");
+  assert.equal({}.constructor, Object, "the object prototype is still untouched");
+  eff406.__node.args.on_click({}, m.cx);
+  assert.equal(o.selectedTag, "effort:constructor", "the filter key is the plain normalised string");
+  tree = draw();
+  assert.ok(find(tree, "req-row-406") && !find(tree, "req-row-401"), "only the constructor-effort row survives");
+  find(tree, "clear-filter").__node.args.on_click({}, m.cx);
+
+  o.expandedRouteId = 407;
+  tree = draw();
+  assert.deepEqual(texts(find(tree, "detail-effort-407")), ["effort __proto__"]);
+  find(tree, "detail-effort-407").__node.args.on_click({}, m.cx);
+  assert.equal(o.selectedTag, "effort:__proto__");
+  tree = draw();
+  assert.ok(find(tree, "req-row-407") && !find(tree, "req-row-406"), "the __proto__ effort filters exactly its own row");
+  find(tree, "clear-filter").__node.args.on_click({}, m.cx);
+});
+
+// Regression: in Masked mode a custom kind / affinity why / effort that embeds
+// an email or a non-loopback URL is redacted in row chips, detail chips and
+// tooltips, and in the #clear-filter label — while the filter key stays exact.
+// Case-preserving username paths, provider bare domains and the gateway's own
+// host are redacted too, in every place the text is drawn.
+test("masked mode redacts custom kind/why/effort text in rows, details and the clear-filter chip", async () => {
+  const { m, o, draw } = await tracePanel([
+    srcRoute(411, {
+      kind: "sync from bob@corp.example",
+      effort: "custom@corp.example",
+      affinity: { kept: false, why: "owner bob@corp.example left", turn: 2 },
+      tries: [{ id: "openai", name: "OpenAI", done: true, status: 200, ms: 1500 }],
+    }),
+    srcRoute(412, {
+      kind: "relay via https://relay.corp.example/v1/chat",
+      affinity: { kept: false, why: "https://relay.corp.example refused", turn: 1 },
+      tries: [{ id: "openai", name: "OpenAI", done: true, status: 200, ms: 1500 }],
+    }),
+    srcRoute(413, {
+      kind: "work at /Users/Alice/work",
+      tries: [{ id: "openai", name: "OpenAI", done: true, status: 200, ms: 1500 }],
+    }),
+    srcRoute(414, {
+      kind: "relay via proxy.corp.example",
+      provider: "proxy.corp.example",
+      tries: [{ id: "openai", name: "OpenAI", done: true, status: 200, ms: 1500 }],
+    }),
+    srcRoute(415, {
+      kind: "sync via gw.corp.example",
+      tries: [{ id: "openai", name: "OpenAI", done: true, status: 200, ms: 1500 }],
+    }),
+    srcRoute(416, {
+      kind: "relay via relay.other.example",
+      provider: "bare-up.example",
+      tries: [{ id: "openai", name: "OpenAI", done: true, status: 200, ms: 1500 }],
+    }),
+  ]);
+  assert.equal(o.masked, true, "masked privacy mode is on");
+  // The gateway lives on a non-loopback host, so its own name is redacted in
+  // request-agnostic text (the #clear-filter chip) too.
+  o.explicitBaseUrl = true;
+  o.baseUrl = "https://gw.corp.example:8443";
+
+  // Expanded detail: kind / effort / affinity chip text and tooltips are redacted.
+  o.expandedRouteId = 411;
+  let tree = draw();
+  for (const id of ["detail-kind-411", "detail-effort-411", "detail-affinity-411"]) {
+    const el = find(tree, id);
+    assert.ok(!texts(el).join(" ").includes("bob@corp.example"), `${id} text is redacted`);
+    assert.ok(texts(el).join(" ").includes("[redacted]"), `${id} carries the redaction marker`);
+    assert.ok(!String(el.__node.args.tooltip || "").includes("bob@corp.example"), `${id} tooltip is redacted`);
+  }
+
+  // Row 412's URL kind and why: redacted in the expanded detail too.
+  o.expandedRouteId = 412;
+  tree = draw();
+  const kind412 = find(tree, "detail-kind-412");
+  assert.ok(!texts(kind412).join(" ").includes("relay.corp.example"), "the non-loopback URL is redacted out of the kind chip");
+  const aff412 = find(tree, "detail-affinity-412");
+  assert.ok(!String(aff412.__node.args.tooltip || "").includes("relay.corp.example"), "the URL is redacted out of the why tooltip");
+
+  // Row 413's case-preserving username path: the redaction sees the text as
+  // written, so /Users/Alice/work is masked and the lowercased form never
+  // appears anywhere.
+  o.expandedRouteId = 413;
+  tree = draw();
+  const kind413 = find(tree, "detail-kind-413");
+  assert.ok(!texts(kind413).join(" ").includes("Alice"), "the username path is redacted with its original case");
+  assert.ok(texts(kind413).join(" ").includes("[redacted]"), "the path carries the redaction marker");
+  assert.ok(!String(kind413.__node.args.tooltip || "").includes("Alice"), "the path tooltip is redacted too");
+
+  // The collapsed row of the same path kind keeps the username out of both its
+  // body and tooltip while masked.
+  assert.ok(!texts(find(tree, "req-kind-413")).join(" ").includes("Alice"), "the collapsed path-kind chip never draws the username");
+  assert.ok(!String(find(tree, "req-kind-413").__node.args.tooltip || "").includes("Alice"), "the collapsed path-kind chip tooltip is redacted too");
+
+  // Clicking the path kind selects the tag filter: the #clear-filter label and
+  // tooltip keep the username out (case-insensitive — neither `Alice` nor
+  // `alice` may survive), while the redaction marker is present.
+  find(tree, "detail-kind-413").__node.args.on_click({}, m.cx);
+  // The normalised matching key lowercases; the chip label (from the saved
+  // rawLabel) keeps the original casing.
+  assert.equal(o.selectedTag, "kind:work at /users/alice/work", "the normalised filter key stays exact");
+  assert.equal(o.selectedTagMeta?.rawLabel, "work at /Users/Alice/work", "the saved raw label keeps the original casing");
+  tree = draw();
+  const chip413Texts = texts(find(tree, "clear-filter")).join(" | ");
+  assert.ok(!/alice/i.test(chip413Texts), "the #clear-filter label never draws the username in any case");
+  assert.ok(chip413Texts.includes("[redacted]"), "the label carries the redaction marker");
+  assert.ok(!/alice/i.test(String(find(tree, "clear-filter").__node.args.tooltip || "")), "the chip tooltip never draws the username in any case");
+  assert.ok(find(tree, "req-row-413") && !find(tree, "req-row-411"), "the exact path key still matches only its own row");
+
+  // Zero-match state after history trimming: with the filter still active,
+  // the matching route leaves history. The chip label and tooltip must still
+  // keep the username out via the saved display/redact context.
+  const r413Saved = o.routes.get(413);
+  o.routes.delete(413);
+  tree = draw();
+  assert.equal(find(tree, "req-row-413"), null, "the path filter matches zero routes now");
+  const chip413zTexts = texts(find(tree, "clear-filter")).join(" | ");
+  assert.ok(!/alice/i.test(chip413zTexts), "the zero-match #clear-filter label still redacts the username in any case");
+  assert.ok(chip413zTexts.includes("[redacted]"), "the zero-match label carries the redaction marker");
+  assert.ok(!/alice/i.test(String(find(tree, "clear-filter").__node.args.tooltip || "")), "the zero-match chip tooltip never draws the username in any case");
+  find(tree, "clear-filter").__node.args.on_click({}, m.cx);
+  assert.equal(o.selectedTag, null, "#clear-filter clears the zero-match tag filter");
+  assert.equal(o.selectedTagMeta, null, "…and its saved display/redact context with it");
+  // Restore the route so the later collapsed-chip assertions see all five rows.
+  o.routes.set(413, r413Saved);
+
+  // Row 414's kind names the provider's bare domain: the provider-host context
+  // redacts it in the detail chip and tooltip.
+  o.expandedRouteId = 414;
+  tree = draw();
+  const kind414 = find(tree, "detail-kind-414");
+  assert.ok(!texts(kind414).join(" ").includes("proxy.corp.example"), "the provider bare domain is redacted out of the kind chip");
+  assert.ok(!String(kind414.__node.args.tooltip || "").includes("proxy.corp.example"), "the provider domain tooltip is redacted too");
+
+  // The provider itself is a bare domain here: clicking its kind chip still
+  // filters on the raw key, and the #clear-filter label and tooltip carry the
+  // provider-host redaction context. Deleting the route makes the filter
+  // zero-match, so the saved context (not a live route) keeps it redacted.
+  find(tree, "detail-kind-414").__node.args.on_click({}, m.cx);
+  assert.equal(o.selectedTag, "kind:relay via proxy.corp.example", "the provider-kind filter key stays exact");
+  tree = draw();
+  const chip414 = texts(find(tree, "clear-filter")).join(" | ");
+  assert.ok(!chip414.includes("proxy.corp.example"), "the provider host is redacted out of the #clear-filter label");
+  assert.ok(chip414.includes("[redacted-host]"), "the zero-match-capable label carries the host redaction marker");
+  assert.ok(!String(find(tree, "clear-filter").__node.args.tooltip || "").includes("proxy.corp.example"), "the chip tooltip redacts the provider host too");
+  const r414Saved = o.routes.get(414);
+  o.routes.delete(414);
+  tree = draw();
+  assert.equal(find(tree, "req-row-414"), null, "the provider-kind filter matches zero routes now");
+  // Assert the body and the real tooltip on the very same #clear-filter node:
+  // both must carry the host marker and never leak the raw host. The tooltip
+  // is checked as an actual string (no `|| ""` false green).
+  const clear414z = find(tree, "clear-filter");
+  const chip414z = texts(clear414z).join(" | ");
+  assert.ok(!chip414z.includes("proxy.corp.example"), "the zero-match label still redacts the provider host");
+  assert.ok(chip414z.includes("[redacted-host]"), "the zero-match label keeps the host redaction marker from the saved context");
+  const tip414z = clear414z.__node.args.tooltip;
+  assert.equal(typeof tip414z, "string", "the zero-match chip has a real tooltip string");
+  assert.ok(tip414z.includes("[redacted-host]"), "the zero-match chip tooltip carries the host redaction marker");
+  assert.ok(!tip414z.includes("proxy.corp.example"), "the zero-match chip tooltip redacts the provider host");
+  find(tree, "clear-filter").__node.args.on_click({}, m.cx);
+  o.routes.set(414, r414Saved);
+
+  // A sentence-final dotted host at the end of the kind text: the redaction
+  // matches through the full stop, while `proxy.example.other` (a longer
+  // domain) is never truncated to its prefix.
+  const { redactDiagnosticText } = m.exports;
+  assert.ok(!redactDiagnosticText("relay via proxy.example.", ["proxy.example"]).includes("proxy.example"), "a sentence-final dotted host is redacted");
+  assert.ok(redactDiagnosticText("relay via proxy.example.", ["proxy.example"]).includes("[redacted-host]"), "the dotted-host sentence carries the redaction marker");
+  assert.equal(redactDiagnosticText("relay via proxy.example.other", ["proxy.example"]), "relay via proxy.example.other", "a longer domain keeps its own suffix untouched");
+
+  // A bare provider domain (no URL form) lands in the redact-host context. Its
+  // own host is extracted by nonLoopbackProviderHost and redacts a kind text
+  // that names it; the dotted-host sentence above already covers the raw host
+  // extraction feeding the clear-filter label.
+  const { nonLoopbackProviderHost: bareHost } = m.exports;
+  assert.equal(bareHost("bare-up.example"), "bare-up.example", "a bare provider domain is extracted as a redact host");
+  assert.equal(bareHost("bare-up.example:8443"), "bare-up.example", "a bare provider host with a port drops the port");
+
+  // Clicking keeps the raw key for exact matching, and the #clear-filter label
+  // and tooltip are redacted.
+  o.expandedRouteId = 412;
+  tree = draw();
+  find(tree, "detail-kind-412").__node.args.on_click({}, m.cx);
+  assert.equal(o.selectedTag, "kind:relay via https://relay.corp.example/v1/chat", "the internal filter key stays exact");
+  tree = draw();
+  const chipTexts = texts(find(tree, "clear-filter")).join(" | ");
+  assert.ok(!chipTexts.includes("relay.corp.example"), "the #clear-filter label is redacted");
+  assert.ok(chipTexts.includes("[redacted-url]"), "the label carries the redaction marker");
+  assert.ok(find(tree, "req-row-412") && !find(tree, "req-row-411"), "the exact key still matches its own row");
+  assert.ok(!String(find(tree, "clear-filter").__node.args.tooltip || "").includes("relay.corp.example"), "the chip tooltip is redacted");
+  find(tree, "clear-filter").__node.args.on_click({}, m.cx);
+
+  // Row 415's kind names the gateway's own host: the #clear-filter chip carries
+  // the same gateway-host context, so its label and tooltip are redacted too.
+  o.expandedRouteId = 415;
+  tree = draw();
+  find(tree, "detail-kind-415").__node.args.on_click({}, m.cx);
+  tree = draw();
+  const chip415 = texts(find(tree, "clear-filter")).join(" | ");
+  assert.ok(!chip415.includes("gw.corp.example"), "the gateway host is redacted out of the #clear-filter label");
+  assert.ok(!String(find(tree, "clear-filter").__node.args.tooltip || "").includes("gw.corp.example"), "the gateway host is redacted out of the chip tooltip");
+  find(tree, "clear-filter").__node.args.on_click({}, m.cx);
+
+  // The collapsed row chip draws the redacted label in its body and tooltip —
+  // never the raw kind — while known kinds keep their safe short label.
+  o.expandedRouteId = null;
+  tree = draw();
+  const chip411 = find(tree, "req-kind-411");
+  assert.ok(chip411, "the collapsed row draws its kind chip");
+  assert.ok(!texts(chip411).join(" ").includes("bob@corp.example"), "the collapsed chip body is redacted");
+  assert.ok(!String(chip411.__node.args.tooltip || "").includes("bob@corp.example"), "the collapsed chip tooltip is redacted");
+  assert.ok(!texts(find(tree, "req-kind-413")).join(" ").includes("Alice"), "the path-kind collapsed chip never draws the username");
+  assert.ok(!String(find(tree, "req-kind-413").__node.args.tooltip || "").includes("Alice"), "the path-kind collapsed chip tooltip is redacted too");
+
+  // The effort tooltip checks its OWN field: a sensitive effort is redacted
+  // with the marker in the tooltip, not by borrowing another field's value.
+  o.expandedRouteId = 411;
+  tree = draw();
+  const eff411 = find(tree, "detail-effort-411");
+  assert.ok(!String(eff411.__node.args.tooltip || "").includes("custom@corp.example"), "the effort tooltip redacts its own sensitive value");
+  assert.ok(String(eff411.__node.args.tooltip || "").includes("[redacted]"), "the effort tooltip carries its own redaction marker");
+
+  // Unmasked mode shows the custom strings verbatim again.
+  o.masked = false;
+  o.expandedRouteId = 411;
+  tree = draw();
+  assert.ok(texts(find(tree, "detail-kind-411")).join(" | ").includes("bob@corp.example"), "unmasked mode reveals the raw kind text");
+});
+
+// Regression: `affinity:kept` names Boolean(r.affinity.kept) only — a reroute
+// reason lives under its own `affinity:why:<why>` key, so { kept: false,
+// why: "kept" } filters rerouted-by-"kept" rows without dragging in the
+// genuinely kept ones. All-blank why/effort never invent an empty tag value.
+test("affinity kept and reroute-why keys stay disjoint, and blank why/effort make no empty tags", async () => {
+  const { m, o, draw } = await tracePanel([
+    srcRoute(421, { affinity: { kept: true, turn: 2 } }),
+    srcRoute(422, { affinity: { kept: false, why: "kept", turn: 1 } }),
+    srcRoute(423, { effort: "  ", affinity: { kept: false, why: "  ", turn: 1 } }),
+  ]);
+
+  // Clicking the kept chip of row 422 keeps only row 422: the truly kept 421 is out.
+  o.expandedRouteId = 422;
+  let tree = draw();
+  find(tree, "detail-affinity-422").__node.args.on_click({}, m.cx);
+  assert.equal(o.selectedTag, "affinity:why:kept", "the reroute reason sits under its own key");
+  tree = draw();
+  assert.ok(find(tree, "req-row-422"), "the { kept: false, why: kept } row survives");
+  assert.equal(find(tree, "req-row-421"), null, "the genuinely kept row is excluded");
+  assert.deepEqual(texts(find(tree, "clear-filter")), ["Affinity: kept", "×"]);
+  find(tree, "clear-filter").__node.args.on_click({}, m.cx);
+
+  // Clicking the kept chip of row 421 still filters Boolean(r.affinity.kept).
+  o.expandedRouteId = 421;
+  tree = draw();
+  find(tree, "detail-affinity-421").__node.args.on_click({}, m.cx);
+  assert.equal(o.selectedTag, "affinity:kept");
+  tree = draw();
+  assert.ok(find(tree, "req-row-421") && !find(tree, "req-row-422"), "affinity:kept excludes reroutes whose why is literally 'kept'");
+  find(tree, "clear-filter").__node.args.on_click({}, m.cx);
+
+  // An all-blank why falls back to the default reason key, never an empty value;
+  // an all-blank effort draws no chip at all.
+  o.expandedRouteId = 423;
+  tree = draw();
+  assert.equal(find(tree, "detail-effort-423"), null, "all-blank effort draws no chip");
+  const aff423 = find(tree, "detail-affinity-423");
+  aff423.__node.args.on_click({}, m.cx);
+  assert.equal(o.selectedTag, "affinity:why:rerouted", "blank why falls back to the default reason, not an empty key");
+  tree = draw();
+  assert.ok(find(tree, "req-row-423"), "the fallback key still matches its own row");
+  assert.ok(!texts(find(tree, "clear-filter")).includes("Affinity: "), "no blank 'Affinity: ' label is drawn");
+});
+
+// C plan: the product's own PALETTE_LIGHT darkens every one of the twelve hue
+// families so all twelve keep >= 4.0:1 against the light panel #f8fafc
+// (>= 4.2:1 against #ffffff). One panel instance toggles light/dark under the
+// same agent (`pi`, slot 4 — not the fallback slot) and the request row, the
+// Stage pill, the live-seat dot and the agent hover card all draw the same
+// theme-aware hue; a missing agent hashes under the shared fallback key in
+// both places.
+test("light theme paints the product PALETTE_LIGHT on rows, Stage, liveSeats and hover card; dark keeps PALETTE", async () => {
+  const relLum = (hex) => {
+    const ch = (h, i) => parseInt(h.slice(i, i + 2), 16) / 255;
+    const lin = (v) => (v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4);
+    return 0.2126 * lin(ch(hex, 1)) + 0.7152 * lin(ch(hex, 3)) + 0.0722 * lin(ch(hex, 5));
+  };
+  const contrast = (a, b) => {
+    const [hi, lo] = [Math.max(relLum(a), relLum(b)), Math.min(relLum(a), relLum(b))];
+    return (hi + 0.05) / (lo + 0.05);
+  };
+
+  // The palettes come from the product's own exports, never a hand copy.
+  const m = await loadMod({ theme: { surface: "#ffffff", canvas: "#f8fafc", foreground: "#111827" } });
+  const { PALETTE, PALETTE_LIGHT, hueOf } = m.exports;
+  assert.equal(PALETTE.length, 12, "the product exports twelve dark hues");
+  assert.equal(PALETTE_LIGHT.length, 12, "the product exports twelve light hues");
+  for (const [i, c] of PALETTE_LIGHT.entries()) {
+    assert.ok(contrast(c, "#f8fafc") >= 4.0, `PALETTE_LIGHT[${i}] ${c} keeps >= 4.0:1 on #f8fafc (got ${contrast(c, "#f8fafc").toFixed(2)})`);
+    assert.ok(contrast(c, "#ffffff") >= 4.2, `PALETTE_LIGHT[${i}] ${c} keeps >= 4.2:1 on #ffffff (got ${contrast(c, "#ffffff").toFixed(2)})`);
+  }
+  assert.ok(PALETTE.every((c) => !PALETTE_LIGHT.includes(c)), "the light palette darkens every family of the dark one");
+
+  // One instance, one mutable theme object: flipping surface/canvas flips
+  // isLightTheme for the very same panel.
+  const themeObj = { surface: "#ffffff", canvas: "#f8fafc", foreground: "#111827" };
+  const mSame = await loadMod({ theme: themeObj });
+  const o = mSame.make({ loaded: true, offline: "", configReady: true });
+  o.accounts = [{ key: "seat-pi", name: "Pi Seat" }];
+  o.routes.set(1, { id: 1, agent: "pi", time: new Date().toISOString(), done: false, tries: [{ id: "seat-pi", name: "Pi Seat", done: false, status: 200, ms: 0 }], in: 0, out: 0 });
+  o.routes.set(2, { id: 2, time: new Date().toISOString(), done: true, status: 200, tries: [] });
+  o.recompute();
+
+  const svgColor = (el) => el.__node.args.text_color;
+  const rowIcon = (rid) => find(o.render(mSame.cx), `req-row-${rid}`).__node.kids[0].__node.kids[0];
+  // The pill icon child carries the hue: an svg's text_color for a mono icon,
+  // or the dot div's bg for the generic fallback.
+  const stageIcon = (id) => find(o.render(mSame.cx), `agent-icon-${id}`).__node.kids[0];
+  const stageIconColor = (id) => {
+    const kid = stageIcon(id);
+    return kid.__node.args.text_color ?? kid.__node.args.bg;
+  };
+
+  // Light theme: row icon, Stage pill icon, live-seat dot and hover card all
+  // draw PALETTE_LIGHT[4] for pi — the same hue, in the same instance.
+  let tree = o.render(mSame.cx);
+  const rowPi = rowIcon(1);
+  assert.equal(rowPi.__node.label, "svg", "pi draws a monochrome SVG icon");
+  assert.equal(svgColor(rowPi), PALETTE_LIGHT[4], "the row draws the product's light hue for pi");
+  assert.equal(stageIconColor("pi"), svgColor(rowPi), "row and Stage pill draw the same light hue for pi");
+  const seatsLight = o.stageRenderState().liveSeats;
+  assert.equal(seatsLight.get("seat-pi"), svgColor(rowPi), "the live-seat dot draws the same light hue");
+  assert.equal(o.agentHoverInfo({ id: "pi" }).color, svgColor(rowPi), "the hover card draws the same light hue");
+
+  // The hover-card node itself (hoveredAgent set) paints its lead icon in the
+  // theme-aware hue, and the Quick Switch menu icon for pi matches it — both
+  // are drawn nodes, not just the info struct.
+  o.hoveredAgent = "pi";
+  const hoverCardLight = find(o.render(mSame.cx), "agent-hover-card");
+  assert.ok(hoverCardLight, "the hover card draws while the pi pill is hovered");
+  assert.equal(hoverCardLight.__node.kids[0].__node.kids[0].__node.args.text_color, svgColor(rowPi), "the hover-card lead icon draws the light hue");
+  o.hoveredAgent = null;
+  o.agentMenu = { agent: "pi", cliAgent: "pi", rowIndex: 0, loading: false, busy: false, error: "", currentModel: "", currentEffort: "", models: [] };
+  const menuIconLight = find(o.render(mSame.cx), "agent-menu-popover").__node.kids[0].__node.kids[0];
+  assert.equal(menuIconLight.__node.label, "svg", "the Quick Switch menu draws a monochrome SVG icon for pi");
+  assert.equal(svgColor(menuIconLight), svgColor(rowPi), "the Quick Switch menu icon draws the light hue, not the dark default");
+  o.agentMenu = null;
+
+  // A missing agent hashes under the shared fallback key in both places.
+  assert.equal(find(tree, "req-row-2").__node.kids[0].__node.kids[0].__node.kids[0], "mods/routing/icons/generic.svg", "the request row falls back to the generic icon");
+  const stageDot = find(tree, "agent-icon-agent").__node.kids[0].__node;
+  assert.ok(PALETTE_LIGHT.includes(hueOf("agent", true)), "the fallback key resolves inside PALETTE_LIGHT");
+  assert.equal(stageDot.args.bg, hueOf("agent", true), "the Stage dot paints the fallback key's light hue");
+  assert.equal(svgColor(find(tree, "req-row-2").__node.kids[0].__node.kids[0]), stageDot.args.bg, "the missing-agent row and the Stage dot share the fallback slot");
+
+  // Flip the SAME instance to a dark theme: everything repaints on PALETTE.
+  themeObj.surface = "#111827";
+  themeObj.canvas = "#1f2937";
+  themeObj.foreground = "#f9fafb";
+  tree = o.render(mSame.cx);
+  const rowPiDark = rowIcon(1);
+  assert.equal(svgColor(rowPiDark), PALETTE[4], "the row repaints on the dark hue for pi in the same instance");
+  assert.equal(stageIconColor("pi"), svgColor(rowPiDark), "row and Stage pill stay in lockstep under the flip");
+  assert.equal(o.stageRenderState().liveSeats.get("seat-pi"), svgColor(rowPiDark), "the live-seat dot follows the flip");
+  assert.equal(o.agentHoverInfo({ id: "pi" }).color, svgColor(rowPiDark), "the hover card follows the flip");
+
+  // Same for the drawn hover card and the Quick Switch menu icon.
+  o.hoveredAgent = "pi";
+  const hoverCardDark = find(o.render(mSame.cx), "agent-hover-card");
+  assert.equal(hoverCardDark.__node.kids[0].__node.kids[0].__node.args.text_color, svgColor(rowPiDark), "the hover-card lead icon follows the flip");
+  o.hoveredAgent = null;
+  o.agentMenu = { agent: "pi", cliAgent: "pi", rowIndex: 0, loading: false, busy: false, error: "", currentModel: "", currentEffort: "", models: [] };
+  const menuIconDark = find(o.render(mSame.cx), "agent-menu-popover").__node.kids[0].__node.kids[0];
+  assert.equal(svgColor(menuIconDark), svgColor(rowPiDark), "the Quick Switch menu icon follows the flip");
+  o.agentMenu = null;
+
+  // Only a flight left (no active request covering the seat): liveSeats still
+  // paints the theme-aware hue under the flip.
+  o.routes.set(1, { id: 1, agent: "pi", time: new Date().toISOString(), done: true, status: 200, tries: [{ id: "seat-pi", name: "Pi Seat", done: true, status: 200, ms: 10 }] });
+  o.flights.set(1, { id: 1, agent: "pi", color: hueOf("pi"), seat: "seat-pi", state: "fly", phase: "out", tryIndex: 0, segs: [], ms: 0, t0: Date.now(), bird: null, birdT0: 0, awayT0: null, awayDir: 1, back: false, err: false, held: false, swapped: false });
+  o.recompute();
+  assert.equal(o.stageRenderState().liveSeats.get("seat-pi"), svgColor(rowPiDark), "the flight-only live seat keeps the dark hue after the flip");
+  themeObj.surface = "#ffffff";
+  themeObj.canvas = "#f8fafc";
+  themeObj.foreground = "#111827";
+  assert.equal(o.stageRenderState().liveSeats.get("seat-pi"), PALETTE_LIGHT[4], "and the flight-only live seat switches back on the flip to light");
+
+  assert.equal(find(tree, "agent-icon-agent").__node.kids[0].__node.args.bg, hueOf("agent", false), "the fallback dot keeps the shared dark hue");
+  assert.notEqual(PALETTE[4], PALETTE_LIGHT[4], "the two palettes differ for slot 4");
+});
+
+// Regression: the bare surfaceTokens memo compares only the theme object's
+// identity, so flipping light/dark in place kept stale panel/card/pill colors.
+// The memo must now also compare a colour signature, so every bare surface
+// repaints under the flip.
+test("bare surfaceTokens repaints when the theme object flips light/dark in place", async () => {
+  const themeObj = {
+    surface: "#ffffff", canvas: "#f6f7f9", raised: "#eceef1", background: "#f6f7f9",
+    border: "#dddddd", foreground: "#111111", muted: "#888888", dim: "#aaaaaa",
+    accent: "#3366ff", hover: "#eeeeee", selected: "#e0e0e0", popover: "#ffffff",
+  };
+  const m = await loadMod({ home: ROOT, props: () => ({ bare: true }), theme: themeObj });
+  const o = m.make({ loaded: true, offline: "", configReady: true, size: { width: 360, height: 640 } });
+  o.routes.set(1, { id: 1, agent: "pi", time: new Date().toISOString(), done: false, tries: [{ id: "seat-pi", name: "Pi Seat", done: false, status: 200, ms: 0 }] });
+  o.recompute();
+
+  const bareSurface = () => { o.bare = true; return m.exports.surfaceTokens(themeObj, true); };
+  // Warm the memo, then flip the SAME object: a second call must not return
+  // the stale memo (identity alone matched before).
+  const before = bareSurface();
+  const warm = bareSurface();
+  themeObj.surface = "#202024";
+  themeObj.canvas = "#181a20";
+  themeObj.raised = "#26272d";
+  themeObj.background = "#101216";
+  themeObj.foreground = "#f0f0f0";
+  themeObj.popover = "#202024";
+  const after = bareSurface();
+  assert.notEqual(after.panelBg, before.panelBg, "panelBg follows the in-place flip");
+  assert.notEqual(after.cardBg, before.cardBg, "cardBg follows the in-place flip");
+  assert.notEqual(after.stagePillBg, before.stagePillBg, "stagePillBg follows the in-place flip");
+  assert.notEqual(after.popBg, before.popBg, "popBg follows the in-place flip");
+  assert.notEqual(after.popWellBg, before.popWellBg, "popWellBg follows the in-place flip");
+  assert.equal(after.panelBg, themeObj.background, "panelBg paints the flipped background");
+  void warm;
+
+  // The bare instance itself repaints: the toggle button blends into the
+  // flipped sheet background after the flip (the memo was stale before).
+  o.alertsEnabled = false;
+  const alerts = find(o.render(m.cx), "toggle-alerts");
+  assert.equal(alerts.__node.args.bg, themeObj.background, "muted bare toggle blends into the flipped sheet");
+});
+
+// Regression: doneRowModel cached only masked/geometry fields, so a gateway
+// switch that keeps the same route object redrew done rows with the old
+// redact-host context — stale kind-chip labels and widths until the route
+// itself changed. The redact-host key must now invalidate the cache.
+test("done-row cache invalidates when the redact-host context changes under a gateway switch", async () => {
+  const m = await loadMod({ theme: { surface: "#ffffff", canvas: "#f8fafc", foreground: "#111827" } });
+  const o = m.make({ loaded: true, offline: "", configReady: true, size: { width: 320, height: 640 } });
+  o.explicitBaseUrl = true;
+  // Start on a gateway the kind does NOT mention: the custom kind draws raw.
+  o.baseUrl = "https://gw-two.corp.example:8443";
+  // The kind names gw-one; the provider is a bare upstream host. Switching to
+  // the gateway the kind mentions puts its own host into the redact context.
+  const r = { id: 601, agent: "codex", kind: "Work at GW-One.corp.example", time: new Date().toISOString(), done: true, status: 200, ms: 1500, tokens: 900, provider: "https://up-one.corp.example", tries: [{ id: "up-one", name: "Up One", done: true, status: 200, ms: 1500 }] };
+  o.routes.set(601, r);
+  o.recompute();
+
+  // Read the cache entry produced by the first real render itself, so the
+  // geometry is exactly the draw's — no hand-written model call whose sizes
+  // could mismatch the real draw and force a rebuild (a false green).
+  const treeBefore = o.render(m.cx);
+  const first = o._rowModelCache.get(r);
+  assert.ok(first, "the first real draw caches the done row");
+
+  // Under the initial gateway the kind's own host is not in the redact set, so
+  // the first draw shows the raw kind text with no marker.
+  const chipBefore = texts(find(treeBefore, "req-kind-601")).join(" | ");
+  assert.ok(chipBefore.includes("GW-One.corp.example"), "the first draw shows the raw kind text");
+  assert.ok(!chipBefore.includes("[redacted-host]"), "the first draw carries no redaction marker");
+
+  // A second draw at exactly the same geometry reuses the very same model.
+  o.render(m.cx);
+  assert.equal(o._rowModelCache.get(r), first, "an unchanged real redraw reuses the cached model");
+
+  // Switch to the gateway the kind mentions: same route object, but the
+  // redact-host context changes, so the cache must miss and rebuild.
+  o.baseUrl = "https://gw-one.corp.example:8443";
+  const treeAfter = o.render(m.cx);
+  const second = o._rowModelCache.get(r);
+  assert.notEqual(second, first, "the redact-host context invalidates the done-row cache");
+  assert.equal(first.redactHostsKey, "gw-two.corp.example\u0000up-one.corp.example", "the stale model kept the old redact-host key");
+  assert.equal(second.redactHostsKey, "gw-one.corp.example\u0000up-one.corp.example", "the rebuilt model carries the new redact-host key");
+  // The redraw after the switch redacts the kind's own host: the raw gateway
+  // name is gone from both the chip body and its tooltip.
+  const chipAfter = texts(find(treeAfter, "req-kind-601")).join(" | ");
+  assert.ok(chipAfter.includes("[redacted-host]"), "the redrawn chip now carries the host redaction marker");
+  assert.ok(!chipAfter.includes("GW-One.corp.example"), "the kind's gateway host no longer survives the redraw");
+  const tipAfter = String(find(treeAfter, "req-kind-601").__node.args.tooltip || "");
+  assert.ok(!tipAfter.includes("GW-One.corp.example"), "the redrawn chip tooltip is redacted under the new context");
 });

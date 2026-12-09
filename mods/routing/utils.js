@@ -532,6 +532,26 @@ export function nonLoopbackGatewayHost(baseUrl) {
   return (p.ok && !p.isLoopback) ? p.host : "";
 }
 
+/**
+ * The non-loopback host of a request's provider, which is often not a gateway
+ * URL at all: a bare upstream domain (`proxy.example`) or `proxy.example:8443`.
+ * Tries `nonLoopbackGatewayHost` first, then accepts a bare host:port that is
+ * a valid hostname (must contain a dot), never a loopback name or an IPv4
+ * literal (which the generic IPv4 redaction rule already covers). No scheme is
+ * added — Direct URL parsing and gateway connection validation stay untouched.
+ * @param {unknown} raw
+ * @returns {string}
+ */
+export function nonLoopbackProviderHost(raw) {
+  const gw = nonLoopbackGatewayHost(raw);
+  if (gw) return gw;
+  const s = String(raw ?? "").trim();
+  if (!s || /[\s/?#\\]/.test(s) || s.startsWith("[")) return "";
+  const host = (/^([^:]+)(?::\d+)?$/.exec(s))?.[1] ?? "";
+  if (!host || !host.includes(".") || /^(?:127\.0\.0\.1|localhost|::1)$/i.test(host)) return "";
+  return isValidHostname(host) && !isValidIpv4(host) ? host.toLowerCase() : "";
+}
+
 /** @param {unknown} v */
 export function isSafeGatewayId(v) {
   return typeof v === "string" && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,95}$/.test(v);
@@ -890,11 +910,18 @@ export function redactDiagnosticText(raw, extraHost = "") {
       const tokens = rawExtra !== bareExtra ? [rawExtra, bareExtra] : [bareExtra];
       for (const tok of tokens) {
         const esc = tok.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        // A host at the end of a sentence ("relay via proxy.example.") keeps
+        // its own full stop: the tail allows exactly one dot that is not
+        // followed by a domain character, so `proxy.example.other` (a longer
+        // domain) is never truncated to its prefix. A token already ending in
+        // "." or "]" needs no boundary at all.
+        const hasBoundary = tok.endsWith("]") || tok.endsWith(".");
+        const hostTail = "(?=$|[^A-Za-z0-9._-]|\\.(?![A-Za-z0-9_-]))";
         const pattern = tok.startsWith("[") && tok.endsWith("]")
           ? `\\[redacted(?:-host|-url)?\\]|(${esc})`
           : tok.includes(":")
-            ? `\\[redacted(?:-host|-url)?\\]|(?<![A-Za-z0-9:])(${esc})(?![A-Za-z0-9:])`
-            : `\\[redacted(?:-host|-url)?\\]|(?<![A-Za-z0-9._-])(${esc})(?![A-Za-z0-9._-])`;
+            ? `\\[redacted(?:-host|-url)?\\]|(?<![A-Za-z0-9:])(${esc})${hasBoundary ? "" : "(?![A-Za-z0-9:])"}`
+            : `\\[redacted(?:-host|-url)?\\]|(?<![A-Za-z0-9._-])(${esc})${hasBoundary ? "" : hostTail}`;
         out = out.replace(new RegExp(pattern, "gi"), (full, hit) => (hit ? "[redacted-host]" : full));
       }
     }
@@ -1482,26 +1509,39 @@ export const computeTimingPhases = (r, isLight = false) => {
   return raw;
 };
 
-const HUE_MEMO = new LruMap(1024);
+/**
+ * Light-mode companion of PALETTE: the same twelve hue families, darkened so
+ * every swatch keeps >= 4.0:1 contrast against the light panel #f8fafc
+ * (>= 4.2:1 against #ffffff). Dark themes stay on PALETTE untouched.
+ * @type {import("gpui-kit").Color[]}
+ */
+export const PALETTE_LIGHT = ["#a04424", "#7a5210", "#655413", "#496718", "#2c6e39", "#136551",
+  "#00626b", "#136488", "#2f5c9c", "#4f4f9a", "#6e4390", "#853667"];
+
+const HUE_MEMO = new LruMap(2048);
 /**
  * @param {any} id
+ * @param {boolean} [isLight] dark by default, keeping PALETTE 100% compatible
  * @returns {import("gpui-kit").Color}
  */
-export const hueOf = (id) => {
+export const hueOf = (id, isLight = false) => {
   const s = String(id || "");
-  const memo = HUE_MEMO.get(s);
+  const key = isLight ? `L\u0000${s}` : `D\u0000${s}`;
+  const memo = HUE_MEMO.get(key);
   if (memo !== undefined) return memo;
-  return HUE_MEMO.put(s, hueRaw(s));
+  return HUE_MEMO.put(key, hueRaw(s, isLight));
 };
 /**
  * @param {string} s
+ * @param {boolean} [isLight]
  * @returns {import("gpui-kit").Color}
  */
-const hueRaw = (s) => {
-  if (Object.prototype.hasOwnProperty.call(HUES, s)) return PALETTE[HUES[s]];
+const hueRaw = (s, isLight = false) => {
+  const palette = isLight ? PALETTE_LIGHT : PALETTE;
+  if (Object.prototype.hasOwnProperty.call(HUES, s)) return palette[HUES[s]];
   let h = 0;
   for (const ch of s) h = (h * 31 + ch.charCodeAt(0)) >>> 0;
-  return PALETTE[h % PALETTE.length];
+  return palette[h % palette.length];
 };
 /** @param {number} k */
 export const easeIO = (k) => (1 - Math.cos(Math.PI * k)) / 2;
@@ -1569,7 +1609,9 @@ let paletteMemoT = null;
 let paletteMemoVal = null;
 /** @param {any} t */
 export const statusPalette = (t) => {
-  if (t === paletteMemoT && paletteMemoVal !== null) return paletteMemoVal;
+  // The memo also re-checks the light flag: a theme object mutated in place
+  // (same identity, flipped surface) must not keep a stale palette.
+  if (t === paletteMemoT && paletteMemoVal !== null && paletteMemoVal.light === isLightTheme(t)) return paletteMemoVal;
   const out = statusPaletteRaw(t);
   paletteMemoT = t;
   paletteMemoVal = out;
@@ -1607,17 +1649,25 @@ let surfaceTokensT = null;
 let surfaceTokensBare = null;
 /** @type {Record<string, import("gpui-kit").Color> | null} */
 let surfaceTokensVal = null;
+// Colours the bare memo depends on: a theme object mutated in place (same
+// identity, flipped surface/canvas) must not keep a stale panel/card/pill
+// background, so the memo also compares a signature of these values.
+const SURFACE_TOKEN_KEYS = ["surface", "canvas", "raised", "background", "popover"];
+/** @param {any} t */
+const surfaceTokenSig = (t) => SURFACE_TOKEN_KEYS.map((k) => String(t?.[k] ?? "")).join("\u0000");
+let surfaceTokensSig = "";
 /**
  * @param {any} t
  * @param {boolean} [bare]
  * @returns {Record<string, import("gpui-kit").Color>}
  */
 export const surfaceTokens = (t, bare) => {
+  const sig = surfaceTokenSig(t);
   if (!bare) return {
     panelBg: t.surface, cardBg: t.canvas, stagePillBg: t.canvas,
     chipBg: t.canvas, innerChipBg: t.surface, popBg: t.surface, popWellBg: t.canvas,
   };
-  if (t === surfaceTokensT && bare === surfaceTokensBare && surfaceTokensVal !== null) return surfaceTokensVal;
+  if (t === surfaceTokensT && bare === surfaceTokensBare && sig === surfaceTokensSig && surfaceTokensVal !== null) return surfaceTokensVal;
   const bg = t.background;
   /**
    * @param {any} wanted
@@ -1654,10 +1704,14 @@ export const surfaceTokens = (t, bare) => {
   };
   surfaceTokensT = t;
   surfaceTokensBare = bare;
+  surfaceTokensSig = sig;
   surfaceTokensVal = out;
   return out;
 };
 
+// Null-prototype lookup tables: a key like "constructor" or "__proto__"
+// coming off the wire must resolve to undefined, never to Object.prototype's
+// functions, on the way into a GPUI .child() string.
 /** @type {Record<string, string>} */
 export const EFFORT_ALIASES = {
   none: "off",
@@ -1670,6 +1724,8 @@ export const EFFORT_ALIASES = {
   extra_high: "xhigh",
   extrahigh: "xhigh",
 };
+for (const [k, v] of Object.entries(EFFORT_ALIASES)) Object.defineProperty(EFFORT_ALIASES, k, { value: v, enumerable: true, writable: true, configurable: true });
+Object.setPrototypeOf(EFFORT_ALIASES, null);
 
 /** @type {Record<string, { color: import("gpui-kit").Color, bold: boolean }>} */
 export const EFFORT_STYLES_LIGHT = {
@@ -1698,7 +1754,10 @@ export const EFFORT_STYLES_DARK = {
 /** @param {any} effort */
 export function normEffortKey(effort) {
   const raw = String(effort || "").trim().toLowerCase();
-  return raw ? (EFFORT_ALIASES[raw] || raw) : "";
+  if (!raw) return "";
+  // Own-key lookup only: prototype names like "constructor" must never
+  // resolve to a function or object on the way into a GPUI .child().
+  return Object.prototype.hasOwnProperty.call(EFFORT_ALIASES, raw) ? EFFORT_ALIASES[raw] : raw;
 }
 
 /**
@@ -1709,7 +1768,8 @@ export function normEffortKey(effort) {
 export function effortTone(effort, light) {
   const norm = normEffortKey(effort);
   const table = light ? EFFORT_STYLES_LIGHT : EFFORT_STYLES_DARK;
-  return table[norm] || { color: light ? "#64748B" : "#8B949E", bold: false };
+  return (norm && Object.prototype.hasOwnProperty.call(table, norm) ? table[norm] : null)
+    || { color: light ? "#64748B" : "#8B949E", bold: false };
 }
 
 /** @type {Record<string, string>} */
@@ -1722,6 +1782,8 @@ export const KIND_SHORT_LABELS = {
   compaction: "compact",
   subagent: "sub",
 };
+for (const [k, v] of Object.entries(KIND_SHORT_LABELS)) Object.defineProperty(KIND_SHORT_LABELS, k, { value: v, enumerable: true, writable: true, configurable: true });
+Object.setPrototypeOf(KIND_SHORT_LABELS, null);
 
 /** @type {Record<string, string>} */
 const KIND_DESCRIPTIONS = {
@@ -1735,19 +1797,44 @@ const KIND_DESCRIPTIONS = {
   compaction: "Context compaction / summarization",
   subagent: "Delegated subagent turn",
 };
+for (const [k, v] of Object.entries(KIND_DESCRIPTIONS)) Object.defineProperty(KIND_DESCRIPTIONS, k, { value: v, enumerable: true, writable: true, configurable: true });
+Object.setPrototypeOf(KIND_DESCRIPTIONS, null);
 
 /** @param {any} kind */
 export function shortKindLabel(kind) {
   const k = String(kind || "").trim().toLowerCase();
   if (!k || k === "routing") return "";
-  return KIND_SHORT_LABELS[k] || k;
+  // Own-key lookup only: prototype names must never return a function.
+  return Object.prototype.hasOwnProperty.call(KIND_SHORT_LABELS, k) ? KIND_SHORT_LABELS[k] : k;
+}
+
+/**
+ * True when the kind has a known short label. Unknown custom kinds draw their
+ * raw text, so Masked mode must redact them; known kinds draw the safe short
+ * label regardless of masking.
+ * @param {any} kind
+ */
+export function kindHasShortLabel(kind) {
+  const k = String(kind || "").trim().toLowerCase();
+  return Boolean(k) && k !== "routing" && Object.prototype.hasOwnProperty.call(KIND_SHORT_LABELS, k);
 }
 
 /** @param {any} kind */
 export function describeRouteKind(kind) {
   const k = String(kind || "").trim().toLowerCase();
   if (!k) return "";
-  return KIND_DESCRIPTIONS[k] || "Request category";
+  return Object.prototype.hasOwnProperty.call(KIND_DESCRIPTIONS, k) ? KIND_DESCRIPTIONS[k] : "Request category";
+}
+
+/**
+ * The kind a row's filter key carries: the raw string, trimmed only, with the
+ * original casing preserved so a redaction rule that is case-sensitive (the
+ * username-path rule) still sees the text as written.
+ * @param {any} r
+ * @returns {string}
+ */
+export function rawKindKey(r) {
+  return String(r?.kind ?? "").trim();
 }
 
 /** @param {any} r */
@@ -1761,14 +1848,24 @@ export function normalizeSourceId(r) {
 export function routeSourceInfo(r) {
   const rawId = normalizeSourceId(r);
   const isSession = Boolean(String(r?.session ?? "").trim());
-  /** @type {import("gpui-kit").Color} */
-  const color = rawId ? hueOf(rawId) : "#64748B";
   const kind = String(r?.kind || "").trim().toLowerCase();
   const kindLabel = shortKindLabel(kind);
   const tierRaw = String(r?.tier || "").trim().toLowerCase();
   const isFast = tierRaw === "priority" || tierRaw === "fast";
   const turn = Number(r?.affinity?.turn || 0);
-  return { rawId, isSession, color, kind, kindLabel, isFast, turn };
+  return { rawId, isSession, color: "", kind, kindLabel, isFast, turn };
+}
+
+/**
+ * Theme-aware colour of a row's source bar (or neutral grey when the row has
+ * no source). The row cache keeps only raw fields, so the theme must be
+ * applied at render time.
+ * @param {ReturnType<typeof routeSourceInfo>} src
+ * @param {boolean} [isLight]
+ * @returns {import("gpui-kit").Color}
+ */
+export function routeSourceColor(src, isLight = false) {
+  return src?.rawId ? hueOf(src.rawId, isLight) : "#64748B";
 }
 
 /**
@@ -1784,23 +1881,46 @@ export function matchesRouteTag(r, tag) {
   const val = raw.slice(idx + 1).trim().toLowerCase();
   if (!val) return true;
   if (ns === "kind") {
-    return String(r?.kind || "").trim().toLowerCase() === val;
+    const k = String(r?.kind || "").trim().toLowerCase();
+    return Boolean(k) && k === val;
   }
   if (ns === "affinity") {
     if (!r?.affinity) return false;
     if (val === "kept") return Boolean(r.affinity.kept);
-    return !r.affinity.kept && String(r.affinity.why || "rerouted").trim().toLowerCase() === val;
+    if (val.startsWith("why:")) {
+      if (r.affinity.kept) return false;
+      const w = val.slice(4).trim();
+      const why = String(r.affinity.why || "").trim().toLowerCase();
+      return (why || "rerouted") === (w || "rerouted");
+    }
+    return false;
   }
   if (ns === "effort") {
-    return Boolean(r?.effort) && normEffortKey(r.effort) === val;
+    return Boolean(String(r?.effort || "").trim()) && normEffortKey(r.effort) === val;
   }
   if (ns === "tier") {
-    return val === "fast" ? routeSourceInfo(r).isFast : String(r?.tier || "").trim().toLowerCase() === val;
+    const t = String(r?.tier || "").trim().toLowerCase();
+    return val === "fast" ? routeSourceInfo(r).isFast : (Boolean(t) && t === val);
   }
   if (ns === "masked") {
     return Number(r?.masked?.n || 0) > 0;
   }
   return true;
+}
+
+/**
+ * The `affinity:*` tag a row offers: `affinity:kept` only for a kept seat,
+ * otherwise the reroute reason under its own `affinity:why:<why>` key. An
+ * all-blank `why` falls back to the default reason without inventing an
+ * empty tag value.
+ * @param {any} r
+ * @returns {string}
+ */
+export function routeAffinityTag(r) {
+  if (!r?.affinity) return "";
+  if (r.affinity.kept) return "affinity:kept";
+  const why = String(r.affinity.why || "").trim().toLowerCase();
+  return `affinity:why:${why || "rerouted"}`;
 }
 
 /** @param {string | null | undefined} tag */
@@ -1812,8 +1932,17 @@ export function formatRouteTagLabel(tag) {
   const ns = raw.slice(0, idx);
   const val = raw.slice(idx + 1).trim().toLowerCase();
   if (!val) return "";
-  if (ns === "kind") return val === "routing" ? "routing" : (KIND_SHORT_LABELS[val] || val);
-  if (ns === "affinity") return val === "kept" ? "Affinity kept" : `Affinity: ${val}`;
+  if (ns === "kind") {
+    return val === "routing" ? "routing"
+      : (Object.prototype.hasOwnProperty.call(KIND_SHORT_LABELS, val) ? KIND_SHORT_LABELS[val] : val);
+  }
+  if (ns === "affinity") {
+    // `affinity:kept` names Boolean(r.affinity.kept) only; a reroute reason
+    // keeps its own `affinity:why:<why>` key so the two never collide.
+    if (val === "kept") return "Affinity kept";
+    if (val.startsWith("why:")) return `Affinity: ${val.slice(4).trim() || "rerouted"}`;
+    return `Affinity: ${val}`;
+  }
   if (ns === "effort") return `effort ${val}`;
   if (ns === "tier") return val === "fast" ? "Fast" : val;
   if (ns === "masked") return "masked";

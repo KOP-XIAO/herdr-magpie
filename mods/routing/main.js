@@ -19,17 +19,17 @@ import {
   LruMap, VersionedMap, VersionedIconMap, createLocalGateway,
   fmtCheckAgo, fmtUntilText, isModVisibleInLayout,
   agentLabel,
-  hueOf, rgba, statusPalette, surfaceTokens,
+  hueOf, rgba, statusPalette, surfaceTokens, isLightTheme,
   normalizeSourceId, matchesRouteTag, formatRouteTagLabel,
   fmtTokValue, fmtMsValue, fmtElapsedValue, toksPerSValue, cacheHitValue,
-  redactDiagnosticText, nonLoopbackGatewayHost,
+  redactDiagnosticText, nonLoopbackGatewayHost, nonLoopbackProviderHost,
 } from "./utils.js";
 import { gatewayMethods } from "./gateway.js";
 import { quotaMethods } from "./quota.js";
 import { stageMethods } from "./stage.js";
 import { updaterMethods } from "./updater.js";
 import { popoverMethods } from "./popovers.js";
-import { requestMethods } from "./requests.js";
+import { requestMethods, gatewayRedactHosts } from "./requests.js";
 
 /**
  * @typedef {Routing & Record<string, any>} RoutingInstance
@@ -192,6 +192,15 @@ export default class Routing extends View {
     this.selectedSource = null;
     /** @type {string | null} */
     this.selectedTag = null;
+    /**
+     * Display context of the selected tag: `{ rawLabel, redactHosts }`. The
+     * raw label keeps the clicked chip's original casing (e.g. `/Users/Alice/work`),
+     * and the redact hosts carry the clicked route's provider context, so the
+     * #clear-filter chip stays case-faithful and fully redacted even when the
+     * tag filter matches zero routes.
+     * @type {{ rawLabel: string, redactHosts: string[] } | null}
+     */
+    this.selectedTagMeta = null;
     /** @type {any} */
     this.expandedRouteId = null;
     this.requestsScroll = ScrollHandle.new();
@@ -1103,9 +1112,10 @@ export default class Routing extends View {
    * @param {string} tag
    * @param {any} [cx]
    */
-  toggleTagFilter(tag, cx) {
+  toggleTagFilter(tag, cx, meta = null) {
     if (!tag) return;
     this.selectedTag = this.selectedTag === tag ? null : tag;
+    this.selectedTagMeta = this.selectedTag ? meta : null;
     this.selectedAgent = null;
     this.selectedAcct = null;
     this.selectedSource = null;
@@ -1244,14 +1254,20 @@ export default class Routing extends View {
   stageRenderState() {
     const views = this.derivedViews();
     const inFlightAllUnfiltered = views.inFlightAll;
+    // Computed once per frame: the seat hue only needs the light/dark flag,
+    // and this runs inside the ~33ms render loop, so `theme()` is never called
+    // per flight or per active request.
+    const isLight = isLightTheme(theme());
     const liveAgents = new Set(), liveSeats = new Map();
     for (const f of this.flights.values()) {
       if (f.state === "gone" || this.agentIndex(f.agent) < 0) continue;
       const r = this.routes.get(f.id);
       if (r && r.done && f.state !== "fly") continue;
       liveAgents.add(f.agent);
+      // A flight that just finished keeps its animation state but paints with
+      // the theme-aware hue, so the seat dot switches live with the pill.
       if (f.seat && f.state !== "away" && this.acctIndex(f.seat) >= 0) {
-        liveSeats.set(f.seat, f.color);
+        liveSeats.set(f.seat, hueOf(f.agent, isLight));
       }
     }
     for (const r of inFlightAllUnfiltered) {
@@ -1259,7 +1275,7 @@ export default class Routing extends View {
       if (this.agentIndex(agent) < 0) continue;
       liveAgents.add(agent);
       const key = this.seatEntry(r, r.tries?.[r.tries.length - 1])?.key;
-      if (key && this.acctIndex(key) >= 0) liveSeats.set(key, hueOf(agent));
+      if (key && this.acctIndex(key) >= 0) liveSeats.set(key, hueOf(agent, isLight));
     }
     const focusAgent = this.hoveredAgent || this.selectedAgent;
     const focusAcct = this.hoveredAcct || this.selectedAcct;
@@ -1304,7 +1320,27 @@ export default class Routing extends View {
     const filterLabel = this.selectedAgent ? agentLabel(this.selectedAgent)
       : (this.selectedAcct
         ? this.seatDisplayName(this.acctOf(this.selectedAcct) || { key: this.selectedAcct })
-        : (this.selectedTag ? formatRouteTagLabel(this.selectedTag) : ""));
+        : (this.selectedTag ? (this.selectedTagMeta?.rawLabel || formatRouteTagLabel(this.selectedTag)) : ""));
+    // Masked: the chip label and its tooltip may carry a custom kind/why/effort
+    // string, so they go through the same redaction as every other diagnostic
+    // string, with the gateway host context, the clicked route's own redact
+    // hosts (saved in selectedTagMeta — so the chip stays redacted even after
+    // history trimming leaves zero matching routes), plus the providers of the
+    // routes the tag currently matches (a custom kind naming a provider bare
+    // domain is redacted here too); the selectedTag itself stays the raw key.
+    let filterRedactHosts = gatewayRedactHosts(this);
+    if (this.masked && filterLabel && this.selectedTag) {
+      for (const h of (this.selectedTagMeta?.redactHosts || [])) {
+        if (h && !filterRedactHosts.includes(h)) filterRedactHosts.push(h);
+      }
+      for (const r of routes) {
+        const prov = nonLoopbackProviderHost(r?.provider);
+        if (prov && !filterRedactHosts.includes(prov)) filterRedactHosts.push(prov);
+      }
+    }
+    const filterLabelShown = (this.masked && filterLabel && !this.selectedAgent && !this.selectedAcct)
+      ? redactDiagnosticText(filterLabel, filterRedactHosts)
+      : filterLabel;
     const sourceOnlyFilter = !this.selectedAgent && !this.selectedAcct && !this.selectedTag && Boolean(this.selectedSource);
     const hasFilter = Boolean(filterLabel) || sourceOnlyFilter;
     return {
@@ -1316,6 +1352,7 @@ export default class Routing extends View {
       inFlight,
       recent,
       filterLabel,
+      filterLabelShown,
       sourceOnlyFilter,
       hasFilter,
     };
@@ -1384,11 +1421,11 @@ export default class Routing extends View {
     const reqState = this.requestsFilterState(views);
     const {
       inFlightAll, recentAll, errorRoutes, activeFilter,
-      filterLabel, sourceOnlyFilter, hasFilter,
+      filterLabel, filterLabelShown, sourceOnlyFilter, hasFilter,
     } = reqState;
     const list = this._requestsEntity
       ? this._requestsEntity
-      : this.renderRequestsSection({ t, pal, sf, g, bare, now, reqState });
+      : this.renderRequestsSection({ t, pal, sf, g, bare, now, reqState: { ...reqState, filterLabelShown } });
 
     const cliCtrl = this.cliControlState();
     const rawRemote = this.safeHeaderTargetLabel();
@@ -1570,12 +1607,12 @@ export default class Routing extends View {
                 .when(hasFilter, el => el.child(h_flex().id("clear-filter").px(narrowHeader ? 4 : 5).py(1).gap(3).rounded(4).min_w(0).flex_shrink(1).overflow_hidden()
                   .bg(sf.chipBg).border(1).border_color(t.border).items_center().cursor_pointer()
                   .hover(s => s.bg(t.hover))
-                  .when(Boolean(this.selectedTag), el2 => el2.tooltip(`Filter: ${filterLabel} (click to clear filter)`))
-                  .on_click((_, cx2) => { this.selectedAgent = null; this.selectedAcct = null; this.selectedSource = null; this.selectedTag = null; this.statusFilter = null; this.notifyAll(cx2); })
+                  .when(Boolean(this.selectedTag), el2 => el2.tooltip(`Filter: ${filterLabelShown || filterLabel} (click to clear filter)`))
+                  .on_click((_, cx2) => { this.selectedAgent = null; this.selectedAcct = null; this.selectedSource = null; this.selectedTag = null; this.selectedTagMeta = null; this.statusFilter = null; this.notifyAll(cx2); })
                   .when(!sourceOnlyFilter, chip => chip.child(
-                    div().text_size(9.5).text_color(t.accent).max_w(narrowHeader ? 48 : 88).min_w(0).truncate().child(filterLabel)))
+                    div().text_size(9.5).text_color(t.accent).max_w(narrowHeader ? 48 : 88).min_w(0).truncate().child(filterLabelShown || filterLabel)))
                   .when(sourceOnlyFilter, chip => chip.child(
-                    div().id("clear-filter-source-swatch").w(3.5).h(10).rounded(2).bg(hueOf(this.selectedSource)).flex_none()
+                    div().id("clear-filter-source-swatch").w(3.5).h(10).rounded(2).bg(hueOf(this.selectedSource, isLightTheme(t))).flex_none()
                       .tooltip(this.masked
                         ? "Conversation (click to clear filter)"
                         : `${this.selectedSource} (click to clear filter)`)))
@@ -1627,6 +1664,7 @@ export default class Routing extends View {
     this.selectedAcct = null;
     this.selectedSource = null;
     this.selectedTag = null;
+    this.selectedTagMeta = null;
     this.statusFilter = null;
     this.expandedRouteId = null;
     this.quotaOpen = false;
