@@ -9,6 +9,10 @@ together at one version.
 
 ## [Unreleased]
 
+### Changed
+
+- **Bilingual README documentation polish (`README.md`, `README.zh-CN.md`)**: rewrote the English and Simplified Chinese READMEs for natural idiomatic prose, updated the bundled agent/provider icon inventory count to 236 (`146` color `64x64` PNGs + `90` monochrome SVGs), clarified the in-panel update check schedule and multi-gateway configuration guidance, and removed translationese and horizontal rule clutter while preserving all install contracts and visual assets.
+
 ## [0.16.10] - 2026-12-09
 
 ### Added
