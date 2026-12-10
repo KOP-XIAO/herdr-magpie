@@ -21,6 +21,65 @@ export const gatewayMethods = {
     return this.remote ? { on: this.remote, timeout } : { timeout };
   },
 
+  markPollActivity() {
+    this._lastPollActivityAt = Date.now();
+  },
+
+  /**
+   * Race a promise against a host timer so a never-settling bridge call cannot
+   * pin a polling loop forever. Mirrors loadHcMachines(): when the host has no
+   * timer.after, the original promise is returned unchanged for compatibility.
+   * The timer is canceled as soon as the promise settles, so no timer leaks.
+   * @param {any} cx
+   * @param {Promise<any>} promise
+   * @param {number} ms
+   * @param {string} label
+   */
+  raceWithTimeout(cx, promise, ms, label) {
+    const timerCx = cx || this._asyncCx;
+    // Collect candidate timer objects in priority order, deduped, and call
+    // .after on each one's own object: selecting the function from one cx but
+    // invoking it with another cx's timer as `this` can call .after with a
+    // mismatched context. A timer whose .after throws (or returns nothing)
+    // must not drop the guard: the next known healthy root timer registers the
+    // same deadline. Only when every candidate fails does the original promise
+    // stay as the compatibility fallback.
+    const seen = new Set();
+    const candidates = [];
+    for (const target of [timerCx, this._asyncCx, this.rootCx?.(cx), ...(this._notifyRootCxs?.() || [])]) {
+      const timer = target?.timer;
+      if (!timer || typeof timer.after !== "function" || seen.has(timer)) continue;
+      seen.add(timer);
+      candidates.push(timer);
+    }
+    if (!candidates.length) return promise;
+    let handle = null;
+    let settled = false;
+    const timedOut = new Promise((_, reject) => {
+      for (const ownerTimer of candidates) {
+        try {
+          handle = ownerTimer.after(ms, () => {
+            if (settled) return;
+            settled = true;
+            const e = new Error(`${label} timed out after ${ms}ms`);
+            e.timedOut = true;
+            reject(e);
+          });
+        } catch (_) {
+          handle = null; // try the next healthy root timer
+        }
+        if (handle) break;
+      }
+    });
+    if (!handle) return promise;
+    const raced = Promise.race([promise, timedOut]);
+    // Cancel via then() rather than finally(): a settled fast promise must not
+    // cost an extra microtask hop (poll backoff timing is load-bearing).
+    raced.then(() => { settled = true; try { handle?.cancel?.(); } catch (_) {} },
+      () => { settled = true; try { handle?.cancel?.(); } catch (_) {} });
+    return raced;
+  },
+
   cliControlState() {
     if (this.demo) return { targetOk: false, writable: false, reason: "Disabled in demo mode" };
     if (!this.configReady) return { targetOk: false, writable: false, reason: "Loading configuration…" };
@@ -473,7 +532,16 @@ export const gatewayMethods = {
           + " Get-Content -Raw -Encoding UTF8 -LiteralPath $p -ErrorAction Stop"
           + "} catch [System.Management.Automation.ItemNotFoundException], [System.IO.FileNotFoundException], [System.IO.DirectoryNotFoundException] { exit 3 }"
           + " catch { exit 1 }";
-        r = await exec("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", ps], this.execOpts(10000));
+        // A host exec that never settles must not pin the caller (initTarget /
+        // _runPostSwitchRefresh leave targetDiscovering stuck forever): race it
+        // against a 15s host timer, so discovery always settles and the
+        // startup watchdog and poll loop keep running.
+        r = await this.raceWithTimeout(
+          this._asyncCx,
+          exec("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", ps], this.execOpts(10000)),
+          15000,
+          "readMagpieConfigFile",
+        );
       } else {
         const sh = 'if [ -n "$XDG_CONFIG_HOME" ] && [ "${XDG_CONFIG_HOME#/}" != "$XDG_CONFIG_HOME" ]; then'
           + ` p="$XDG_CONFIG_HOME/magpie/${filename}"; dir="$XDG_CONFIG_HOME/magpie"; root="$XDG_CONFIG_HOME"; parent="";`
@@ -485,9 +553,16 @@ export const gatewayMethods = {
           + ' elif [ -d "$root" ] && [ -x "$root" ] && [ ! -e "$dir" ] && [ ! -L "$dir" ]; then exit 3;'
           + ' elif [ -n "$parent" ] && [ -d "$parent" ] && [ -x "$parent" ] && [ ! -e "$root" ] && [ ! -L "$root" ]; then exit 3;'
           + " else exit 1; fi";
-        r = await exec("sh", ["-c", sh], this.execOpts(10000));
+        r = await this.raceWithTimeout(
+          this._asyncCx,
+          exec("sh", ["-c", sh], this.execOpts(10000)),
+          15000,
+          "readMagpieConfigFile",
+        );
       }
     } catch (_) {
+      // Includes the 15s timeout race: a hung read is reported as an error, so
+      // discovery gives up instead of holding targetDiscovering forever.
       return { status: "error", content: "" };
     }
     if (r?.code === 0) return { status: "ok", content: r.stdout || "" };
@@ -569,7 +644,7 @@ export const gatewayMethods = {
     }
   },
 
-  async discoverGateway({ allowReset = false, cx = null, expectedGen = null, expectedOkSeq = null, expectedEpoch = null } = {}) {
+  async discoverGateway({ allowReset = false, cx = null, expectedGen = null, expectedOkSeq = null, expectedEpoch = null, pollEpoch = null } = {}) {
     if (this._closed || this.demo || this.configError || this.explicitBaseUrl) return false;
     const mySeq = ++this.discoverySeq;
     try {
@@ -580,7 +655,11 @@ export const gatewayMethods = {
         this.demo || this.configError || this.explicitBaseUrl ||
         (expectedGen != null && expectedGen !== this.traceGen) ||
         (expectedOkSeq != null && expectedOkSeq !== this.traceOkSeq) ||
-        (expectedEpoch != null && expectedEpoch !== this.targetEpoch)
+        (expectedEpoch != null && expectedEpoch !== this.targetEpoch) ||
+        // A discovery started by a poll round that has since been retired (the
+        // 60s watchdog restarted the loop) must not commit: its late answer
+        // would overwrite the new round's address and clear its routes.
+        (pollEpoch != null && pollEpoch !== this.pollEpoch)
       ) {
         return false;
       }
@@ -712,34 +791,39 @@ export const gatewayMethods = {
     this.pollPaused = false;
     this._livePolling = true;
     this._pollCx = cx || this._asyncCx;
+    this.markPollActivity();
     try {
       while (!this._closed && myPollEpoch === this.pollEpoch) {
-        if (!this.wantsTracePolling()) {
-          this.pollPaused = true;
-          await this.waitForTraceResume();
-          if (this._closed || myPollEpoch !== this.pollEpoch) return;
-          this.pollPaused = false;
-          continue;
-        }
-        if (this.targetDiscovering) {
-          await new Promise((r) => { this._backoffWaiters.add(r); });
-          if (this._closed || myPollEpoch !== this.pollEpoch) return;
-          continue;
-        }
-        if (this.configError || !parseDirectGatewayUrl(this.baseUrl).ok) {
-          this.offline = "Invalid gateway configuration";
-          this._stageRenderError = null;
-          this._requestsRenderError = null;
-          this.loaded = false;
-          if (this.agentMenu) {
-            this.agentMenuGen += 1;
-            this.agentMenu = null;
+        try {
+          this.markPollActivity();
+          if (!this.wantsTracePolling()) {
+            this.pollPaused = true;
+            await this.waitForTraceResume();
+            if (this._closed || myPollEpoch !== this.pollEpoch) return;
+            this.pollPaused = false;
+            this.markPollActivity();
+            continue;
           }
-          this.notifyAll(cx);
-          await new Promise((r) => { this._backoffWaiters.add(r); });
-          if (this._closed || myPollEpoch !== this.pollEpoch) return;
-          continue;
-        }
+          if (this.targetDiscovering) {
+            await new Promise((r) => { this._backoffWaiters.add(r); });
+            if (this._closed || myPollEpoch !== this.pollEpoch) return;
+            continue;
+          }
+          if (this.configError || !parseDirectGatewayUrl(this.baseUrl).ok) {
+            this.offline = "Invalid gateway configuration";
+            this._stageRenderError = null;
+            this._requestsRenderError = null;
+            this.loaded = false;
+            if (this.agentMenu) {
+              this.agentMenuGen += 1;
+              this.agentMenu = null;
+            }
+            this.notifyAll(cx);
+            this.markPollActivity();
+            await new Promise((r) => { this._backoffWaiters.add(r); });
+            if (this._closed || myPollEpoch !== this.pollEpoch) return;
+            continue;
+          }
         let sentGen = this.traceGen;
         let sentOkSeq = this.traceOkSeq;
         try {
@@ -747,16 +831,21 @@ export const gatewayMethods = {
           sentGen = this.traceGen;
           sentOkSeq = this.traceOkSeq;
           const url = `${this.baseUrl}/v1/magpie/trace?after=${sentAfter}${this.loaded ? "&wait=1" : ""}`;
-          const r = await exec(
+          const r = await this.raceWithTimeout(cx, exec(
             "curl",
             ["-g", "--proto", "=http,https", "-sS", "--max-time", "35", "-w", `${CURL_STATUS_MARKER}%{http_code}`, "--", url],
             this.execOpts(40000),
-          );
+          ), 45000, "trace poll");
           if (this._closed || myPollEpoch !== this.pollEpoch) return;
+          this.markPollActivity();
           const d = parseCurlJsonResponse(r);
           this.applyTraceSnapshot(d, cx, { sentAfter, sentGen, fromPoll: true });
         } catch (e) {
           if (this._closed || myPollEpoch !== this.pollEpoch) return;
+          // A timeout-triggered failure must count as poll activity too, or a
+          // healthy long-poll answer at 58s followed by the 4s backoff leaves
+          // the 60s watchdog retiring a working loop for lack of a stamp.
+          this.markPollActivity();
           if (sentGen !== this.traceGen || sentOkSeq !== this.traceOkSeq) continue;
           // If polling was paused while a long-poll request was in flight,
           // park immediately without counting that interruption as a trace fault.
@@ -768,8 +857,12 @@ export const gatewayMethods = {
               cx,
               expectedGen: sentGen,
               expectedOkSeq: sentOkSeq,
+              pollEpoch: myPollEpoch,
             }).catch(() => false);
             if (this._closed || myPollEpoch !== this.pollEpoch) return;
+            // Discovery returned within this epoch (address unchanged or not):
+            // stamp the activity before any backoff so the watchdog sees it.
+            this.markPollActivity();
             if (moved) {
               try { cx?.notify?.(); } catch (_) {}
               continue;
@@ -804,8 +897,21 @@ export const gatewayMethods = {
             this.notifyAll(cx);
           }
           await this.sleepWithWaiters(cx, 4000, this._backoffWaiters);
+          // A retired epoch must not refresh the new round's activity stamp.
           if (this._closed || myPollEpoch !== this.pollEpoch) return;
+          this.markPollActivity();
         }
+      } catch (e) {
+        // A throw anywhere in one iteration (even before the exec try/catch)
+        // must never exit poll(): back off and let the while loop retry.
+        if (this._closed || myPollEpoch !== this.pollEpoch) return;
+        try { console?.error?.("[routing] poll loop error", e); } catch (_) {}
+        this.failCount = (this.failCount || 0) + 1;
+        this.markPollActivity();
+        await this.sleepWithWaiters(cx, 4000, this._backoffWaiters);
+        if (this._closed || myPollEpoch !== this.pollEpoch) return;
+        this.markPollActivity();
+      }
       }
     } finally {
       if (myPollEpoch === this.pollEpoch) {
@@ -816,6 +922,7 @@ export const gatewayMethods = {
 
   async refreshAll(cx) {
     if (this._closed || this.demo || this.configError || !parseDirectGatewayUrl(this.baseUrl).ok) return;
+    if (!this._livePolling && !this._closed && !this.demo) this._ensureLiveLoops?.(cx);
     if (this.traceInFlight) return this.traceInFlight;
     const mySeq = ++this.traceRefreshSeq;
     this.traceBusy = true;
@@ -825,11 +932,11 @@ export const gatewayMethods = {
         const sentAfter = this.seq;
         const sentGen = this.traceGen;
         const url = `${this.baseUrl}/v1/magpie/trace?after=${sentAfter}`;
-        const r = await exec(
+        const r = await this.raceWithTimeout(cx, exec(
           "curl",
           ["-g", "--proto", "=http,https", "-sS", "--max-time", "15", "-w", `${CURL_STATUS_MARKER}%{http_code}`, "--", url],
           this.execOpts(20000),
-        );
+        ), 25000, "refreshAll trace"); // race 25s > execOpts 20s > curl --max-time 15s
         if (this._closed) return;
         const d = parseCurlJsonResponse(r);
         if (d?.object === "trace") {

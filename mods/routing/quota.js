@@ -810,11 +810,13 @@ export const quotaMethods = {
     this.quotaInFlight = (async () => {
       try {
         const quotaUrl = `${this.baseUrl}/v1/magpie/quotas`;
-        const r = await exec(
+        // Same JS-side fallback as the trace loops: a host exec that never
+        // settles must not pin quotaInFlight/quotaBusy forever.
+        const r = await this.raceWithTimeout(cx, exec(
           "curl",
           ["-g", "--proto", "=http,https", "-sS", "--max-time", "20", "-w", `${CURL_STATUS_MARKER}%{http_code}`, "--", quotaUrl],
           this.execOpts(25000),
-        );
+        ), 30000, "quota fetch");
         if (this._closed) return;
         const d = parseCurlJsonResponse(r);
         if (mySeq !== this.quotaFetchSeq) return;

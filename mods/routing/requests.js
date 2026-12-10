@@ -267,10 +267,11 @@ function formatRouteDiagnostic(app, r, state, phases) {
  *   metrics: string,
  *   detailRuleText: string,
  *   detailRuleTooltip: string,
+ *   fromChild?: boolean,
  * }} state
  */
 function renderExpandedDetail(app, r, state) {
-  const { t, pal, sf, rowInnerW, src, modelLabel, metrics, detailRuleText, detailRuleTooltip } = state;
+  const { t, pal, sf, rowInnerW, src, modelLabel, metrics, detailRuleText, detailRuleTooltip, fromChild = false } = state;
   const detailBarW = Math.max(120, Math.round(rowInnerW - 22));
   const copied = app._copiedRouteId === r.id;
 
@@ -369,7 +370,7 @@ function renderExpandedDetail(app, r, state) {
             ? "Affinity kept"
             : `Affinity: ${(affWhyRaw || "rerouted")}`,
           redactHosts: extraRedactHosts(app, r),
-        });
+        }, fromChild);
       })
       .child(affText));
   }
@@ -392,7 +393,7 @@ function renderExpandedDetail(app, r, state) {
         app.toggleTagFilter(maskTag, cx2, {
           rawLabel: "masked",
           redactHosts: extraRedactHosts(app, r),
-        });
+        }, fromChild);
       })
       .child(`${r.masked.n} masked${kinds ? ` (${kinds})` : ""}`));
   }
@@ -417,7 +418,7 @@ function renderExpandedDetail(app, r, state) {
           // the lowercased filter key — matching what formatRouteTagLabel draws.
           rawLabel: `effort ${String(r.effort).trim()}`,
           redactHosts: extraRedactHosts(app, r),
-        });
+        }, fromChild);
       })
       .child(`effort ${effRaw}`));
   }
@@ -438,7 +439,7 @@ function renderExpandedDetail(app, r, state) {
         app.toggleTagFilter(fastTag, cx2, {
           rawLabel: "Fast",
           redactHosts: extraRedactHosts(app, r),
-        });
+        }, fromChild);
       })
       .child("Fast"));
   }
@@ -473,7 +474,7 @@ function renderExpandedDetail(app, r, state) {
         .tooltip(kindTip)
         .on_click((_e, cx2) => {
           cx2.stop_propagation();
-          app.toggleTagFilter(kindTag, cx2, kindFilterMeta());
+          app.toggleTagFilter(kindTag, cx2, kindFilterMeta(), fromChild);
         })
         .child(kindRawTxt));
     } else {
@@ -486,7 +487,7 @@ function renderExpandedDetail(app, r, state) {
         .tooltip(kindTip)
         .on_click((_e, cx2) => {
           cx2.stop_propagation();
-          app.toggleTagFilter(kindTag, cx2, kindFilterMeta());
+          app.toggleTagFilter(kindTag, cx2, kindFilterMeta(), fromChild);
         })
         .child(kindRawTxt));
     }
@@ -513,7 +514,7 @@ function renderExpandedDetail(app, r, state) {
         app.selectedAcct = null;
         app.selectedTag = null;
         app.selectedTagMeta = null;
-        app.notifyAll(cx2);
+        app.notifyAll(cx2, fromChild);
       })
       .child(div().w(3).h(9).rounded(2).bg(srcCol).flex_none())
       .child(srcTxt));
@@ -755,10 +756,11 @@ export const requestMethods = {
    *   g: { W: number, H: number },
    *   now: number,
    *   showRowSourceBar: boolean,
+   *   fromChild?: boolean,
    * }} ctx
    */
   renderRequestRow(r, ctx) {
-    const { t, pal, sf, g, now, showRowSourceBar } = ctx;
+    const { t, pal, sf, g, now, showRowSourceBar, fromChild = false } = ctx;
     const seatKey = r.tries?.length ? this.resolveSeatKey(r, r.tries.length - 1) : null;
     const acctRow = seatKey ? this.acctOf(seatKey) : null;
     const expanded = this.expandedRouteId === r.id;
@@ -786,7 +788,7 @@ export const requestMethods = {
 
     const detailBlock = expanded
       ? renderExpandedDetail(this, r, {
-        t, pal, sf, rowInnerW, src, agent,
+        t, pal, sf, rowInnerW, src, agent, fromChild,
         acct: doneModel ? doneModel.acct : liveBase.acct,
         time, stat, modelLabel, metrics, detailRuleText, detailRuleTooltip,
       })
@@ -883,7 +885,7 @@ export const requestMethods = {
               this.selectedAcct = null;
               this.selectedTag = null;
               this.selectedTagMeta = null;
-              this.notifyAll(cx2);
+              this.notifyAll(cx2, fromChild);
             })
             .child(div().w(srcFilteredRow ? 4 : 3).h(10).rounded(2).bg(rowSrcColor).flex_none())))
         .when(Boolean(rowKindChipLabel), el => {
@@ -912,7 +914,7 @@ export const requestMethods = {
                 this.toggleTagFilter(kindTag, cx2, {
                   rawLabel: kindFilterRawLabel(rawKindKey(r)),
                   redactHosts: extraRedactHosts(this, r),
-                });
+                }, fromChild);
               })
               .child(rowKindChipLabel));
         })
