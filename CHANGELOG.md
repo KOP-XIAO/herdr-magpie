@@ -9,6 +9,10 @@ together at one version.
 
 ## [Unreleased]
 
+### Changed
+
+- **Bilingual README documentation polish (`README.md`, `README.zh-CN.md`)**: streamlined the English and Simplified Chinese READMEs into concise, reader-focused product guides, replaced internal state-machine variable traces with plain-language routing behavior, and preserved all visual assets, multi-gateway instructions, and one-line installer contracts.
+
 ## [0.16.10] - 2026-12-09
 
 ### Added
