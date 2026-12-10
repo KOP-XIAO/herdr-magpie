@@ -9,9 +9,20 @@ together at one version.
 
 ## [Unreleased]
 
+## [0.16.11] - 2026-12-10
+
+### Added
+
+- **Unmasked plan & `API` tier micro-badges (PR #18, `@KOP-XIAO`; `mods/routing/stage.js`, `mods/routing/quota.js`, `mods/routing/popovers.js`, `mods/routing/requests.js`, `mods/routing/utils.js`, `mods/routing/main.js`)**: in unmasked mode, Stage corner micro-badges appear only for non-basic tiers on seat pills at least `84px` wide. The Quota title and sub-row, hover cards and expanded request try rows use inline micro-badges. With no explicit plan, `API` is the fallback for `key`, `api`, `api_key` and `apikey` kinds and for `plan`, `balance` and `provider` kinds without a username. A known identity with no quota user or alias match does not borrow the provider's sole quota entry. Historical try snapshots take precedence over live ones, light and dark themes get high-contrast variants, and `max_w` truncation and independent conflict-avoiding badge IDs keep rows tidy. Masked mode hides all plan micro-badges and suppresses the recognised API-type labels (`key`, `api`, `api_key`, `apikey`, `provider`) in `#acct-hover-card`; quota aliases, including user-defined aliases, still follow the existing display rules.
+- **Daily Magpie usage stats in the footer (`Today TOK / $`) (PR #18, `@KOP-XIAO`; `mods/routing/quota.js`, `mods/routing/gateway.js`, `mods/routing/main.js`, `mods/routing/utils.js`)**: the footer now shows today's token count and spend fetched from `GET /v1/magpie/usage?period=today`, with a pure-JS thousands-separator detail tooltip (hidden in Masked mode, falling back to `N calls`). The fetch uses a 20s `raceWithTimeout`, with at least 15s between attempts and a 5-minute backoff that clears the hot cache on `404`/`405`/`501`. While the panel is hidden, probes can run only if Alerts are enabled and background polling permits them. Probe updates request a redraw only when the panel is currently visible; while hidden they only mark it dirty. The footer ignores data from a previous local day, the next probe evicts it, and replies to requests that were in flight across local midnight are discarded. Narrow screens prioritise `$`/`TOK`.
+
 ### Changed
 
-- **Bilingual README documentation polish (`README.md`, `README.zh-CN.md`)**: streamlined the English and Simplified Chinese READMEs into concise, reader-focused product guides, replaced internal state-machine variable traces with plain-language routing behavior, and preserved all visual assets, multi-gateway instructions, and one-line installer contracts.
+- **Bilingual README documentation polish (`README.md`, `README.zh-CN.md`)**: streamlined the English and Simplified Chinese READMEs into concise, reader-focused product guides, replaced internal state-machine variable traces with plain-language routing behavior, kept the logo, preview image and both one-line install commands, and condensed the instructions for the three gateway configurations (Localhost, Herdr Host and Direct URL).
+
+### Fixed
+
+- **Stage animation & trace/quota polling freeze recovery (`mods/routing/main.js`, `mods/routing/gateway.js`, `mods/routing/quota.js`, `mods/routing/requests.js`)**: added a frame-timer generation guard `_frameTimerGen` with `isFrameTimerAlive()`, callback exception capture and a watchdog with a 2s silence threshold plus one heartbeat of grace. `raceWithTimeout` wraps the I/O in `poll()`, `refreshAll()`, `fetchQuotas()` and `readMagpieConfigFile()` and the backoff in `sleepWithWaiters()`; it returns the original promise if no host timer can be armed. `poll()` has double `try/catch`, a 60s liveness watchdog and `pollEpoch` isolation. Nine request-filter click handlers pass `fromChild`: seven in expanded details and two inline (source and kind). Copy and row expansion do not pass it. In `notifyAll`, a failed `StageView` or `RequestsView` notification releases that child before attempting to wake the parent. The next parent render switches the released view back to inline rendering; if the parent wake fails, `notifyAll` marks the panel dirty so the next visible heartbeat can retry.
 
 ## [0.16.10] - 2026-12-09
 
