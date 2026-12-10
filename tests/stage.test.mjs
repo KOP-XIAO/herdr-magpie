@@ -1218,13 +1218,13 @@ test("minimal stage style skips intermediate fly-frame redraws without dropping 
     // Minimal skips intermediate fly-frame notify() calls
     o.stageStyle = "minimal";
     const minBefore = m.cx.redraws;
-    frameTimer.fn(m.cx);
+    o.onFrameTick(m.cx);
     assert.equal(m.cx.redraws, minBefore, "minimal skips unnecessary fly redraws");
 
     // Stream animates at 33ms
     o.stageStyle = "stream";
     const streamBefore = m.cx.redraws;
-    frameTimer.fn(m.cx);
+    o.onFrameTick(m.cx);
     assert.equal(m.cx.redraws, streamBefore + 1, "stream triggers frame redraw while flying");
   } finally {
     Date.now = realNow;
@@ -3275,26 +3275,26 @@ test("visibility-aware frame timer and polling pause when hidden and resume imme
   o.routes.set(1, { id: 1, agent: "claude", time: new Date(Date.now() - 2000).toISOString(), done: false, tries: [] });
   o.lastSecTick = 0;
   const beforeDraw = m.cx.redraws;
-  frameTimer.fn(m.cx);
+  o.onFrameTick(m.cx);
   assert.equal(m.cx.redraws, beforeDraw, "skips frame redraw while window.visible === false");
 
   // Window visible, but panel hidden -> still skips
   winVisible = true;
   layoutDoc = { id: "root", children: [{ id: "panel", hidden: true, children: [{ id: "routing", content: { mod: "routing" } }] }] };
   o._visCache.at = 0;
-  frameTimer.fn(m.cx);
+  o.onFrameTick(m.cx);
   assert.equal(m.cx.redraws, beforeDraw, "skips frame redraw while panel is hidden");
 
   // Panel shown, but stack active is "files" -> skips
   layoutDoc = { id: "root", children: [{ id: "panel", hidden: false, children: [{ id: "panel-body", type: "stack", active: "files", children: [{ id: "files", content: { mod: "files" } }, { id: "routing", content: { mod: "routing" } }] }] }] };
   o._visCache.at = 0;
-  frameTimer.fn(m.cx);
+  o.onFrameTick(m.cx);
   assert.equal(m.cx.redraws, beforeDraw, "skips frame redraw while another tab in panel-body is active");
 
   // Layout has no routing entry (standalone/bridge/minimal layout) -> allowed
   layoutDoc = { id: "root", children: [] };
   o._visCache.at = 0;
-  frameTimer.fn(m.cx);
+  o.onFrameTick(m.cx);
   assert.equal(m.cx.redraws, beforeDraw + 1, "runs frame redraw when routing is visible or absent from layout");
 
   // poll() & pollQuota() park cleanly while hidden with !alertsEnabled
@@ -3622,7 +3622,7 @@ test("repeated repaints and frame ticks never abort timed pollQuota or poll fail
   // Repaint and tick frames repeatedly while visible: neither sleep may wake early
   for (let i = 0; i < 10; i++) {
     o.render(m.cx);
-    frameTimer.fn(m.cx);
+    o.onFrameTick(m.cx);
   }
   await flushMicrotasks();
   assert.equal(traceCount, 1, "repaints never defeat poll 4s failure backoff");
@@ -3746,7 +3746,7 @@ test("hidden panel with alerts enabled bounds routes <= 60 without rescanning un
         tries: [{ provider: "anthropic", who: "u1", ok: true }],
       }],
     }, m.cx);
-    frameTimer.fn(m.cx);
+    o.onFrameTick(m.cx);
     o.applyTraceSnapshot({
       object: "trace",
       pid: 100,
@@ -3762,7 +3762,7 @@ test("hidden panel with alerts enabled bounds routes <= 60 without rescanning un
         tries: [{ provider: "anthropic", who: "u1", ok: id !== 61 }],
       }],
     }, m.cx);
-    frameTimer.fn(m.cx);
+    o.onFrameTick(m.cx);
   }
   assert.ok(o.routes.size <= 60, `routes capped <= 60 when hidden with alerts on (got ${o.routes.size})`);
   assert.equal(o.flights.size, 0, "completed flights do not accumulate while hidden");
@@ -3774,15 +3774,15 @@ test("hidden panel with alerts enabled bounds routes <= 60 without rescanning un
   o.retireHiddenFlights = () => { retireCalls += 1; return origRetire(); };
   o._visCache.at = 0;
   layoutCalls = 0;
-  frameTimer.fn(m.cx);
-  frameTimer.fn(m.cx);
-  frameTimer.fn(m.cx);
+  o.onFrameTick(m.cx);
+  o.onFrameTick(m.cx);
+  o.onFrameTick(m.cx);
   assert.equal(layoutCalls, 1, "steady-state hidden frames within 250ms coalesce layout() to one probe");
   assert.equal(retireCalls, 0, "steady-state hidden frames do not rescan flights");
 
   winVisible = false;
   layoutCalls = 0;
-  frameTimer.fn(m.cx);
+  o.onFrameTick(m.cx);
   assert.equal(layoutCalls, 0, "minimized window skips layout() altogether");
 });
 
@@ -3821,7 +3821,6 @@ test("window restore while routing tab stays hidden wakes paused background poll
 
   const o = m.make({ configReady: true, offline: "" });
   o.alertsEnabled = true;
-  const frameTimer = m.cx.timers.find((t) => t.ms === 33);
   const t1 = deferred(), q1 = deferred();
   onTraceWait = () => t1.resolve();
   onQuotaSleep = () => q1.resolve();
@@ -3844,13 +3843,19 @@ test("window restore while routing tab stays hidden wakes paused background poll
   assert.equal(o.pollPaused, true);
   assert.equal(o.quotaPaused, true);
 
-  // Restore window while routing remains hidden on active:"files"; tick frame timer (no render())
+  // Restore window while routing remains hidden on active:"files"; fire the
+  // registered frame timer callback (no render()) so registration, cancellation
+  // and the generation check are all exercised for real.
   winVisible = true;
   const t2 = deferred(), q2 = deferred();
   onTraceWait = () => t2.resolve();
   onQuotaSleep = () => q2.resolve();
+  const frameTimerEntry = m.cx.timers.filter((t) => t.ms === 33).at(-1);
+  assert.ok(frameTimerEntry, "registered 33ms frame timer exists");
   const redrawsBefore = m.cx.redraws;
-  frameTimer.fn(m.cx);
+  frameTimerEntry.fn(m.cx);
+  assert.equal(frameTimerEntry.canceled, true,
+    "the registered frame callback stops the loop while the panel is hidden");
   assert.equal(m.cx.redraws, redrawsBefore, "frame timer itself skips panel redraw while hidden");
   await Promise.all([t2.promise, q2.promise]);
   assert.equal(o.pollPaused, false, "poll wakes immediately on window restore even while routing tab is hidden");
@@ -4878,6 +4883,9 @@ test("a just-recovered target never earns a duplicate tray, a Start switch, or a
   assert.equal(o1b.offline, "", "and it reads as reachable");
   void o1b.poll(f1b.m.cx);
   await dropped.promise;
+  // The JS timeout race adds a microtask hop before the rejection reaches
+  // poll()'s backoff path; let the failed trace settle before asserting.
+  await flushMicrotasks(12);
   assert.notEqual(o1b.offline, "", "the next failed poll takes it back offline");
   f1b.release("127.0.0.1:4499");
   assert.equal(await p1b, false, "Start reports no further work on the offline target");
@@ -5734,7 +5742,7 @@ test("stream stops repainting a focus that has nothing to draw; minimal and magp
   o.hoveredAcct = "anthropic";
   o.render(m.cx);
   const streamBefore = m.cx.redraws;
-  frameTimer.fn(m.cx);
+  o.onFrameTick(m.cx);
   assert.equal(m.cx.redraws, streamBefore + 1, "stream repaints while a focused historical wire is drawn as a beam");
 
   // Focusing an agent with no route on stage at all: nothing to draw, so the
@@ -5743,7 +5751,7 @@ test("stream stops repainting a focus that has nothing to draw; minimal and magp
   o.hoveredAgent = "codex";
   o.render(m.cx);
   const idleBefore = m.cx.redraws;
-  frameTimer.fn(m.cx);
+  o.onFrameTick(m.cx);
   assert.equal(m.cx.redraws, idleBefore, "stream stays still when the focus owns no drawable wire");
 
   // The same focus while the gateway is offline: the stage card is not even
@@ -5758,7 +5766,7 @@ test("stream stops repainting a focus that has nothing to draw; minimal and magp
   assert.equal(find(offlineTree, "wire-glow-claude-anthropic"), null,
     "no wire is painted while the stage is unmounted");
   const offlineBefore = m.cx.redraws;
-  frameTimer.fn(m.cx);
+  o.onFrameTick(m.cx);
   assert.equal(m.cx.redraws, offlineBefore,
     "stream does not repaint for a focus while the stage is unmounted");
   o.offline = "";
@@ -5769,7 +5777,7 @@ test("stream stops repainting a focus that has nothing to draw; minimal and magp
     o.hoveredAgent = "claude";
     o.render(m.cx);
     const before = m.cx.redraws;
-    frameTimer.fn(m.cx);
+    o.onFrameTick(m.cx);
     assert.equal(m.cx.redraws, before, `${style} does not repaint for a focus with nothing in flight`);
   }
 });
@@ -5841,20 +5849,24 @@ test("an offline stage with a live unfinished route paints nothing for three fra
       "no core node is built for the live wire while the stage is unmounted");
 
     // Three frame ticks at the pinned instant: no extra fast frames are asked
-    // for, because there is nothing on stage to animate.
+    // for, because there is nothing on stage to animate. Drive the registered
+    // frame timer callback itself so registration, cancellation and the
+    // generation check are exercised for real, not bypassed.
     const redrawsBefore = m.cx.redraws;
-    const timer = m.cx.timers.find((t) => t.ms === 33);
-    assert.ok(timer, "registers the 33ms frame timer");
+    const frameTimerEntry = m.cx.timers.filter((t) => t.ms === 33).at(-1);
+    assert.ok(frameTimerEntry, "registers the 33ms frame timer");
     const buildsOffline = wireBuilds;
     for (let i = 0; i < 3; i += 1) {
       Date.now = () => FIXED + i;
       o.render(m.cx);
-      timer.fn(m.cx);
+      frameTimerEntry.fn(m.cx);
     }
     assert.equal(wireBuilds, buildsOffline,
       "three offline frames build no wire list for the wire that is not on stage");
     assert.equal(m.cx.redraws, redrawsBefore,
       "three offline frames ask for no repaint while the stage is unmounted");
+    assert.equal(frameTimerEntry.canceled, true,
+      "the offline frame loop is canceled, not merely idle");
     assert.equal(o.routes.get(1), routeBefore, "the route object itself is never replaced by the outage");
 
     // The reconnect draws it again: the same wire, as a beam, on a mounted stage.
@@ -5867,10 +5879,20 @@ test("an offline stage with a live unfinished route paints nothing for three fra
     const backWire = wireDrawing(paintedWires(backTree), backTree, "claude", "anthropic");
     assert.ok(backWire.drawn, "the live unfinished route is drawn again after the reconnect");
     assert.ok(backWire.slices.length > 0, "and it is a beam again, not a plain line");
+    // The reconnect re-arms the loop through the registered 500ms heartbeat, and
+    // the rebuilt (not canceled) 33ms callback must then drive a real repaint.
+    const heartbeatEntry = m.cx.timers.find((t) => t.ms === 500);
+    assert.ok(heartbeatEntry, "registers the 500ms idle heartbeat");
+    heartbeatEntry.fn(m.cx);
+    const backTimerEntry = m.cx.timers.filter((t) => t.ms === 33 && !t.canceled).at(-1);
+    assert.ok(backTimerEntry, "the reconnected heartbeat re-arms the 33ms frame timer");
+    assert.notEqual(backTimerEntry, frameTimerEntry,
+      "the reconnected 33ms callback is a newly created entry, not the canceled offline one");
+    assert.equal(frameTimerEntry.canceled, true, "the offline frame entry stays canceled");
     const redrawsBack = m.cx.redraws;
-    timer.fn(m.cx);
+    backTimerEntry.fn(m.cx);
     assert.equal(m.cx.redraws, redrawsBack + 1,
-      "the reconnected stage's frame timer still drives a repaint");
+      "the reconnected stage's rebuilt frame timer still drives a repaint");
   } finally {
     Date.now = realNow;
   }
@@ -6555,6 +6577,467 @@ test("adaptive frame timer cancels when idle/hidden/demo, guards hidden start, a
   assert.equal(oDemo.demo, true);
   assert.equal(oDemo._frameTimerActive, false, "initTarget demo=true stops frame timer");
   assert.equal(oDemo._idleTimer, null, "initTarget demo=true clears idle timer");
+});
+
+test("frame timer recovery: done handles, throwing ticks, stale heartbeat and notify fallback", async () => {
+  // A visible routing panel in the layout is required for the frame watchdog
+  // and heartbeat to run, exactly as in the existing adaptive-timer test.
+  const visibleLayout = () => ({ id: "root", children: [{ id: "routing", hidden: false, content: { mod: "routing" } }] });
+  const m = await loadMod({
+    home: ROOT,
+    layout: visibleLayout,
+    window: () => ({ platform: "linux", visible: true }),
+  });
+  const o = m.make({ loaded: true, offline: "" });
+  const heartbeat = m.cx.timers.find((t) => t.ms === 500);
+  assert.ok(heartbeat, "registers the 500ms idle heartbeat");
+  const liveRoute = () => ({
+    id: 1, agent: "codex", done: false, time: Date.now(),
+    tries: [{ id: "codex", done: false }],
+  });
+
+  // 1. A host timer whose is_done() reports true is dead: both entry points
+  //    reset the stuck handle and rebuild a fresh frame timer.
+  o.routes.set(1, liveRoute());
+  o.stageStyle = "stream";
+  o.ensureFrameTimer(m.cx);
+  assert.equal(o._frameTimerActive, true);
+  const doneHandle = o._frameTimer;
+  let doneCanceled = false;
+  const doneCancel = doneHandle.cancel;
+  doneHandle.cancel = () => { doneCanceled = true; doneCancel(); };
+  let doneValue = true;
+  doneHandle.is_done = () => doneValue;
+  const timersAfterDoneStart = m.cx.timers.length;
+  o.ensureFrameTimer(m.cx);
+  assert.ok(o._frameTimer !== doneHandle, "ensureFrameTimer replaces a done timer handle");
+  assert.equal(o._frameTimerActive, true);
+  assert.equal(m.cx.timers.length, timersAfterDoneStart + 1, "only one frame timer is added");
+  assert.equal(doneCanceled, true, "dead handle is cancelled before rebuild");
+  const rebuilt = o._frameTimer;
+  let rebuiltCanceled = false;
+  const rebuiltCancel = rebuilt.cancel;
+  rebuilt.cancel = () => { rebuiltCanceled = true; rebuiltCancel(); };
+  doneValue = true;
+  rebuilt.is_done = () => doneValue;
+  o.onIdleHeartbeat(m.cx);
+  assert.ok(o._frameTimer !== rebuilt && o._frameTimer !== doneHandle,
+    "idle heartbeat also resets a done timer and rebuilds");
+  assert.equal(o._frameTimerActive, true);
+  assert.equal(rebuiltCanceled, true, "heartbeat cancels the done handle");
+
+  // 2. A throwing onFrameTick clears _frameTimerActive immediately instead of
+  //    deadlocking, and the next heartbeat re-arms the loop to keep animating.
+  o.stopFrameTimer();
+  o.routes.set(1, liveRoute());
+  o.shakes.set("codex", Date.now());
+  o.ensureFrameTimer(m.cx);
+  assert.equal(o._frameTimerActive, true);
+  const origStep = o._stepFrame;
+  o._stepFrame = () => { throw new Error("frame boom"); };
+  o.onFrameTick(m.cx);
+  assert.equal(o._frameTimerActive, false, "throwing tick never leaves the active flag locked");
+  assert.equal(o._lastFrameTickAt, 0, "stopped timer clears the heartbeat timestamp");
+  o._stepFrame = origStep;
+  o.onIdleHeartbeat(m.cx);
+  assert.equal(o._frameTimerActive, true, "heartbeat self-heals a timer killed by a throwing tick");
+  assert.equal(o.isFrameTimerAlive(), true, "rebuilt frame timer is alive");
+  o.onFrameTick(m.cx);
+  assert.equal(o._frameTimerActive, true, "subsequent frame ticks keep the rebuilt loop running");
+  o.shakes.clear();
+
+  // 3. Fake-live timer (no is_done) that has not ticked for 2s is stale: the
+  //    watchdog must retire it and rebuild instead of trusting the active flag.
+  o.stopFrameTimer();
+  o.routes.set(1, liveRoute());
+  o.ensureFrameTimer(m.cx);
+  const staleHandle = o._frameTimer;
+  let staleCanceled = false;
+  const staleCancel = staleHandle.cancel;
+  staleHandle.cancel = () => { staleCanceled = true; staleCancel(); };
+  assert.equal(typeof staleHandle.is_done, "undefined", "harness timer has no is_done method");
+  o._lastFrameTickAt = Date.now() - 2500;
+  // First heartbeat gives an already-scheduled live callback one grace period.
+  o.onIdleHeartbeat(m.cx);
+  assert.equal(staleCanceled, false, "first stale heartbeat grants one grace period");
+  assert.equal(o._frameStaleWarned, true, "stale flag set on first heartbeat");
+  assert.equal(o._frameTimer, staleHandle, "live-looking handle preserved through grace");
+  // Second heartbeat, still no tick: the silent timer is rebuilt.
+  o._lastFrameTickAt = Date.now() - 2500;
+  o.onIdleHeartbeat(m.cx);
+  assert.equal(staleCanceled, true, "watchdog cancels the 2s-stale fake-live timer on the second heartbeat");
+  assert.ok(o._frameTimer !== staleHandle && o._frameTimerActive,
+    "watchdog rebuilds a fresh timer after clearing the stale one");
+  o.routes.clear();
+
+  // 4. notifyStage falls back to the live cx when the stored root cx throws;
+  //    _stepFrame wakes the main view when both contexts fail. Dedicated live
+  //    cx objects keep the fallback distinguishable from the stored root cx.
+  const m2 = await loadMod({
+    home: ROOT,
+    layout: visibleLayout,
+    window: () => ({ platform: "linux", visible: true }),
+  });
+  const o2 = m2.make({ loaded: true, offline: "" });
+  const liveCx = { notifyCalls: [], notify(entity) { this.notifyCalls.push(entity); } };
+  // The harness has no cx.new(), so seed the retained stage entity directly;
+  // notifyStage only needs the entity identity to pass to notify().
+  const stage = { id: "stage-entity" };
+  o2._stageEntity = stage;
+  const root = { notifyCalls: [], notify(entity) { this.notifyCalls.push(entity); } };
+  o2._rootCx = root;
+  const rootBefore = o2._rootCx;
+  assert.equal(o2.notifyStage(liveCx), true, "healthy root cx notifies the stage entity");
+  assert.deepEqual(liveCx.notifyCalls, [], "live cx is not touched while root cx works");
+  assert.deepEqual(root.notifyCalls, [stage], "healthy root cx receives the stage entity");
+  const origRootNotify = root.notify;
+  root.notify = () => { throw new Error("stale root cx"); };
+  assert.equal(o2.notifyStage(liveCx), true, "notifyStage succeeds via the live cx fallback");
+  assert.deepEqual(liveCx.notifyCalls, [stage], "fallback notifies with the stage entity");
+  assert.equal(o2._rootCx, rootBefore, "fallback never overwrites the stored root cx");
+  liveCx.notify = () => { throw new Error("live cx also stale"); };
+  assert.equal(o2.notifyStage(liveCx), false, "both contexts failing reports false");
+
+  // The animating branch with a healthy root path consumes the draw through
+  // notifyStage and never falls back to a bare no-arg wake. (The failing
+  // stage case is driven through real registered callbacks below.)
+  root.notify = origRootNotify;
+  o2.routes.set(1, liveRoute());
+  o2.stageStyle = "stream";
+  o2._lastAnimDrawAt = Date.now();
+  o2.lastSecTick = Date.now();
+  o2.isWindowActive = () => true;
+  const bareWakeCalls = [];
+  const live3 = { notify(entity) { if (!entity) bareWakeCalls.push(entity); } };
+  o2._stepFrame(live3);
+  assert.equal(bareWakeCalls.length, 0, "working stage notify avoids the no-arg main-view fallback");
+  assert.equal(o2._stageEntity, stage, "working retained stage stays retained");
+});
+
+test("generation guard: late frame callbacks after rebuild and after close are inert", async () => {
+  const visibleLayout = () => ({ id: "root", children: [{ id: "routing", hidden: false, content: { mod: "routing" } }] });
+  const m = await loadMod({ home: ROOT, layout: visibleLayout, window: () => ({ platform: "linux", visible: true }) });
+  const o = m.make({ loaded: true, offline: "" });
+  const liveRoute = () => ({ id: 1, agent: "codex", done: false, time: Date.now(), tries: [{ id: "codex", done: false }] });
+  o.routes.set(1, liveRoute());
+  o.stageStyle = "stream";
+  o.ensureFrameTimer(m.cx);
+  const oldFn = m.cx.timers.filter((t) => t.ms === 33).at(-1).fn;
+  oldFn(m.cx); // establish a tick baseline on the original generation
+  const genBefore = o._frameTimerGen;
+
+  // Rebuild via stopFrameTimer() (even with a throwing cancel): the old callback
+  // must be a no-op — no tick clock advance, no _rootCx write, no new-handle cancel.
+  const oldHandle = o._frameTimer;
+  let cancelThrows = false;
+  oldHandle.cancel = () => { if (cancelThrows) throw new Error("cancel boom"); };
+  cancelThrows = true;
+  o.stopFrameTimer();
+  assert.equal(o._frameTimer, null, "throwing cancel is swallowed, not propagated");
+  // A fresh cx whose timer.every returns a distinct handle makes the new
+  // generation unmistakable and lets us watch for spurious cancellation.
+  let newCanceled = false;
+  const newHandle = { cancel() { newCanceled = true; } };
+  const freshCx = { timer: { every: () => newHandle } };
+  o._rootCx = null;
+  o._pollCx = null;
+  o.ensureFrameTimer(freshCx);
+  assert.equal(o._frameTimer, newHandle, "new generation uses a fresh handle");
+  assert.ok(o._frameTimerGen > genBefore, "stop bumps the generation");
+  const tickBefore = o._lastFrameTickAt;
+  o._rootCx = null;
+  const origStep = o._stepFrame;
+  o._stepFrame = () => { throw new Error("late callback boom"); };
+  oldFn(m.cx); // late old-generation callback, whose body would throw
+  o._stepFrame = origStep;
+  assert.equal(o._lastFrameTickAt, tickBefore, "late callback does not advance the tick clock");
+  assert.equal(o._rootCx, null, "late callback does not write _rootCx");
+  assert.equal(o._frameTimer, newHandle, "late callback does not replace the new handle");
+  assert.equal(newCanceled, false, "even a throwing late callback never cancels the new timer");
+
+  // After close() the old callback is equally inert.
+  o.close();
+  assert.equal(o._rootCx, null, "close clears _rootCx");
+  oldFn(m.cx);
+  assert.equal(o._rootCx, null, "post-close late callback does not resurrect _rootCx");
+});
+
+test("clock rollback resets the watchdog baseline; one grace heartbeat keeps a live callback's handle", async () => {
+  const visibleLayout = () => ({ id: "root", children: [{ id: "routing", hidden: false, content: { mod: "routing" } }] });
+  const m = await loadMod({ home: ROOT, layout: visibleLayout, window: () => ({ platform: "linux", visible: true }) });
+  const o = m.make({ loaded: true, offline: "" });
+  o.routes.set(1, { id: 1, agent: "codex", done: false, time: Date.now(), tries: [{ id: "codex", done: false }] });
+  o.stageStyle = "stream";
+  o.ensureFrameTimer(m.cx);
+  const handle = o._frameTimer;
+
+  // Wall clock jumps backwards: baseline is in the future.
+  o._lastFrameTickAt = Date.now() + 100000;
+  o._frameStaleWarned = true;
+  o.onIdleHeartbeat(m.cx);
+  assert.ok(o._lastFrameTickAt <= Date.now(), "rollback resets baseline to now");
+  assert.equal(o._frameStaleWarned, false, "rollback clears the stale warning");
+  assert.equal(o._frameTimer, handle, "rollback does not rebuild the timer");
+
+  // Long pause: a silent handle gets exactly one heartbeat of grace.
+  o._lastFrameTickAt = Date.now() - 2500;
+  o._frameStaleWarned = false;
+  o.onIdleHeartbeat(m.cx);
+  assert.equal(o._frameStaleWarned, true, "first stale heartbeat sets the grace flag");
+  assert.equal(o._frameTimer, handle, "grace preserves the live-looking handle");
+
+  // The already-scheduled live callback fires first: warning clears, handle kept.
+  const curFn = m.cx.timers.filter((t) => t.ms === 33).at(-1).fn;
+  curFn(m.cx);
+  assert.equal(o._frameStaleWarned, false, "a real frame tick clears the stale warning");
+  assert.equal(o._frameTimer, handle, "a real frame tick keeps the same handle");
+});
+
+test("retained stage with both notify contexts dead drops the entity and wakes the main view", async () => {
+  const visibleLayout = () => ({ id: "root", children: [{ id: "routing", hidden: false, content: { mod: "routing" } }] });
+  const m = await loadMod({ home: ROOT, layout: visibleLayout, window: () => ({ platform: "linux", visible: true }) });
+  const o = m.make({ loaded: true, offline: "" });
+  o.stopFrameTimer();
+  const stage = { id: "stage" };
+  const log = [];
+  const cx = {
+    notify(entity) {
+      if (entity === stage) { log.push("[stage]"); throw new Error("dead stage"); }
+      log.push("[]"); // no-arg: main view wake
+    },
+  };
+  o._rootCx = cx; // host cx === live cx, so notifyStage has no second entity attempt
+  o._stageEntity = stage;
+  o.stageStyle = "stream";
+  o.routes.set(1, { id: 1, agent: "codex", done: false, time: Date.now(), tries: [{ id: "codex", done: false }] });
+  o._lastAnimDrawAt = Date.now();
+  o.lastSecTick = Date.now();
+  o.isWindowActive = () => true;
+  o.notifyAll = () => {}; // isolate the animating branch
+
+  o._stepFrame(cx);
+  assert.deepEqual(log, ["[stage]", "[]"], "stage notify attempted first, then a no-arg main-view wake");
+  assert.equal(o._stageEntity, null, "dead retained stage is dropped so renderBody falls back to inline stage");
+
+  // Distinct _rootCx and live cx that both throw for the stage entity: both
+  // stage attempts run before the no-arg main-view wake, and the entity is
+  // still dropped so the next render falls back to inline stage drawing.
+  const log2 = [];
+  const rootDead = { notify(entity) { log2.push(entity === stage ? "[stage-root]" : "[]"); throw new Error("dead root"); } };
+  const liveDead = { notify(entity) { log2.push(entity === stage ? "[stage-live]" : "[]"); throw new Error("dead live"); } };
+  o._rootCx = rootDead;
+  o._pollCx = null;
+  o._asyncCx = liveDead; // every known parent cx is dead: no healthy fallback remains
+  o._stageEntity = stage;
+  o._lastAnimDrawAt = Date.now();
+  o.lastSecTick = Date.now();
+  o._stepFrame(liveDead);
+  // Both stage attempts fail; notifyRoot stops at the first parent that
+  // accepts the wake. Here rootDead throws on its no-arg wake, then liveDead
+  // (the _asyncCx fallback) throws too, so the entity is still dropped.
+  assert.deepEqual(log2, ["[stage-root]", "[stage-live]", "[]", "[]"],
+    "both stage attempts fail, then both no-arg root wakes are attempted");
+  assert.equal(o._stageEntity, null, "entity is dropped even when the two failing contexts differ");
+
+  // With a healthy root cx, the animating branch notifies the stage again and
+  // never falls back to the live cx's no-arg wake.
+  o._stageEntity = stage;
+  const healthyRoot = { notify(entity) { if (entity === stage) log.push("stage-ok"); } };
+  const live2 = { notify() { log.push("LIVE-CALLED"); } };
+  o._rootCx = healthyRoot;
+  o._lastAnimDrawAt = Date.now();
+  o.lastSecTick = Date.now();
+  o._stepFrame(live2);
+  assert.ok(log.includes("stage-ok"), "healthy root repaints the restored stage entity");
+  assert.ok(!log.includes("LIVE-CALLED"), "healthy root means the live cx is not woken");
+  assert.equal(o._stageEntity, stage, "healthy retained stage stays retained");
+});
+
+test("notifyAll passes the raw cx so a stale _rootCx still delivers the stage entity on show", async () => {
+  const visibleLayout = () => ({ id: "root", children: [{ id: "routing", hidden: false, content: { mod: "routing" } }] });
+  const m = await loadMod({ home: ROOT, layout: visibleLayout, window: () => ({ platform: "linux", visible: true }) });
+  const o = m.make({ loaded: true, offline: "" });
+  const stage = { id: "stage" };
+  const liveStageCalls = [];
+  const liveCx = {
+    notify(entity) { if (entity === stage) liveStageCalls.push(entity); },
+  };
+  const staleRoot = {
+    notify(entity) { if (entity === stage) throw new Error("stale root"); },
+  };
+  o._rootCx = staleRoot;
+  o._stageEntity = stage;
+  o._frameTimerActive = true;
+  o._frameTimer = {}; // no is_done -> treated alive
+  o._lastFrameTickAt = Date.now();
+  o._stageDirtyOnShow = true;
+  o._lastPanelVisible = true;
+  o.onIdleHeartbeat(liveCx);
+  assert.deepEqual(liveStageCalls, [stage], "stage entity reaches the live cx despite the stale root");
+});
+
+test("ensureFrameTimer falls back to the live cx when the stored root timer.every throws", async () => {
+  const visibleLayout = () => ({ id: "root", children: [{ id: "routing", hidden: false, content: { mod: "routing" } }] });
+  const m = await loadMod({ home: ROOT, layout: visibleLayout, window: () => ({ platform: "linux", visible: true }) });
+  const o = m.make({ loaded: true, offline: "" });
+  o.stopFrameTimer();
+  const staleRoot = { timer: { every: () => { throw new Error("stale timer"); } } };
+  o._rootCx = staleRoot;
+  o._pollCx = null; // so rootCx(fallbackCx) resolves to the live fallback
+  let liveCalls = 0;
+  const liveHandle = { cancel() {}, __fromLive: true };
+  const liveCx = { timer: { every: () => { liveCalls += 1; return liveHandle; } } };
+
+  o.ensureFrameTimer(liveCx);
+  assert.equal(liveCalls, 1, "live cx is used when the stale root timer.every throws");
+  assert.equal(o._frameTimer, liveHandle, "timer is created on the live cx");
+  assert.equal(o._frameTimerActive, true, "fallback timer is active");
+});
+
+test("_stageDirtyOnShow survives a throwing flush and is cleared on the next successful heartbeat", async () => {
+  const visibleLayout = () => ({ id: "root", children: [{ id: "routing", hidden: false, content: { mod: "routing" } }] });
+  const m = await loadMod({ home: ROOT, layout: visibleLayout, window: () => ({ platform: "linux", visible: true }) });
+  const o = m.make({ loaded: true, offline: "" });
+  o.stopFrameTimer();
+  o._lastPanelVisible = true;
+  o._stageDirtyOnShow = true;
+  const origStep = o._stepFrame;
+  let stepCalls = 0;
+  o._stepFrame = () => { stepCalls += 1; throw new Error("flush boom"); };
+  o.onIdleHeartbeat(m.cx);
+  assert.equal(stepCalls, 1, "first heartbeat attempts the show flush");
+  assert.equal(o._stageDirtyOnShow, true, "throwing flush keeps the dirty flag set");
+  o._stepFrame = origStep;
+  o.onIdleHeartbeat(m.cx);
+  assert.equal(o._stageDirtyOnShow, false, "successful flush clears the dirty flag");
+});
+
+test("minimal notifyAll releases a dead retained stage once, unregisters its host, and wakes the parent inline", async () => {
+  const visibleLayout = () => ({ id: "root", children: [{ id: "routing", hidden: false, content: { mod: "routing" } }] });
+  const m = await loadMod({ home: ROOT, layout: visibleLayout, window: () => ({ platform: "linux", visible: true }) });
+  // Real child views, with a release counter on the retained stage entity.
+  let StageViewCls = null;
+  m.cx.new = (Cls, initProps) => {
+    if (Cls.name === "StageView") StageViewCls = Cls;
+    const view = new Cls(initProps);
+    view.init?.(initProps, m.cx);
+    return {
+      view,
+      releases: 0,
+      release() { this.releases += 1; return true; },
+      set_props(nextProps) { view.update?.(nextProps); },
+    };
+  };
+  const o = m.make({ loaded: true, offline: "", stageStyle: "minimal", size: { width: 336, height: 600 } });
+  o.agents = [{ id: "codex", color: "#5e95d7" }];
+  o.accounts = [{ key: "openai", name: "OpenAI", provider: "openai", model: "gpt-5" }];
+  const ent = o._stageEntity;
+  assert.ok(ent && StageViewCls, "a retained StageView entity and its host mapping exist");
+  assert.equal(o.notifyStage(m.cx), true, "the retained stage starts out reachable");
+
+  // notify(stageEntity) throws while the no-arg parent notify succeeds. The
+  // callback only records state; assertions run after notifyAll returns so a
+  // throw from notifyRoot's catch cannot hide an assertion failure. Bind the
+  // instrumented cx as the single known parent so notifyRoot's ordered wake
+  // targets exactly that context.
+  const log = [];
+  const cx = {
+    notify(entity) {
+      if (entity === ent) { log.push("stage"); throw new Error("dead stage"); }
+      if (entity) return; // the requests child is not the subject here
+      log.push({ root: true, stageEntity: o._stageEntity, releaseCount: ent.releases });
+    },
+  };
+  o._rootCx = cx;
+  o._pollCx = null;
+  o._asyncCx = cx;
+  assert.equal(o.notifyAll(cx), true, "the parent wake-up still reports delivery");
+  assert.deepEqual(log[0], "stage", "stage notify is attempted first");
+  assert.equal(log.length, 2, "the parent no-arg wake follows the stage attempt");
+  assert.equal(log[1].root, true, "the parent no-arg wake runs");
+  assert.equal(log[1].stageEntity, null, "the entity is already dropped when the parent wakes");
+  assert.equal(log[1].releaseCount, 1, "the dead entity is released before the parent wakes");
+  assert.equal(o._stageEntity, null, "the dead retained stage is dropped");
+  assert.equal(ent.releases, 1, "the dead entity is released exactly once");
+
+  // STAGE_HOSTS no longer maps the host: a fresh StageView for the same host
+  // renders the empty placeholder instead of the stage children.
+  const probe = new StageViewCls({ hostId: o._hostId, bare: false });
+  probe.init?.({ hostId: o._hostId, bare: false }, m.cx);
+  const probeTree = probe.render();
+  assert.equal(probeTree.__node.kids.length, 0,
+    "the released host is unregistered, so StageView renders the empty placeholder");
+  // renderBody() draws the stage inline instead of the dropped child.
+  assert.notEqual(find(o.render(m.cx), "agent-pill-codex"), null,
+    "the next frame draws the stage inline after the release");
+
+  o.close();
+  assert.equal(ent.releases, 1, "close() never double-releases the dropped entity");
+});
+
+test("a frame that reaches no notify context stops the loop and the next heartbeat repaints", async () => {
+  const visibleLayout = () => ({ id: "root", children: [{ id: "routing", hidden: false, content: { mod: "routing" } }] });
+  const m = await loadMod({ home: ROOT, layout: visibleLayout, window: () => ({ platform: "linux", visible: true }) });
+  const o = m.make({ loaded: true, offline: "" });
+  o.ensureFrameTimer(m.cx);
+  assert.equal(o._frameTimerActive, true, "the frame loop starts armed");
+  const genBefore = o._frameTimerGen;
+  const stage = { id: "stage", releases: 0, release() { this.releases += 1; return true; } };
+  o._stageEntity = stage;
+  o.stageStyle = "stream";
+  o.routes.set(1, { id: 1, agent: "codex", done: false, time: Date.now(), tries: [{ id: "codex", done: false }] });
+  o.isWindowActive = () => true;
+  o._lastAnimDrawAt = Date.now();
+  o.lastSecTick = Date.now();
+  const origNotifyAll = o.notifyAll;
+  o.notifyAll = () => {}; // isolate the animating branch from the once-per-second redraw
+
+  const deadRoot = { notify() { throw new Error("dead root"); } };
+  const deadLive = { notify() { throw new Error("dead live"); } };
+  // Every known parent cx must be dead to prove the "no context reached"
+  // branch; notifyRoot now also considers _asyncCx as a root fallback.
+  o._rootCx = deadRoot;
+  o._pollCx = null;
+  o._asyncCx = deadLive;
+  assert.equal(o._stepFrame(deadLive), false, "a frame that reaches no context reports no delivery");
+  assert.equal(stage.releases, 1, "the dead retained stage is released on the failing frame");
+  assert.equal(o._stageEntity, null, "the dead retained stage is dropped");
+  assert.equal(o._frameTimerActive, false, "the failing frame stops the loop instead of feeding the watchdog");
+  assert.ok(o._frameTimerGen > genBefore, "stopping the loop invalidates the old callback generation");
+
+  // The next heartbeat runs on a live cx: it delivers a repaint and re-arms the loop.
+  o.notifyAll = origNotifyAll;
+  o._rootCx = m.cx;
+  const redrawsBefore = m.cx.redraws;
+  o.onIdleHeartbeat(m.cx);
+  assert.ok(m.cx.redraws > redrawsBefore, "the heartbeat repaints through the live cx");
+  assert.equal(o._frameTimerActive, true, "the heartbeat re-arms the frame loop for the live route");
+  o.routes.clear();
+});
+
+test("_stageDirtyOnShow survives real notify failures and clears only after a delivered heartbeat flush", async () => {
+  const visibleLayout = () => ({ id: "root", children: [{ id: "routing", hidden: false, content: { mod: "routing" } }] });
+  const m = await loadMod({ home: ROOT, layout: visibleLayout, window: () => ({ platform: "linux", visible: true }) });
+  const o = m.make({ loaded: true, offline: "" });
+  o.stopFrameTimer();
+  o._lastPanelVisible = true;
+  o._stageDirtyOnShow = true;
+  // Every notify context throws: the flush reaches nothing and must not clear it.
+  const deadCx = { notify() { throw new Error("dead notify"); } };
+  const origRoot = o._rootCx;
+  const origAsync = o._asyncCx;
+  o._rootCx = deadCx;
+  o._pollCx = null;
+  o._asyncCx = deadCx;
+  o.onIdleHeartbeat(deadCx);
+  assert.equal(o._stageDirtyOnShow, true, "a flush that reaches no context keeps the dirty flag");
+  // The next heartbeat on a live cx delivers the flush and only then clears it.
+  o._rootCx = origRoot;
+  o._asyncCx = origAsync;
+  const redrawsBefore = m.cx.redraws;
+  o.onIdleHeartbeat(m.cx);
+  assert.ok(m.cx.redraws > redrawsBefore, "the recovered heartbeat delivers the show flush");
+  assert.equal(o._stageDirtyOnShow, false, "the delivered flush clears the dirty flag");
 });
 
 test("backgroundPolling policy (all, quota, off) governs hidden-panel polling scopes without waking paused trace loop in quota mode", async () => {
@@ -8279,14 +8762,17 @@ test("pack 3 audit regressions: boot switch race, poll self-healing, corrupt bac
     return origWants(...args);
   };
   const pHeal = oHeal.poll(mHeal.cx);
-  await flushMicrotasks(8);
+  await flushMicrotasks(12);
   assert.equal(sleepCalls, 2, "sleepWithWaiters swallows first rejection so poll() retries");
   assert.equal(oHeal._livePolling, true);
   throwInWants = true;
   oHeal.wakeBackoff();
-  await assert.rejects(pHeal, /wants boom/);
-  assert.equal(oHeal._livePolling, false, "poll() finally resets _livePolling=false when current epoch exits unexpectedly");
+  await flushMicrotasks(12);
+  // The outer poll guard logs and backs off on a loop-body throw instead of
+  // exiting: the loop stays live so the watchdog can recover a real hang.
+  assert.equal(oHeal._livePolling, true, "a throw in the loop body no longer kills poll()");
   oHeal.close();
+  assert.equal(oHeal._livePolling, false, "close() stops the guarded loop");
 
   // 3. Missing config.json + corrupt localStorage backup never locks configError.
   const badBakHome = tmpdir("pack3-bad-bak");
@@ -10534,5 +11020,1243 @@ test("DeepSeek Harness (dsh) and backfilled Magpie agent/provider icons resolve 
   const tree = o.render(m.cx);
   assert.deepEqual(texts(find(tree, "agent-icon-dsh")), ["mods/routing/icons/dsh-color.png"]);
   assert.ok(texts(find(tree, "agent-pill-dsh")).includes("DSH"));
+  o.close();
+});
+
+test("poll watchdog restarts a hung or silently dead trace loop through onIdleHeartbeat", async () => {
+  const visibleLayout = () => ({ id: "root", children: [{ id: "routing", hidden: false, content: { mod: "routing" } }] });
+  const m = await loadMod({
+    home: ROOT,
+    layout: visibleLayout,
+    window: () => ({ platform: "linux", visible: true }),
+    exec: async () => ({ code: 0, stdout: "", stderr: "" }),
+  });
+  const o = m.make({ loaded: true, offline: "", baseUrl: "http://127.0.0.1:3425", configReady: true });
+  o._closed = false;
+  o.demo = false;
+  o._bootPollingRequested = true;
+  o._pollCx = m.cx;
+  o._rootCx = m.cx;
+  const realNow = Date.now;
+  try {
+    // 1. A poll that exited (e.g. an unexpected throw) leaves no live loop:
+    //    the heartbeat must restart it immediately.
+    o._livePolling = false;
+    const epochBefore = o.pollEpoch || 0;
+    o._lastPollActivityAt = realNow();
+    let started = 0;
+    const origEnsure = o._ensureLiveLoops.bind(o);
+    o._ensureLiveLoops = (...a) => { started += 1; return origEnsure(...a); };
+    o.onIdleHeartbeat(m.cx);
+    assert.equal(started, 1, "a dead poll loop is restarted by the heartbeat");
+    assert.equal(o._livePolling, true, "the restarted poll is marked live");
+    assert.ok(o.pollEpoch > epochBefore, "restarting allocates a fresh poll epoch");
+    o.close();
+
+    // 2. A false-alive poll (no progress in 60s) is retired and re-armed once,
+    //    and the activity stamp is refreshed so the next heartbeat does not
+    //    restart it again.
+    const m2 = await loadMod({
+      home: ROOT,
+      layout: visibleLayout,
+      window: () => ({ platform: "linux", visible: true }),
+      exec: async () => ({ code: 0, stdout: "", stderr: "" }),
+    });
+    const o2 = m2.make({ loaded: true, offline: "", baseUrl: "http://127.0.0.1:3425", configReady: true });
+    o2._bootPollingRequested = true;
+    o2._livePolling = true;
+    o2._pollCx = m2.cx;
+    o2._rootCx = m2.cx;
+    o2._lastPollActivityAt = realNow() - 61000;
+    const epoch2 = o2.pollEpoch || 0;
+    let restarts = 0;
+    const origRestart = o2._restartLiveLoops.bind(o2);
+    o2._restartLiveLoops = (...a) => { restarts += 1; return origRestart(...a); };
+    o2.onIdleHeartbeat(m2.cx);
+    assert.equal(restarts, 1, "a 60s-silent live poll is retired once");
+    assert.ok(o2.pollEpoch > epoch2, "the retired poll gets a fresh epoch");
+    assert.ok(o2._lastPollActivityAt >= realNow() - 1000, "the activity stamp is refreshed on restart");
+    const stampAfter = o2._lastPollActivityAt;
+    o2.onIdleHeartbeat(m2.cx);
+    assert.equal(restarts, 1, "the next heartbeat does not restart again");
+    assert.equal(o2._lastPollActivityAt, stampAfter, "the refreshed stamp suppresses a second restart");
+    o2.close();
+
+    // 3. Wall-clock rollback cannot pin the watchdog in the future.
+    const m3 = await loadMod({
+      home: ROOT,
+      layout: visibleLayout,
+      window: () => ({ platform: "linux", visible: true }),
+      exec: async () => ({ code: 0, stdout: "", stderr: "" }),
+    });
+    const o3 = m3.make({ loaded: true, offline: "", baseUrl: "http://127.0.0.1:3425", configReady: true });
+    o3._bootPollingRequested = true;
+    o3._livePolling = true;
+    o3._pollCx = m3.cx;
+    o3._rootCx = m3.cx;
+    o3._lastPollActivityAt = realNow() + 120000;
+    o3.onIdleHeartbeat(m3.cx);
+    assert.ok(o3._lastPollActivityAt <= realNow() + 1000,
+      "a clock that jumped backwards resets the activity stamp instead of suppressing restarts");
+    o3.close();
+  } finally {
+    Date.now = realNow;
+  }
+});
+
+test("a hung exec times out at the JS layer and poll self-heals; RequestsView double failure falls back inline", async () => {
+  // --- 1. exec never settles: raceWithTimeout's host timer must unblock poll,
+  //         and the watchdog stamp must advance so the loop stays recoverable.
+  const never = new Promise(() => {});
+  const execAfter = [];
+  const m = await loadMod({
+    home: ROOT,
+    layout: () => ({ id: "root", children: [{ id: "routing", hidden: false, content: { mod: "routing" } }] }),
+    window: () => ({ platform: "linux", visible: true }),
+    exec: async (_cmd, args = []) => {
+      const j = args.join(" ");
+      if (j.includes("/v1/magpie/trace")) return never;
+      return { code: 0, stdout: "", stderr: "" };
+    },
+  });
+  const origAfter = m.cx.timer.after.bind(m.cx.timer);
+  m.cx.timer.after = (ms, fn) => { execAfter.push({ ms, fn }); return origAfter(ms, fn); };
+  const o = m.make({ loaded: true, offline: "", baseUrl: "http://127.0.0.1:3425", configReady: true });
+  o._bootPollingRequested = true;
+  const realNow = Date.now;
+  let fakeNow = realNow();
+  Date.now = () => fakeNow;
+  try {
+    void o.poll(m.cx);
+    await flushMicrotasks(8);
+    const pollTimer = execAfter.find((t) => t.ms === 45000);
+    assert.ok(pollTimer, "poll installs a 45s JS-side fallback timer for the curl exec");
+    fakeNow += 46000;
+    const stampBefore = o._lastPollActivityAt;
+    pollTimer.fn(); // fire the timeout callback the way the host would
+    await flushMicrotasks(12);
+    assert.ok(o._lastPollActivityAt > stampBefore, "the timed-out fetch advances the poll activity stamp");
+    assert.equal(o._livePolling, true, "poll keeps running after the JS timeout instead of hanging");
+  } finally {
+    Date.now = realNow;
+    o.close();
+  }
+
+  // --- 2. RequestsView notify fails on both contexts: release once, drop the
+  //         host registration, clear the render error, and wake the parent so
+  //         renderBody() redraws the requests list inline.
+  const m2 = await loadMod({
+    home: ROOT,
+    layout: () => ({ id: "root", children: [{ id: "routing", hidden: false, content: { mod: "routing" } }] }),
+    window: () => ({ platform: "linux", visible: true }),
+  });
+  let RequestsCls = null;
+  m2.cx.new = (Cls, initProps) => {
+    if (Cls.name === "RequestsView") RequestsCls = Cls;
+    const view = new Cls(initProps);
+    view.init?.(initProps, m2.cx);
+    return {
+      view,
+      releases: 0,
+      release() { this.releases += 1; return true; },
+      set_props(nextProps) { view.update?.(nextProps); },
+    };
+  };
+  const o2 = m2.make({ loaded: true, offline: "", stageStyle: "minimal", size: { width: 336, height: 600 } });
+  const reqEnt = o2._requestsEntity;
+  assert.ok(reqEnt && RequestsCls, "a retained RequestsView entity and host mapping exist");
+  o2._requestsRenderError = new Error("stale requests render error");
+  const rootDead = { notify(entity) { if (entity === reqEnt) throw new Error("dead requests"); } };
+  const liveDead = { notify() {} };
+  o2._rootCx = rootDead;
+  assert.equal(o2.notifyRequests(rootDead), false, "both contexts fail to repaint the requests child");
+  o2.releaseRequestsEntity();
+  assert.equal(reqEnt.releases, 1, "the retained requests entity is released exactly once");
+  assert.equal(o2._requestsEntity, null, "the entity reference is cleared");
+  assert.equal(o2._requestsRenderError, null, "the stale requests render error is cleared");
+  const probe = new RequestsCls({ hostId: o2._hostId, bare: false });
+  probe.init?.({ hostId: o2._hostId, bare: false }, m2.cx);
+  assert.equal(probe.render().__node.kids.length, 0,
+    "the released host is unregistered so RequestsView renders an empty wrapper");
+  // A full notifyAll on a fresh instance must take the same fallback path.
+  const o3 = m2.make({ loaded: true, offline: "", stageStyle: "minimal", size: { width: 336, height: 600 } });
+  const req3 = o3._requestsEntity;
+  let releaseCount = 0;
+  req3.release = () => { releaseCount += 1; return true; };
+  const dead3 = { notify(entity) { if (entity === req3) throw new Error("dead"); } };
+  o3._rootCx = dead3;
+  o3.notifyAll(dead3);
+  assert.equal(releaseCount, 1, "notifyAll releases the double-failed requests entity once");
+  assert.equal(o3._requestsEntity, null, "notifyAll drops the entity so the parent renders inline");
+  o3.close();
+});
+
+// ---- Final C-gate closure regressions (MARK-REVIEWER-STAGE-POLL-01) --------
+
+test("hung exec increments failCount, backs off, and issues a real second exec", async () => {
+  const visibleLayout = () => ({ id: "root", children: [{ id: "routing", hidden: false, content: { mod: "routing" } }] });
+  const execAfter = [];
+  let traceCalls = 0;
+  const never = new Promise(() => {});
+  const m = await loadMod({
+    home: ROOT,
+    layout: visibleLayout,
+    window: () => ({ platform: "linux", visible: true }),
+    exec: async (_cmd, args = []) => {
+      if (args.join(" ").includes("/v1/magpie/trace")) { traceCalls += 1; return never; }
+      return { code: 0, stdout: "", stderr: "" };
+    },
+  });
+  const origAfter = m.cx.timer.after.bind(m.cx.timer);
+  m.cx.timer.after = (ms, fn) => { execAfter.push({ ms, fn }); return origAfter(ms, fn); };
+  // A host sleep that never settles: only the JS-side backoff fallback can
+  // release the wait, exactly like a wedged bridge sleep.
+  const origSleep = m.cx.sleep;
+  m.cx.sleep = () => new Promise(() => {});
+  const o = m.make({ loaded: true, offline: "", baseUrl: "http://127.0.0.1:3425", configReady: true });
+  o._bootPollingRequested = true;
+  o.explicitBaseUrl = true; // keep discoverGateway out of the failure path
+  const realNow = Date.now;
+  let fakeNow = realNow();
+  Date.now = () => fakeNow;
+  try {
+    void o.poll(m.cx);
+    await flushMicrotasks(8);
+    assert.equal(traceCalls, 1, "the first trace exec is issued");
+    // The exec promise never settles; only the JS-side 45s fallback can
+    // unblock the poll and drive it into the failure/backoff path.
+    const pollTimer = execAfter.find((t) => t.ms === 45000);
+    assert.ok(pollTimer, "poll installs a 45s JS-side fallback for the hung exec");
+    fakeNow += 46000;
+    pollTimer.fn();
+    await flushMicrotasks(12);
+    assert.equal(o.failCount, 1, "the timed-out exec increments failCount into the failure path");
+    const backoff = execAfter.find((t) => t.ms === 6000); // sleepWithWaiters(4000) + 2000 wrapper
+    assert.ok(backoff, "the failure path enters backoff via a sleepWithWaiters timeout wrapper");
+    // The backoff is still pending: no second request may be issued yet.
+    assert.equal(traceCalls, 1, "no second trace exec is issued while the backoff is still pending");
+    // Only the fixture clock firing the real backoff handle releases the loop.
+    m.cx.advance(6000);
+    await flushMicrotasks(12);
+    assert.equal(traceCalls, 2, "the backoff expiry issues exactly one second trace exec");
+  } finally {
+    Date.now = realNow;
+    m.cx.sleep = origSleep;
+    o.close();
+  }
+});
+
+test("RequestsView double failure uses distinct storage/live cx: release first, one root wake, requests-list re-renders", async () => {
+  const visibleLayout = () => ({ id: "root", children: [{ id: "routing", hidden: false, content: { mod: "routing" } }] });
+  const m = await loadMod({
+    home: ROOT,
+    layout: visibleLayout,
+    window: () => ({ platform: "linux", visible: true }),
+  });
+  let RequestsCls = null;
+  m.cx.new = (Cls, initProps) => {
+    if (Cls.name === "RequestsView") RequestsCls = Cls;
+    const view = new Cls(initProps);
+    view.init?.(initProps, m.cx);
+    return {
+      view,
+      releases: 0,
+      release() { this.releases += 1; return true; },
+      set_props(nextProps) { view.update?.(nextProps); },
+    };
+  };
+  const o = m.make({ loaded: true, offline: "", stageStyle: "minimal", size: { width: 336, height: 600 } });
+  o.routes.set(1, { id: 1, agent: "codex", model: "gpt-5", done: false, time: Date.now(), tries: [{ id: "openai", name: "OpenAI", done: false }] });
+  const reqEnt = o._requestsEntity;
+  assert.ok(reqEnt && RequestsCls, "a retained RequestsView entity and host mapping exist");
+
+  // The storage root cx (where the entity was created) rejects the requests
+  // repaint; a distinct live cx arrives but also fails it. notifyRoot must
+  // send exactly one no-arg wake to the root, after the entity is released.
+  const order = [];
+  const storageRoot = {
+    notify(entity) {
+      if (entity === reqEnt) { order.push("req-storage"); throw new Error("dead storage"); }
+      if (entity == null) order.push("root-wake"); // the single valid root wake
+    },
+  };
+  const liveDead = {
+    notify(entity) { if (entity === reqEnt) { order.push("req-live"); throw new Error("dead live"); } },
+  };
+  // No retained stage in this minimal instance: isolate the requests fallback.
+  o._stageEntity = null;
+  o._rootCx = storageRoot;
+  o._pollCx = null;
+  o._asyncCx = storageRoot;
+  let releaseCount = 0;
+  reqEnt.release = () => { releaseCount += 1; order.push("released"); return true; };
+  assert.equal(o.notifyAll(liveDead), true, "notifyAll reports the single root wake as delivery");
+  assert.deepEqual(order.slice(0, 2), ["req-storage", "req-live"], "both requests repaint attempts run in order");
+  assert.equal(o._requestsEntity, null, "the double-failed requests entity is dropped");
+  assert.equal(releaseCount, 1, "the requests entity is released exactly once");
+  assert.equal(order.filter((x) => x === "root-wake").length, 1, "the root is woken exactly once");
+  assert.ok(order.indexOf("released") < order.indexOf("root-wake"),
+    "the failed entity is released before the single root wake");
+
+  // The next render falls back to inline requests: the requests-list element
+  // is present again even though the retained child was dropped.
+  const tree = o.render(m.cx);
+  assert.notEqual(find(tree, "requests-list"), null, "the next render shows requests-list inline");
+  o.close();
+});
+
+test("delayed config read across a heartbeat issues zero exec until configReady", async () => {
+  const visibleLayout = () => ({ id: "root", children: [{ id: "routing", hidden: false, content: { mod: "routing" } }] });
+  const cfg = deferred();
+  let execCount = 0;
+  const m = await loadMod({
+    home: ROOT,
+    layout: visibleLayout,
+    window: () => ({ platform: "linux", visible: true }),
+    exec: async () => { execCount += 1; return { code: 0, stdout: "", stderr: "" }; },
+  });
+  // Park the real config.json read: the boot coroutine cannot finish until the
+  // disk answers, which is the slow-start this test covers.
+  const readText = m.env.readTextFile;
+  m.env.readTextFile = async (p) => (String(p).includes("config.json") ? cfg.promise : readText(p));
+  const o = m.make();
+  const boot = m.cx.spawns[m.cx.spawns.length - 1](m.cx); // the actual init() boot coroutine
+  await flushMicrotasks(8);
+  assert.equal(o.configReady, false, "boot is still parked on the config read");
+  assert.equal(o._livePolling, false, "boot has not started polling yet");
+  // Several heartbeats while config is still loading must not kick off
+  // trace/quota polling that would overwrite demo mode with real requests.
+  o.onIdleHeartbeat(m.cx);
+  o.onIdleHeartbeat(m.cx);
+  o.onIdleHeartbeat(m.cx);
+  assert.equal(o._livePolling, false, "heartbeats before configReady never start the polling loop");
+  assert.equal(execCount, 0, "no exec is issued before config is ready");
+  // Answering the read lets the same boot coroutine finish and start polling.
+  cfg.resolve(JSON.stringify({ activeGateway: "local", gateways: [{ id: "local", kind: "local", name: "Localhost", baseUrl: "http://127.0.0.1:3425" }] }));
+  await boot;
+  assert.equal(o.configReady, true, "the boot coroutine completes once the config read answers");
+  assert.equal(o._livePolling, true, "a config-ready boot starts the trace polling loop");
+  await flushMicrotasks(8);
+  assert.ok(execCount > 0, "real execs run only after config is ready");
+  o.close();
+});
+
+test("renderBody deferred flush forces fresh visibility and reuses notifyAll on show", async () => {
+  // A switchable layout: the panel can be hidden between render() and the 0ms
+  // flush, which is what a page switch away looks like to the deferred timer.
+  let panelHidden = false;
+  const layout = () => ({ id: "root", children: [{ id: "routing", hidden: panelHidden, content: { mod: "routing" } }] });
+  const m = await loadMod({
+    home: ROOT,
+    layout,
+    window: () => ({ platform: "linux", visible: true }),
+  });
+  // A retained StageView entity so renderBody has something to flush on show.
+  m.cx.new = (Cls, initProps) => {
+    const view = new Cls(initProps);
+    view.init?.(initProps, m.cx);
+    return { view, releases: 0, release() { this.releases += 1; return true; }, set_props(p) { view.update?.(p); } };
+  };
+  const o = m.make({ loaded: true, offline: "", size: { width: 336, height: 600 } });
+  assert.ok(o._stageEntity || o._requestsEntity, "a retained child entity exists for the deferred flush");
+  o._lastPanelVisible = false;
+  o._stageDirtyOnShow = true;
+  o._visCache = { at: Date.now(), winVisible: true, panelVisible: false }; // stale cache says hidden
+  let notified = 0;
+  const origNotifyAll = o.notifyAll.bind(o);
+  o.notifyAll = (cx) => { notified += 1; return origNotifyAll(cx); };
+  const redrawsBefore = m.cx.redraws;
+  // renderBody schedules the deferred show flush even though the vis cache
+  // still claims the panel is hidden (a page switch just made it visible).
+  o.render(m.cx);
+  // The panel is hidden again before the 0ms flush runs: the flush must re-read
+  // visibility, deliver nothing, and keep the dirty flag for the next attempt.
+  panelHidden = true;
+  m.cx.advance(1); // fire the 0ms timer; the callback receives m.cx
+  assert.equal(notified, 0, "a flush that finds the panel hidden notifies nothing");
+  assert.equal(m.cx.redraws, redrawsBefore, "no redraw reaches the host while the panel is hidden");
+  assert.equal(o._stageDirtyOnShow, true, "the undelivered flush keeps the stage dirty");
+  // Restoring visibility lets the next render's deferred flush land.
+  panelHidden = false;
+  o.render(m.cx);
+  m.cx.advance(1);
+  assert.equal(notified, 1, "the deferred flush goes through notifyAll exactly once");
+  assert.equal(o._stageDirtyOnShow, false, "a delivered flush clears the dirty flag");
+  o.close();
+
+  // Requests double failure on show: requests child throws on both contexts,
+  // so notifyAll releases it before the single root wake, and renderBody
+  // draws requests-list inline on the next render.
+  const o3 = m.make({ loaded: true, offline: "", stageStyle: "minimal", size: { width: 336, height: 600 } });
+  const req = o3._requestsEntity;
+  assert.ok(req, "a retained requests entity exists");
+  o3._stageEntity = null;
+  const reqDead = { notify(entity) { if (entity === req) throw new Error("dead"); } };
+  o3._rootCx = reqDead;
+  o3._pollCx = null;
+  o3._asyncCx = reqDead;
+  // The live cx also fails the requests repaint, but its no-arg wake succeeds
+  // only for a parent-level caller (notifyRoot is not fromStage here).
+  const liveCx = { notify(entity) { if (entity === req) throw new Error("dead live"); } };
+  assert.equal(o3.notifyAll(liveCx), true, "one root wake still lands after the requests child fails");
+  assert.equal(o3._requestsEntity, null, "the failed requests child is released");
+  assert.notEqual(find(o3.render(m.cx), "requests-list"), null, "requests-list re-renders inline");
+  o3.close();
+});
+
+test("last shake expiry with all notifies failing keeps _stageDirtyOnShow for the next heartbeat", async () => {
+  const visibleLayout = () => ({ id: "root", children: [{ id: "routing", hidden: false, content: { mod: "routing" } }] });
+  const m = await loadMod({
+    home: ROOT,
+    layout: visibleLayout,
+    window: () => ({ platform: "linux", visible: true }),
+  });
+  const o = m.make({ loaded: true, offline: "", stageStyle: "minimal" });
+  o.stopFrameTimer();
+  o._lastPanelVisible = true;
+  o._stageDirtyOnShow = false;
+  // A single shake that is already past its 450ms expiry: _stepFrame will
+  // delete it (changed=true) and try to flush, but every parent fails.
+  o.shakes.set("codex", Date.now() - 1000);
+  const dead = { notify() { throw new Error("dead"); } };
+  o._rootCx = dead;
+  o._pollCx = null;
+  o._asyncCx = dead;
+  const delivered = o._stepFrame(dead);
+  assert.equal(delivered, false, "no notify context accepts the last-shake flush");
+  assert.equal(o.shakes.size, 0, "the expired shake is removed");
+  assert.equal(o._stageDirtyOnShow, true, "a fully failing last-shake frame keeps the stage dirty");
+  assert.equal(o._frameTimerActive, false, "the frame loop stops after the failed flush");
+  // A healthy heartbeat on a live cx now repaints and clears the flag.
+  o._rootCx = m.cx;
+  o._asyncCx = m.cx;
+  o.onIdleHeartbeat(m.cx);
+  assert.equal(o._stageDirtyOnShow, false, "the next healthy heartbeat repaints and clears the flag");
+  o.close();
+});
+
+test("notifyRoot(fromStage) falls back to healthy _asyncCx when _rootCx is dead", async () => {
+  const visibleLayout = () => ({ id: "root", children: [{ id: "routing", hidden: false, content: { mod: "routing" } }] });
+  const m = await loadMod({
+    home: ROOT,
+    layout: visibleLayout,
+    window: () => ({ platform: "linux", visible: true }),
+  });
+  const o = m.make({ loaded: true, offline: "" });
+  let wakes = 0;
+  const deadRoot = { notify() { throw new Error("dead root"); } };
+  const healthyAsync = { notify() { wakes += 1; } };
+  const stageChildCx = { notify() { throw new Error("stage child must not count"); } };
+  o._rootCx = deadRoot;
+  o._pollCx = null;
+  o._asyncCx = healthyAsync;
+  assert.equal(o.notifyRoot(stageChildCx, true), true, "fromStage falls through the dead root to a healthy parent");
+  assert.equal(wakes, 1, "exactly one healthy parent (_asyncCx) is woken");
+  // A live cx passed from a StageView child must never itself count as a root.
+  const liveOnly = { notify() { wakes += 10; } };
+  o._rootCx = deadRoot;
+  o._asyncCx = { notify() { throw new Error("dead async"); } };
+  assert.equal(o.notifyRoot(liveOnly, true), false, "a child cx alone cannot wake the parent");
+  assert.equal(wakes, 1, "the child cx is not treated as a root wake");
+  o.close();
+});
+
+test("stage repaint plus requests fallback with dead parents keeps the stage dirty until a parent recovers", async () => {
+  const visibleLayout = () => ({ id: "root", children: [{ id: "routing", hidden: false, content: { mod: "routing" } }] });
+  const m = await loadMod({
+    home: ROOT,
+    layout: visibleLayout,
+    window: () => ({ platform: "linux", visible: true }),
+  });
+  m.cx.new = (Cls, initProps) => {
+    const view = new Cls(initProps);
+    view.init?.(initProps, m.cx);
+    return { view, releases: 0, release() { this.releases += 1; return true; }, set_props(p) { view.update?.(p); } };
+  };
+  const o = m.make({ loaded: true, offline: "", stageStyle: "minimal", size: { width: 336, height: 600 } });
+  const stageEnt = o._stageEntity;
+  const reqEnt = o._requestsEntity;
+  assert.ok(stageEnt && reqEnt, "both retained child entities exist");
+  let reqReleases = 0;
+  reqEnt.release = () => { reqReleases += 1; return true; };
+  // The storage root repaints the stage but rejects the requests child and
+  // every no-arg parent wake; the live cx behaves the same way.
+  const deadParent = {
+    notify(entity) {
+      if (entity === reqEnt) throw new Error("dead requests");
+      if (entity == null) throw new Error("dead root wake");
+    },
+  };
+  const liveDead = {
+    notify(entity) {
+      if (entity === reqEnt) throw new Error("dead live requests");
+      if (entity == null) throw new Error("dead live root wake");
+    },
+  };
+  o._rootCx = deadParent;
+  o._pollCx = null;
+  o._asyncCx = deadParent;
+  // A forced frame flush: the stage repaints, the requests child degrades
+  // inline, and every parent wake fails, so the frame is NOT delivered and the
+  // dirty flag survives for the next attempt.
+  assert.equal(o._stepFrame(liveDead, { forceNotify: true }), false,
+    "a stage repaint alone is not delivery while the requests fallback still needs the parent");
+  assert.equal(o._requestsEntity, null, "the failed requests child is released inline");
+  assert.equal(reqReleases, 1, "the requests child is released exactly once");
+  assert.equal(o._stageEntity, stageEnt, "the stage child that repainted is retained");
+  assert.equal(o._stageDirtyOnShow, true, "the undelivered flush keeps the stage dirty");
+  assert.equal(o._frameTimerActive, false, "a frame that reached no context stops the loop");
+  assert.equal(o._requestsInlinePending, true, "the released requests child leaves an inline fallback pending");
+  // A second heartbeat while the parent is still dead must keep retrying: the
+  // cross-call pending flag survives a caller that ignored the first false
+  // return, so the stage stays dirty instead of silently dropping the flush.
+  o._lastPanelVisible = true;
+  o.onIdleHeartbeat(liveDead);
+  assert.equal(o._stageDirtyOnShow, true, "a still-dead heartbeat keeps the stage dirty");
+  assert.equal(o._requestsInlinePending, true, "and keeps the inline requests fallback pending");
+  assert.equal(o._requestsEntity, null, "the failed requests child is never resurrected by the retry");
+  // A recovered parent repaints on the next heartbeat, wakes exactly once and
+  // clears both flags.
+  let parentWakes = 0;
+  const recovered = { notify(entity) { if (entity == null) parentWakes += 1; } };
+  o._rootCx = recovered;
+  o._asyncCx = recovered;
+  o._lastPanelVisible = true;
+  o.onIdleHeartbeat(m.cx);
+  assert.equal(parentWakes, 1, "the recovered parent is woken exactly once");
+  assert.equal(o._stageDirtyOnShow, false, "the recovered parent repaints and clears the dirty flag");
+  assert.equal(o._requestsInlinePending, false, "and clears the pending inline requests fallback");
+  assert.notEqual(find(o.render(m.cx), "requests-list"), null, "the inline requests list is back");
+  o.close();
+});
+
+test("a late discovery from a retired poll epoch cannot overwrite the new address or clear routes", async () => {
+  const gw = deferred();
+  const entered = deferred();
+  let traceCalls = 0;
+  let gwReads = 0;
+  const m = await loadMod({
+    home: ROOT,
+    layout: () => ({ id: "root", children: [{ id: "routing", hidden: false, content: { mod: "routing" } }] }),
+    window: () => ({ platform: "linux", visible: true }),
+    exec: async (_cmd, args = []) => {
+      const joined = args.join(" ");
+      if (joined.includes("gateway.json")) {
+        gwReads += 1;
+        entered.resolve();
+        return gw.promise;
+      }
+      if (joined.includes("/v1/magpie/trace")) { traceCalls += 1; throw new Error("connection refused"); }
+      return { code: 0, stdout: "", stderr: "" };
+    },
+  });
+  const o = m.make({ loaded: true, offline: "", baseUrl: "http://127.0.0.1:3425", configReady: true });
+  assert.equal(o.explicitBaseUrl, false, "the auto-discovered default target keeps poll's own re-discovery enabled");
+  const route = () => ({ id: 1, agent: "codex", model: "gpt-5", done: false, time: Date.now(), tries: [] });
+  o.routes.set(1, route());
+  // Three real trace failures drive poll() itself into discoverGateway(), which
+  // parks on the gateway.json read: the epoch it was started with is the one
+  // poll() owns, so the test proves poll() really passes its pollEpoch along.
+  const pollP = o.poll(m.cx);
+  const staleEpoch = o.pollEpoch;
+  await entered.promise;
+  assert.equal(traceCalls, 3, "the third consecutive trace failure enters poll's own discovery");
+  assert.equal(o.failCount, 3, "that round is on its third failure");
+  assert.equal(gwReads, 1, "poll's discovery really re-read gateway.json");
+  // The 60s watchdog retires that round: the poll epoch advances and the new
+  // round already points the panel at the live gateway with live routes. Only
+  // the epoch and the address move, so nothing but the pollEpoch guard can
+  // reject the late answer.
+  o.pollEpoch = staleEpoch + 1;
+  o.baseUrl = "http://127.0.0.1:4599";
+  o.routes.set(1, route());
+  // The stale read finally answers with a different (still valid) address.
+  gw.resolve({ code: 0, stdout: JSON.stringify({ addr: "127.0.0.1:5599" }) });
+  await pollP;
+  assert.equal(o.baseUrl, "http://127.0.0.1:4599", "the new epoch's address survives the late discovery");
+  assert.equal(o.routes.size, 1, "the new epoch's routes are not cleared by the late discovery");
+  assert.equal(o.discoveredBaseUrl, "", "the retired answer never records a discovered address");
+  assert.equal(traceCalls, 3, "the retired round issues no further trace request");
+  o.close();
+});
+
+test("a hung gateway.json read times out after 15s and releases targetDiscovering", async () => {
+  const never = new Promise(() => {});
+  let gwReads = 0;
+  const m = await loadMod({
+    home: ROOT,
+    layout: () => ({ id: "root", children: [{ id: "routing", hidden: false, content: { mod: "routing" } }] }),
+    window: () => ({ platform: "linux", visible: true }),
+    exec: async (_cmd, args = []) => {
+      if (args.join(" ").includes("gateway.json")) { gwReads += 1; return never; }
+      return { code: 0, stdout: "", stderr: "" };
+    },
+  });
+  const o = m.make({ offline: "" });
+  const after = [];
+  const origAfter = m.cx.timer.after.bind(m.cx.timer);
+  m.cx.timer.after = (ms, fn) => { after.push({ ms, fn }); return origAfter(ms, fn); };
+  const initP = o.initTarget(m.cx);
+  await flushMicrotasks();
+  assert.equal(o.targetDiscovering, true, "discovery is marked while gateway.json is being read");
+  assert.equal(gwReads, 1, "the hung read is issued exactly once");
+  // The exec never settles; only the JS-side 15s fallback can release startup.
+  const guard = after.find((t) => t.ms === 15000);
+  assert.ok(guard, "readMagpieConfigFile installs a 15s JS-side fallback for the hung exec");
+  guard.fn();
+  await initP;
+  assert.equal(o.targetDiscovering, false, "the timed-out read resets targetDiscovering instead of locking startup");
+  assert.equal(o.configReady, true, "the panel still finishes initialising");
+  assert.equal(o.baseUrl, "http://127.0.0.1:3425", "a failed discovery keeps the default local target");
+  assert.equal(gwReads, 1, "the timeout does not re-issue the hung read");
+  o.close();
+});
+
+test("a hung quota exec times out at the JS layer and resets quotaInFlight and quotaBusy", async () => {
+  const visibleLayout = () => ({ id: "root", children: [{ id: "routing", hidden: false, content: { mod: "routing" } }] });
+  let quotaCalls = 0;
+  const never = new Promise(() => {});
+  const m = await loadMod({
+    home: ROOT,
+    layout: visibleLayout,
+    window: () => ({ platform: "linux", visible: true }),
+    exec: async (_cmd, args = []) => {
+      if (args.join(" ").includes("/v1/magpie/quotas")) { quotaCalls += 1; return never; }
+      return { code: 0, stdout: "", stderr: "" };
+    },
+  });
+  const o = m.make({ loaded: true, offline: "", baseUrl: "http://127.0.0.1:3425", configReady: true });
+  const after = [];
+  const origAfter = m.cx.timer.after.bind(m.cx.timer);
+  m.cx.timer.after = (ms, fn) => { after.push({ ms, fn }); return origAfter(ms, fn); };
+  const p = o.fetchQuotas(m.cx);
+  p.catch(() => {});
+  await flushMicrotasks(8);
+  assert.equal(quotaCalls, 1, "the quota fetch issues one exec");
+  assert.equal(o.quotaBusy, true, "the in-flight quota fetch marks the panel busy");
+  assert.ok(o.quotaInFlight, "the in-flight quota fetch is retained");
+  // The exec never settles; only the JS-side 30s fallback can release it.
+  const timeout = after.find((t) => t.ms === 30000);
+  assert.ok(timeout, "the quota fetch installs a 30s JS-side fallback for the hung exec");
+  timeout.fn();
+  await p.catch(() => {});
+  await flushMicrotasks(8);
+  assert.equal(o.quotaInFlight, null, "the timed-out fetch clears quotaInFlight");
+  assert.equal(o.quotaBusy, false, "the timed-out fetch clears quotaBusy");
+  o.close();
+});
+
+test("a retained RequestsView row click never lets the child cx confirm a parent wake, so the inline list waits for a healthy parent", async () => {
+  const visibleLayout = () => ({ id: "root", children: [{ id: "routing", hidden: false, content: { mod: "routing" } }] });
+  const m = await loadMod({
+    home: ROOT,
+    layout: visibleLayout,
+    window: () => ({ platform: "linux", visible: true }),
+  });
+  // Real retained child views: the row under test is the one RequestsView
+  // itself builds, so its click handler is the product's own closure.
+  m.cx.new = (Cls, initProps) => {
+    const view = new Cls(initProps);
+    view.init?.(initProps, m.cx);
+    return { view, releases: 0, release() { this.releases += 1; return true; }, set_props(p) { view.update?.(p); } };
+  };
+  const o = m.make({ loaded: true, offline: "", size: { width: 336, height: 600 } });
+  const reqEnt = o._requestsEntity;
+  assert.ok(reqEnt && reqEnt.view, "init() mounts the retained RequestsView");
+  // No retained stage in this minimal instance: isolate the requests fallback.
+  o._stageEntity = null;
+  const t0 = "2026-12-09T09:20:13.000Z";
+  o.routes.set(11, {
+    id: 11, agent: "codex", model: "gpt-5", served: "gpt-5", conv: "conv-a",
+    done: true, status: 200, ms: 420, tokens: 120, time: t0,
+    tries: [{ id: "openai", name: "OpenAI", done: true, status: 200 }],
+  });
+  o.routes.set(12, {
+    id: 12, agent: "codex", model: "gpt-5", served: "gpt-5", conv: "conv-b",
+    done: true, status: 200, ms: 900, tokens: 30, time: t0,
+    tries: [{ id: "openai", name: "OpenAI", done: true, status: 200 }],
+  });
+  o.recompute();
+  const childTree = reqEnt.view.render();
+  const chip = find(childTree, "req-src-11");
+  assert.ok(chip, "the retained child draws its own source chip");
+
+  // Every known parent Routing cx is dead, the requests child fails its own
+  // repaint, and the child's cx only accepts an entity-less notify(): the
+  // shape that used to pass for a parent repaint.
+  const deadParent = { notify(entity) { throw new Error(entity ? "dead entity" : "dead parent wake"); } };
+  o._rootCx = deadParent;
+  o._pollCx = null;
+  o._asyncCx = deadParent;
+  let childWakes = 0;
+  const childCx = {
+    stop_propagation() {},
+    notify(entity) {
+      if (entity == null) { childWakes += 1; return; }
+      throw new Error("dead child entity");
+    },
+  };
+  let reqReleases = 0;
+  reqEnt.release = () => { reqReleases += 1; return true; };
+  const calls = [];
+  const origNotifyAll = o.notifyAll.bind(o);
+  o.notifyAll = (cx, fromChild) => { const ok = origNotifyAll(cx, fromChild); calls.push({ fromChild, ok }); return ok; };
+
+  chip.__node.args.on_click({ stop_propagation() {} }, childCx);
+  assert.equal(calls.length, 1, "the row click goes through exactly one notifyAll");
+  assert.equal(o._requestsEntity, null, "the double-failed requests child is released inline");
+  assert.equal(reqReleases, 1, "it is released exactly once");
+  assert.equal(o._requestsInlinePending, true, "the inline list stays pending until the parent repaints");
+  assert.equal(o._stageDirtyOnShow, true, "and the panel stays dirty so the heartbeat retries");
+  assert.equal(calls[0].ok, false, "notifyAll reports no delivery while the fallback waits");
+  assert.equal(childWakes, 0, "the child's own no-arg notify never counts as a parent repaint");
+  assert.equal(calls[0].fromChild, true, "the retained child marks its event as a child wake");
+
+  // The recovered parent repaints on the next healthy visible heartbeat: one
+  // wake, both flags cleared, and the inline list is what the panel draws.
+  let parentWakes = 0;
+  const recovered = { notify(entity) { if (entity == null) parentWakes += 1; } };
+  o._rootCx = recovered;
+  o._asyncCx = recovered;
+  o._lastPanelVisible = true;
+  o.stopFrameTimer();
+  o.onIdleHeartbeat(m.cx);
+  assert.equal(parentWakes, 1, "the health heartbeat wakes the recovered parent exactly once");
+  assert.equal(o._stageDirtyOnShow, false, "the delivered flush clears the dirty flag");
+  assert.equal(o._requestsInlinePending, false, "and clears the pending inline list");
+  const inlineTree = o.render(m.cx);
+  assert.notEqual(find(inlineTree, "requests-list"), null, "the parent draws the requests list inline");
+
+  // The inline row (no retained RequestsView) keeps the real parent cx
+  // fallback: a live parent cx still confirms the wake when every stored cx
+  // is dead.
+  const inlineChip = find(inlineTree, "req-src-11");
+  assert.ok(inlineChip, "the inline row still draws its source chip");
+  const deadParent2 = { notify() { throw new Error("dead parent"); } };
+  o._rootCx = deadParent2;
+  o._pollCx = null;
+  o._asyncCx = deadParent2;
+  let liveWakes = 0;
+  const liveParent = { stop_propagation() {}, notify(entity) { if (entity == null) liveWakes += 1; } };
+  calls.length = 0;
+  inlineChip.__node.args.on_click({ stop_propagation() {} }, liveParent);
+  assert.equal(calls.length, 1, "the inline row click goes through exactly one notifyAll");
+  assert.equal(calls[0].fromChild, false, "an inline row click stays a parent-level event");
+  assert.equal(liveWakes, 1, "the inline row still wakes the real parent cx");
+  assert.equal(calls[0].ok, true, "and reports delivery through that parent cx");
+  o.close();
+});
+
+test("a released stage child whose parent wake fails keeps the inline stage pending until a visible heartbeat repaints", async () => {
+  const visibleLayout = () => ({ id: "root", children: [{ id: "routing", hidden: false, content: { mod: "routing" } }] });
+  const m = await loadMod({
+    home: ROOT,
+    layout: visibleLayout,
+    window: () => ({ platform: "linux", visible: true }),
+  });
+  m.cx.new = (Cls, initProps) => {
+    const view = new Cls(initProps);
+    view.init?.(initProps, m.cx);
+    return { view, releases: 0, release() { this.releases += 1; return true; }, set_props(p) { view.update?.(p); } };
+  };
+  const t0 = "2026-12-09T09:20:13.000Z";
+  const o = m.make({ loaded: true, offline: "", size: { width: 336, height: 600 } });
+  const stageEnt = o._stageEntity;
+  const reqEnt = o._requestsEntity;
+  assert.ok(stageEnt && reqEnt && stageEnt.view, "both retained child entities exist");
+  o.routes.set(21, {
+    id: 21, agent: "codex", model: "gpt-5", served: "gpt-5", conv: "conv-a",
+    done: true, status: 200, ms: 420, time: t0,
+    tries: [{ id: "openai", name: "OpenAI", done: true, status: 200 }],
+  });
+  o.recompute();
+  const stageTree = stageEnt.view.render();
+  const pill = find(stageTree, "acct-pill-openai");
+  assert.ok(pill, "the retained StageView draws its own account pill");
+
+  // Real caller: the stage.js hover callback ignores the return value. The
+  // stage child cannot repaint, RequestsView still can, and every parent
+  // wake fails.
+  let stageReleases = 0;
+  stageEnt.release = () => { stageReleases += 1; return true; };
+  const deadParent = {
+    notify(entity) {
+      if (entity === reqEnt) return; // RequestsView still repaints fine
+      throw new Error(entity ? "dead stage entity" : "dead parent wake");
+    },
+  };
+  o._rootCx = deadParent;
+  o._pollCx = null;
+  o._asyncCx = deadParent;
+  let childWakes = 0;
+  const childCx = {
+    stop_propagation() {},
+    notify(entity) {
+      if (entity == null) { childWakes += 1; return; }
+      throw new Error("dead child stage");
+    },
+  };
+  const calls = [];
+  const origRootAndStage = o.notifyRootAndStage.bind(o);
+  o.notifyRootAndStage = (cx, fromStage) => {
+    const ok = origRootAndStage(cx, fromStage);
+    calls.push({ fromStage, ok });
+    return ok;
+  };
+  pill.__node.args.on_hover(true, childCx);
+  assert.equal(calls.length, 1, "the hover callback reaches notifyRootAndStage exactly once");
+  assert.equal(o._stageEntity, null, "the stage child that could not repaint is released");
+  assert.equal(stageReleases, 1, "and released exactly once");
+  assert.equal(o._stageDirtyOnShow, true, "the failed parent wake keeps the panel dirty for the next heartbeat");
+  assert.equal(o._stageInlinePending, true, "the released stage leaves an inline fallback pending");
+  assert.equal(calls[0].ok, false, "the ignored return value reports no delivery");
+  assert.equal(childWakes, 0, "a StageView child cx never counts as a parent wake");
+  assert.equal(o._requestsEntity, reqEnt, "the healthy requests child is untouched");
+
+  // A visible health heartbeat with a recovered parent repaints the stage
+  // inline and clears both flags.
+  let parentWakes = 0;
+  const recovered = { notify(entity) { if (entity == null) parentWakes += 1; } };
+  o._rootCx = recovered;
+  o._asyncCx = recovered;
+  o._lastPanelVisible = true;
+  o.stopFrameTimer();
+  o.onIdleHeartbeat(m.cx);
+  assert.equal(parentWakes, 1, "the visible health heartbeat wakes the recovered parent exactly once");
+  assert.equal(o._stageInlinePending, false, "the delivered repaint clears the pending inline stage");
+  assert.equal(o._stageDirtyOnShow, false, "and the dirty flag");
+  assert.ok(find(o.render(m.cx), "acct-pill-openai"), "the parent draws the stage inline again");
+
+  // Same degradation through the other real entry: a visible trace snapshot
+  // (gateway.js) whose notifyAll result the caller ignores.
+  const o2 = m.make({ loaded: true, offline: "", size: { width: 336, height: 600 } });
+  const stageEnt2 = o2._stageEntity;
+  const reqEnt2 = o2._requestsEntity;
+  assert.ok(stageEnt2 && reqEnt2, "the second instance mounts both children");
+  let stageReleases2 = 0;
+  stageEnt2.release = () => { stageReleases2 += 1; return true; };
+  const deadParent2 = {
+    notify(entity) {
+      if (entity === reqEnt2) return;
+      throw new Error(entity ? "dead stage entity" : "dead parent wake");
+    },
+  };
+  o2._rootCx = deadParent2;
+  o2._pollCx = null;
+  o2._asyncCx = deadParent2;
+  // The live cx the snapshot brings cannot repaint the stage either.
+  const deadCx = { notify(entity) { throw new Error(entity ? "dead stage on live cx" : "dead live wake"); } };
+  const snapshotCalls = [];
+  const origNotifyAll = o2.notifyAll.bind(o2);
+  o2.notifyAll = (cx, fromStage) => { const ok = origNotifyAll(cx, fromStage); snapshotCalls.push(ok); return ok; };
+  o2.applyTraceSnapshot({
+    object: "trace",
+    seq: 2,
+    totals: { requests: 1, rerouted: 0, errors: 0 },
+    routes: [{
+      id: 31, agent: "codex", provider: "openai", model: "gpt-5", conv: "conv-a",
+      done: true, status: 200, ms: 300, time: new Date().toISOString(),
+      tries: [{ id: "openai", name: "OpenAI", done: true, status: 200 }],
+    }],
+  }, deadCx);
+  assert.ok(snapshotCalls.length >= 1, "the visible snapshot goes through notifyAll");
+  assert.equal(o2._stageEntity, null, "the failed stage child is released");
+  assert.equal(stageReleases2, 1, "and released exactly once");
+  assert.equal(o2._stageInlinePending, true, "the visible snapshot leaves the inline stage pending");
+  assert.equal(o2._stageDirtyOnShow, true, "and keeps the panel dirty even though the caller ignored the result");
+  assert.equal(snapshotCalls[snapshotCalls.length - 1], false, "notifyAll reports no delivery");
+  let wakes2 = 0;
+  const recovered2 = { notify(entity) { if (entity == null) wakes2 += 1; } };
+  o2._rootCx = recovered2;
+  o2._asyncCx = recovered2;
+  o2._lastPanelVisible = true;
+  o2.stopFrameTimer();
+  o2.onIdleHeartbeat(m.cx);
+  assert.equal(wakes2, 1, "the recovered parent is woken exactly once");
+  assert.equal(o2._stageInlinePending, false, "the repaint clears the pending inline stage");
+  assert.equal(o2._stageDirtyOnShow, false, "and the dirty flag");
+  assert.ok(find(o2.render(m.cx), "acct-pill-openai"), "the stage renders inline again");
+  o.close();
+  o2.close();
+});
+
+
+
+// ---- R6 C-gate round: inline filter refresh, timer fallbacks, poll stamps, paired pending ----
+
+test("account filter clicks retry a failed Routing wake with inline or retained requests", async () => {
+  const visibleLayout = () => ({ id: "root", children: [{ id: "routing", hidden: false, content: { mod: "routing" } }] });
+  const m = await loadMod({ home: ROOT, layout: visibleLayout, window: () => ({ platform: "linux", visible: true }) });
+  m.cx.new = (Cls, initProps) => {
+    const view = new Cls(initProps);
+    view.init?.(initProps, m.cx);
+    return { view, releases: 0, release() { this.releases += 1; return true; }, set_props(p) { view.update?.(p); } };
+  };
+  const makePanel = () => {
+    const o = m.make({ loaded: true, offline: "", stageStyle: "minimal", size: { width: 336, height: 600 } });
+    o.agents = [{ id: "codex", color: "#5e95d7" }];
+    o.accounts = [{ key: "codex", name: "Codex", provider: "codex", model: "gpt-5" },
+      { key: "openai", name: "OpenAI", provider: "openai", model: "gpt-5" }];
+    const time = new Date().toISOString();
+    for (const [id, account] of [[1, "codex"], [2, "openai"]]) {
+      o.routes.set(id, {
+        id, agent: "codex", model: "gpt-5", served: "gpt-5", done: true, status: 200, ms: 300, time,
+        tries: [{ id: account, done: true, status: 200 }],
+      });
+    }
+    return o;
+  };
+  const setParent = (o, cx) => {
+    o._rootCx = o._asyncCx = cx;
+    o._pollCx = null;
+  };
+  let parentWakes = 0;
+  const healthyParent = { notify(entity) { if (entity == null) parentWakes += 1; } };
+  const recover = (o) => {
+    setParent(o, healthyParent);
+    o._lastPanelVisible = true;
+    o.stopFrameTimer();
+    const before = parentWakes;
+    o.onIdleHeartbeat(m.cx);
+    assert.equal(parentWakes, before + 1, "the healthy heartbeat woke the Routing parent exactly once");
+    assert.equal(o._stageDirtyOnShow, false, "the delivered flush cleared the dirty flag");
+  };
+  const clickAccount = (o) => {
+    const stage = o._stageEntity;
+    const requests = o._requestsEntity;
+    const notifies = [];
+    setParent(o, {
+      notify(entity) {
+        notifies.push(entity);
+        if (entity === stage || (requests && entity === requests)) return;
+        throw new Error("dead parent wake");
+      },
+    });
+    const pill = find(stage.view.render(), "acct-pill-codex");
+    assert.ok(pill, "the retained StageView draws its account pill");
+    let childWakes = 0;
+    const childCx = { stop_propagation() {}, notify() { childWakes += 1; } };
+    const calls = [];
+    const notifyAll = o.notifyAll;
+    o.notifyAll = (cx, fromStage) => {
+      const delivered = notifyAll.call(o, cx, fromStage);
+      calls.push({ fromStage, delivered });
+      return delivered;
+    };
+    try { pill.__node.args.on_click({ stop_propagation() {} }, childCx); }
+    finally { o.notifyAll = notifyAll; }
+    assert.equal(o.selectedAcct, "codex", "the real StageView click applied the account filter");
+    assert.deepEqual(notifies, requests ? [stage, requests, undefined] : [stage, undefined],
+      "the retained children were notified before the failed parent wake");
+    assert.equal(childWakes, 0, "the child's own cx never substitutes for the parent wake");
+    return calls;
+  };
+  const inlineRowIds = (o) => {
+    const list = find(o.render(m.cx), "requests-list");
+    assert.ok(list, "the requests list is drawn inline by the parent");
+    return list.__node.kids.map((row) => row.__node.id).sort();
+  };
+
+  // RequestsView fails and drops inline while the StageView stays mounted.
+  const o = makePanel();
+  const stageEnt = o._stageEntity;
+  const reqEnt = o._requestsEntity;
+  const splitParent = {
+    notify(entity) {
+      if (entity === stageEnt) return;
+      throw new Error("dead requests / parent wake");
+    },
+  };
+  setParent(o, splitParent);
+  assert.equal(o.notifyAll(splitParent), false, "the inline list waits for a parent repaint");
+  assert.equal(reqEnt.releases, 1, "the requests child was released exactly once");
+  assert.equal(o._requestsEntity, null, "RequestsView is degraded to the inline list");
+  assert.equal(o._requestsInlinePending, true, "the inline requests list stays pending");
+  assert.equal(o._stageEntity, stageEnt, "the retained StageView survives the degradation");
+  recover(o);
+  assert.equal(o._requestsInlinePending, false, "the first recovery cleared inline pending");
+  assert.deepEqual(inlineRowIds(o), ["req-row-1", "req-row-2"], "both accounts appear before the filter");
+
+  assert.deepEqual(clickAccount(o), [{ fromStage: true, delivered: false }],
+    "inline requests: the click's only notifyAll requires a parent wake");
+  assert.equal(o._requestsEntity, null, "RequestsView stays inline after the click");
+  assert.equal(o._stageDirtyOnShow, true, "the click left the panel dirty despite the stage child's success");
+  recover(o);
+  assert.equal(o._requestsInlinePending, false, "inline pending stays clear after the second recovery");
+  assert.deepEqual(inlineRowIds(o), ["req-row-1"], "the inline list only shows the selected account's request");
+  assert.equal(reqEnt.releases, 1, "the later click and recovery do not release RequestsView again");
+  o.close();
+
+  // Even with both children mounted, the parent owns the clear-filter chip.
+  const retained = makePanel();
+  assert.ok(retained._stageEntity && retained._requestsEntity, "both child views start retained");
+  assert.equal(find(retained.render(m.cx), "clear-filter"), null, "no filter chip before the click");
+  assert.deepEqual(clickAccount(retained), [{ fromStage: true, delivered: false }],
+    "both children retained: the click's only notifyAll requires a parent wake");
+  assert.equal(retained._stageDirtyOnShow, true, "the failed parent wake left the panel dirty with both children retained");
+  recover(retained);
+  assert.ok(find(retained.render(m.cx), "clear-filter"), "the recovered parent draws the filter chip");
+  retained.close();
+});
+
+test("raceWithTimeout falls back to another known root timer when the first timer.after throws", async () => {
+  const never = new Promise(() => {});
+  let gwReads = 0;
+  const m = await loadMod({
+    home: ROOT,
+    layout: () => ({ id: "root", children: [{ id: "routing", hidden: false, content: { mod: "routing" } }] }),
+    window: () => ({ platform: "linux", visible: true }),
+    exec: async (_cmd, args = []) => {
+      if (args.join(" ").includes("gateway.json")) { gwReads += 1; return never; }
+      return { code: 0, stdout: "", stderr: "" };
+    },
+  });
+  // The boot spawn root cx carries a healthy timer; the async cx's throws.
+  const healthyRoot = m.cx;
+  const throwingAsync = { timer: { after() { throw new Error("dead async timer"); } } };
+  const o = m.make({ offline: "" });
+  o._asyncCx = throwingAsync;
+  o._rootCx = healthyRoot;
+  o._pollCx = healthyRoot;
+  const after = [];
+  const origAfter = healthyRoot.timer.after.bind(healthyRoot.timer);
+  healthyRoot.timer.after = (ms, fn) => { after.push({ ms, fn }); return origAfter(ms, fn); };
+  const initP = o.initTarget(healthyRoot);
+  await flushMicrotasks();
+  assert.equal(o.targetDiscovering, true, "discovery is marked while gateway.json is being read");
+  assert.equal(gwReads, 1, "the hung read is issued exactly once");
+  const guard = after.find((t) => t.ms === 15000);
+  assert.ok(guard, "a healthy root timer registered the 15s fallback despite the throwing async timer");
+  guard.fn();
+  await initP;
+  assert.equal(o.targetDiscovering, false, "the timed-out read releases targetDiscovering instead of locking startup");
+  assert.equal(o.configReady, true, "the panel still finishes initialising");
+  assert.equal(gwReads, 1, "the timeout does not re-issue the hung read");
+  o.close();
+});
+
+test("poll stamps activity on a timeout failure and keeps its epoch through a 60s heartbeat in backoff", async () => {
+  const visibleLayout = () => ({ id: "root", children: [{ id: "routing", hidden: false, content: { mod: "routing" } }] });
+  let traceCalls = 0;
+  let gwReads = 0;
+  const never = new Promise(() => {});
+  const gw = deferred();
+  const m = await loadMod({
+    home: ROOT,
+    layout: visibleLayout,
+    window: () => ({ platform: "linux", visible: true }),
+    exec: async (_cmd, args = []) => {
+      const j = args.join(" ");
+      if (j.includes("/v1/magpie/trace")) { traceCalls += 1; return never; }
+      if (j.includes("gateway.json")) { gwReads += 1; return gw.promise; }
+      return { code: 0, stdout: "", stderr: "" };
+    },
+  });
+  const after = [];
+  const origAfter = m.cx.timer.after.bind(m.cx.timer);
+  m.cx.timer.after = (ms, fn) => { after.push(ms); return origAfter(ms, fn); };
+  m.cx.sleep = (ms) => new Promise((resolve) => { m.cx.timer.after(ms, resolve); });
+  const baseUrl = "http://127.0.0.1:3425";
+  const o = m.make({ loaded: true, offline: "", baseUrl, configReady: true, _bootPollingRequested: true });
+  const realNow = Date.now;
+  let now = realNow();
+  const advance = (ms) => { now += ms; m.cx.advance(ms); return flushMicrotasks(20); };
+  Date.now = () => now;
+  try {
+    void o.poll(m.cx);
+    const epochBefore = o.pollEpoch;
+    for (let round = 1; round <= 3; round++) {
+      assert.equal(traceCalls, round, `round ${round}: issued one trace exec`);
+      assert.equal(after.filter((ms) => ms === 45000).length, round, "each attempt registers a 45s guard");
+      await advance(45000);
+      assert.equal(o.failCount, round, "the timeout failure is counted");
+      assert.equal(o._lastPollActivityAt, now, `round ${round}: the timeout-triggered catch stamps poll activity`);
+      assert.equal(gwReads, round === 3 ? 1 : 0, "only the third failure reads gateway.json");
+      if (round < 3) {
+        assert.equal(after.filter((ms) => ms === 6000).length, round, "backoff registers its 6s wrapper");
+        await advance(4000);
+      }
+    }
+
+    // Same timeline relative to the third trace: timeout at 45s, discovery
+    // response at 58s (before its own 15s guard), heartbeat at 60s.
+    assert.equal(o._backoffWaiters.size, 0, "the third attempt is still in discovery, not backoff");
+    await advance(13000);
+    const discoveryAt = now;
+    gw.resolve({ code: 0, stdout: JSON.stringify({ addr: "127.0.0.1:3425" }) });
+    await flushMicrotasks(20);
+    assert.equal(o.discoveredBaseUrl, baseUrl, "real discovery accepted the unchanged address");
+    assert.equal(o.baseUrl, baseUrl, "discovery did not switch targets");
+    assert.equal(o._lastPollActivityAt, discoveryAt, "discovery's return stamps poll activity at 58s");
+    assert.equal(o.pollEpoch, epochBefore, "discovery kept the poll epoch");
+    assert.equal(o._backoffWaiters.size, 1, "the third attempt entered backoff after discovery");
+    assert.equal(after.filter((ms) => ms === 6000).length, 3, "the third backoff also registers its wrapper");
+    const [waiter] = o._backoffWaiters;
+
+    await advance(2000);
+    o.onIdleHeartbeat(m.cx);
+    assert.deepEqual([...o._backoffWaiters], [waiter], "the heartbeat ran within the third backoff");
+    assert.equal(o._lastPollActivityAt, discoveryAt, "the heartbeat kept the discovery stamp");
+    assert.equal(o.pollEpoch, epochBefore, "the heartbeat did not retire the active poll epoch");
+    assert.equal(traceCalls, 3, "the heartbeat did not start another trace exec");
+  } finally {
+    o.close();
+    Date.now = realNow;
+  }
+});
+
+test("a retired poll epoch waking from backoff does not refresh the new round's activity stamp", async () => {
+  const gw = deferred();
+  const never = new Promise(() => {});
+  let traceCalls = 0;
+  let gwReads = 0;
+  const m = await loadMod({
+    home: ROOT,
+    layout: () => ({ id: "root", children: [{ id: "routing", hidden: false, content: { mod: "routing" } }] }),
+    window: () => ({ platform: "linux", visible: true }),
+    exec: async (_cmd, args = []) => {
+      const j = args.join(" ");
+      if (j.includes("gateway.json")) { gwReads += 1; return gw.promise; }
+      if (j.includes("/v1/magpie/trace")) {
+        if (++traceCalls === 1) throw new Error("connection refused");
+        return never;
+      }
+      return { code: 0, stdout: "", stderr: "" };
+    },
+  });
+  const sleeps = [];
+  m.cx.sleep = (ms) => { sleeps.push(ms); return never; };
+  const baseUrl = "http://127.0.0.1:3425";
+  const realNow = Date.now;
+  let now = realNow();
+  const advance = (ms) => { now += ms; m.cx.advance(ms); };
+  Date.now = () => now;
+  try {
+    for (const inner of [true, false]) {
+      const branch = inner ? "inner catch" : "outer catch";
+      const o = m.make({ loaded: true, offline: "", baseUrl, configReady: true, failCount: inner ? 2 : 0 });
+      if (!inner) {
+        // Throw once before trace exec so this iteration uses the outer catch.
+        const wantsTracePolling = o.wantsTracePolling.bind(o);
+        let first = true;
+        o.wantsTracePolling = (vis) => {
+          if (first) { first = false; throw new Error("fixture pre-exec failure"); }
+          return wantsTracePolling(vis);
+        };
+      }
+      const traceBefore = traceCalls;
+      const sleepBefore = sleeps.length;
+      const oldPoll = o.poll(m.cx);
+      const oldEpoch = o.pollEpoch;
+      await flushMicrotasks(20);
+      assert.equal(traceCalls - traceBefore, inner ? 1 : 0, `${branch}: correct failure path before backoff`);
+      assert.equal(o.failCount, inner ? 3 : 1, `${branch}: the failure is counted`);
+      if (inner) {
+        assert.equal(gwReads, 1, "the third trace failure started actual discovery");
+        assert.equal(o._backoffWaiters.size, 0, "discovery is still awaiting its response");
+        advance(1000);
+        gw.resolve({ code: 0, stdout: JSON.stringify({ addr: "127.0.0.1:3425" }) });
+        await flushMicrotasks(20);
+        assert.equal(o.discoveredBaseUrl, baseUrl, "discovery finished before retirement");
+      }
+      assert.deepEqual(sleeps.slice(sleepBefore), [4000], `${branch}: entered the 4s backoff`);
+      assert.equal(o._backoffWaiters.size, 1, `${branch}: old epoch registered a real backoff waiter`);
+      const [wakeOld] = o._backoffWaiters;
+
+      advance(1000);
+      // A new real poll advances the epoch and stamps its own start without
+      // waking the old waiter. Its trace exec remains pending during the wake.
+      const traceAtRestart = traceCalls;
+      void o.poll(m.cx);
+      assert.equal(o.pollEpoch, oldEpoch + 1, `${branch}: the new round retired the old epoch`);
+      assert.equal(traceCalls, traceAtRestart + 1, `${branch}: the new round is awaiting a trace`);
+      const newStamp = o._lastPollActivityAt;
+      assert.equal(newStamp, now, `${branch}: the new round stamped its start`);
+      advance(1000);
+      wakeOld();
+      await oldPoll;
+      assert.equal(o._lastPollActivityAt, newStamp, `${branch}: the retired wake did not overwrite the new stamp`);
+      assert.equal(o._backoffWaiters.size, 0, `${branch}: the old waiter settled`);
+      o.close();
+    }
+  } finally {
+    Date.now = realNow;
+  }
+});
+
+test("_stepFrame clears paired inline pending only on a confirmed parent repaint", async () => {
+  const visibleLayout = () => ({ id: "root", children: [{ id: "routing", hidden: false, content: { mod: "routing" } }] });
+  const m = await loadMod({ home: ROOT, layout: visibleLayout, window: () => ({ platform: "linux", visible: true }) });
+  const o = m.make({ loaded: true, offline: "" });
+  o.stopFrameTimer();
+  o.stageStyle = "stream";
+  o.isWindowActive = () => true;
+  o._lastAnimDrawAt = Date.now();
+  o.lastSecTick = Date.now(); // suppress the once-per-second notifyAll branch
+  o.shakes.set("shake-probe", Date.now());
+  o._requestsInlinePending = true;
+
+  // Child-only repaint: the retained StageView succeeds alone. The inline
+  // requests fallback stays pending — the parent never redrew it.
+  const stage = { releases: 0, release() { this.releases += 1; return true; } };
+  o._stageEntity = stage;
+  const stageOnly = { notify(entity) { if (entity !== stage) throw new Error("parent wake dead"); } };
+  o._rootCx = stageOnly;
+  o._pollCx = null;
+  o._asyncCx = stageOnly;
+  assert.equal(o._stepFrame(m.cx), true, "the animating frame delivers through the stage child");
+  assert.equal(o._requestsInlinePending, true, "a child-only frame must not clear the inline requests pending flag");
+
+  // Confirmed parent repaint: both inline pending flags clear as a pair.
+  o.releaseStageEntity();
+  assert.equal(o._stageInlinePending, true, "the released stage is pending before the parent wake");
+  assert.equal(o._requestsInlinePending, true, "the inline requests are still pending before the parent wake");
+  const parentRoot = { notify(entity) { if (entity) throw new Error("no entity expected"); } };
+  o._rootCx = parentRoot;
+  o._asyncCx = parentRoot;
+  assert.equal(o._stepFrame(m.cx), true, "the animating frame delivers through the parent wake");
+  assert.equal(o._stageInlinePending, false, "the confirmed parent repaint clears the stage pending flag");
+  assert.equal(o._requestsInlinePending, false, "and the requests pending flag: cleared as a pair");
+  o.close();
+});
+
+test("refreshAll races its hung exec at 25s and keeps a slow (<25s) response", async () => {
+  const visibleLayout = () => ({ id: "root", children: [{ id: "routing", hidden: false, content: { mod: "routing" } }] });
+  const slow = deferred();
+  let traceCalls = 0;
+  const m = await loadMod({
+    home: ROOT,
+    layout: visibleLayout,
+    window: () => ({ platform: "linux", visible: true }),
+    exec: async (_cmd, args = []) => {
+      const j = args.join(" ");
+      if (j.includes("/v1/magpie/trace")) { traceCalls += 1; return slow.promise; }
+      return { code: 0, stdout: "", stderr: "" };
+    },
+  });
+  const o = m.make({ loaded: true, offline: "", baseUrl: "http://127.0.0.1:3425", configReady: true });
+  const after = [];
+  const origAfter = m.cx.timer.after.bind(m.cx.timer);
+  m.cx.timer.after = (ms, fn) => { after.push({ ms, fn }); return origAfter(ms, fn); };
+  const p = o.refreshAll(m.cx);
+  p.catch(() => {});
+  await flushMicrotasks(8);
+  assert.equal(traceCalls, 1, "the refresh issues exactly one trace exec");
+  const guard = after.find((t) => t.ms === 25000);
+  assert.ok(guard, "refreshAll registers a 25s JS-side race (25s > execOpts 20s > curl 15s)");
+  // Pass the old 15s deadline with the exec still pending before answering.
+  const seqBefore = o.seq;
+  m.cx.advance(16000);
+  await flushMicrotasks(8);
+  assert.equal(o.traceBusy, true, "the refresh is still in flight at 16s");
+  assert.equal(o.seq, seqBefore, "no snapshot was applied while the exec was pending");
+  const nextSeq = seqBefore + 1;
+  slow.resolve({ code: 0, stdout: JSON.stringify({ ...TRACE, seq: nextSeq }) });
+  await p;
+  assert.equal(o.traceBusy, false, "the slow response completes the refresh instead of being discarded");
+  assert.equal(o.seq, nextSeq, "the late trace snapshot advanced the sequence");
+  // And the guard firing after the promise settled is a harmless no-op.
+  guard.fn();
+  await flushMicrotasks(8);
   o.close();
 });

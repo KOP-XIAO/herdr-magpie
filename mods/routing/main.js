@@ -23,6 +23,7 @@ import {
   normalizeSourceId, matchesRouteTag, formatRouteTagLabel,
   fmtTokValue, fmtMsValue, fmtElapsedValue, toksPerSValue, cacheHitValue,
   redactDiagnosticText, nonLoopbackGatewayHost, nonLoopbackProviderHost,
+  parseDirectGatewayUrl,
 } from "./utils.js";
 import { gatewayMethods } from "./gateway.js";
 import { quotaMethods } from "./quota.js";
@@ -111,7 +112,10 @@ class RequestsView extends View {
     const host = REQUESTS_HOSTS.get(this.hostId);
     if (!host || host._closed || host.offline) return div().id("requests-wrap").relative().flex_1().min_h(0);
     try {
-      const section = host.renderRequestsSection();
+      // fromChild: these rows are built by the retained child view, so their
+      // click handlers must never let the child's own cx confirm a parent
+      // repaint (see notifyRoot). Inline rows keep the parent fallback.
+      const section = host.renderRequestsSection({ fromChild: true });
       host._requestsRenderError = null;
       return section;
     } catch (err) {
@@ -352,6 +356,12 @@ export default class Routing extends View {
     /** @type {any} */
     this._frameTimer = null;
     this._frameTimerActive = false;
+    /** @type {number} generation token; every stop/rebuild invalidates older callbacks */
+    this._frameTimerGen = 0;
+    /** @type {number} last wall-clock frame tick (0 when the frame loop is stopped) */
+    this._lastFrameTickAt = 0;
+    /** @type {boolean} one heartbeat of grace before a silent frame timer is rebuilt */
+    this._frameStaleWarned = false;
     /** @type {any} */
     this._idleTimer = null;
     /** @type {any} */
@@ -361,7 +371,13 @@ export default class Routing extends View {
     this._stageEntity = null;
     /** @type {any} */
     this._requestsEntity = null;
+    /** @type {number} last wall-clock poll activity (0 before the first poll round) */
+    this._lastPollActivityAt = 0;
     this._stageDirtyOnShow = false;
+    /** @type {boolean} a released RequestsView child still needs a parent repaint */
+    this._requestsInlinePending = false;
+    /** @type {boolean} a released StageView child still needs a parent repaint */
+    this._stageInlinePending = false;
     this._closed = false;
     /** @type {any} */
     this._stageRenderError = null;
@@ -414,12 +430,18 @@ export default class Routing extends View {
       this.maybeCheckUpdate(cx2, "routine");
     });
     try {
+      const gen = ++this._frameTimerGen;
       const task = cx.timer.every(FRAME, (/** @type {any} */ cx2) => {
+        // A late callback from an older generation (or after close) must not
+        // touch _rootCx, the tick clock, or the live frame loop.
+        if (this._closed || gen !== this._frameTimerGen) return;
         if (!this._rootCx) this._rootCx = cx2;
         this.onFrameTick(cx2);
       });
       this._frameTimer = task;
       this._frameTimerActive = true;
+      this._lastFrameTickAt = Date.now();
+      this._frameStaleWarned = false;
     } catch (_) {
       this._frameTimer = null;
       this._frameTimerActive = false;
@@ -451,26 +473,57 @@ export default class Routing extends View {
     return this._rootCx || this._pollCx || fallbackCx || this._asyncCx;
   }
 
+  /**
+   * A frame timer only counts as alive while both the active flag and handle are
+   * present and its host reports it not done. A throwing/unknown is_done probe
+   * is treated as dead so the watchdog can rebuild the loop instead of jamming.
+   */
+  isFrameTimerAlive() {
+    if (!this._frameTimerActive || this._frameTimer == null) return false;
+    if (typeof this._frameTimer.is_done === "function") {
+      try {
+        if (this._frameTimer.is_done()) return false;
+      } catch (_) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   /** @param {any} [fallbackCx] */
   ensureFrameTimer(fallbackCx) {
+    if (this._closed || this.demo || this.offline) return;
     const hostCx = this.rootCx(fallbackCx);
-    if (this._closed || this.demo || this.offline || !hostCx?.timer?.every || this._frameTimerActive) return;
+    if (this._frameTimerActive && !this.isFrameTimerAlive()) this.stopFrameTimer();
+    if (this._frameTimerActive) return;
+    const gen = ++this._frameTimerGen;
     const onTick = (/** @type {any} */ cx2) => {
+      if (this._closed || gen !== this._frameTimerGen) return;
       if (!this._rootCx) this._rootCx = cx2;
       this.onFrameTick(cx2);
     };
-    try {
-      this._frameTimer = hostCx.timer.every(FRAME, onTick, { owner: this });
-      this._frameTimerActive = true;
-    } catch (_) {
+    // Prefer the stored root cx, then the live cx that triggered this rebuild.
+    // A stale root cx whose timer.every throws must not pin the loop forever.
+    const hosts = [];
+    if (typeof hostCx?.timer?.every === "function") hosts.push(hostCx);
+    if (fallbackCx && fallbackCx !== hostCx && typeof fallbackCx?.timer?.every === "function") hosts.push(fallbackCx);
+    for (const host of hosts) {
       try {
-        this._frameTimer = hostCx.timer.every(FRAME, onTick);
-        this._frameTimerActive = true;
+        this._frameTimer = host.timer.every(FRAME, onTick, { owner: this });
       } catch (_) {
-        this._frameTimer = null;
-        this._frameTimerActive = false;
+        try {
+          this._frameTimer = host.timer.every(FRAME, onTick);
+        } catch (__) {
+          continue;
+        }
       }
+      this._frameTimerActive = true;
+      this._lastFrameTickAt = Date.now();
+      this._frameStaleWarned = false;
+      return;
     }
+    this._frameTimer = null;
+    this._frameTimerActive = false;
   }
 
   clearCopiedState() {
@@ -499,6 +552,11 @@ export default class Routing extends View {
     this.drainWaiters(this._quotaPauseWaiters);
     this.wakeBackoff();
     this.wakeQuotaSleep();
+    // A retired round's in-flight quota fetch can never settle its finally
+    // block for this epoch: reset the flags here so a restarted loop is not
+    // blocked by a stale quotaInFlight/quotaBusy (mirrors switchTarget).
+    this.quotaInFlight = null;
+    this.quotaBusy = false;
     if (this._closed || this.demo || checking?.()) return false;
     const hostCx = this._pollCx || cx || this._asyncCx;
     const wantTrace = Boolean(this._livePolling || this._bootPollingRequested);
@@ -557,12 +615,11 @@ export default class Routing extends View {
     this._menuFocus = null;
     this._pollCx = null;
     this._rootCx = null;
-    STAGE_HOSTS.delete(this._hostId);
-    try { this._stageEntity?.release?.(); } catch (_) {}
-    this._stageEntity = null;
-    REQUESTS_HOSTS.delete(this._hostId);
-    try { this._requestsEntity?.release?.(); } catch (_) {}
-    this._requestsEntity = null;
+    this.releaseStageEntity();
+    this.releaseRequestsEntity();
+    // A closed panel has no parent left to retry the inline fallbacks against.
+    this._stageInlinePending = false;
+    this._requestsInlinePending = false;
   }
 
   viewportWidth() {
@@ -589,78 +646,205 @@ export default class Routing extends View {
   /** @param {any} [cx] */
   notifyStage(cx) {
     if (this._closed || !this._stageEntity) return false;
+    const hostCx = this.rootCx(cx);
     try {
-      const hostCx = this.rootCx(cx);
-      if (typeof hostCx?.notify !== "function") return false;
-      hostCx.notify(this._stageEntity);
-      return true;
+      if (typeof hostCx?.notify === "function") {
+        hostCx.notify(this._stageEntity);
+        return true;
+      }
     } catch (_) {
-      return false;
+      // The stored root cx may be stale; fall through to the live cx.
     }
+    // cx2 is the context that just fired the frame/heartbeat; never promote it
+    // to _rootCx, but use it to repaint when the stored root cx failed.
+    if (cx && cx !== hostCx) {
+      try {
+        if (typeof cx.notify === "function") {
+          cx.notify(this._stageEntity);
+          return true;
+        }
+      } catch (_) {}
+    }
+    return false;
   }
 
   /** @param {any} [cx] */
   notifyRequests(cx) {
     if (this._closed || !this._requestsEntity) return false;
+    const hostCx = this.rootCx(cx);
     try {
-      const hostCx = this.rootCx(cx);
-      if (typeof hostCx?.notify !== "function") return false;
-      hostCx.notify(this._requestsEntity);
-      return true;
+      if (typeof hostCx?.notify === "function") {
+        hostCx.notify(this._requestsEntity);
+        return true;
+      }
     } catch (_) {
+      // The stored root cx may be stale; fall through to the live cx.
+    }
+    if (cx && cx !== hostCx) {
+      try {
+        if (typeof cx.notify === "function") {
+          cx.notify(this._requestsEntity);
+          return true;
+        }
+      } catch (_) {}
+    }
+    return false;
+  }
+
+  /**
+   * Gracefully unregisters a failed stage host mapping and releases the
+   * retained StageView entity once, so close() never releases it twice and
+   * renderBody() immediately falls back to inline renderStageChildren().
+   */
+  releaseStageEntity() {
+    STAGE_HOSTS.delete(this._hostId);
+    const ent = this._stageEntity;
+    this._stageEntity = null;
+    // A failed/stale child render error must not lock later inline renders.
+    this._stageRenderError = null;
+    // The inline stage only becomes visible once the parent repaints, so the
+    // pending flag outlives this call and every later notify retry.
+    this._stageInlinePending = true;
+    try { if (typeof ent?.release === "function") ent.release(); } catch (_) {}
+  }
+
+  /**
+   * Symmetric to releaseStageEntity(): unregister a failed requests host and
+   * retain no stale render error so the parent can fall back to inline
+   * renderRequestsSection(). close() shares this single release path.
+   */
+  releaseRequestsEntity() {
+    REQUESTS_HOSTS.delete(this._hostId);
+    const ent = this._requestsEntity;
+    this._requestsEntity = null;
+    this._requestsRenderError = null;
+    // The inline fallback only becomes visible once the parent repaints, so
+    // the pending flag outlives this call and every later notifyAll retry.
+    this._requestsInlinePending = true;
+    try { if (typeof ent?.release === "function") ent.release(); } catch (_) {}
+  }
+
+  /** Contexts confirmed to belong to Routing (never a child view's cx). */
+  _notifyRootCxs() {
+    const list = [];
+    const seen = new Set();
+    for (const target of [this._rootCx, this._pollCx, this._asyncCx]) {
+      if (!target || seen.has(target)) continue;
+      seen.add(target);
+      list.push(target);
+    }
+    return list;
+  }
+
+  /**
+   * Fire a no-arg notify() on the stored root cx and on the live cx, reporting
+   * whether any context actually accepted the wake-up.
+   * @param {any} [cx]
+   */
+  notifyRoot(cx, fromStage = false) {
+    // Try every known Routing parent context in priority order, stopping at
+    // the first that accepts a single parent wake-up. When the caller is a
+    // StageView child event, only confirmed parent contexts count (a child
+    // cx's no-arg notify() is not proof the parent is mounted); for
+    // parent-level callers the live cx is appended as a fallback. A dead
+    // _rootCx therefore falls through to a healthy _pollCx / _asyncCx.
+    const seen = new Set();
+    const candidates = this._notifyRootCxs();
+    if (!fromStage && cx && !candidates.includes(cx)) candidates.push(cx);
+    for (const target of candidates) {
+      if (!target || seen.has(target)) continue;
+      seen.add(target);
+      if (typeof target.notify !== "function") continue;
+      try { target.notify(); return true; } catch (_) {}
+    }
+    return false;
+  }
+
+  /**
+   * Book-keeping shared by notifyRootAndStage() and notifyAll() after a parent
+   * wake-up was attempted. A confirmed parent repaint shows the inline
+   * fallbacks (and only then may their pending flags drop); a failed one must
+   * keep the stage dirty so the 500ms heartbeat retries even when the caller
+   * ignored the return value.
+   * @param {boolean} rootOk whether a confirmed Routing parent context repainted
+   * @returns {boolean} true when a released child still waits for a parent repaint
+   */
+  _settleInlinePending(rootOk) {
+    if (rootOk) {
+      this._stageInlinePending = false;
+      this._requestsInlinePending = false;
       return false;
     }
+    if (!this._stageInlinePending && !this._requestsInlinePending) return false;
+    this._stageDirtyOnShow = true;
+    return true;
   }
 
   /**
    * Notify the root panel view and retained stage child entity without rebuilding RequestsView.
+   * A failed stage repaint is released before the root wake-up so the next
+   * renderBody() already draws the stage inline. Returns whether the refresh
+   * truly reached any context.
    * @param {any} [cx]
    * @param {boolean} [fromStage]
    */
   notifyRootAndStage(cx, fromStage = false) {
-    if (this._closed) return;
-    const rootCx = this.rootCx();
-    try { cx?.notify?.(); } catch (_) {}
-    if (rootCx && rootCx !== cx) {
-      try { rootCx.notify?.(); } catch (_) {}
+    if (this._closed) return false;
+    let stageOk = false;
+    if (this._stageEntity) {
+      stageOk = this.notifyStage(cx);
+      if (!stageOk) this.releaseStageEntity();
     }
-    if (!fromStage && this._stageEntity) this.notifyStage(rootCx || cx);
+    const rootOk = this.notifyRoot(cx, fromStage);
+    // A released stage child (now or on an earlier call) only comes back as
+    // inline children once the parent repaints: report failure and stay dirty
+    // until a parent wake lands, so an ignored return value cannot drop it.
+    if (this._settleInlinePending(rootOk)) return false;
+    return stageOk || rootOk;
   }
 
   /**
    * Notify the root panel view and retained stage/requests child entities.
+   * A full refresh is delivered only when the Routing parent accepts a wake.
    * @param {any} [cx]
    * @param {boolean} [fromStage]
    */
   notifyAll(cx, fromStage = false) {
-    if (this._closed) return;
-    const rootCx = this.rootCx();
-    if (fromStage) {
-      try { cx?.notify?.(); } catch (_) {}
-      if (rootCx && rootCx !== cx) {
-        try { rootCx.notify?.(); } catch (_) {}
-      }
-      if (this._requestsEntity) this.notifyRequests(rootCx || cx);
-      return;
+    if (this._closed) return false;
+    if (this._stageEntity && !this.notifyStage(cx)) {
+      this.releaseStageEntity();
     }
-    try { cx?.notify?.(); } catch (_) {}
-    if (rootCx && rootCx !== cx) {
-      try { rootCx.notify?.(); } catch (_) {}
+    // Check the retained requests child before waking the root: a failed
+    // repaint must drop the entity inline and then wake the parent exactly
+    // once, with this single shared notifyRoot call covering both cases.
+    if (this._requestsEntity && !this.notifyRequests(cx)) {
+      // Neither the stored root nor the live cx could repaint RequestsView:
+      // drop it so renderBody() falls back to inline requests rendering.
+      this.releaseRequestsEntity();
     }
-    if (this._stageEntity) this.notifyStage(rootCx || cx);
-    if (this._requestsEntity) this.notifyRequests(rootCx || cx);
+    const rootOk = this.notifyRoot(cx, fromStage);
+    if (!rootOk) {
+      // Even a successful child repaint cannot update the parent filter header
+      // or inline content. The next visible heartbeat must retry the full wake.
+      this._stageDirtyOnShow = true;
+      return false;
+    }
+    this._settleInlinePending(true);
+    return true;
   }
 
   stopFrameTimer() {
-    if (this._frameTimer == null) {
-      this._frameTimerActive = false;
-      return;
-    }
+    // Invalidate every outstanding callback first: even a cancel() that throws
+    // or a callback already queued must never disturb the next generation.
+    this._frameTimerGen += 1;
+    this._frameTimerActive = false;
+    this._lastFrameTickAt = 0;
+    this._frameStaleWarned = false;
+    if (this._frameTimer == null) return;
     if (typeof this._frameTimer?.cancel === "function") {
       try { this._frameTimer.cancel(); } catch (_) {}
     }
     this._frameTimer = null;
-    this._frameTimerActive = false;
   }
 
   /**
@@ -699,52 +883,141 @@ export default class Routing extends View {
     const animating = stageMounted && (needsFlow || needsFly || this.shakes.size > 0 || this.ticks.size > 0);
     const secTick = inFlightAny && (now < this.lastSecTick || now - this.lastSecTick >= 1000);
     if (secTick) this.lastSecTick = now;
+    let delivered = false;
     if (forceNotify || changed || secTick) {
       this._lastAnimDrawAt = now;
-      this.notifyAll(cx2);
+      delivered = this.notifyAll(cx2);
+      if (!delivered) { this.stopFrameTimer(); this._stageDirtyOnShow = true; }
     } else if (animating) {
       if (this.isWindowActive() || now < this._lastAnimDrawAt || now - this._lastAnimDrawAt >= BG_FRAME) {
         this._lastAnimDrawAt = now;
-        if (this._stageEntity) this.notifyStage(cx2);
-        else cx2.notify();
+        let rootRepainted = false;
+        if (this._stageEntity) {
+          if (!this.notifyStage(cx2)) {
+            // Both contexts failed to repaint the retained stage: release it
+            // first so renderBody() falls back to inline renderStageChildren()
+            // and the stage truly animates again instead of spinning on a
+            // dead child, then wake the root view.
+            this.releaseStageEntity();
+            delivered = this.notifyRoot(cx2);
+            rootRepainted = delivered;
+          } else {
+            // A child-only repaint leaves the inline requests fallback slot
+            // empty: never clear its pending flag here.
+            delivered = true;
+          }
+        } else {
+          delivered = this.notifyRoot(cx2);
+          rootRepainted = delivered;
+        }
+        // A frame that reaches no context must not keep feeding the watchdog:
+        // stop the loop and let the next heartbeat rebuild it with a live cx.
+        // Keep the stage dirty so a healthy heartbeat repaints what this frame
+        // could not deliver (e.g. the last shake/tick just expiring).
+        if (rootRepainted) {
+          // A confirmed parent repaint shows both inline fallbacks at once, so
+          // the two pending flags clear as a pair (mirrors _settleInlinePending).
+          this._settleInlinePending(true);
+        } else if (delivered) {
+          this._stageInlinePending = false;
+        } else { this.stopFrameTimer(); this._stageDirtyOnShow = true; }
       }
     }
     if (!this.needsFrameLoop()) {
       this.stopFrameTimer();
     }
+    return delivered;
   }
 
   /** @param {any} cx2 */
   onIdleHeartbeat(cx2) {
     if (this._closed || this.demo) return;
-    const prevVisible = this._lastPanelVisible;
-    const { winVisible, panelVisible } = this.readVisibility(true);
-    this.syncVisibility(winVisible, panelVisible);
-    const needShowFlush = panelVisible && (prevVisible === false || this._stageDirtyOnShow);
-    if (needShowFlush) this._stageDirtyOnShow = false;
-    if (panelVisible && !this._frameTimerActive) {
-      this._stepFrame(cx2, { forceNotify: needShowFlush });
-    } else if (needShowFlush) {
-      this.notifyAll(cx2);
-    }
-    if (panelVisible && this.needsFrameLoop()) {
-      this.ensureFrameTimer(cx2);
+    let needShowFlush = false;
+    try {
+      const prevVisible = this._lastPanelVisible;
+      const { winVisible, panelVisible } = this.readVisibility(true);
+      this.syncVisibility(winVisible, panelVisible);
+      needShowFlush = panelVisible && (prevVisible === false || this._stageDirtyOnShow);
+      const now = Date.now();
+      // Poll liveness watchdog: a hung trace loop (or one that exited without
+      // a live loop behind it) must not freeze both the stage and the requests
+      // list. The time check keeps this off for demos / before boot / on pause.
+      if (!this._closed && !this.demo && this.configReady && this._bootPollingRequested && this.wantsTracePolling()) {
+        // Guard against wall-clock rollback (NTP / VM resume) pinning the
+        // watchdog in the future and suppressing restarts.
+        if (this._lastPollActivityAt > 0 && now < this._lastPollActivityAt) {
+          this._lastPollActivityAt = now;
+        }
+        if (!this._livePolling) {
+          this._ensureLiveLoops(cx2);
+          this._lastPollActivityAt = now;
+        } else if (!this.pollPaused && !this.targetDiscovering && !this.configError
+          && parseDirectGatewayUrl(this.baseUrl).ok && this._lastPollActivityAt > 0
+          && now - this._lastPollActivityAt >= 60000) {
+          // False-alive: the loop claims to be live but has not progressed in
+          // a full minute. Retire its epoch and start a fresh poll.
+          this._restartLiveLoops(cx2);
+          this._lastPollActivityAt = now;
+        }
+      }
+      // The wall clock can jump backwards (NTP / VM resume): reset the tick
+      // baseline so the watchdog never freezes the loop for rollback + 2s.
+      if (this._frameTimerActive && this._lastFrameTickAt > 0 && now < this._lastFrameTickAt) {
+        this._lastFrameTickAt = now;
+        this._frameStaleWarned = false;
+      }
+      // A handle that reports itself done is dead now: rebuild immediately.
+      // A merely silent handle gets one heartbeat of grace so an already
+      // scheduled live frame callback is not killed after a long pause.
+      if (this._frameTimerActive && !this.isFrameTimerAlive()) {
+        this.stopFrameTimer();
+      } else if (panelVisible && this.needsFrameLoop() && this._frameTimerActive
+        && this._lastFrameTickAt > 0 && now - this._lastFrameTickAt >= 2000) {
+        if (this._frameStaleWarned) this.stopFrameTimer();
+        else this._frameStaleWarned = true;
+      }
+      // Clear the dirty flag only after the show flush truly reached a context;
+      // a failed or throwing flush keeps it set for the next heartbeat to retry.
+      if (panelVisible && !this._frameTimerActive) {
+        const ok = this._stepFrame(cx2, { forceNotify: needShowFlush });
+        if (needShowFlush && ok) this._stageDirtyOnShow = false;
+      } else if (needShowFlush) {
+        if (this.notifyAll(cx2)) this._stageDirtyOnShow = false;
+      }
+      if (panelVisible && this.needsFrameLoop()) {
+        this.ensureFrameTimer(cx2);
+      }
+    } catch (_) {
+      // Never kill the 500ms heartbeat itself: keep the dirty flag for the
+      // next heartbeat to retry, and retire any handle proven dead.
+      if (needShowFlush) this._stageDirtyOnShow = true;
+      try {
+        if (this._frameTimerActive && !this.isFrameTimerAlive()) this.stopFrameTimer();
+      } catch (__) {}
     }
   }
 
   /** @param {any} cx2 */
   onFrameTick(cx2) {
-    if (this._closed || this.demo) {
+    try {
+      if (this._closed || this.demo) {
+        this.stopFrameTimer();
+        return;
+      }
+      const { winVisible, panelVisible } = this.readVisibility(false);
+      this.syncVisibility(winVisible, panelVisible);
+      if (!panelVisible) {
+        this.stopFrameTimer();
+        return;
+      }
+      this._lastFrameTickAt = Date.now();
+      this._frameStaleWarned = false;
+      this._stepFrame(cx2);
+    } catch (_) {
+      // A throwing tick must not leave _frameTimerActive stuck at true; the
+      // next heartbeat (or a fresh snapshot) can re-arm the frame loop.
       this.stopFrameTimer();
-      return;
     }
-    const { winVisible, panelVisible } = this.readVisibility(false);
-    this.syncVisibility(winVisible, panelVisible);
-    if (!panelVisible) {
-      this.stopFrameTimer();
-      return;
-    }
-    this._stepFrame(cx2);
   }
 
   /**
@@ -909,6 +1182,8 @@ export default class Routing extends View {
     let sleepP;
     if (cx?.sleep) {
       try {
+        // A throwing/rejecting host sleep must not freeze poll/backoff loops:
+        // swallow it so the race degrades to an immediate wake.
         sleepP = Promise.resolve(cx.sleep(ms)).catch(() => {});
       } catch (_) {
         sleepP = Promise.resolve();
@@ -916,9 +1191,16 @@ export default class Routing extends View {
     } else {
       sleepP = Promise.resolve();
     }
-    return Promise.race([sleepP, wakeP]).finally(() => {
-      waiters.delete(resolveWake);
-    });
+    // Race the two raw waiters first, then put ONLY the winner through the
+    // timeout wrapper. An early wake (or close()) settles `inner`, and
+    // raceWithTimeout's .then() cancels the ms+2000 fallback timer at once,
+    // so no timer leaks after an early wake.
+    const inner = Promise.race([sleepP, wakeP]);
+    return this.raceWithTimeout(cx, inner, ms + 2000, "sleepWithWaiters")
+      .catch(() => {})
+      .finally(() => {
+        waiters.delete(resolveWake);
+      });
   }
 
   /** @param {Set<any>} waiters */
@@ -1111,15 +1393,17 @@ export default class Routing extends View {
    * Toggle a request diagnostic tag filter (mutually exclusive with agent/account/source filters).
    * @param {string} tag
    * @param {any} [cx]
+   * @param {any} [meta]
+   * @param {boolean} [fromChild] the click came from a retained RequestsView row
    */
-  toggleTagFilter(tag, cx, meta = null) {
+  toggleTagFilter(tag, cx, meta = null, fromChild = false) {
     if (!tag) return;
     this.selectedTag = this.selectedTag === tag ? null : tag;
     this.selectedTagMeta = this.selectedTag ? meta : null;
     this.selectedAgent = null;
     this.selectedAcct = null;
     this.selectedSource = null;
-    this.notifyAll(cx);
+    this.notifyAll(cx, fromChild);
   }
 
   /** @param {any} t */
@@ -1360,6 +1644,10 @@ export default class Routing extends View {
 
   /**
    * Render `#requests-wrap` with `#requests-list` and `Scrollbar.vertical("requests-list")`.
+   * `fromChild` marks the retained RequestsView caller: the rows it builds get
+   * click handlers whose event cx belongs to the child, so those must only
+   * confirm a parent wake-up through a known Routing cx (see notifyRoot). The
+   * inline caller leaves it false and keeps the real parent cx fallback.
    * @param {any} [opts]
    */
   renderRequestsSection(opts = null) {
@@ -1370,8 +1658,9 @@ export default class Routing extends View {
     const g = opts?.g || this.geometry();
     const now = opts?.now ?? Date.now();
     const reqState = opts?.reqState || this.requestsFilterState();
+    const fromChild = Boolean(opts?.fromChild);
     const { showRowSourceBar, activeFilter, inFlight, recent, hasFilter } = reqState;
-    const rowCtx = { t, pal, sf, g, now, showRowSourceBar };
+    const rowCtx = { t, pal, sf, g, now, showRowSourceBar, fromChild };
     /** @type {import("gpui-kit").Element[]} */
     const listRows = [];
     for (const r of inFlight) listRows.push(this.renderRequestRow(r, rowCtx));
@@ -1397,11 +1686,14 @@ export default class Routing extends View {
         if (typeof this._asyncCx?.timer?.after === "function") {
           try {
             this._asyncCx.timer.after(0, (/** @type {any} */ cx3) => {
-              if (this._closed) return;
-              this.notifyStage(cx3);
-              this.notifyRequests(cx3);
+              // Force a fresh visibility read: a cached miss (up to 250ms old)
+              // must not drop a repaint for a panel that is visible right now.
+              if (this._closed || !this.readVisibility(true).panelVisible) return;
+              // Reuse the single ordered flush: release failed Stage/Requests
+              // children first, then wake the parent exactly once. A failed
+              // flush keeps _stageDirtyOnShow set for the next attempt.
+              if (this.notifyAll(cx3)) this._stageDirtyOnShow = false;
             });
-            this._stageDirtyOnShow = false;
           } catch (_) {}
         }
       }
@@ -1425,7 +1717,7 @@ export default class Routing extends View {
     } = reqState;
     const list = this._requestsEntity
       ? this._requestsEntity
-      : this.renderRequestsSection({ t, pal, sf, g, bare, now, reqState: { ...reqState, filterLabelShown } });
+      : this.renderRequestsSection({ t, pal, sf, g, bare, now, fromChild: false, reqState: { ...reqState, filterLabelShown } });
 
     const cliCtrl = this.cliControlState();
     const rawRemote = this.safeHeaderTargetLabel();
