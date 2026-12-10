@@ -29,7 +29,7 @@ English · [简体中文](README.zh-CN.md)
 
 ## Quick Start
 
-Requires [Herdr](https://herdr.dev) 0.1.19 or newer and a Magpie gateway on `127.0.0.1:3425` (or a remote host connected through `herdr-core`). You can also try the full panel offline with Demo mode below.
+Requires [Herdr](https://herdr.dev) 0.1.19 or newer and a Magpie gateway on `127.0.0.1:3425` (or a remote host connected through `herdr-core`). You can also preview the panel offline with Demo mode below.
 
 ### 1. Install
 
@@ -49,22 +49,22 @@ The installer uses the same config directory order as `herdr-app`: `$HERDR_APP_H
 
 ### 2. Switch to the `Magpie` Layout
 
-Press `Ctrl+Shift+L` in Herdr (or open **Settings -> Look -> Layout** and select **Magpie**), then click **Routing** in the top-right tab bar.
+On a fresh install while Herdr is running, the installer switches to the `Magpie` layout automatically (pass `--no-switch` or set `HERDR_MAGPIE_NO_SWITCH=1` to keep your current layout). To switch manually at any time, press `Ctrl+Shift+L` in Herdr (or open **Settings -> Look -> Layout** and select **Magpie**), then click **Routing** in the top-right tab bar.
 
 > [!TIP]
-> **Offline Demo Mode**: Write `{"demo": true}` to `~/.config/herdr-app/mods/routing/config.json` to preview the routing stage, quota cards, and request stream locally without a running gateway or credentials.
+> **Offline Demo Mode**: Write `{"demo": true}` to `~/.config/herdr-app/mods/routing/config.json` (`%USERPROFILE%\.config\herdr-app\mods\routing\config.json` on Windows, saved as BOM-free UTF-8) to preview the routing stage interface, quota cards, and request list locally without a running gateway or credentials.
 
 ## Features
 
 - **Live Routing Stage**: Watch active requests travel from each client agent to the selected upstream account. When Magpie forwards a request, an outbound pulse travels along the curve and glows softly while tokens stream back. If an upstream attempt fails, the target node flashes red and the route hops to the next fallback account before returning on completion.
-- **Quick Model & Effort Switching**: Right-click any left-side client pill (or click `⋯`) to switch that agent's active model or reasoning effort directly from the panel, both locally and over `herdr-core` loopback tunnels.
+- **Quick Model & Effort Switching**: Right-click any CLI-configurable client pill on the left (or click `⋯`) to switch its active model or reasoning effort directly from the panel. Available under **Localhost** and **Herdr Host** (on remote hosts via `herdr-core`) when using default port `3425` or an auto-discovered `gateway.json` port on a target machine with the `magpie` CLI installed; not supported for `Direct URL` targets or instances configured with a manual custom port.
 - **Multi-Account Quota Monitor**: Ships with 236 built-in client and provider icons, green/gold/red remaining-quota bars, dual-window summary badges when collapsed (such as `71% · 96%`), expandable per-account breakdowns, and persistent drag-to-reorder.
-- **Request Inspector & Privacy Redaction**: Tracks active/recent counts, prompt-cache hit rate, and post-TTFT `tok/s` generation speed. Expand any row to inspect per-try HTTP status codes, click stage pills, inline tags, or conversation color bars to filter the list, and toggle `Masked` / `Shown` to redact account names, custom tags, and non-loopback hosts for screenshots.
+- **Request Inspector & Privacy Redaction**: The list header counts `active`, `recent`, and `err` requests (click `active` or `err` to filter), while each request row shows duration, prompt-cache hit rate, and post-TTFT `tok/s` generation speed. Expand any row to inspect per-try HTTP status codes, click stage pills, inline tags, or conversation color bars to filter the list, and toggle `Masked` / `Shown` to redact account names, custom tags, and non-loopback hosts for screenshots.
 - **Per-Space Herdr Sheet Layout**: Includes the `Magpie` layout with per-Space sidebar memory, narrow-rail folding, and automatic width budgeting for compact windows. Runs as pure QuickJS ESM with zero `node_modules`.
 
 ### Flow Themes
 
-Hover over the routing stage card's bottom-right corner to switch animation styles live (persisted automatically, or configurable via `"stageStyle"`):
+Hover over the routing stage card's bottom-right corner to switch animation styles live (saved in Herdr local storage, or pinned via `"stageStyle"` in `config.json`):
 
 - **`Minimal` (default)**: Clean breathing Bezier curves with zero continuous frame-timer overhead while idle.
 - **`Stream`**: Directional fiber-optic light pulses traveling along active routes.
@@ -74,11 +74,11 @@ Hover over the routing stage card's bottom-right corner to switch animation styl
 
 Click the gateway selector in the top-right split control at any time (even while offline) to add or switch Magpie targets:
 
-- **Localhost** (`127.0.0.1:3425`, default): Connects to your local Magpie gateway and auto-discovers custom local ports from `gateway.json` and providers from `~/.config/magpie/providers.json`.
-- **Herdr Host** (`herdr-core`): Forwards gateway traffic, quota checks, and CLI model switches through `herdr-core` to a registered remote machine without exposing port `3425` on the network. Registered machines from `hc machine ls` appear as one-click chips; enter an optional custom port or URL when running multiple gateways on one host.
+- **Localhost** (`127.0.0.1:3425`, default): Connects to your local Magpie gateway, auto-discovers custom local ports from `gateway.json`, and reads custom provider icons from `providers.json` in your Magpie config directory (`$XDG_CONFIG_HOME/magpie`, defaulting to `~/.config/magpie` on macOS/Linux or `%USERPROFILE%\.config\magpie` on Windows).
+- **Herdr Host** (`herdr-core`): Forwards gateway traffic, quota checks, and remote CLI model switches through `herdr-core` to a registered remote machine without exposing port `3425` on the network. Registered machines from `hc machine ls` appear as one-click chips; leave the port blank to auto-discover the remote `gateway.json` port, or enter a custom port or URL when running multiple gateways on one host.
 - **Direct URL** (`http://` or `https://`): Connects directly to a LAN or tunnel address. Non-loopback hostnames and IPs are hidden automatically in `Masked` mode.
 
-Panel changes save automatically to `~/.config/herdr-app/mods/routing/config.json` (`%USERPROFILE%\.config\herdr-app\mods\routing\config.json` on Windows). You can also copy `config.example.json` and edit it directly:
+Adding, removing, or switching gateway targets saves automatically to `~/.config/herdr-app/mods/routing/config.json` (`%USERPROFILE%\.config\herdr-app\mods\routing\config.json` on Windows), while animation style, quota fold/reorder state, and notification mute state are saved in Herdr local storage. You can also copy `config.example.json` and edit `config.json` directly:
 
 ```json
 {
@@ -97,34 +97,33 @@ Panel changes save automatically to `~/.config/herdr-app/mods/routing/config.jso
       "baseUrl": "http://127.0.0.1:3425"
     }
   ],
-  "stageStyle": "minimal",
   "backgroundPolling": "all",
   "demo": false
 }
 ```
 
-- `stageStyle`: `"minimal"` (default), `"stream"`, or `"magpie"`.
-- `backgroundPolling`: `"all"` (default), `"quota"`, or `"off"` while the panel is hidden.
+- `stageStyle` (optional): `"minimal"` (default), `"stream"`, or `"magpie"`. When explicitly set in `config.json`, this value is applied on every startup and overrides the last style chosen in the panel.
+- `backgroundPolling`: `"all"` (default), `"quota"`, or `"off"` while the panel is hidden. Background polling runs only when the Herdr window is visible and bottom-bar notifications are set to `Alerts` (pausing automatically when switched to `Muted`).
 - **Windows UTF-8 note**: Windows PowerShell 5.1 `Set-Content -Encoding UTF8` writes a UTF-8 BOM that breaks JSON parsing. Edit `config.json` in a BOM-free UTF-8 editor, or create a new file with `[IO.File]::WriteAllText($path, $json, (New-Object Text.UTF8Encoding $false))`.
 
 ## In-Panel Updates
 
-When a new release is available, a blue dot appears next to **Magpie** in the panel header. Hover over **Magpie** to see your current version, then hover over the version label to reveal the update pill:
+When a new release is available, a blue dot appears next to **Magpie** in the panel header. Hover over **Magpie** to see your current version, then hover over the version label to reveal the version pill:
 
-- Click the pill to download the release archive from GitHub, verify its `sha256` checksum, and hot-reload the panel while keeping your `config.json`, quota fold states, and custom account order.
-- Hover over the pill to read recent release notes or open the full changelog in your browser.
-- Automatic checks run at most once every 6 hours via a single unauthenticated `HEAD` request to GitHub `releases/latest` (disabled when `"demo": true`).
+- Click the pill when an update is ready to download the release archive from GitHub, verify its `sha256` checksum, and hot-reload the panel while keeping your `config.json`, quota fold states, and custom account order. When no update is pending, clicking the pill checks for updates manually.
+- Hover over the version label or pill to fetch recent release notes from GitHub Releases on demand, or click the link in the card to open the GitHub Releases page in your browser.
+- After a successful check, automatic re-checks run at most once every 6 hours via an unauthenticated `HEAD` request to GitHub `releases/latest` (retrying with 2 to 60 minute backoff after network failures, and disabled when `"demo": true`). No user data is ever uploaded.
 
 ## Development
 
-To install from a local checkout or run the verification suite:
+Running the verification suite requires Node.js 22 or newer (`release-check.sh --ci` already runs the full unit test suite):
 
 ```bash
 git clone https://github.com/dorokuma/herdr-magpie.git
 cd herdr-magpie
 ./install.sh                                       # macOS / Linux (use .\install.ps1 on Windows)
-HM_REQUIRE_UPDATERS=1 node --test tests/*.test.mjs # Offline unit & updater matrix tests
-bash scripts/release-check.sh --ci                 # Syntax, JSON, QuickJS purity, and doc checks
+bash scripts/release-check.sh --ci                 # Syntax, JSON, QuickJS purity, docs, and full unit tests
+HM_REQUIRE_UPDATERS=1 node --test tests/*.test.mjs # Run offline unit & updater matrix tests standalone
 ```
 
 ## License
