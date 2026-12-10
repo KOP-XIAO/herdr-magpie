@@ -8,20 +8,18 @@
 
 # herdr-magpie
 
-**Watch your LLM requests fly: live routing topology, quota monitor & request inspector for [Herdr](https://herdr.dev).**
+**Live LLM routing topology, multi-account quota monitor, and request inspector for [Herdr](https://herdr.dev).**
 
 [![Release](https://img.shields.io/github/v/release/dorokuma/herdr-magpie?style=flat-square&labelColor=18181b&color=34d399)](https://github.com/dorokuma/herdr-magpie/releases)
 [![Herdr Layout & Mod](https://img.shields.io/badge/herdr-layout%20%26%20mod-5e95d7?style=flat-square&labelColor=18181b)](https://herdr.dev)
 [![GPUI Native](https://img.shields.io/badge/GPUI-native-d4b06a?style=flat-square&labelColor=18181b)](https://gpui-kit.com)
 [![License: MIT](https://img.shields.io/badge/license-MIT-a1a1aa?style=flat-square&labelColor=18181b)](LICENSE)
 
-[Quick Start](#quick-start) · [Highlights](#highlights) · [Offline Demo](#offline-demo) · [State Machine](#how-the-flight-state-machine-works)
+[Quick Start](#quick-start) · [Highlights](#highlights) · [Offline Demo](#offline-demo) · [State Machine](#how-the-flight-state-machine-works) · [Configuration](#configuration--reference)
 
 English · [简体中文](README.zh-CN.md)
 
 </div>
-
----
 
 <div align="center">
   <img src="preview.png" width="100%" alt="herdr-magpie preview" />
@@ -31,48 +29,48 @@ English · [简体中文](README.zh-CN.md)
 
 | | |
 | --- | --- |
-| **Adaptive Topology & Flow Themes**<br>Adaptive stage card height, client icons on agent pills, active-route spotlighting, and 3 switchable flow themes (`Minimal` default, `Stream`, `Magpie`). | **Multi-Account Quotas**<br>87 bundled brand icons, green/gold/red remaining-% bars, folded `71% · 96%` short·long readings (or one icon-led pair per model family), every account listed and drag-to-reorder kept. |
-| **Cache Hit & Smart `tok/s`**<br>One `Requests` header counts `active · recent`, `· 99% cached` prompt-cache rate, post-completion `tok/s` excluding TTFT (falling back to end-to-end on short tails), per-try HTTP status cards, and minimal 3px textless conversation color bars (auto-hidden for a single conversation) across concurrent threads. | **Interactive Focus & Privacy**<br>Hover to spotlight connections, click stage pills or conversation color bars to lock and filter the request feed, one-click `Masked` / `Shown` account privacy. |
-| **Space-Aware Herdr Sheet Layout**<br>First-class `Magpie` layout card in Settings → Look, built on Herdr's `v0.1.20` Sheet (rounded `sheet`, `sheet-side` / `sheet-pane`, `bare: true` panels). `tabs-routing` remembers the sidebar per Space, folds or hides it, and adapts to narrow windows. | **Zero-Dep & Self-Updating**<br>Pure ESM, no `node_modules`; in-panel one-click update with `sha256` verify; zero-network offline Demo mode. |
+| **Adaptive Topology & Flow Themes**<br>Stage height scales automatically with active rows, agent pills render client icons and quick model/effort menus, active routes highlight on hover or flight, and three flow themes (`Minimal` default, `Stream`, `Magpie`) switch live. | **Multi-Account Quota Monitor**<br>Bundles 236 agent and provider icons (146 color `64x64` PNGs and 90 monochrome SVGs), green/gold/red remaining-percentage bars, compact dual-window summaries (`71% · 96%` or per-family icon pairs when collapsed), full account listings, and persistent drag-to-reorder. |
+| **Cache Hit Rate & Post-TTFT `tok/s`**<br>A single `Requests` header tracks `active · recent` counts and `· 99% cached` prompt-cache hit rate. Rows display post-completion `tok/s` excluding TTFT (falling back to end-to-end throughput on short tails), compact `kind` chips, expandable per-try HTTP status cards, and 3px textless conversation color bars across concurrent threads (auto-hidden when only one conversation is active). | **Interactive Filtering & Privacy**<br>Hover to spotlight connected wires, click stage pills, inline detail tags, or 3px conversation color bars to filter the request stream, and toggle `Masked` / `Shown` mode with one click to redact account identifiers, custom diagnostic tags, and non-loopback endpoints. |
+| **Space-Aware Herdr Sheet Layout**<br>Ships a dedicated `Magpie` layout option in `Settings -> Look`, built on Herdr's `v0.1.20` Sheet architecture (rounded `sheet`, `sheet-side` / `sheet-pane`, and `bare: true` panels). `tabs-routing` remembers sidebar state per Space, folds to a rail or hides completely, and adapts to narrow windows. | **Zero Dependencies & Self-Updating**<br>Runs as pure QuickJS ESM with zero `node_modules`. Includes in-panel one-click updates verified by `sha256` checksum and a zero-network offline Demo mode. |
 
 ## Switchable Flow Themes
 
-Hover over the routing stage card to reveal the bottom-right theme pill and switch animation styles live (saved in `localStorage`, or set `"stageStyle"` in `~/.config/herdr-app/mods/routing/config.json`):
+Hover over the routing stage card to reveal the bottom-right theme button and switch animation styles live. Your selection persists in `localStorage` and can also be set via `"stageStyle"` in `~/.config/herdr-app/mods/routing/config.json`:
 
-- **`Minimal` *(default)***: Clean breathing S-curves with zero extra frame-loop overhead.
-- **`Stream`**: Glowing optical-fiber beam gliding along active routes.
-- **`Magpie`**: Animated miniature magpies carrying packets along the curve.
+- **`Minimal` (default)**: Clean breathing Bezier curves with zero continuous frame-timer overhead while idle.
+- **`Stream`**: Directional optical-fiber light pulses traveling along active routes.
+- **`Magpie`**: Animated miniature magpies carrying request packets along the route curve.
 
 ## Quick Start
 
-You need [Herdr](https://herdr.dev) **>= 0.1.19** (the `Magpie` layout uses Herdr's `v0.1.20` Sheet architecture) and a Magpie gateway on `127.0.0.1:3425` — or point the mod at a remote host through `herdr-core`, or just open the offline Demo below.
+Requires [Herdr](https://herdr.dev) **>= 0.1.19** (`Magpie.json` uses Herdr's `v0.1.20` Sheet layout) and a Magpie gateway listening on `127.0.0.1:3425`. You can also forward traffic to a remote host through `herdr-core`, or enable the offline Demo mode below.
 
 ### 1. Install
 
-**macOS / Linux** — paste into a terminal:
+**macOS / Linux** (run in a terminal):
 
 ```bash
 curl -fsSL https://dorokuma.github.io/hm | bash
 ```
 
-**Windows** — paste into PowerShell (native Windows PowerShell, not WSL):
+**Windows** (run in native Windows PowerShell, not WSL):
 
 ```powershell
 irm https://dorokuma.github.io/hm.ps1 | iex
 ```
 
-Prefer a clone instead? See [What's Included & Local Development](#whats-included--local-development).
+To install from a local Git checkout instead, see [Project Layout & Local Development](#project-layout--local-development).
 
-The installer resolves Herdr's config directory the way `herdr-app` itself does: `$HERDR_APP_HOME` when set, else `$XDG_CONFIG_HOME/herdr-app`, else `~/.config/herdr-app` on Linux and macOS or `%USERPROFILE%\.config\herdr-app` on Windows. If your Herdr runs on the Windows host, run the PowerShell installer there — running `install.sh` inside WSL only installs for a Herdr that itself runs inside WSL.
+The installer resolves Herdr's configuration directory using the same precedence as `herdr-app`: `$HERDR_APP_HOME` if set, then `$XDG_CONFIG_HOME/herdr-app`, falling back to `~/.config/herdr-app` on Linux/macOS or `%USERPROFILE%\.config\herdr-app` on Windows. When Herdr runs natively on Windows, run the PowerShell installer on the Windows host; running `install.sh` inside WSL installs only into the WSL environment.
 
 ### 2. Switch to the `Magpie` Layout
 
-Press `Ctrl+Shift+L` inside Herdr (or open **Settings → Look → Layout** and click **Magpie**), then click the **Routing** button in the top-right tab bar.
+Press `Ctrl+Shift+L` in Herdr (or open **Settings -> Look -> Layout** and select **Magpie**), then click **Routing** in the top-right tab bar.
 
-<a name="offline-demo"></a>
+<a id="offline-demo"></a>
 
 > [!TIP]
-> **Offline Demo Mode** — set `{"demo": true}` in `~/.config/herdr-app/mods/routing/config.json` to render the complete stage with zero network and zero credentials.
+> **Offline Demo Mode**: Write `{"demo": true}` to `~/.config/herdr-app/mods/routing/config.json` to preview the full topology stage, quota cards, and request inspector with zero network traffic and zero credentials.
 
 ## How the Flight State Machine Works
 
@@ -80,64 +78,54 @@ Press `Ctrl+Shift+L` inside Herdr (or open **Settings → Look → Layout** and 
 flowchart LR
     W["wait"] -->|"assigned try"| O["out"]
     O --> H["held / waitDone"]
-    H -->|"status ≥ 400 & next seat"| R["retry"]
+    H -->|"status >= 400 & next seat"| R["retry"]
     R --> H
     H -->|"done / terminal error"| B["back"]
     B --> A["away"]
 ```
 
-- **`wait` → `out`**: Magpie assigns the request to an upstream account (`r.tries[i]`); an outbound pulse glides along the S-curve to the target seat.
-- **`held` / `waitDone`**: the wire breathes with GPUI's `.loop("opacity")` while upstream generates (`tr.done`).
-- **`retry`**: a `status >= 400` attempt with a next seat shakes the failed pill, flashes `#e26a6a`, and dives back to the next seat, where it is `held` again.
-- **`back` → `away`**: `r.done` or a terminal error sends the return pulse home; once it lands, the wire fades out.
+- **`wait` -> `out`**: Magpie assigns the request to an upstream account (`r.tries[i]`), launching an outbound pulse along the S-curve toward the target seat.
+- **`held` / `waitDone`**: While upstream generates tokens (`!tr.done`), the active wire pulses smoothly via GPUI's `.loop("opacity")`.
+- **`retry`**: If an attempt returns `status >= 400` and a fallback seat is assigned, the failed pill shakes and flashes `#e26a6a` before the pulse arcs to the next seat and re-enters `held`.
+- **`back` -> `away`**: When `r.done` arrives or a terminal error occurs, a return pulse travels back to the caller pill and the wire fades out upon arrival.
 
-## More Details
+## Configuration & Reference
 
 <details>
-<summary><b>Updating &amp; Auto-Check Schedule</b></summary>
+<summary><b>In-Panel Updates &amp; Auto-Check Schedule</b></summary>
 
-A blue dot on **Magpie** signals a known update. Hover over **Magpie** to see the
-installed version, then move onto the version number to reveal the clickable
-**`↑ vX.Y.Z`** pill. Click it to install a known update or check GitHub when no
-update is known. Pause over the pill to see recent release notes and open the full
-notes in your browser. An update downloads the release from GitHub, verifies its
-`sha256`, and reloads the panel in Herdr. Your `mods/routing/config.json`, fold
-state, and row order are preserved.
+A blue indicator dot next to **Magpie** signals an available release. Hover over **Magpie** to view the installed version, then hover over the version label to reveal the **`↑ vX.Y.Z`** action pill:
 
-The mod looks for a release:
+- **Click the pill** to install a discovered update, or trigger an immediate GitHub check when no update is cached.
+- **Hover over the pill** to preview recent release notes and open the full changelog in your browser.
+- **Atomic apply**: Installing an update downloads the release archive from GitHub, verifies its `sha256` digest, and reloads the panel in Herdr while preserving `mods/routing/config.json`, quota fold states, and custom account order.
 
-- when the panel starts, if its last look is more than 6 hours old (a known
-  update shows at once from the kept answer, without asking again);
-- every 6 hours while it runs, by the wall clock, so a laptop that slept is
-  checked as it wakes;
-- again after a look that failed: after 2, 10 and 30 minutes, then hourly, and
-  as soon as the gateway is reachable again.
+Automatic update checks run on the following schedule:
 
-A look is one `HEAD` request to `github.com/dorokuma/herdr-magpie/releases/latest`
-from your own machine. Nothing is sent, no token is used, and demo mode never
-looks.
+- **Panel startup**: Runs a check only if the last check timestamp is older than 6 hours. Any previously discovered update renders immediately from the cached result without issuing an extra network request.
+- **Periodic wall-clock interval**: Re-checks every 6 hours by system wall-clock time, so waking a machine from sleep triggers an overdue check right away.
+- **Failure backoff**: Retries failed checks after 2, 10, and 30 minutes, then hourly, and retries immediately whenever gateway connectivity recovers.
 
-The top-bar sync button refreshes trace and quota data. The single-arrow button
-in **Agent Quota** refreshes only quotas and updates the quota timestamp.
+Each update check sends a single unauthenticated `HEAD` request to `github.com/dorokuma/herdr-magpie/releases/latest` directly from your machine without uploading telemetry or tokens. Demo mode disables update checks completely.
 
-Older installs without the update pill can run the two install lines above once.
+In the panel header, the top-bar sync button refreshes both request traces and quotas, whereas the single-arrow button inside **Agent Quota** refreshes quotas alone and updates the quota timestamp. Installations predating the in-panel updater can upgrade once using the one-line install command above.
 
 </details>
 
 <details>
 <summary><b>Multi-Gateway Switcher &amp; Remote Host Configuration</b></summary>
 
-By default, `herdr-magpie` connects to `http://127.0.0.1:3425` on your local machine and reads `~/.config/magpie/providers.json` to discover your installed providers.
+By default, `herdr-magpie` connects to `http://127.0.0.1:3425` and reads `~/.config/magpie/providers.json` to discover configured providers.
 
-Click the gateway switcher in the top-bar **22px native split control** (status dot + active hostname + `chevron-down` integrated seamlessly with the circular dual-arrow `sync` button; dot is green when online, gray when offline, red on config error, with no redundant `:port` suffix) at any time (even while offline or when `config.json` needs repair) to switch or add gateways directly in the panel:
+Click the gateway selector inside the top-bar **22px native split control** (combining the status dot, active hostname without redundant `:port` suffixes, `chevron-down`, and the circular dual-arrow `sync` button; green when online, gray when offline, red on config errors) at any time, including while offline or when `config.json` needs repair, to switch or add targets:
 
-- **Localhost** (`127.0.0.1:3425`, built-in) — connects to the local Magpie gateway and auto-discovers non-default loopback ports from `gateway.json`.
-- **Herdr Host** (`herdr-core`) — forwards gateway polling, quota queries, and `gateway.json` / `providers.json` discovery through `herdr-core` to a registered remote machine without exposing port `3425`. Inside the compact, focus-highlighted **Herdr Host** add form, an optional `Port / URL` field lets you leave it blank to auto-discover remote `gateway.json` or enter a port (e.g. `4525` / `:4525`) or full URL to manage multiple Magpie instances on the same remote machine; registered hosts from `hc machine ls --json` also appear as one-click quick-add chips.
-- **Direct URL** (`http://` or `https://`) — connects directly to a LAN or tunnel Magpie endpoint (`host:port` or full URL). Non-loopback URLs and hostnames are automatically redacted while `Masked` privacy is enabled.
+- **Localhost** (`127.0.0.1:3425`, built-in): Connects to the local Magpie gateway and auto-discovers non-default loopback ports from `gateway.json`.
+- **Herdr Host** (`herdr-core`): Tunnels gateway polling, quota queries, and `gateway.json` / `providers.json` discovery through `herdr-core` to a registered remote machine without exposing port `3425`. Leave the optional `Port / URL` field blank to auto-discover the remote `gateway.json`, or enter a custom port (such as `4525` or `:4525`) or full URL to manage multiple Magpie instances on the same host. Registered machines from `hc machine ls --json` appear as one-click quick-add chips.
+- **Direct URL** (`http://` or `https://`): Connects directly to a LAN or tunnel endpoint (`host:port` or full URL). Enabling `Masked` mode automatically redacts non-loopback hostnames and IP addresses.
 
-Changes made in the switcher are saved atomically to `mods/routing/config.json` while preserving other top-level settings (`stageStyle`, `backgroundPolling`, `demo`). Legacy single-target configs (`"remote"` / `"baseUrl"` without `"gateways"`) migrate automatically while keeping `Localhost` selectable.
+Edits made through the switcher write atomically to `mods/routing/config.json` while preserving `stageStyle`, `backgroundPolling`, and `demo`. Legacy single-target configurations (`"remote"` or `"baseUrl"` without `"gateways"`) migrate automatically while keeping `Localhost` selectable.
 
-You can also edit `~/.config/herdr-app/mods/routing/config.json` manually (copy from `config.example.json` first if needed):
+You can also edit `~/.config/herdr-app/mods/routing/config.json` manually (copying from `config.example.json` if starting fresh):
 
 ```bash
 cp ~/.config/herdr-app/mods/routing/config.example.json \
@@ -169,24 +157,22 @@ cp ~/.config/herdr-app/mods/routing/config.example.json \
 }
 ```
 
-When `"remote"` connects to `127.0.0.1:3425` (or `localhost:3425` / `[::1]:3425`) on that remote host, right-clicking an agent pill to switch model or reasoning effort also executes `magpie` CLI commands on that remote host through `herdr-core`. `config.json` also supports `"backgroundPolling": "all" | "quota" | "off"` (default `"all"`) to control polling while the panel is hidden.
+When `"remote"` points to a loopback endpoint (`127.0.0.1:3425`, `localhost:3425`, or `[::1]:3425`) on that remote host, right-clicking an agent pill (or clicking `⋯`) to change its model or reasoning effort also executes `magpie` CLI commands remotely through `herdr-core`. Set `"backgroundPolling"` to `"all"` (default), `"quota"`, or `"off"` to control background refreshes while the panel is hidden.
 
-On Windows, the config file lives at `%USERPROFILE%\.config\herdr-app\mods\routing\config.json`. In PowerShell, write it as a single BOM-free UTF-8 line (PowerShell 5.1 `Set-Content -Encoding UTF8` writes a UTF-8 BOM that breaks JSON parsing, and multi-line Here-Strings are error-prone to paste):
+On Windows, the configuration file defaults to `%USERPROFILE%\.config\herdr-app\mods\routing\config.json` (or `mods\routing\config.json` inside `HERDR_APP_HOME` / `XDG_CONFIG_HOME\herdr-app` when overridden). Because Windows PowerShell 5.1 `Set-Content -Encoding UTF8` prepends a UTF-8 BOM that breaks JSON parsing, write new files as BOM-free UTF-8:
 
 ```powershell
 [IO.File]::WriteAllText("$env:USERPROFILE\.config\herdr-app\mods\routing\config.json", '{"remote":"my-remote-machine","label":"my-remote-machine · 127.0.0.1:3425","baseUrl":"http://127.0.0.1:3425","demo":false}', (New-Object Text.UTF8Encoding $false))
 ```
 
-Note: the path `%USERPROFILE%\.config\herdr-app\mods\routing\config.json` applies only to the default install directory. If you have set `HERDR_APP_HOME` or `XDG_CONFIG_HOME` (see the path-priority rules in the Install section above), write to `mods\routing\config.json` under the corresponding install directory instead.
-
-Note: `WriteAllText` replaces the entire `config.json` — use it only when creating a new configuration or intentionally overwriting the whole file. If the file already contains other fields such as `stageStyle`, edit the original file directly so your existing settings are preserved.
+`WriteAllText` overwrites the entire `config.json` file; use it only when creating a fresh configuration. If your file already defines fields such as `stageStyle` or `gateways`, edit the existing file directly in a UTF-8 editor without BOM.
 
 </details>
 
-<a id="whats-included--local-development"></a>
+<a id="project-layout--local-development"></a>
 
 <details>
-<summary><b>What's Included &amp; Local Development</b></summary>
+<summary><b>Project Layout &amp; Local Development</b></summary>
 
 ```text
 herdr-magpie/
@@ -194,39 +180,39 @@ herdr-magpie/
 │   ├── logo-dark.svg               # Logo for GitHub dark mode
 │   └── logo-light.svg              # Logo for GitHub light mode
 ├── layouts/
-│   ├── Magpie.json                 # Herdr v0.1.20 Sheet layout with a bare Routing side panel
+│   ├── Magpie.json                 # Herdr v0.1.20 Sheet layout with bare Routing side panel
 │   ├── Magpie.svg                  # Vector layout preview thumbnail
 │   └── Magpie.png                  # Raster layout preview thumbnail for Settings -> Look
 ├── mods/
 │   ├── routing/
 │   │   ├── main.js                 # Root View, top-bar 22px split control, and request list shell
 │   │   ├── gateway.js              # Multi-gateway config, discovery, hc forwarding, and demo loader
-│   │   ├── popovers.js             # Gateway switcher, focus-highlighted add form, agent & hover popovers
+│   │   ├── popovers.js             # Gateway switcher, add-host form, agent menu, and hover popovers
 │   │   ├── quota.js                # Agent Quota panel, model-family pairs, fold/drag persistence
-│   │   ├── requests.js             # Request rows, 3px conversation bars, expanded trace & Copy summary
-│   │   ├── stage.js                # Adaptive topology stage, Bézier wires, and flight animations
+│   │   ├── requests.js             # Request rows, kind/tag filters, 3px conversation bars, trace details
+│   │   ├── stage.js                # Adaptive topology stage, Bezier wires, and flight animations
 │   │   ├── updater.js              # GitHub release check, release-notes cache, and sha256 self-update
-│   │   ├── utils.js                # Shared constants, palette/source helpers, URL validation, redaction
+│   │   ├── utils.js                # Theme palettes, icon/source resolvers, URL validation, redaction
 │   │   ├── mod.json                # Herdr mod manifest
 │   │   ├── VERSION                 # Shipped mod version metadata
 │   │   ├── route.svg               # Routing node-split icon
-│   │   ├── config.example.json     # Optional local/remote Magpie gateway configuration
-│   │   ├── demo.json               # Synthetic fixture for offline previews and screenshots
-│   │   └── icons/                  # 87 bundled brand icons (SVG + 64x64 PNG) and UI SVGs (sync, chevron-down, server, etc.)
+│   │   ├── config.example.json     # Sample local/remote Magpie gateway configuration
+│   │   ├── demo.json               # Synthetic fixture for offline Demo mode and screenshots
+│   │   └── icons/                  # 236 agent/provider icons (146 64x64 PNGs + 90 mono SVGs) & UI glyphs
 │   └── tabs-routing/
-│       ├── main.js                 # Sheet tab bar with per-space panel toggles & narrow-window budget
+│       ├── main.js                 # Sheet tab bar with per-Space panel toggles & narrow-window budget
 │       ├── sidebar.js              # Sidebar rail/hide modes, width memory & left-margin linkage
 │       ├── mod.json                # Herdr tabs-routing mod manifest
-│       ├── foot-left.svg           # Active tab's lower-left inverse-corner foot
-│       ├── foot-right.svg          # Active tab's lower-right inverse-corner foot
-│       └── win-*.svg               # Self-contained window control icons
-├── tests/                          # node --test tests/*.test.mjs
-├── scripts/release-check.sh        # Release gate
-├── install.sh                      # One-step installer & verifier (Linux & macOS)
-└── install.ps1                     # One-step installer & verifier (Windows)
+│       ├── foot-left.svg           # Active tab lower-left inverse-corner foot
+│       ├── foot-right.svg          # Active tab lower-right inverse-corner foot
+│       └── win-*.svg               # Window control icons
+├── tests/                          # Offline & live verification suites (node --test)
+├── scripts/release-check.sh        # CI & release integrity gate
+├── install.sh                      # Installer & verifier for Linux and macOS
+└── install.ps1                     # Installer & verifier for Windows PowerShell
 ```
 
-Clone and run `./install.sh` (copies `layouts/` and `mods/` into `~/.config/herdr-app` and validates both mods with `herdr-app check`):
+Clone the repository and run `./install.sh` on Linux/macOS (copies `layouts/` and `mods/` into Herdr's config directory and runs `herdr-app check` when available):
 
 ```bash
 git clone https://github.com/dorokuma/herdr-magpie.git
@@ -235,7 +221,7 @@ chmod +x install.sh
 ./install.sh
 ```
 
-On Windows, clone the same way and run the PowerShell installer (into `%USERPROFILE%\.config\herdr-app`):
+On Windows, run the PowerShell installer from a local checkout:
 
 ```powershell
 git clone https://github.com/dorokuma/herdr-magpie.git
@@ -243,7 +229,12 @@ cd herdr-magpie
 .\install.ps1
 ```
 
-Run the offline test suite with `node --test tests/*.test.mjs`.
+Run the full offline test and release-quality suite locally:
+
+```bash
+HM_REQUIRE_UPDATERS=1 node --test tests/*.test.mjs
+bash scripts/release-check.sh --ci
+```
 
 </details>
 
