@@ -22,6 +22,7 @@ import {
   hueOf, rgba, statusPalette, surfaceTokens, isLightTheme,
   normalizeSourceId, matchesRouteTag, formatRouteTagLabel,
   fmtTokValue, fmtMsValue, fmtElapsedValue, toksPerSValue, cacheHitValue,
+  fmtUsageTok, fmtUsageCost, fmtIntCommas, usageDayKey,
   redactDiagnosticText, nonLoopbackGatewayHost, nonLoopbackProviderHost,
   parseDirectGatewayUrl,
 } from "./utils.js";
@@ -212,6 +213,12 @@ export default class Routing extends View {
     /** @type {Record<string, any>} */
     this.quotas = {};
     this.quotasAt = 0;
+    this.todayUsage = null;
+    this.todayUsageAt = 0;
+    this.usageInFlight = null;
+    this.usageFetchSeq = 0;
+    this.usageLastAttemptAt = 0;
+    this.usageUnsupportedUntil = 0;
     this.quotaOpen = false;
     this.quotaBusy = false;
     this.brandStage = "";
@@ -557,6 +564,11 @@ export default class Routing extends View {
     // blocked by a stale quotaInFlight/quotaBusy (mirrors switchTarget).
     this.quotaInFlight = null;
     this.quotaBusy = false;
+    // The same retirement for the optional Today-usage probe: bump the
+    // sequence so no old reply can overwrite fresh state, and drop the handle
+    // so a restarted loop is not blocked by a stale usageInFlight.
+    this.usageFetchSeq = (this.usageFetchSeq || 0) + 1;
+    this.usageInFlight = null;
     if (this._closed || this.demo || checking?.()) return false;
     const hostCx = this._pollCx || cx || this._asyncCx;
     const wantTrace = Boolean(this._livePolling || this._bootPollingRequested);
@@ -585,6 +597,14 @@ export default class Routing extends View {
     this._agentMenuInflight?.clear();
     this.pollEpoch = (this.pollEpoch || 0) + 1;
     this.quotaPollEpoch = (this.quotaPollEpoch || 0) + 1;
+    // Same retirement for the Today-usage probe: no late reply may refill
+    // state or redraw after close().
+    this.usageFetchSeq = (this.usageFetchSeq || 0) + 1;
+    this.usageInFlight = null;
+    this.todayUsage = null;
+    this.todayUsageAt = 0;
+    this.usageLastAttemptAt = 0;
+    this.usageUnsupportedUntil = 0;
     this.stopFrameTimer();
     if (typeof this._idleTimer?.cancel === "function") {
       try { this._idleTimer.cancel(); } catch (_) {}
@@ -1411,7 +1431,7 @@ export default class Routing extends View {
     return h_flex().id("toggle-masked").px(5).py(1).gap(4).rounded(4).items_center().flex_none()
       .cursor_pointer()
       .hover(s => s.bg(t.hover))
-      .tooltip(this.masked ? "Privacy masking ON — click to reveal account names" : "Privacy masking OFF — click to mask account names")
+      .tooltip(this.masked ? "Privacy masking ON — click to reveal account names, plans & today usage" : "Privacy masking OFF — click to mask account names, plans & today usage")
       .on_click((_, cx2) => { cx2?.stop_propagation?.(); this.masked = !this.masked; this.notifyAll(cx2); })
       .child(svg(`mods/routing/icons/${this.masked ? "eye-off" : "eye"}.svg`).size(11).flex_none()
         .text_color(this.masked ? t.muted : t.accent))
@@ -1930,23 +1950,62 @@ export default class Routing extends View {
               .child(this.renderMaskedToggle(t));
           })())
           .child(list)
-          .child(h_flex().px(12).py(6).gap(6).items_center().border_t(1).border_color(t.border)
-            .child(div().text_size(10).text_color(t.dim).truncate().flex_1().min_w(0)
-              .child(`${this.totals.requests} calls`
-                + (this.totals.rerouted > 0 ? ` · ${this.totals.rerouted} retried` : "")))
-            .child(h_flex().id("toggle-alerts").px(5).py(1).gap(3.5).rounded(4).items_center().flex_none()
-              .cursor_pointer()
-              .bg(this.alertsEnabled ? sf.chipBg : sf.panelBg)
-              .border(1).border_color(this.alertsEnabled ? t.border : sf.panelBg)
-              .text_color(this.alertsEnabled ? t.accent : t.dim)
-              .hover(s => s.bg(t.hover).text_color(t.foreground))
-              .tooltip(this.alertsEnabled
-                ? `Quota & error notifications ON (background polling: ${this.backgroundPolling}) — click to mute`
-                : "Notifications muted (background polling paused when hidden) — click to enable")
-              .on_click((_, cx2) => { cx2.stop_propagation(); this.toggleAlerts(cx2); })
-              .child(svg(`mods/routing/icons/${this.alertsEnabled ? "bell" : "bell-off"}.svg`).size(10.5).flex_none()
-                .text_color(this.alertsEnabled ? t.accent : t.dim))
-              .child(div().text_size(9.5).child(this.alertsEnabled ? "Alerts" : "Muted"))))))
+          .child((() => {
+            const panelW = this.viewportWidth?.() || (g.W + 34);
+            // Masked mode hides today's spend entirely (Option A): the footer
+            // falls back to plain "N calls" with no usage tooltip. A cache
+            // stamped for an earlier local day is never "Today" either.
+            const rawUsage = this.todayUsage;
+            const usageFresh = rawUsage && (!rawUsage.dayKey || rawUsage.dayKey === usageDayKey()) ? rawUsage : null;
+            const u = !this.masked ? usageFresh : null;
+            const callsBase = `${this.totals.requests} calls`
+              + (this.totals.rerouted > 0 ? ` · ${this.totals.rerouted} retried` : "");
+            let summaryEl;
+            if (!u) {
+              summaryEl = div().id("footer-summary").text_size(10).text_color(t.dim).truncate().flex_1().min_w(0)
+                .child(callsBase);
+            } else {
+              const narrowFoot = panelW < 330;
+              const ultraNarrowFoot = panelW < 275;
+              const tf = this.timeFontSpec();
+              const callsTxt = panelW >= 390 ? callsBase : `${this.totals.requests} calls`;
+              const retryNote = (this.totals.rerouted > 0 && panelW < 390)
+                ? ` (${this.totals.rerouted} retried in session)`
+                : "";
+              const cacheSum = (u.cacheRead || 0) + (u.cacheWrite || 0);
+              const tip = `Today (since 00:00): ${fmtIntCommas(u.calls)} calls · TOK ${fmtUsageTok(u.totalTokens)} (In ${fmtUsageTok(u.input)} · Out ${fmtUsageTok(u.output)} · Cache ${fmtUsageTok(cacheSum)}) · ${fmtUsageCost(u.cost, false)}${retryNote}`;
+              summaryEl = h_flex().id("footer-summary").gap(narrowFoot ? 3 : 4).items_center().flex_1().min_w(0).overflow_hidden()
+                .tooltip(tip)
+                // The call count is the truncatable part: TOK and $ keep
+                // flex_none() so their figures are never clipped first.
+                .child(div().text_size(10).text_color(t.dim).min_w(0).truncate().child(callsTxt))
+                .child(div().text_size(10).text_color(t.dim).flex_none().child("·"))
+                .when(!narrowFoot, row => row.child(div().text_size(9.5).text_color(t.dim).flex_none().child("Today")))
+                .child(h_flex().id("footer-today-tokens").gap(2.5).items_center().flex_none()
+                  .child(div().id("footer-today-tokens-lbl").font_family(tf.family).text_size(8.5).font_semibold().text_color(t.dim).flex_none().child("TOK"))
+                  .child(div().id("footer-today-tokens-val").font_family(tf.family).text_size(9.5).font_medium().text_color(t.muted).flex_none().whitespace_nowrap()
+                    .child(fmtUsageTok(u.totalTokens))))
+                .child(div().text_size(10).text_color(t.dim).flex_none().child("·"))
+                .child(div().id("footer-today-cost").font_family(tf.family).text_size(9.5).font_semibold()
+                  .text_color(pal.ok).flex_none().min_w(0).truncate().whitespace_nowrap()
+                  .child(fmtUsageCost(u.cost, ultraNarrowFoot)));
+            }
+            return h_flex().px(12).py(6).gap(6).items_center().border_t(1).border_color(t.border)
+              .child(summaryEl)
+              .child(h_flex().id("toggle-alerts").px(5).py(1).gap(3.5).rounded(4).items_center().flex_none()
+                .cursor_pointer()
+                .bg(this.alertsEnabled ? sf.chipBg : sf.panelBg)
+                .border(1).border_color(this.alertsEnabled ? t.border : sf.panelBg)
+                .text_color(this.alertsEnabled ? t.accent : t.dim)
+                .hover(s => s.bg(t.hover).text_color(t.foreground))
+                .tooltip(this.alertsEnabled
+                  ? `Quota & error notifications ON (background polling: ${this.backgroundPolling}) — click to mute`
+                  : "Notifications muted (background polling paused when hidden) — click to enable")
+                .on_click((_, cx2) => { cx2.stop_propagation(); this.toggleAlerts(cx2); })
+                .child(svg(`mods/routing/icons/${this.alertsEnabled ? "bell" : "bell-off"}.svg`).size(10.5).flex_none()
+                  .text_color(this.alertsEnabled ? t.accent : t.dim))
+                .child(div().text_size(9.5).child(this.alertsEnabled ? "Alerts" : "Muted")));
+          })())))
       .when(showBrandNotes, el => el.child(this.renderBrandNotesCard(t, g, this.brandHasUpdate(), bare, sf)))
       .children(popoverChildren);
   }

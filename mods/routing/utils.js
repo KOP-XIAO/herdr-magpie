@@ -2058,3 +2058,142 @@ export function quotaWindowBarSpec(w, pal) {
   const valText = w?.unlimited ? "Unlimited" : exhausted ? "Exhausted" : `${Math.round(left)}%`;
   return { left, frac, exhausted, color, barColor, valText };
 }
+
+/**
+ * Resolve effective plan tier label for an upstream seat or quota entry.
+ * Uses explicit `rawPlan` when present; falls back to `"API"` for API-key
+ * configured providers (`kind` is `key`/`api*`, or a userless
+ * `plan`/`balance`/`provider`). A `provider` kind WITH a named user is
+ * never force-labeled "API": a custom provider with a user must not be
+ * mislabeled as an API key.
+ * @param {any} rawPlan
+ * @param {any} kind
+ * @param {boolean} [hasUser]
+ */
+export function resolveEffectivePlan(rawPlan, kind, hasUser = false) {
+  const direct = String(rawPlan || "").trim();
+  if (direct) return direct;
+  const k = String(kind || "").trim().toLowerCase();
+  // The upstream Magpie real API key is `kind: "key"`: even a named key with
+  // a user is an API seat, never a subscription tier.
+  if (k === "key" || k === "api" || k === "api_key" || k === "apikey") return "API";
+  if (!hasUser && (k === "plan" || k === "balance" || k === "provider")) return "API";
+  return "";
+}
+
+/**
+ * Resolve subscription tier styling (neutral capsule box + restrained semantic text ink)
+ * for Quota rows, hover cards, request try rows, and Stage top-right corner pips.
+ * @param {any} plan
+ * @param {boolean} [light]
+ */
+export function planTierSpec(plan, light = false) {
+  const raw = String(plan || "").trim();
+  if (!raw) return null;
+  const lc = raw.toLowerCase();
+  const label = lc === "api"
+    ? "API"
+    : raw.replace(/\b([a-z])([a-z]*)\b/g, (_, ch, rest) => ch.toUpperCase() + rest);
+  const box = light
+    ? { bg: "#f3f4f6", border: "#d8dce3", cornerBg: "#f5f6f8", cornerBorder: "#d2d6de" }
+    : { bg: "#21252e", border: "#323844", cornerBg: "#21252e", cornerBorder: "#343a46" };
+  if (/\b(max|ultra)\b/.test(lc)) {
+    const corner = /\bultra\b/.test(lc) ? "ULTRA" : "MAX";
+    return { label, corner, tier: "max", isBasic: false, bold: true, color: light ? "#9a5812" : "#e2a84b", ...box };
+  }
+  if (/\bpro\b/.test(lc)) {
+    return { label, corner: "PRO", tier: "pro", isBasic: false, bold: false, color: light ? "#434e9e" : "#9da8f2", ...box };
+  }
+  if (/\b(team|enterprise|business|org)\b/.test(lc)) {
+    const corner = /\benterprise\b/.test(lc) ? "ENT" : /\bbusiness\b/.test(lc) ? "BIZ" : "TEAM";
+    return { label, corner, tier: "team", isBasic: false, bold: false, color: light ? "#1b6b63" : "#68c4b8", ...box };
+  }
+  if (/\bplus\b/.test(lc)) {
+    return { label, corner: "PLUS", tier: "plus", isBasic: false, bold: false, color: light ? "#1e5f8a" : "#70b5e6", ...box };
+  }
+  if (/^api(\b|\s)/.test(lc)) {
+    return { label, corner: "API", tier: "api", isBasic: false, bold: false, color: light ? "#475569" : "#cbd5e1", ...box };
+  }
+  // Basic tier ink is darkened/lightened for > 6:1 contrast on its own box
+  // (#525866 on #f8f9fb light, #9ca3af on #1b1e25 dark).
+  return light
+    ? { label, corner: "", tier: "basic", isBasic: true, bold: false, color: "#525866", bg: "#f8f9fb", border: "#e5e7ec", cornerBg: "#f8f9fb", cornerBorder: "#e5e7ec" }
+    : { label, corner: "", tier: "basic", isBasic: true, bold: false, color: "#9ca3af", bg: "#1b1e25", border: "#282c35", cornerBg: "#1b1e25", cornerBorder: "#282c35" };
+}
+
+/**
+ * Render an inline subscription plan tier micro-badge.
+ * @param {NonNullable<ReturnType<typeof planTierSpec>>} spec
+ * @param {{ mini?: boolean, id?: string, maxW?: number } | null} [opts]
+ */
+export function renderPlanBadge(spec, opts = null) {
+  const mini = Boolean(opts?.mini);
+  // A very long custom plan name must not squeeze out the try-status text or
+  // the Quota row beside it: cap the badge at a width derived from its label
+  // (overridable via opts.maxW) and truncate inside the cap.
+  const capW = Number(opts?.maxW) > 0
+    ? Number(opts?.maxW)
+    : Math.min(120, Math.max(32, String(spec.label || "").length * 5.2 + 10));
+  const el = div()
+    .when(Boolean(opts?.id), d => d.id(/** @type {string} */ (opts?.id)))
+    .px(mini ? 3.5 : 4)
+    .py(mini ? 0 : 0.5)
+    .rounded(mini ? 3.5 : 4)
+    .text_size(mini ? 8 : 8.5)
+    .bg(/** @type {import("gpui-kit").Color} */ (spec.bg))
+    .border(1)
+    .border_color(/** @type {import("gpui-kit").Color} */ (spec.border))
+    .text_color(/** @type {import("gpui-kit").Color} */ (spec.color))
+    .when(spec.bold, d => d.font_semibold())
+    .when(!spec.bold && !spec.isBasic, d => d.font_medium())
+    .flex_none()
+    .max_w(capW)
+    .truncate()
+    .whitespace_nowrap()
+    .child(spec.label);
+  return el;
+}
+
+/**
+ * Format aggregate usage token counts compactly (e.g. 230M, 14.3M, 908K).
+ * @param {any} n
+ */
+export function fmtUsageTok(n) {
+  const v = Math.max(0, Number(n) || 0);
+  if (v >= 1e9) return `${(v / 1e9).toFixed(v >= 1e10 ? 1 : 2).replace(/\.0+$/, "")}B`;
+  if (v >= 1e6) return `${v >= 1e8 ? Math.round(v / 1e6) : (v / 1e6).toFixed(1).replace(/\.0$/, "")}M`;
+  if (v >= 1e3) return `${v >= 1e5 ? Math.round(v / 1e3) : (v / 1e3).toFixed(1).replace(/\.0$/, "")}K`;
+  return String(Math.round(v));
+}
+
+/**
+ * Format a non-negative integer with thousands separators in pure JS
+ * (QuickJS builds may lack a full Intl): 1682 -> "1,682".
+ * @param {any} n
+ */
+export function fmtIntCommas(n) {
+  const v = Math.max(0, Math.floor(Number(n) || 0));
+  return String(v).replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+}
+
+/**
+ * Local calendar day key for the Today usage cache (e.g. "2026-12-10").
+ * @param {Date} [dt]
+ */
+export function usageDayKey(dt = new Date()) {
+  const d = dt instanceof Date ? dt : new Date();
+  return `${d.getFullYear()}-${d.getMonth() + 1}-${d.getDate()}`;
+}
+
+/**
+ * Format aggregate usage USD cost compactly (e.g. $249.07, <$0.01, $0).
+ * @param {any} cost
+ * @param {boolean} [compact]
+ */
+export function fmtUsageCost(cost, compact = false) {
+  const v = Math.max(0, Number(cost) || 0);
+  if (v === 0) return "$0";
+  if (v < 0.01) return "<$0.01";
+  if (compact && v >= 100) return `$${Math.round(v)}`;
+  return `$${v.toFixed(2)}`;
+}

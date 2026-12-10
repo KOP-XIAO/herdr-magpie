@@ -4,7 +4,7 @@ import { theme } from "herdr";
 import {
   PAD, ROW_H, MAX_AGENTS, MAX_ACCOUNTS, PNG_ICONS, MONO_SVGS,
   provLabel, resolveIconName, iconNamed, agentLabel, resolveCliAgent,
-  shortModelName, hueOf, easeIO, rgba, isLightTheme,
+  shortModelName, hueOf, easeIO, rgba, isLightTheme, resolveEffectivePlan, planTierSpec,
 } from "./utils.js";
 
 // The key a missing agent hashes under, shared with the request list so both
@@ -233,13 +233,8 @@ export const stageMethods = {
     return identity || name.includes("@") ? (this.seatProviderLabel(provider, seat) || "Provider") : name;
   },
 
-  seatHoverInfo(a, pal = null) {
+  resolveSeatQuotaAcct(a) {
     if (!a) return null;
-    const safeProv = this.seatProviderLabel(a.provider, a);
-    const safeName = this.seatDisplayName(a);
-    const showProv = Boolean(safeProv && safeProv.toLowerCase() !== safeName.toLowerCase());
-    const seatIcon = this.resolveSeatIcon(a);
-
     const provKey = String(a.provider || "").trim().toLowerCase();
     const quotasMap = /** @type {Record<string, any>} */ (this.quotas);
     let qGroup = provKey ? quotasMap?.[provKey] : null;
@@ -250,24 +245,53 @@ export const stageMethods = {
       ) || null;
     }
     const qAccounts = qGroup?.accounts || [];
-    const rawWho = String(a.who || "").trim();
-    const whoLower = rawWho.toLowerCase();
-    let qAcct = null;
-    if (qAccounts.length > 0) {
-      if (whoLower) {
-        qAcct = qAccounts.find((/** @type {any} */ q) =>
-          String(q.user || "").trim().toLowerCase() === whoLower ||
-          String(q.alias || "").trim().toLowerCase() === whoLower
-        ) || null;
-      }
-      if (!qAcct && qAccounts.length === 1) qAcct = qAccounts[0];
+    if (!qAccounts.length) return null;
+    const whoLower = String(a.who || "").trim().toLowerCase();
+    if (whoLower) {
+      const hit = qAccounts.find((/** @type {any} */ q) =>
+        String(q.user || "").trim().toLowerCase() === whoLower ||
+        String(q.alias || "").trim().toLowerCase() === whoLower
+      );
+      // A seat with a known identity that matches no quota account must never
+      // borrow the group's only account: its plan is unknown, not theirs.
+      return hit || null;
     }
+    // Only an identity-less seat may fall back to a single-account group.
+    return qAccounts.length === 1 ? qAccounts[0] : null;
+  },
+
+  resolveSeatPlan(a, qAcct = undefined) {
+    if (!a) return "";
+    const direct = String(a.plan || "").trim();
+    if (direct) return direct;
+    // An explicitly API-key-configured seat is an API plan no matter which
+    // subscription quota its provider/user matches: borrowing that quota's
+    // tier would mislabel a key seat as a subscription.
+    const seatKind = String(a.kind || "").trim().toLowerCase();
+    if (seatKind === "key" || seatKind === "api" || seatKind === "api_key" || seatKind === "apikey") return "API";
+    const resolvedQ = qAcct !== undefined ? qAcct : this.resolveSeatQuotaAcct(a);
+    const qPlan = String(resolvedQ?.plan || "").trim();
+    if (qPlan) return qPlan;
+    const hasUser = Boolean(String(a.who || resolvedQ?.user || "").trim());
+    return resolveEffectivePlan("", a.kind || resolvedQ?.kind, hasUser);
+  },
+
+  seatHoverInfo(a, pal = null) {
+    if (!a) return null;
+    const safeProv = this.seatProviderLabel(a.provider, a);
+    const safeName = this.seatDisplayName(a);
+    const showProv = Boolean(safeProv && safeProv.toLowerCase() !== safeName.toLowerCase());
+    const seatIcon = this.resolveSeatIcon(a);
+
+    const rawWho = String(a.who || "").trim();
+    const qAcct = this.resolveSeatQuotaAcct(a);
 
     /** @param {string} s */
     const titleWords = (s) => s.replace(/\b([a-z])([a-z]*)\b/g, (_, ch, rest) => ch.toUpperCase() + rest);
-    const rawPlan = String(a.plan || qAcct?.plan || "").trim();
-    const planCand = (rawPlan && !(this.masked && rawPlan.includes("@"))) ? titleWords(rawPlan) : "";
+    const rawPlan = !this.masked ? this.resolveSeatPlan(a, qAcct) : "";
+    const planCand = rawPlan ? (/^api$/i.test(rawPlan) ? "API" : titleWords(rawPlan)) : "";
     const planTxt = (planCand && planCand.toLowerCase() !== safeName.toLowerCase()) ? planCand : "";
+    const planSpec = planTxt ? planTierSpec(planTxt, Boolean(pal?.light)) : null;
 
     const rawKind = String(a.kind || "").trim();
     const kindKey = rawKind.toLowerCase();
@@ -276,10 +300,18 @@ export const stageMethods = {
     let kindTxt = "";
     if (rawKind && !(this.masked && rawKind.includes("@"))) {
       kindTxt = KIND_LABELS[kindKey] || titleWords(rawKind);
-      if (kindTxt.toLowerCase() === safeName.toLowerCase() || (planTxt && kindTxt.toLowerCase() === planTxt.toLowerCase())) {
+      if (
+        kindTxt.toLowerCase() === safeName.toLowerCase() ||
+        (planTxt && kindTxt.toLowerCase() === planTxt.toLowerCase()) ||
+        (planTxt === "API" && /^(provider|api)/i.test(kindKey))
+      ) {
         kindTxt = "";
       }
     }
+    // Masked mode must never leak that a seat is API-key configured (the
+    // "API key" label itself is a tell); non-API kinds (OAuth, Local CLI, …)
+    // stay visible.
+    if (this.masked && /^(key|api|api_key|apikey|provider)$/i.test(kindKey)) kindTxt = "";
 
     const safeAlias = qAcct ? this.safeAcctAlias(qAcct) : "";
     const hasIdentity = Boolean(rawWho || qAcct?.user);
@@ -325,7 +357,7 @@ export const stageMethods = {
 
     return {
       safeProv, safeName, showProv, seatIcon,
-      planTxt, kindTxt, rawModel,
+      planTxt, planSpec, kindTxt, rawModel,
       acctDisplay, acctIsHidden, statsTxt, quotaBadge,
     };
   },
@@ -1186,6 +1218,24 @@ export const stageMethods = {
           .child(div().text_size(9.5).text_color(t.dim).flex_1().min_w(0)
             .truncate()
             .child(modelTxt))));
+
+      // Clutter-free top-right corner tier pip: unmasked mode only, paid/API non-basic tiers,
+      // floating over the top-right pill border with 0px internal width impact.
+      const rawSeatPlan = !this.masked ? this.resolveSeatPlan(a) : "";
+      const cornerSpec = rawSeatPlan ? planTierSpec(rawSeatPlan, pal.light) : null;
+      if (cornerSpec && !cornerSpec.isBasic && cornerSpec.corner && pillW >= 84) {
+        const pipW = Math.ceil(cornerSpec.corner.length * 4.3) + 6;
+        const pipLeft = Math.round(b.x1 + shake(a.key) + pillW - pipW - 4);
+        const pipTop = j === 0 ? (b.cy - 15.5) : (b.cy - 14.6);
+        children.push(h_flex().id(`acct-plan-${a.key}`).absolute().left(pipLeft).top(pipTop)
+          .h(8.5).px(2.5).rounded(2.5).items_center().justify_center()
+          .bg(/** @type {import("gpui-kit").Color} */ (cornerSpec.cornerBg))
+          .border(1).border_color(/** @type {import("gpui-kit").Color} */ (cornerSpec.cornerBorder))
+          .text_size(6).font_medium()
+          .text_color(/** @type {import("gpui-kit").Color} */ (cornerSpec.color))
+          .whitespace_nowrap()
+          .child(cornerSpec.corner));
+      }
     }
 
     for (const b of birds) children.push(b);

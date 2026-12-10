@@ -7,7 +7,7 @@ import {
   computeTimingPhases, rgba, effortTone, normEffortKey, routeSourceInfo, routeSourceColor, describeRouteKind, rawKindKey, kindHasShortLabel, provLabel,
   routeAffinityTag,
   fmtRouteTime, elapsedSinceIso, redactDiagnosticText, nonLoopbackGatewayHost, nonLoopbackProviderHost,
-  KIND_SHORT_LABELS,
+  KIND_SHORT_LABELS, planTierSpec, renderPlanBadge,
 } from "./utils.js";
 // The display label a kind filter carries: a known kind's short label, else
 // the raw kind text with its original casing preserved (never the lowercased
@@ -525,13 +525,23 @@ function renderExpandedDetail(app, r, state) {
     const entry = app.seatEntry(r, tr);
     const tSeat = (entry?.key ? app.acctOf(entry.key) : app.acctOf(tr.id)) || entry;
     const tName = tSeat ? app.seatDisplayName(tSeat) : app.seatDisplayName(null, provLabel(tr.name || tr.id || "?"));
+    // Prefer the try/entry's own snapshot: a historical try must never wear
+    // a newer plan resolved from a seat that may have since changed.
+    const rawTryPlan = !app.masked
+      ? String(tr?.plan || entry?.plan || app.resolveSeatPlan?.(tSeat || entry) || "").trim()
+      : "";
+    const tryPlanSpec = rawTryPlan ? planTierSpec(rawTryPlan, pal.light) : null;
+    const showTryPlan = Boolean(tryPlanSpec && !tryPlanSpec.isBasic && tryPlanSpec.label.toLowerCase() !== tName.toLowerCase());
     const tFail = tr.done && tr.status && tr.status >= 400;
     const tCol = !tr.done ? pal.pulse : tFail ? pal.err : pal.okDot;
     const tStat = !tr.done ? "active" : `${tr.status || "ok"}${tr.ms ? ` · ${app.fmtMs(tr.ms)}` : ""}`;
-    return h_flex().gap(6).items_center().text_size(9.5).min_w(0)
+    return h_flex().gap(5).items_center().text_size(9.5).min_w(0)
       .child(div().text_color(t.dim).flex_none().child(`#${idx + 1}`))
       .child(div().size(4).rounded(2).bg(tCol).flex_none())
-      .child(div().text_color(t.foreground).truncate().flex_1().min_w(0).child(tName))
+      .child(div().text_color(t.foreground).truncate().min_w(0).when(!showTryPlan, el => el.flex_1()).child(tName))
+      .when(showTryPlan, el => el
+        .child(renderPlanBadge(/** @type {any} */ (tryPlanSpec), { mini: true, id: `detail-try-plan-${r.id}-${idx}` }))
+        .child(div().flex_1().min_w(4)))
       .child(div().text_color(tFail ? pal.err : t.dim).flex_none().child(tStat));
   });
   const diagFooter = (diagBadges || tryRows.length)
