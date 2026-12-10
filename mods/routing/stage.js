@@ -252,8 +252,11 @@ export const stageMethods = {
         String(q.user || "").trim().toLowerCase() === whoLower ||
         String(q.alias || "").trim().toLowerCase() === whoLower
       );
-      if (hit) return hit;
+      // A seat with a known identity that matches no quota account must never
+      // borrow the group's only account: its plan is unknown, not theirs.
+      return hit || null;
     }
+    // Only an identity-less seat may fall back to a single-account group.
     return qAccounts.length === 1 ? qAccounts[0] : null;
   },
 
@@ -261,6 +264,11 @@ export const stageMethods = {
     if (!a) return "";
     const direct = String(a.plan || "").trim();
     if (direct) return direct;
+    // An explicitly API-key-configured seat is an API plan no matter which
+    // subscription quota its provider/user matches: borrowing that quota's
+    // tier would mislabel a key seat as a subscription.
+    const seatKind = String(a.kind || "").trim().toLowerCase();
+    if (seatKind === "key" || seatKind === "api" || seatKind === "api_key" || seatKind === "apikey") return "API";
     const resolvedQ = qAcct !== undefined ? qAcct : this.resolveSeatQuotaAcct(a);
     const qPlan = String(resolvedQ?.plan || "").trim();
     if (qPlan) return qPlan;
@@ -300,6 +308,10 @@ export const stageMethods = {
         kindTxt = "";
       }
     }
+    // Masked mode must never leak that a seat is API-key configured (the
+    // "API key" label itself is a tell); non-API kinds (OAuth, Local CLI, …)
+    // stay visible.
+    if (this.masked && /^(key|api|api_key|apikey|provider)$/i.test(kindKey)) kindTxt = "";
 
     const safeAlias = qAcct ? this.safeAcctAlias(qAcct) : "";
     const hasIdentity = Boolean(rawWho || qAcct?.user);
@@ -1222,7 +1234,6 @@ export const stageMethods = {
           .text_size(6).font_medium()
           .text_color(/** @type {import("gpui-kit").Color} */ (cornerSpec.color))
           .whitespace_nowrap()
-          .when(!hot && hasLive && !hovered && !selected, el => el.opacity(0.48))
           .child(cornerSpec.corner));
       }
     }

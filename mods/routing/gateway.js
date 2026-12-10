@@ -454,6 +454,8 @@ export const gatewayMethods = {
     this.todayUsageAt = 0;
     this.usageFetchSeq = (this.usageFetchSeq || 0) + 1;
     this.usageInFlight = null;
+    this.usageLastAttemptAt = 0;
+    this.usageUnsupportedUntil = 0;
     this.totals = { requests: 0, rerouted: 0, errors: 0, ...(d.totals || {}) };
     this.agents = (d.agents || []).map((/** @type {any} */ a) => ({ id: String(a.id || a), color: hueOf(a.id || a) }));
     this.accounts = (d.accounts || []).map((/** @type {any} */ a) => ({
@@ -631,6 +633,8 @@ export const gatewayMethods = {
     this.todayUsageAt = 0;
     this.usageFetchSeq = (this.usageFetchSeq || 0) + 1;
     this.usageInFlight = null;
+    this.usageLastAttemptAt = 0;
+    this.usageUnsupportedUntil = 0;
     this.quotaHistory.clear();
     this.prevQuotaLeft.clear();
     this.prevQuotaTier.clear();
@@ -789,12 +793,12 @@ export const gatewayMethods = {
     if (panelVisible && this.needsFrameLoop?.()) {
       this.ensureFrameTimer?.();
     }
-    if (
-      opts?.fromPoll && Number(opts?.sentAfter) > 0 && this._quotaPolling
-      && !this.usageInFlight && (Date.now() - (this.todayUsageAt || 0) >= 15000)
-      && typeof this.fetchTodayUsage === "function"
-    ) {
-      void this.fetchTodayUsage(cx).catch(() => {});
+    // Shared scheduling entry (quota.js): the unsupported-endpoint backoff,
+    // the 15s per-attempt rate limit and the background mute gate all live in
+    // maybeFetchTodayUsage, so the trace poll and the quota loop agree.
+    if (opts?.fromPoll && Number(opts?.sentAfter) > 0 && this._quotaPolling) {
+      const usageP = this.maybeFetchTodayUsage?.(cx);
+      if (usageP && typeof usageP.catch === "function") usageP.catch(() => {});
     }
     return true;
   },

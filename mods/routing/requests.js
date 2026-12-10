@@ -525,8 +525,10 @@ function renderExpandedDetail(app, r, state) {
     const entry = app.seatEntry(r, tr);
     const tSeat = (entry?.key ? app.acctOf(entry.key) : app.acctOf(tr.id)) || entry;
     const tName = tSeat ? app.seatDisplayName(tSeat) : app.seatDisplayName(null, provLabel(tr.name || tr.id || "?"));
+    // Prefer the try/entry's own snapshot: a historical try must never wear
+    // a newer plan resolved from a seat that may have since changed.
     const rawTryPlan = !app.masked
-      ? String(app.resolveSeatPlan?.(tSeat || entry) || tSeat?.plan || entry?.plan || "").trim()
+      ? String(tr?.plan || entry?.plan || app.resolveSeatPlan?.(tSeat || entry) || "").trim()
       : "";
     const tryPlanSpec = rawTryPlan ? planTierSpec(rawTryPlan, pal.light) : null;
     const showTryPlan = Boolean(tryPlanSpec && !tryPlanSpec.isBasic && tryPlanSpec.label.toLowerCase() !== tName.toLowerCase());

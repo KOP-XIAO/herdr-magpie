@@ -22,7 +22,7 @@ import {
   hueOf, rgba, statusPalette, surfaceTokens, isLightTheme,
   normalizeSourceId, matchesRouteTag, formatRouteTagLabel,
   fmtTokValue, fmtMsValue, fmtElapsedValue, toksPerSValue, cacheHitValue,
-  fmtUsageTok, fmtUsageCost,
+  fmtUsageTok, fmtUsageCost, fmtIntCommas, usageDayKey,
   redactDiagnosticText, nonLoopbackGatewayHost, nonLoopbackProviderHost,
   parseDirectGatewayUrl,
 } from "./utils.js";
@@ -217,6 +217,8 @@ export default class Routing extends View {
     this.todayUsageAt = 0;
     this.usageInFlight = null;
     this.usageFetchSeq = 0;
+    this.usageLastAttemptAt = 0;
+    this.usageUnsupportedUntil = 0;
     this.quotaOpen = false;
     this.quotaBusy = false;
     this.brandStage = "";
@@ -562,6 +564,11 @@ export default class Routing extends View {
     // blocked by a stale quotaInFlight/quotaBusy (mirrors switchTarget).
     this.quotaInFlight = null;
     this.quotaBusy = false;
+    // The same retirement for the optional Today-usage probe: bump the
+    // sequence so no old reply can overwrite fresh state, and drop the handle
+    // so a restarted loop is not blocked by a stale usageInFlight.
+    this.usageFetchSeq = (this.usageFetchSeq || 0) + 1;
+    this.usageInFlight = null;
     if (this._closed || this.demo || checking?.()) return false;
     const hostCx = this._pollCx || cx || this._asyncCx;
     const wantTrace = Boolean(this._livePolling || this._bootPollingRequested);
@@ -590,6 +597,14 @@ export default class Routing extends View {
     this._agentMenuInflight?.clear();
     this.pollEpoch = (this.pollEpoch || 0) + 1;
     this.quotaPollEpoch = (this.quotaPollEpoch || 0) + 1;
+    // Same retirement for the Today-usage probe: no late reply may refill
+    // state or redraw after close().
+    this.usageFetchSeq = (this.usageFetchSeq || 0) + 1;
+    this.usageInFlight = null;
+    this.todayUsage = null;
+    this.todayUsageAt = 0;
+    this.usageLastAttemptAt = 0;
+    this.usageUnsupportedUntil = 0;
     this.stopFrameTimer();
     if (typeof this._idleTimer?.cancel === "function") {
       try { this._idleTimer.cancel(); } catch (_) {}
@@ -1416,7 +1431,7 @@ export default class Routing extends View {
     return h_flex().id("toggle-masked").px(5).py(1).gap(4).rounded(4).items_center().flex_none()
       .cursor_pointer()
       .hover(s => s.bg(t.hover))
-      .tooltip(this.masked ? "Privacy masking ON — click to reveal account names & plans" : "Privacy masking OFF — click to mask account names & plans")
+      .tooltip(this.masked ? "Privacy masking ON — click to reveal account names, plans & today usage" : "Privacy masking OFF — click to mask account names, plans & today usage")
       .on_click((_, cx2) => { cx2?.stop_propagation?.(); this.masked = !this.masked; this.notifyAll(cx2); })
       .child(svg(`mods/routing/icons/${this.masked ? "eye-off" : "eye"}.svg`).size(11).flex_none()
         .text_color(this.masked ? t.muted : t.accent))
@@ -1937,7 +1952,12 @@ export default class Routing extends View {
           .child(list)
           .child((() => {
             const panelW = this.viewportWidth?.() || (g.W + 34);
-            const u = this.todayUsage;
+            // Masked mode hides today's spend entirely (Option A): the footer
+            // falls back to plain "N calls" with no usage tooltip. A cache
+            // stamped for an earlier local day is never "Today" either.
+            const rawUsage = this.todayUsage;
+            const usageFresh = rawUsage && (!rawUsage.dayKey || rawUsage.dayKey === usageDayKey()) ? rawUsage : null;
+            const u = !this.masked ? usageFresh : null;
             const callsBase = `${this.totals.requests} calls`
               + (this.totals.rerouted > 0 ? ` · ${this.totals.rerouted} retried` : "");
             let summaryEl;
@@ -1953,10 +1973,12 @@ export default class Routing extends View {
                 ? ` (${this.totals.rerouted} retried in session)`
                 : "";
               const cacheSum = (u.cacheRead || 0) + (u.cacheWrite || 0);
-              const tip = `Today (since 00:00): ${u.calls.toLocaleString()} calls · TOK ${fmtUsageTok(u.totalTokens)} (In ${fmtUsageTok(u.input)} · Out ${fmtUsageTok(u.output)} · Cache ${fmtUsageTok(cacheSum)}) · ${fmtUsageCost(u.cost, false)}${retryNote}`;
+              const tip = `Today (since 00:00): ${fmtIntCommas(u.calls)} calls · TOK ${fmtUsageTok(u.totalTokens)} (In ${fmtUsageTok(u.input)} · Out ${fmtUsageTok(u.output)} · Cache ${fmtUsageTok(cacheSum)}) · ${fmtUsageCost(u.cost, false)}${retryNote}`;
               summaryEl = h_flex().id("footer-summary").gap(narrowFoot ? 3 : 4).items_center().flex_1().min_w(0).overflow_hidden()
                 .tooltip(tip)
-                .child(div().text_size(10).text_color(t.dim).flex_none().whitespace_nowrap().child(callsTxt))
+                // The call count is the truncatable part: TOK and $ keep
+                // flex_none() so their figures are never clipped first.
+                .child(div().text_size(10).text_color(t.dim).min_w(0).truncate().child(callsTxt))
                 .child(div().text_size(10).text_color(t.dim).flex_none().child("·"))
                 .when(!narrowFoot, row => row.child(div().text_size(9.5).text_color(t.dim).flex_none().child("Today")))
                 .child(h_flex().id("footer-today-tokens").gap(2.5).items_center().flex_none()
@@ -1965,7 +1987,7 @@ export default class Routing extends View {
                     .child(fmtUsageTok(u.totalTokens))))
                 .child(div().text_size(10).text_color(t.dim).flex_none().child("·"))
                 .child(div().id("footer-today-cost").font_family(tf.family).text_size(9.5).font_semibold()
-                  .text_color(pal.ok).min_w(0).truncate().whitespace_nowrap()
+                  .text_color(pal.ok).flex_none().min_w(0).truncate().whitespace_nowrap()
                   .child(fmtUsageCost(u.cost, ultraNarrowFoot)));
             }
             return h_flex().px(12).py(6).gap(6).items_center().border_t(1).border_color(t.border)

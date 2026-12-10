@@ -899,7 +899,6 @@ export const popoverMethods = {
             .when(info.showProv, el => el.child(div().text_size(8.5).text_color(t.dim).flex_none().child(info.safeProv)))
             .child(div().flex_1().min_w(4))
             .when(Boolean(info.planSpec), el => el.child(renderPlanBadge(info.planSpec, { id: "acct-hover-plan" })))
-            .when(!info.planSpec && Boolean(info.planTxt), el => el.child(tagBadge(info.planTxt)))
             .when(Boolean(info.kindTxt), el => el.child(tagBadge(info.kindTxt))),
           detailRows,
           this.selectedAcct === hoveredSeat.key ? "Click pill to clear filter" : "Click pill to filter requests",

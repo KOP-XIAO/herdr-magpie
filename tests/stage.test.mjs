@@ -12261,3 +12261,94 @@ test("refreshAll races its hung exec at 25s and keeps a slow (<25s) response", a
   await flushMicrotasks(8);
   o.close();
 });
+
+test("regression: seat identity never borrows a foreign quota, key kinds are API, masked hides API-key tells, and try rows keep their own plan snapshot", async () => {
+  const m = await loadMod();
+  const o = m.make({ loaded: true, offline: "", configReady: true, size: { width: 336, height: 600 } });
+  const { resolveEffectivePlan } = m.exports;
+
+  // resolveEffectivePlan precision: kind "key" is API even with a user;
+  // a provider WITH a user is never force-labeled API.
+  assert.equal(resolveEffectivePlan("", "key", true), "API", 'kind "key" is API even with a user');
+  assert.equal(resolveEffectivePlan("", "api", false), "API");
+  assert.equal(resolveEffectivePlan("", "api_key", true), "API");
+  assert.equal(resolveEffectivePlan("", "apikey", false), "API");
+  assert.equal(resolveEffectivePlan("", "provider", false), "API", "a userless provider falls back to API");
+  assert.equal(resolveEffectivePlan("", "provider", true), "", "a provider with a user is never force-labeled API");
+  assert.equal(resolveEffectivePlan("", "oauth", false), "", "OAuth is not an API tier");
+  assert.equal(resolveEffectivePlan("Pro", "key", false), "Pro", "an explicit plan always wins");
+
+  // resolveSeatQuotaAcct: a known identity that matches no quota account
+  // borrows nothing; only an identity-less seat may match a single-account group.
+  o.quotas = {
+    codex: { provider: "codex", name: "ChatGPT", accounts: [{ key: "u:x", user: "someone@example.invalid", plan: "pro" }] },
+  };
+  assert.equal(
+    o.resolveSeatQuotaAcct({ key: "seat-1", provider: "codex", who: "other@example.invalid" }),
+    null,
+    "a foreign identity never borrows the group's only account");
+  assert.equal(
+    o.resolveSeatQuotaAcct({ key: "seat-2", provider: "codex" }),
+    o.quotas.codex.accounts[0],
+    "only an identity-less seat may match a single-account group");
+
+  // An explicitly API-key seat never inherits the subscription plan of the
+  // quota it matches: same provider, same user, kind "key" => API, not Pro.
+  const keySeat = { key: "seat-key", provider: "codex", who: "someone@example.invalid", kind: "key", model: "gpt-6.2" };
+  assert.equal(o.resolveSeatPlan(keySeat), "API", "a key seat stays API even when its matched quota says Pro");
+  assert.equal(o.resolveSeatPlan({ ...keySeat, plan: "Pro" }), "Pro", "an explicit seat plan still wins over the kind");
+  // The real hover card (seatHoverInfo path) agrees: the matched Pro quota
+  // never upgrades the key seat's badge.
+  o.accounts = [keySeat];
+  o.masked = false;
+  o.hoveredAcct = "seat-key";
+  const keyPlan = find(o.render(m.cx), "acct-hover-plan");
+  assert.ok(keyPlan, "the hover card renders a plan badge for the key seat");
+  assert.deepEqual(texts(keyPlan), ["API"], "the badge shows API, not the matched Pro subscription");
+  o.hoveredAcct = null;
+
+  // Masked hover card never leaks the "API key" label; OAuth stays visible.
+  o.accounts = [
+    { key: "api-seat", provider: "codex", name: "Key Seat", who: "someone@example.invalid", kind: "api", model: "gpt-6.2" },
+    { key: "oauth-seat", provider: "codex", name: "OAuth Seat", kind: "oauth", model: "gpt-6.2" },
+  ];
+  o.routes.set(1, {
+    id: 1, agent: "codex", model: "gpt-6.2", done: false,
+    tries: [{ id: "api-seat", name: "Key Seat", done: false }],
+  });
+  o.masked = true;
+  o.hoveredAcct = "api-seat";
+  const maskedCard = texts(find(o.render(m.cx), "acct-hover-card")).join(" ");
+  assert.doesNotMatch(maskedCard, /API key/, "Masked hides the API-key tell");
+  o.hoveredAcct = "oauth-seat";
+  const oauthCard = texts(find(o.render(m.cx), "acct-hover-card")).join(" ");
+  assert.match(oauthCard, /OAuth/, "non-API kinds stay visible while Masked");
+
+  // Shown restores the API tell: a kind "api" seat now resolves its plan to
+  // API before any quota, so the card shows the "API" plan badge and the
+  // redundant "API key" kind label stays suppressed (no double API).
+  o.hoveredAcct = "api-seat";
+  o.masked = false;
+  const shownCard = texts(find(o.render(m.cx), "acct-hover-card")).join(" ");
+  assert.match(shownCard, /\bAPI\b/, "Shown restores the API tell via the plan badge");
+  assert.doesNotMatch(shownCard, /API key/, "the kind label stays suppressed beside the API plan badge");
+  o.hoveredAcct = null;
+
+  // Try rows prefer their own plan snapshot over a newer seat plan.
+  o.accounts = [{ key: "seat-a", provider: "codex", name: "Seat A", plan: "team", model: "gpt-6.2" }];
+  o.routes.set(2, {
+    id: 2, agent: "codex", account: "seat-a", time: Date.now(), done: true, status: 200,
+    model: "gpt-6.2", totalMs: 10,
+    tries: [{ id: "seat-a", name: "Seat A", done: true, status: 200, ms: 10, plan: "pro" }],
+  });
+  o.expandedRouteId = 2;
+  const tryBadge = find(o.render(m.cx), "detail-try-plan-2-0");
+  assert.ok(tryBadge, "the try row renders its plan badge");
+  assert.deepEqual(texts(tryBadge), ["Pro"], "the historical try keeps its own plan snapshot");
+
+  // Without a snapshot of its own, the try falls back to seat resolution.
+  o.routes.get(2).tries = [{ id: "seat-a", name: "Seat A", done: true, status: 200, ms: 10 }];
+  const fallbackBadge = find(o.render(m.cx), "detail-try-plan-2-0");
+  assert.ok(fallbackBadge, "the try row still renders a badge without its own snapshot");
+  assert.deepEqual(texts(fallbackBadge), ["Team"], "seat resolution fills in when no snapshot exists");
+});

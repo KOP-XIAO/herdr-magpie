@@ -2362,9 +2362,9 @@ test("Plan tier & API badges use colored text in neutral boxes and bind to unmas
   const maskedTree = o.render(m.cx);
   assert.equal(find(maskedTree, "acct-plan-codex-pro"), null);
   assert.equal(find(maskedTree, "acct-plan-kimi"), null);
-  assert.equal(find(maskedTree, "quota-prov-plan-claude"), null);
-  assert.equal(find(maskedTree, "quota-prov-plan-kimi"), null);
-  assert.equal(find(maskedTree, "quota-acct-plan-codex-u:a@pro.example"), null);
+  assert.equal(find(maskedTree, "quota-plan-badge-prov-claude"), null);
+  assert.equal(find(maskedTree, "quota-plan-badge-prov-kimi"), null);
+  assert.equal(find(maskedTree, "quota-plan-badge-acct-codex-u:a@pro.example"), null);
   assert.equal(find(maskedTree, "detail-try-plan-901-0"), null);
   o.hoveredAcct = "codex-pro";
   o.notifyAll(m.cx);
@@ -2394,13 +2394,14 @@ test("Plan tier & API badges use colored text in neutral boxes and bind to unmas
   assert.deepEqual(texts(find(tree, "acct-pill-codex-pro")), ["ChatGPT", "gpt-6.2-astra"]);
 
   // Quota badges render neutral gray boxes with distinct semantic text ink + API for Kimi
-  assert.equal(find(tree, "quota-prov-plan-claude").__node.args.text_color, "#9a5812");
-  assert.deepEqual(texts(find(tree, "quota-prov-plan-claude")), ["Max 20x"]);
-  assert.deepEqual(texts(find(tree, "quota-prov-plan-kimi")), ["API"]);
-  assert.equal(find(tree, "quota-prov-plan-kimi").__node.args.text_color, "#475569");
-  assert.equal(find(tree, "quota-prov-plan-workbuddy").__node.args.text_color, "#8a9099");
-  assert.equal(find(tree, "quota-acct-plan-codex-u:a@pro.example").__node.args.text_color, "#434e9e");
-  assert.equal(find(tree, "quota-acct-plan-codex-u:b@team.example").__node.args.text_color, "#1b6b63");
+  assert.equal(find(tree, "quota-plan-badge-prov-claude").__node.args.text_color, "#9a5812");
+  assert.deepEqual(texts(find(tree, "quota-plan-badge-prov-claude")), ["Max 20x"]);
+  assert.deepEqual(texts(find(tree, "quota-plan-badge-prov-kimi")), ["API"]);
+  assert.equal(find(tree, "quota-plan-badge-prov-kimi").__node.args.text_color, "#475569");
+  // Basic-tier ink is darkened for > 6:1 contrast on its own light box.
+  assert.equal(find(tree, "quota-plan-badge-prov-workbuddy").__node.args.text_color, "#525866");
+  assert.equal(find(tree, "quota-plan-badge-acct-codex-u:a@pro.example").__node.args.text_color, "#434e9e");
+  assert.equal(find(tree, "quota-plan-badge-acct-codex-u:b@team.example").__node.args.text_color, "#1b6b63");
 
   // Request detail upstream try rows render mini plan badges
   const try0Badge = find(tree, "detail-try-plan-901-0");
@@ -2466,9 +2467,22 @@ test("Plan tier & API badges use colored text in neutral boxes and bind to unmas
   const beforeFoot = find(oUsage.render(mUsage.cx), "footer-summary");
   assert.deepEqual(texts(beforeFoot), ["5732 calls"]);
 
-  // After fetchTodayUsage: Convention 2 total (13.4M + 908K + 216M = 230.308M -> 230M) with TOK prefix and $
+  // After fetchTodayUsage: the cache records its local day key...
   await oUsage.fetchTodayUsage(mUsage.cx);
   assert.equal(oUsage.todayUsage.totalTokens, 230308000);
+  assert.ok(typeof oUsage.todayUsage.dayKey === "string" && oUsage.todayUsage.dayKey.length > 0,
+    "the usage cache stamps its local day key");
+
+  // ...but Masked mode (the default) hides today's spend entirely (Option A):
+  // the footer stays plain "N calls" with no TOK/$ and no usage tooltip.
+  const maskedFootTree = oUsage.render(mUsage.cx);
+  assert.deepEqual(texts(find(maskedFootTree, "footer-summary")), ["5732 calls"]);
+  assert.equal(find(maskedFootTree, "footer-today-tokens"), null);
+  assert.equal(find(maskedFootTree, "footer-today-cost"), null);
+  assert.equal(find(maskedFootTree, "footer-summary").__node.args.tooltip, undefined);
+
+  // Switching to Shown reveals Convention 2 total (13.4M + 908K + 216M = 230.308M -> 230M) with TOK prefix and $
+  oUsage.masked = false;
   const footTree = oUsage.render(mUsage.cx);
   const foot = find(footTree, "footer-summary");
   assert.ok(String(foot.__node.args.tooltip || "").includes("Today (since 00:00):"));
@@ -2497,9 +2511,10 @@ test("Plan tier & API badges use colored text in neutral boxes and bind to unmas
   assert.deepEqual(texts(find(narrowFootTree, "footer-today-tokens")), ["TOK", "230M"]);
   assert.deepEqual(texts(find(narrowFootTree, "footer-today-cost")), ["$249"]);
 
-  // Switching target resets todayUsage cleanly, and 404 from an older gateway fails silently
+  // Switching target resets todayUsage cleanly (and the unsupported backoff)
   oUsage.switchTarget("http://127.0.0.1:4525", mUsage.cx);
   assert.equal(oUsage.todayUsage, null);
+  assert.equal(oUsage.usageUnsupportedUntil, 0);
   oUsage.loaded = true;
   oUsage.offline = "";
   usageResp = { code: 0, stdout: '{"error":"not found"}\n__HM_HTTP_STATUS__:404' };
@@ -2507,4 +2522,428 @@ test("Plan tier & API badges use colored text in neutral boxes and bind to unmas
   assert.equal(res404, null);
   assert.equal(oUsage.todayUsage, null);
   assert.equal(oUsage.offline, "");
+});
+
+test("regression: Today-usage probe is race-guarded and retired by loop restart and close", async () => {
+  // A host exec that never settles must not pin usageInFlight forever.
+  const m = await loadMod({ exec: async () => new Promise(() => {}) });
+  const o = m.make({ loaded: true, offline: "", configReady: true });
+  const probe = o.fetchTodayUsage(m.cx);
+  assert.ok(o.usageInFlight, "the probe is in flight");
+  assert.ok(o.usageLastAttemptAt > 0, "the attempt time is stamped at request start, not only on success");
+  let settled = false;
+  probe.then(() => { settled = true; }, () => { settled = true; });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(settled, false, "a hanging exec does not settle the probe on its own");
+  m.cx.advance(20000); // the raceWithTimeout(20000, "usage fetch") deadline
+  assert.equal(await probe, null, "the race releases the probe as null");
+  assert.equal(o.usageInFlight, null, "usageInFlight is released");
+
+  // _restartLiveLoops and close() advance usageFetchSeq, so a late reply from
+  // a retired generation can neither overwrite fresh state nor block a new
+  // probe. Controlled pending execs: the old request stays parked across the
+  // restart, and only then resolves.
+  const gates = [];
+  const m2 = await loadMod({
+    exec: async (_bin, args) => {
+      if ((args.at(-1) || "").includes("/v1/magpie/usage?period=today")) {
+        let release;
+        const promise = new Promise((res) => { release = res; });
+        gates.push({ release });
+        return promise;
+      }
+      return { code: 0, stdout: "{}\n__HM_HTTP_STATUS__:200" };
+    },
+  });
+  const o2 = m2.make({ loaded: true, offline: "", configReady: true });
+  const oldProbe = o2.fetchTodayUsage(m2.cx);
+  assert.equal(gates.length, 1, "the old generation's request is parked");
+  // demo mode makes _restartLiveLoops retire the stale probe without
+  // restarting the loops (it still advances usageFetchSeq).
+  o2.demo = true;
+  const seqBefore = o2.usageFetchSeq;
+  assert.equal(o2._restartLiveLoops(m2.cx), false);
+  assert.ok(o2.usageFetchSeq > seqBefore, "_restartLiveLoops advances usageFetchSeq");
+  assert.equal(o2.usageInFlight, null, "_restartLiveLoops drops the stale in-flight handle");
+
+  // The new generation issues its own probe while the old one is still parked.
+  o2.demo = false;
+  const newProbe = o2.fetchTodayUsage(m2.cx);
+  assert.equal(gates.length, 2, "the new generation issued its own request");
+  const newInFlight = o2.usageInFlight;
+  const redrawsBefore = m2.cx.redraws;
+
+  // The old reply lands late: discarded without a refresh, never written to
+  // todayUsage, and it must not clear the new generation's usageInFlight.
+  gates[0].release({ code: 0, stdout: '{"period":"today","calls":1}\n__HM_HTTP_STATUS__:200' });
+  assert.equal(await oldProbe, null, "the retired generation's reply is discarded");
+  assert.equal(o2.todayUsage, null, "the late reply never writes todayUsage");
+  assert.equal(m2.cx.redraws, redrawsBefore, "the discarded reply triggers no refresh");
+  assert.equal(o2.usageInFlight, newInFlight, "the late reply does not clear the new generation's usageInFlight");
+
+  // The current generation's reply still lands normally.
+  gates[1].release({ code: 0, stdout: '{"period":"today","calls":2}\n__HM_HTTP_STATUS__:200' });
+  const fresh = await newProbe;
+  assert.ok(fresh && fresh.calls === 2, "the current generation's reply is written");
+  assert.equal(o2.usageInFlight, null, "usageInFlight is released when the current reply lands");
+
+  // A reply still parked when close() fires is dropped too: state stays clean.
+  const parkedAtClose = o2.fetchTodayUsage(m2.cx);
+  assert.equal(gates.length, 3, "a third request parks before close()");
+  o2.close();
+  const redrawsAtClose = m2.cx.redraws;
+  gates[2].release({ code: 0, stdout: '{"period":"today","calls":9}\n__HM_HTTP_STATUS__:200' });
+  assert.equal(await parkedAtClose, null, "the reply parked across close() is discarded");
+  assert.equal(m2.cx.redraws, redrawsAtClose, "the late reply triggers no repaint after close()");
+  assert.equal(o2.todayUsage, null, "close() keeps todayUsage empty");
+  assert.equal(o2.usageInFlight, null);
+
+  // A visible reply whose every root context is dead keeps the panel dirty:
+  // notifyRoot() refuses every wake-up, so the fallback flag must be set.
+  const m3 = await loadMod({
+    exec: async () => ({ code: 0, stdout: '{"period":"today","calls":4}\n__HM_HTTP_STATUS__:200' }),
+  });
+  const o3 = m3.make({ loaded: true, offline: "", configReady: true });
+  o3._rootCx = null; o3._pollCx = null; o3._asyncCx = null; // no live root context
+  const dirtyProbe = o3.fetchTodayUsage({}); // no notify, no timer: every wake refused
+  assert.equal(o3.isPanelVisible(), true, "the panel is visible for the dirty-flag check");
+  await dirtyProbe;
+  assert.equal(o3.todayUsage.calls, 4, "the visible reply still caches");
+  assert.equal(o3._stageDirtyOnShow, true, "a refused root repaint keeps the stage dirty");
+
+  // close() also retires state left behind by earlier generations.
+  o.todayUsage = { calls: 1, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: 0, dayKey: "2000-1-1" };
+  o.todayUsageAt = 123;
+  o.usageLastAttemptAt = 123;
+  o.usageUnsupportedUntil = 456;
+  o.close();
+  assert.equal(o.usageInFlight, null);
+  assert.equal(o.todayUsage, null);
+  assert.equal(o.todayUsageAt, 0);
+  assert.equal(o.usageLastAttemptAt, 0);
+  assert.equal(o.usageUnsupportedUntil, 0);
+});
+
+test("regression: Today-usage scheduling limits attempts per 15s, backs off on 404, and evicts stale days", async () => {
+  let mode = "ok";
+  let body = JSON.stringify({ period: "today", calls: 5, input: 10, output: 2, cost: 0.01 });
+  const m = await loadMod({
+    exec: async (_bin, args) => {
+      const url = args.at(-1) || "";
+      if (url.includes("/v1/magpie/usage?period=today")) {
+        if (mode === "404") return { code: 0, stdout: '{"error":"not found"}\n__HM_HTTP_STATUS__:404' };
+        return { code: 0, stdout: `${body}\n__HM_HTTP_STATUS__:200` };
+      }
+      return { code: 0, stdout: "{}\n__HM_HTTP_STATUS__:200" };
+    },
+  });
+  const o = m.make({ loaded: true, offline: "", configReady: true });
+  o.masked = false;
+  o.totals = { requests: 5732, rerouted: 0, errors: 0 };
+
+  // First scheduled probe fires and stamps the attempt time.
+  await o.maybeFetchTodayUsage(m.cx);
+  assert.ok(o.todayUsage && o.todayUsage.calls === 5, "the first probe fills todayUsage");
+  const attemptAt = o.usageLastAttemptAt;
+  assert.ok(attemptAt > 0);
+
+  // A second probe inside 15s is skipped (per-attempt rate limit), then fires
+  // again once the window has passed.
+  assert.equal(o.maybeFetchTodayUsage(m.cx), null, "the 15s per-attempt limit skips the next probe");
+  o.usageLastAttemptAt = Date.now() - 15001;
+  const p2 = o.maybeFetchTodayUsage(m.cx);
+  assert.ok(p2 && typeof p2.catch === "function", "the probe fires again once the window passed");
+  await p2;
+
+  // 404: unsupported backoff armed, hot cache cleared, footer falls back.
+  mode = "404";
+  o.usageLastAttemptAt = 0;
+  const res = await o.fetchTodayUsage(m.cx);
+  assert.equal(res, null);
+  assert.equal(o.todayUsage, null, "404 drops the hot cache");
+  assert.equal(o.todayUsageAt, 0);
+  assert.ok(o.usageUnsupportedUntil > Date.now(), "the 5-minute unsupported backoff is armed");
+  assert.equal(o.maybeFetchTodayUsage(m.cx), null, "the backoff skips every probe");
+  const after404 = o.render(m.cx);
+  assert.ok(texts(find(after404, "footer-summary")).join(" ").includes("5732 calls"), "the footer falls back to N calls");
+  assert.equal(find(after404, "footer-today-tokens"), null);
+
+  // Strict shape: {period:"today"} alone or calls:null is not usage data.
+  mode = "ok";
+  o.usageUnsupportedUntil = 0;
+  o.usageLastAttemptAt = 0;
+  body = JSON.stringify({ period: "today" });
+  assert.equal(await o.fetchTodayUsage(m.cx), null, '{period:"today"} alone is not usage data');
+  assert.equal(o.todayUsage, null);
+  body = JSON.stringify({ period: "today", calls: null, input: null, output: null, cost: null });
+  assert.equal(await o.fetchTodayUsage(m.cx), null, "calls:null is not usage data");
+  assert.equal(o.todayUsage, null);
+  body = JSON.stringify({ period: "today", calls: 3, input: null, output: "x", cost: -1 });
+  await o.fetchTodayUsage(m.cx);
+  assert.deepEqual(
+    { ...o.todayUsage, dayKey: undefined },
+    { calls: 3, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: 0, dayKey: undefined },
+    "invalid numeric fields converge to 0, valid ones are kept");
+
+  // Non-finite aggregates are rejected: each field alone is finite, but
+  // input + output overflows to Infinity — that reply must never be cached.
+  const beforeOverflow = o.todayUsage;
+  body = JSON.stringify({ period: "today", calls: 1, input: 1e308, output: 1e308, cost: 1 });
+  o.usageLastAttemptAt = 0;
+  assert.equal(await o.fetchTodayUsage(m.cx), null, "an Infinity aggregate is never cached");
+  assert.equal(o.todayUsage, beforeOverflow, "the rejected reply leaves the cache untouched");
+
+  // A cache stamped for an earlier local day is never "Today": render ignores
+  // it and the next probe evicts it for today's key.
+  o.todayUsage = { calls: 9, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: 0, dayKey: "2000-1-1" };
+  o.todayUsageAt = Date.now();
+  const staleTree = o.render(m.cx);
+  assert.equal(find(staleTree, "footer-today-tokens"), null, "a stale-day cache never renders as Today");
+  body = JSON.stringify({ period: "today", calls: 7, input: 1, output: 1, cost: 0 });
+  o.usageLastAttemptAt = 0;
+  await o.fetchTodayUsage(m.cx);
+  assert.equal(o.todayUsage.calls, 7);
+  assert.notEqual(o.todayUsage.dayKey, "2000-1-1", "the fresh cache is stamped with today's day key");
+});
+
+test("regression: hidden panel with muted alerts or background polling off stays silent on usage probes", async () => {
+  let usageCalls = 0;
+  const m = await loadMod({
+    layout: () => ({ type: "stack", children: [{ content: { mod: "routing" }, hidden: true }] }),
+    exec: async (_bin, args) => {
+      if ((args.at(-1) || "").includes("/v1/magpie/usage?period=today")) {
+        usageCalls++;
+        return { code: 0, stdout: '{"period":"today","calls":1}\n__HM_HTTP_STATUS__:200' };
+      }
+      return { code: 0, stdout: "{}\n__HM_HTTP_STATUS__:200" };
+    },
+  });
+  const o = m.make({ loaded: true, offline: "", configReady: true });
+  assert.equal(o.isPanelVisible(), false, "the hidden layout hides the routing panel");
+
+  // Muted alerts while hidden: no new usage request at all.
+  o.alertsEnabled = false;
+  assert.equal(o.maybeFetchTodayUsage(m.cx), null);
+  // Background polling explicitly off: also silent (alert policy unchanged).
+  o.alertsEnabled = true;
+  o.backgroundPolling = "off";
+  assert.equal(o.maybeFetchTodayUsage(m.cx), null);
+  assert.equal(usageCalls, 0, "no usage request was issued while muted/off");
+
+  // Alerts on + background polling allowed: the hidden probe may fire.
+  o.backgroundPolling = "all";
+  o.usageLastAttemptAt = 0;
+  await o.maybeFetchTodayUsage(m.cx);
+  assert.equal(usageCalls, 1, "an allowed hidden probe fires");
+});
+
+test("regression: switching the panel away mid-poll stops new usage requests despite the visibility cache", async () => {
+  let panelHidden = false;
+  let usageCalls = 0;
+  let release;
+  const parked = new Promise((r) => { release = r; });
+  const m = await loadMod({
+    layout: () => (panelHidden
+      ? { type: "stack", children: [{ content: { mod: "routing" }, hidden: true }] }
+      : null),
+    exec: async (_bin, args) => {
+      if ((args.at(-1) || "").includes("/v1/magpie/usage?period=today")) {
+        usageCalls++;
+        return parked;
+      }
+      return { code: 0, stdout: "{}\n__HM_HTTP_STATUS__:200" };
+    },
+  });
+  const o = m.make({ loaded: true, offline: "", configReady: true });
+  // Warm the 250ms visibility cache while the panel is visible, then start a
+  // scheduled probe from the visible state.
+  assert.equal(o.isPanelVisible(), true, "the panel starts visible");
+  const p1 = o.maybeFetchTodayUsage(m.cx);
+  assert.ok(p1 && typeof p1.catch === "function", "the visible probe fires and parks");
+  assert.equal(usageCalls, 1);
+
+  // Switch the panel away (hidden + muted/off) inside the cache window: the
+  // stale cache must not let a new request slip through.
+  panelHidden = true;
+  o.alertsEnabled = false;
+  o.backgroundPolling = "off";
+  o.usageLastAttemptAt = 0;
+  assert.equal(o.isPanelVisible(), true, "the 250ms visibility cache still claims visible");
+  assert.equal(o.maybeFetchTodayUsage(m.cx), null, "real-time visibility refuses the gated probe");
+  assert.equal(usageCalls, 1, "no new usage request was issued after the panel left");
+
+  // The old parked reply lands: no further request follows while the panel
+  // stays away and gated.
+  release({ code: 0, stdout: '{"period":"today","calls":3}\n__HM_HTTP_STATUS__:200' });
+  await p1;
+  o.usageLastAttemptAt = 0;
+  assert.equal(o.maybeFetchTodayUsage(m.cx), null, "still refused while hidden and gated");
+  assert.equal(usageCalls, 1, "the parked reply did not smuggle a follow-up request");
+});
+
+test("regression: a usage reply parked across local midnight is dropped, not stamped onto today", async () => {
+  const gates = [];
+  const m = await loadMod({
+    exec: async (_bin, args) => {
+      if ((args.at(-1) || "").includes("/v1/magpie/usage?period=today")) {
+        let release;
+        const promise = new Promise((r) => { release = r; });
+        gates.push({ release });
+        return promise;
+      }
+      return { code: 0, stdout: "{}\n__HM_HTTP_STATUS__:200" };
+    },
+  });
+  const o = m.make({ loaded: true, offline: "", configReady: true });
+
+  // Freeze a controllable clock 30s before local midnight, park the request,
+  // then roll past midnight and let the parked reply land.
+  const RealDate = globalThis.Date;
+  const midnight = (() => {
+    const n = new RealDate();
+    return new RealDate(n.getFullYear(), n.getMonth(), n.getDate() + 1, 0, 0, 0, 0).getTime();
+  })();
+  let fakeNow = midnight - 30000;
+  globalThis.Date = class extends RealDate {
+    constructor(...args) { return args.length ? new RealDate(...args) : new RealDate(fakeNow); }
+    static now() { return fakeNow; }
+  };
+  try {
+    const probe = o.fetchTodayUsage(m.cx); // reqDayKey stamped the day before midnight
+    assert.equal(gates.length, 1, "the request is parked before midnight");
+    fakeNow = midnight + 30000; // past midnight when the reply lands
+    gates[0].release({ code: 0, stdout: '{"period":"today","calls":8,"input":5,"output":1,"cost":0.5}\n__HM_HTTP_STATUS__:200' });
+    assert.equal(await probe, null, "the cross-midnight reply is discarded");
+    assert.equal(o.todayUsage, null, "yesterday's totals never become today's cache");
+    assert.equal(o.usageInFlight, null, "the discarded reply still releases the in-flight handle");
+  } finally {
+    globalThis.Date = RealDate;
+  }
+
+  // Control: with the real clock restored, a same-day reply caches normally.
+  o.usageLastAttemptAt = 0;
+  const control = o.fetchTodayUsage(m.cx);
+  assert.equal(gates.length, 2, "the control request parks");
+  gates[1].release({ code: 0, stdout: '{"period":"today","calls":8,"input":5,"output":1,"cost":0.5}\n__HM_HTTP_STATUS__:200' });
+  const res = await control;
+  assert.ok(res && res.calls === 8, "a same-day reply is written");
+  assert.equal(o.todayUsage.dayKey, m.exports.usageDayKey(), "the fresh cache carries today's day key");
+});
+
+test("regression: pending Today-usage replies respect live visibility and the commit day", async (t) => {
+  for (const [name, status, rollover] of [
+    ["hidden panel", 200, false],
+    ["hidden panel", 404, false],
+    ["midnight during parsing", 200, true],
+    ["midnight during parsing", 404, true],
+  ]) {
+    await t.test(`${name}: HTTP ${status}`, async () => {
+      let hidden = false;
+      let release;
+      const parked = new Promise((r) => { release = r; });
+      const m = await loadMod({
+        layout: () => hidden ? { type: "stack", children: [{ content: { mod: "routing" }, hidden: true }] } : null,
+        exec: async (_bin, args) => (args.at(-1) || "").includes("/v1/magpie/usage?period=today")
+          ? parked : { code: 0, stdout: "{}\n__HM_HTTP_STATUS__:200" },
+      });
+      const o = m.make({ loaded: true, offline: "", configReady: true });
+      const RealDate = globalThis.Date;
+      const midnight = new RealDate(2026, 0, 2).getTime();
+      let now = midnight - 1;
+      globalThis.Date = class extends RealDate {
+        constructor(...args) { super(...(args.length ? args : [now])); }
+        static now() { return now; }
+      };
+      try {
+        assert.equal(o.isPanelVisible(), true, "warm the 250ms cache while visible");
+        const probe = o.fetchTodayUsage(m.cx);
+        assert.ok(o.usageInFlight, "the request is parked before the switch or rollover");
+        // Seed the hot cache after the probe starts so a new-day cache can be
+        // present at the unsupported reply's commit point.
+        const hotAt = status === 404 ? (rollover ? midnight : now) : 0;
+        const hot = hotAt ? { calls: 2, dayKey: m.exports.usageDayKey(new Date(hotAt)) } : null;
+        o.todayUsage = hot;
+        o.todayUsageAt = hotAt;
+        if (!rollover) {
+          hidden = true;
+          assert.equal(o.isPanelVisible(), true, "the unrefreshed cache still says visible");
+          assert.equal(o._stageDirtyOnShow, false, "the panel starts clean");
+        }
+        const redraws = m.cx.redraws;
+        const body = status === 200 ? '{"period":"today","calls":3}' : '{"error":"not found"}';
+        release({
+          code: 0,
+          get stdout() {
+            // Parsing reads stdout after the first day check. Flip here so
+            // that check passes but the commit/unsupported side effects must not.
+            if (rollover) now = midnight;
+            return `${body}\n__HM_HTTP_STATUS__:${status}`;
+          },
+        });
+        const reply = await probe;
+        if (rollover) {
+          assert.deepEqual([o.todayUsage, o.todayUsageAt, o.usageUnsupportedUntil], [hot, hotAt, 0],
+            "a cross-day reply must not write or clear cache, or arm backoff");
+          assert.equal(reply, null, "the cross-day reply is discarded");
+        } else {
+          assert.equal(o.todayUsage?.calls ?? null, status === 200 ? 3 : null, "the same-day reply updates the cache");
+          assert.equal(m.cx.redraws, redraws, "the switched-away panel does not repaint");
+          assert.equal(o._stageDirtyOnShow, true, "the next show must repaint the updated footer");
+        }
+      } finally {
+        globalThis.Date = RealDate;
+      }
+    });
+  }
+});
+
+test("regression: plan badge IDs never collide with quota row containers, and commas format without Intl", async () => {
+  const lightTheme = sheetTheme();
+  const m = await loadMod({ theme: lightTheme });
+  const o = m.make({ loaded: true, offline: "", configReady: true, masked: false });
+  o.size = { width: 340, height: 700 };
+  o.quotaOpen = true;
+  // A provider literally named "plan-codex" would make the old badge ID
+  // quota-prov-plan-<id> collide with this provider's row container
+  // quota-prov-<id>: the badge now lives in its own prefix namespace.
+  o.quotas = o.groupQuotaEntries([
+    { provider: "codex", name: "ChatGPT", user: "a@pro.example", plan: "pro", windows: [{ name: "5h", remaining: 80 }] },
+    { provider: "plan-codex", name: "Plan Codex", plan: "Max", windows: [{ name: "5h", remaining: 50 }] },
+  ]);
+  const tree = o.render(m.cx);
+  const provRow = find(tree, "quota-prov-plan-codex");
+  const badge = find(tree, "quota-plan-badge-prov-codex");
+  assert.ok(provRow, "the provider row container quota-prov-plan-codex exists");
+  assert.ok(badge, "the plan badge uses its own quota-plan-badge-prov- prefix");
+  assert.notEqual(provRow, badge, "badge and container are separate nodes");
+  assert.deepEqual(texts(badge), ["Pro"], "the badge belongs to provider codex, not to the plan-codex row");
+  assert.deepEqual(texts(find(tree, "quota-plan-badge-prov-plan-codex")), ["Max"]);
+  // No duplicate element IDs anywhere in the rendered tree. The harness nodes
+  // are function Proxies (typeof "function"), so the walker must accept them
+  // and arrays — a walker that collected nothing would pass vacuously.
+  const ids = [];
+  const walk = (v) => {
+    if (v == null || typeof v === "string" || typeof v === "number" || typeof v === "boolean") return;
+    if (Array.isArray(v)) { v.forEach(walk); return; }
+    const n = v.__node;
+    if (!n) return;
+    if (n.id) ids.push(n.id);
+    n.kids.forEach(walk);
+  };
+  walk(tree);
+  for (const want of ["quota-prov-plan-codex", "quota-plan-badge-prov-codex", "quota-plan-badge-prov-plan-codex"]) {
+    assert.ok(ids.includes(want), `the ID walker really collected ${want} (non-empty collection)`);
+  }
+  assert.equal(new Set(ids).size, ids.length, "no duplicate element IDs in the rendered tree");
+
+  // Pure-JS thousands separators, no Intl dependency anywhere in main.js.
+  const { fmtIntCommas } = m.exports;
+  assert.equal(fmtIntCommas(0), "0");
+  assert.equal(fmtIntCommas(999), "999");
+  assert.equal(fmtIntCommas(1682), "1,682");
+  assert.equal(fmtIntCommas(1682345), "1,682,345");
+  assert.equal(fmtIntCommas(-5), "0");
+  assert.equal(fmtIntCommas("42"), "42");
+  const src = readFileSync(`${ROOT}/mods/routing/main.js`, "utf8");
+  assert.doesNotMatch(src, /toLocaleString/, "main.js formats integers without toLocaleString");
 });

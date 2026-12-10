@@ -2062,7 +2062,10 @@ export function quotaWindowBarSpec(w, pal) {
 /**
  * Resolve effective plan tier label for an upstream seat or quota entry.
  * Uses explicit `rawPlan` when present; falls back to `"API"` for API-key
- * configured providers (`kind` is `provider`/`api*`, or userless `plan`/`balance`).
+ * configured providers (`kind` is `key`/`api*`, or a userless
+ * `plan`/`balance`/`provider`). A `provider` kind WITH a named user is
+ * never force-labeled "API": a custom provider with a user must not be
+ * mislabeled as an API key.
  * @param {any} rawPlan
  * @param {any} kind
  * @param {boolean} [hasUser]
@@ -2071,8 +2074,10 @@ export function resolveEffectivePlan(rawPlan, kind, hasUser = false) {
   const direct = String(rawPlan || "").trim();
   if (direct) return direct;
   const k = String(kind || "").trim().toLowerCase();
-  if (k === "provider" || k === "api" || k === "api_key" || k === "apikey") return "API";
-  if (!hasUser && (k === "plan" || k === "balance")) return "API";
+  // The upstream Magpie real API key is `kind: "key"`: even a named key with
+  // a user is an API seat, never a subscription tier.
+  if (k === "key" || k === "api" || k === "api_key" || k === "apikey") return "API";
+  if (!hasUser && (k === "plan" || k === "balance" || k === "provider")) return "API";
   return "";
 }
 
@@ -2109,18 +2114,26 @@ export function planTierSpec(plan, light = false) {
   if (/^api(\b|\s)/.test(lc)) {
     return { label, corner: "API", tier: "api", isBasic: false, bold: false, color: light ? "#475569" : "#cbd5e1", ...box };
   }
+  // Basic tier ink is darkened/lightened for > 6:1 contrast on its own box
+  // (#525866 on #f8f9fb light, #9ca3af on #1b1e25 dark).
   return light
-    ? { label, corner: "", tier: "basic", isBasic: true, bold: false, color: "#8a9099", bg: "#f8f9fb", border: "#e5e7ec", cornerBg: "#f8f9fb", cornerBorder: "#e5e7ec" }
-    : { label, corner: "", tier: "basic", isBasic: true, bold: false, color: "#71717a", bg: "#1b1e25", border: "#282c35", cornerBg: "#1b1e25", cornerBorder: "#282c35" };
+    ? { label, corner: "", tier: "basic", isBasic: true, bold: false, color: "#525866", bg: "#f8f9fb", border: "#e5e7ec", cornerBg: "#f8f9fb", cornerBorder: "#e5e7ec" }
+    : { label, corner: "", tier: "basic", isBasic: true, bold: false, color: "#9ca3af", bg: "#1b1e25", border: "#282c35", cornerBg: "#1b1e25", cornerBorder: "#282c35" };
 }
 
 /**
  * Render an inline subscription plan tier micro-badge.
  * @param {NonNullable<ReturnType<typeof planTierSpec>>} spec
- * @param {{ mini?: boolean, id?: string } | null} [opts]
+ * @param {{ mini?: boolean, id?: string, maxW?: number } | null} [opts]
  */
 export function renderPlanBadge(spec, opts = null) {
   const mini = Boolean(opts?.mini);
+  // A very long custom plan name must not squeeze out the try-status text or
+  // the Quota row beside it: cap the badge at a width derived from its label
+  // (overridable via opts.maxW) and truncate inside the cap.
+  const capW = Number(opts?.maxW) > 0
+    ? Number(opts?.maxW)
+    : Math.min(120, Math.max(32, String(spec.label || "").length * 5.2 + 10));
   const el = div()
     .when(Boolean(opts?.id), d => d.id(/** @type {string} */ (opts?.id)))
     .px(mini ? 3.5 : 4)
@@ -2134,6 +2147,8 @@ export function renderPlanBadge(spec, opts = null) {
     .when(spec.bold, d => d.font_semibold())
     .when(!spec.bold && !spec.isBasic, d => d.font_medium())
     .flex_none()
+    .max_w(capW)
+    .truncate()
     .whitespace_nowrap()
     .child(spec.label);
   return el;
@@ -2149,6 +2164,25 @@ export function fmtUsageTok(n) {
   if (v >= 1e6) return `${v >= 1e8 ? Math.round(v / 1e6) : (v / 1e6).toFixed(1).replace(/\.0$/, "")}M`;
   if (v >= 1e3) return `${v >= 1e5 ? Math.round(v / 1e3) : (v / 1e3).toFixed(1).replace(/\.0$/, "")}K`;
   return String(Math.round(v));
+}
+
+/**
+ * Format a non-negative integer with thousands separators in pure JS
+ * (QuickJS builds may lack a full Intl): 1682 -> "1,682".
+ * @param {any} n
+ */
+export function fmtIntCommas(n) {
+  const v = Math.max(0, Math.floor(Number(n) || 0));
+  return String(v).replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+}
+
+/**
+ * Local calendar day key for the Today usage cache (e.g. "2026-12-10").
+ * @param {Date} [dt]
+ */
+export function usageDayKey(dt = new Date()) {
+  const d = dt instanceof Date ? dt : new Date();
+  return `${d.getFullYear()}-${d.getMonth() + 1}-${d.getDate()}`;
 }
 
 /**

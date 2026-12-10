@@ -7,6 +7,7 @@ import {
   winLeftValue, quotaWindowBarSpec, nonLoopbackGatewayHost, redactDiagnosticText,
   iconNamed, iconEl, provLabel, safeProviderName, titleCase, agentLabel, shortQuotaError,
   statusPalette, surfaceTokens, resolveEffectivePlan, planTierSpec, renderPlanBadge,
+  usageDayKey,
 } from "./utils.js";
 
 /**
@@ -18,6 +19,15 @@ const QUOTA_CHIP_COUNT_PAD_X = 2;
 const QUOTA_CHIP_COUNT_EST_EXTRA = 2;
 // Fixed reserve for the "+N" overflow badge's estimated width slack.
 const QUOTA_MORE_BADGE_RESERVE = 16;
+
+// Optional Today-usage endpoint scheduling: minimum gap between attempts
+// (per attempt, not per success), the backoff once a gateway has confirmed
+// /v1/magpie/usage is unsupported (404/405/501), and the JS-side race
+// deadline for a host exec that never settles (20s > the 15s curl budget).
+const USAGE_ATTEMPT_MIN_MS = 15000;
+const USAGE_UNSUPPORTED_BACKOFF_MS = 300000;
+const USAGE_FETCH_RACE_MS = 20000;
+const USAGE_UNSUPPORTED_STATUSES = [404, 405, 501];
 
 /**
  * Format an unexpected quotaPanel render error safely under `masked`.
@@ -891,41 +901,87 @@ export const quotaMethods = {
   async fetchTodayUsage(cx) {
     if (this._closed || this.demo || this.configError || !parseDirectGatewayUrl(this.baseUrl).ok) return null;
     if (this.usageInFlight) return this.usageInFlight;
+    // A cache stamped for an earlier local day is never "Today": evict it
+    // before a fresh probe so the footer cannot keep showing yesterday.
+    if (this.todayUsage && this.todayUsage.dayKey && this.todayUsage.dayKey !== usageDayKey()) {
+      this.todayUsage = null;
+      this.todayUsageAt = 0;
+    }
     const mySeq = ++this.usageFetchSeq;
     const startEpoch = this.targetEpoch;
+    // A request parked across local midnight carries yesterday's data: the
+    // reply must be dropped instead of being stamped onto today's dayKey.
+    const reqDayKey = usageDayKey();
+    // Attempt bookkeeping: the 15s budget is per attempt, not per success.
+    this.usageLastAttemptAt = Date.now();
     this.usageInFlight = (async () => {
       try {
         const usageUrl = `${this.baseUrl}/v1/magpie/usage?period=today`;
-        const r = await exec(
+        // Same JS-side fallback as the quota fetch: a host exec that never
+        // settles must not pin usageInFlight forever.
+        const r = await this.raceWithTimeout(cx, exec(
           "curl",
           ["-g", "--proto", "=http,https", "-sS", "--max-time", "12", "-w", `${CURL_STATUS_MARKER}%{http_code}`, "--", usageUrl],
           this.execOpts(15000),
-        );
+        ), USAGE_FETCH_RACE_MS, "usage fetch");
         if (this._closed || mySeq !== this.usageFetchSeq || startEpoch !== this.targetEpoch) return null;
+        // Cross-midnight discard: a suspended request that resolves on a later
+        // local day would paint yesterday's totals as "Today".
+        if (usageDayKey() !== reqDayKey) return null;
         const d = parseCurlJsonResponse(r);
+        // Strict shape: a real "today" period plus at least one explicitly
+        // numeric core metric. {period:"today"} alone or calls:null is not
+        // usage data — it must not become a fake all-zero footer or NaN.
         if (!d || typeof d !== "object" || Array.isArray(d)) return null;
-        const hasUsageFields = d.period === "today"
-          || Number.isFinite(Number(d.calls))
-          || Number.isFinite(Number(d.input))
-          || Number.isFinite(Number(d.cost));
-        if (!hasUsageFields) return null;
-        const input = Math.max(0, Number(d.input) || 0);
-        const output = Math.max(0, Number(d.output) || 0);
-        const cacheRead = Math.max(0, Number(d.cache_read) || 0);
-        const cacheWrite = Math.max(0, Number(d.cache_write) || 0);
+        /** @param {any} v */
+        const isCoreNum = (v) => typeof v === "number" && Number.isFinite(v) && v >= 0;
+        if (d.period !== "today" || !(isCoreNum(d.calls) || isCoreNum(d.input) || isCoreNum(d.output) || isCoreNum(d.cost))) return null;
+        /** @param {any} v */
+        const safeNum = (v) => (isCoreNum(v) ? v : 0);
+        const input = safeNum(d.input);
+        const output = safeNum(d.output);
+        const cacheRead = safeNum(d.cache_read);
+        const cacheWrite = safeNum(d.cache_write);
         const totalTokens = input + output + cacheRead + cacheWrite;
-        const cost = Math.max(0, Number(d.cost) || 0);
-        const calls = Math.max(0, Number(d.calls) || 0);
-        this.todayUsage = { calls, input, output, cacheRead, cacheWrite, totalTokens, cost };
+        const cost = safeNum(d.cost);
+        const calls = safeNum(d.calls);
+        // Each field can be finite on its own yet overflow the aggregate
+        // (input 1e308 + output 1e308 => Infinity): never cache a non-finite
+        // total, cost, or call count.
+        if (!Number.isFinite(totalTokens) || !Number.isFinite(cost) || !Number.isFinite(calls)) return null;
+        // Parsing can cross midnight after the initial day check.
+        if (usageDayKey() !== reqDayKey) return null;
+        this.todayUsage = { calls, input, output, cacheRead, cacheWrite, totalTokens, cost, dayKey: reqDayKey };
         this.todayUsageAt = Date.now();
-        if (this.isPanelVisible()) {
-          try { cx?.notify?.(); } catch (_) {}
+        // Only a currently visible panel may pull a root repaint now; a hidden
+        // one just stays dirty so its next show redraws the footer. The 250ms
+        // visibility cache must not smuggle a repaint through for a panel that
+        // was switched away while the request was in flight.
+        if (this.isPanelLiveVisible()) {
+          if (!this.notifyRoot?.(cx)) this._stageDirtyOnShow = true;
         } else {
           this._stageDirtyOnShow = true;
         }
         return this.todayUsage;
-      } catch (_) {
+      } catch (err) {
         // Optional endpoint: gateways without /v1/magpie/usage fail silently.
+        // A confirmed "unsupported" (404/405/501) also drops the hot cache so
+        // the footer falls back to "N calls", and backs off probing for five
+        // minutes instead of hammering every poll.
+        const status = Number(/** @type {any} */ (err)?.httpStatus);
+        if (USAGE_UNSUPPORTED_STATUSES.includes(status)) {
+          if (usageDayKey() !== reqDayKey) return null;
+          this.usageUnsupportedUntil = Date.now() + USAGE_UNSUPPORTED_BACKOFF_MS;
+          if (this.todayUsage || this.todayUsageAt) {
+            this.todayUsage = null;
+            this.todayUsageAt = 0;
+            if (this.isPanelLiveVisible()) {
+              if (!this.notifyRoot?.(cx)) this._stageDirtyOnShow = true;
+            } else {
+              this._stageDirtyOnShow = true;
+            }
+          }
+        }
         return null;
       } finally {
         if (mySeq === this.usageFetchSeq) {
@@ -934,6 +990,30 @@ export const quotaMethods = {
       }
     })();
     return this.usageInFlight;
+  },
+
+  // The 250ms cache can still say "visible" right after a panel switch.
+  isPanelLiveVisible() {
+    const vis = typeof this.readVisibility === "function" ? this.readVisibility(true) : null;
+    return vis ? Boolean(vis.panelVisible) : this.isPanelVisible();
+  },
+
+  /**
+   * Shared scheduling entry for the optional Today-usage endpoint, used by
+   * both the trace poll (applyTraceSnapshot) and the quota loop
+   * (pollQuota). Enforces the unsupported-endpoint backoff, the 15s
+   * per-attempt rate limit, and the background mute gate: while the panel is
+   * hidden with alerts muted or background polling off, no new usage request
+   * is issued at all. Returns the fetch promise, or null when skipped.
+   * @param {any} cx
+   */
+  maybeFetchTodayUsage(cx) {
+    if (this._closed || this.demo || this.configError) return null;
+    if (typeof this.fetchTodayUsage !== "function") return null;
+    if (this.usageUnsupportedUntil && Date.now() < this.usageUnsupportedUntil) return null;
+    if (!this.isPanelLiveVisible() && (!this.alertsEnabled || this.backgroundPolling === "off")) return null;
+    if (Date.now() - (this.usageLastAttemptAt || 0) < USAGE_ATTEMPT_MIN_MS) return null;
+    return this.fetchTodayUsage(cx);
   },
 
   async pollQuota(cx, opts = {}) {
@@ -960,7 +1040,8 @@ export const quotaMethods = {
         try { await this.fetchQuotas(cx); } catch (_) { /* keep the last numbers */ }
         if (this._closed || myQuotaEpoch !== this.quotaPollEpoch) return;
         if (this.targetEpoch !== fetchEpoch) continue;
-        void this.fetchTodayUsage(cx).catch(() => {});
+        const usageP = this.maybeFetchTodayUsage?.(cx);
+        if (usageP && typeof usageP.catch === "function") usageP.catch(() => {});
         let sleepBase = 0;
         const panelVisible = this.isPanelVisible();
         let isBg = !panelVisible;
@@ -1305,7 +1386,7 @@ export const quotaMethods = {
               .when(Boolean(pm.singleAlias), (el) => el.child(div().text_size(8.5).text_color(t.dim).flex_none().child(`· ${pm.singleAlias}`)))
               .when(Boolean(pm.singlePlanSpec), (el) => el
                 .child(div().text_size(8.5).text_color(t.dim).flex_none().child("·"))
-                .child(renderPlanBadge(pm.singlePlanSpec, { mini: true, id: `quota-prov-plan-${id}` })))
+                .child(renderPlanBadge(pm.singlePlanSpec, { mini: true, id: `quota-plan-badge-prov-${id}` })))
               .when(Boolean(who), (el) => el.child(div().text_size(8.5).text_color(t.muted).flex_none().max_w(90).truncate().child(`· ${who}`)))
               .when(Boolean(provRate), (el) => el.child(div().px(4).py(0.5).rounded(4).bg(sf.innerChipBg).border(1).border_color(t.border)
                 .text_size(8).text_color(provRate.estHoursLeft < 4 ? pal.warn : t.accent).flex_none().child(`~${provRate.pctPerHr}%/h`)))
@@ -1367,7 +1448,7 @@ export const quotaMethods = {
               .child(div().text_size(9.5).font_semibold().text_color(t.foreground).truncate().flex_1().min_w(0).child(acctLabel))
               .when(Boolean(info.acctPlanSpec), (el) => el
                 .child(div().text_size(8.5).text_color(t.dim).flex_none().child("·"))
-                .child(renderPlanBadge(info.acctPlanSpec, { mini: true, id: `quota-acct-plan-${id}-${q.key}` })))
+                .child(renderPlanBadge(info.acctPlanSpec, { mini: true, id: `quota-plan-badge-acct-${id}-${q.key}` })))
               .when(Boolean(acctStatus), (el) => el.child(acctStatus))
               .child(div().text_size(8.5).text_color(t.dim).flex_none()
                 .child(nextReset ? `Resets ${this.fmtUntil(nextReset)}` : "")))
@@ -1426,7 +1507,7 @@ export const quotaMethods = {
             .child(div().text_size(10.5).font_semibold().truncate().flex_1().min_w(0).child(pm.name))
             .when(Boolean(pm.sharedPlanSpec), (el) => el
               .child(div().text_size(8.5).text_color(t.dim).flex_none().child("·"))
-              .child(renderPlanBadge(pm.sharedPlanSpec, { mini: true, id: `quota-prov-plan-${id}` })))
+              .child(renderPlanBadge(pm.sharedPlanSpec, { mini: true, id: `quota-plan-badge-prov-${id}` })))
             .when(Boolean(provRate), (el) => el.child(div().px(4).py(0.5).rounded(4).bg(sf.innerChipBg).border(1).border_color(t.border)
               .text_size(8).text_color(provRate.estHoursLeft < 4 ? pal.warn : t.accent).flex_none().child(`~${provRate.pctPerHr}%/h`)))
             .when(Boolean(grpEl), (el) => el.child(grpEl))
