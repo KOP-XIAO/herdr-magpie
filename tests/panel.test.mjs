@@ -572,11 +572,22 @@ test("the demo stage shows the current quota designs", async () => {
   // one account unfolded into the bars a pair stands for
   assert.ok(q.includes("Pro Resets in 3d Gemini · 5 Hours 100% Gemini · 7 Days 92% Claude & GPT · 5 Hours 100% Claude & GPT · 7 Days 100%"), q);
   // multi-account folded provider; lone amber window; exhausted; balance; ready
-  assert.ok(q.includes("Claude · Max Plan 76% · 88% 2 Accounts"), q);
-  assert.ok(q.includes("OpenAI Codex · Pro Plan 18%"), q);
-  assert.ok(q.includes("Cursor · Pro Plan Exhausted"), q);
+  // Under default Masked mode, plan/API badges are hidden for privacy.
+  assert.ok(q.includes("Claude 76% · 88% 2 Accounts"), q);
+  assert.ok(q.includes("OpenAI Codex 18%"), q);
+  assert.ok(q.includes("Cursor Exhausted"), q);
   assert.ok(q.includes("DeepSeek $48.20"), q);
   assert.ok(q.includes("Google AI Studio Ready"), q);
+  assert.ok(!q.includes("Max Plan") && !q.includes("Pro Plan"), q);
+
+  // Unmasking (Shown) reveals plan tiers and API fallback on balance providers.
+  o.masked = false;
+  const qShown = quota(draw());
+  assert.ok(qShown.includes("Claude · Max Plan 76% · 88% 2 Accounts"), qShown);
+  assert.ok(qShown.includes("OpenAI Codex · Pro Plan 18%"), qShown);
+  assert.ok(qShown.includes("Cursor · Pro Plan Exhausted"), qShown);
+  assert.ok(qShown.includes("DeepSeek · API $48.20"), qShown);
+  assert.ok(qShown.includes("Google AI Studio Ready"), qShown);
 });
 
 test("a demo stage folds as demo.json says and never touches the person's own folds", async () => {
@@ -2296,4 +2307,204 @@ test("done-row cache invalidates when the redact-host context changes under a ga
   assert.ok(!chipAfter.includes("GW-One.corp.example"), "the kind's gateway host no longer survives the redraw");
   const tipAfter = String(find(treeAfter, "req-kind-601").__node.args.tooltip || "");
   assert.ok(!tipAfter.includes("GW-One.corp.example"), "the redrawn chip tooltip is redacted under the new context");
+});
+
+test("Plan tier & API badges use colored text in neutral boxes and bind to unmasked mode", async () => {
+  const lightTheme = sheetTheme();
+  const darkTheme = sheetTheme({
+    surface: "#202024", canvas: "#181a20", raised: "#26272d",
+    background: "#101216", foreground: "#f0f0f0", muted: "#a1a1aa",
+    dim: "#71717a", accent: "#60a5fa", popover: "#202024",
+  });
+
+  // 1. Masked hides all plan/API badges; unmasked reveals colored-text badges in neutral boxes
+  const m = await loadMod({ theme: lightTheme });
+  const o = m.make({ loaded: true, offline: "", configReady: true });
+  o.size = { width: 340, height: 700 };
+  o.agents = [{ id: "codex", color: "#5e6ad2" }, { id: "claude", color: "#d97706" }];
+  o.accounts = [
+    { key: "codex-pro", name: "ChatGPT", provider: "codex", plan: "pro", model: "gpt-6.2-astra" },
+    { key: "claude-max", name: "Claude", provider: "claude", plan: "Max 20x", model: "claude-opus-4-6" },
+    { key: "codex-team", name: "ChatGPT Team", provider: "codex", plan: "team", model: "gpt-6.2-sol" },
+    { key: "plus-acct", name: "ChatGPT Plus", provider: "codex", plan: "Plus", model: "gpt-6.1" },
+    { key: "kimi", name: "Kimi Code", provider: "kimi", kind: "provider", plan: "", model: "k3.1-pro" },
+    { key: "free-acct", name: "WorkBuddy", provider: "workbuddy", plan: "Free plan", model: "wb-1" },
+  ];
+  o.quotas = o.groupQuotaEntries([
+    { provider: "codex", name: "ChatGPT", user: "a@pro.example", plan: "pro", windows: [{ name: "5h", remaining: 82 }] },
+    { provider: "codex", name: "ChatGPT", user: "b@team.example", plan: "team", windows: [{ name: "5h", remaining: 55 }] },
+    { provider: "claude", name: "Claude", user: "c@max.example", plan: "Max 20x", windows: [{ name: "5h", remaining: 70 }] },
+    { provider: "kimi", name: "Kimi Code", kind: "plan", windows: [{ name: "5h", remaining: 99 }] },
+    { provider: "workbuddy", name: "WorkBuddy", user: "d@free.example", plan: "Free plan", windows: [{ name: "5h", remaining: 90 }] },
+  ]);
+  o.quotaOpen = true;
+  o.expandedProviders = new Set(["codex"]);
+  o.routes.set(901, {
+    id: 901,
+    agent: "codex",
+    account: "codex-pro",
+    time: Date.now() - 2000,
+    done: true,
+    status: 200,
+    model: "gpt-6.2-astra",
+    totalMs: 1200,
+    tries: [
+      { id: "codex-team", name: "ChatGPT", done: true, status: 429, ms: 300 },
+      { id: "codex-pro", name: "ChatGPT", done: true, status: 200, ms: 900 },
+    ],
+  });
+  o.expandedRouteId = 901;
+  o.totals = { requests: 5732, rerouted: 3, errors: 0 };
+
+  // Default Masked mode hides every plan/API tier display across Stage, Quota, Detail & Hover
+  assert.equal(o.masked, true);
+  o.notifyAll(m.cx);
+  const maskedTree = o.render(m.cx);
+  assert.equal(find(maskedTree, "acct-plan-codex-pro"), null);
+  assert.equal(find(maskedTree, "acct-plan-kimi"), null);
+  assert.equal(find(maskedTree, "quota-prov-plan-claude"), null);
+  assert.equal(find(maskedTree, "quota-prov-plan-kimi"), null);
+  assert.equal(find(maskedTree, "quota-acct-plan-codex-u:a@pro.example"), null);
+  assert.equal(find(maskedTree, "detail-try-plan-901-0"), null);
+  o.hoveredAcct = "codex-pro";
+  o.notifyAll(m.cx);
+  assert.equal(find(o.render(m.cx), "acct-hover-plan"), null);
+  o.hoveredAcct = null;
+
+  // Unmasked (Shown) reveals colored-text badges in neutral gray boxes + API fallback for Kimi
+  o.masked = false;
+  o.notifyAll(m.cx);
+  const tree = o.render(m.cx);
+
+  // Stage corner pips appear on paid/API seats, never on Free plan, keeping neutral gray box + colored ink
+  const proPip = find(tree, "acct-plan-codex-pro");
+  assert.deepEqual(texts(proPip), ["PRO"]);
+  assert.equal(proPip.__node.args.text_color, "#434e9e");
+  assert.equal(proPip.__node.args.bg, "#f5f6f8");
+  assert.equal(proPip.__node.args.border_color, "#d2d6de");
+  assert.deepEqual(texts(find(tree, "acct-plan-claude-max")), ["MAX"]);
+  assert.equal(find(tree, "acct-plan-claude-max").__node.args.text_color, "#9a5812");
+  assert.deepEqual(texts(find(tree, "acct-plan-codex-team")), ["TEAM"]);
+  assert.equal(find(tree, "acct-plan-codex-team").__node.args.text_color, "#1b6b63");
+  assert.deepEqual(texts(find(tree, "acct-plan-plus-acct")), ["PLUS"]);
+  assert.equal(find(tree, "acct-plan-plus-acct").__node.args.text_color, "#1e5f8a");
+  assert.deepEqual(texts(find(tree, "acct-plan-kimi")), ["API"]);
+  assert.equal(find(tree, "acct-plan-kimi").__node.args.text_color, "#475569");
+  assert.equal(find(tree, "acct-plan-free-acct"), null, "Free plan does not add stage corner pip clutter");
+  assert.deepEqual(texts(find(tree, "acct-pill-codex-pro")), ["ChatGPT", "gpt-6.2-astra"]);
+
+  // Quota badges render neutral gray boxes with distinct semantic text ink + API for Kimi
+  assert.equal(find(tree, "quota-prov-plan-claude").__node.args.text_color, "#9a5812");
+  assert.deepEqual(texts(find(tree, "quota-prov-plan-claude")), ["Max 20x"]);
+  assert.deepEqual(texts(find(tree, "quota-prov-plan-kimi")), ["API"]);
+  assert.equal(find(tree, "quota-prov-plan-kimi").__node.args.text_color, "#475569");
+  assert.equal(find(tree, "quota-prov-plan-workbuddy").__node.args.text_color, "#8a9099");
+  assert.equal(find(tree, "quota-acct-plan-codex-u:a@pro.example").__node.args.text_color, "#434e9e");
+  assert.equal(find(tree, "quota-acct-plan-codex-u:b@team.example").__node.args.text_color, "#1b6b63");
+
+  // Request detail upstream try rows render mini plan badges
+  const try0Badge = find(tree, "detail-try-plan-901-0");
+  const try1Badge = find(tree, "detail-try-plan-901-1");
+  assert.ok(try0Badge && try1Badge, "detail try rows render plan badges");
+  assert.deepEqual(texts(try0Badge), ["Team"]);
+  assert.equal(try0Badge.__node.args.text_color, "#1b6b63");
+  assert.deepEqual(texts(try1Badge), ["Pro"]);
+  assert.equal(try1Badge.__node.args.text_color, "#434e9e");
+
+  // Stage hover card shows styled #acct-hover-plan when unmasked
+  o.hoveredAcct = "codex-pro";
+  o.notifyAll(m.cx);
+  const hoverTree = o.render(m.cx);
+  const hoverPlan = find(hoverTree, "acct-hover-plan");
+  assert.ok(hoverPlan, "acct hover card renders styled plan badge");
+  assert.deepEqual(texts(hoverPlan), ["Pro"]);
+  assert.equal(hoverPlan.__node.args.text_color, "#434e9e");
+  o.hoveredAcct = null;
+
+  // Dark theme shifts text ink while keeping dark neutral boxes
+  const mDark = await loadMod({ theme: darkTheme });
+  const oDark = mDark.make({ loaded: true, offline: "", configReady: true });
+  oDark.masked = false;
+  oDark.size = { width: 340, height: 700 };
+  oDark.accounts = [
+    { key: "codex-pro", name: "ChatGPT", provider: "codex", plan: "pro", model: "gpt-6.2" },
+    { key: "claude-max", name: "Claude", provider: "claude", plan: "Max 20x", model: "opus" },
+    { key: "kimi", name: "Kimi Code", provider: "kimi", kind: "provider", plan: "", model: "k3.1-pro" },
+  ];
+  oDark.notifyAll(mDark.cx);
+  const darkTree = oDark.render(mDark.cx);
+  assert.equal(find(darkTree, "acct-plan-codex-pro").__node.args.text_color, "#9da8f2");
+  assert.equal(find(darkTree, "acct-plan-claude-max").__node.args.text_color, "#e2a84b");
+  assert.equal(find(darkTree, "acct-plan-kimi").__node.args.text_color, "#cbd5e1");
+
+  // 2. Footer daily Magpie usage (Convention 2 + ◈ + $) and silent fallback on 404
+  let usageResp = {
+    code: 0,
+    stdout: `${JSON.stringify({
+      period: "today",
+      calls: 1682,
+      input: 13400000,
+      output: 908000,
+      cache_read: 216000000,
+      cache_write: 0,
+      cost: 249.07,
+    })}\n__HM_HTTP_STATUS__:200`,
+  };
+  const mUsage = await loadMod({
+    theme: lightTheme,
+    exec: async (_bin, args) => {
+      const url = args.at(-1) || "";
+      if (url.includes("/v1/magpie/usage?period=today")) return usageResp;
+      return { code: 0, stdout: "{}\n__HM_HTTP_STATUS__:200" };
+    },
+  });
+  const oUsage = mUsage.make({ loaded: true, offline: "", configReady: true });
+  oUsage.size = { width: 340, height: 700 };
+  oUsage.totals = { requests: 5732, rerouted: 0, errors: 0 };
+
+  // Before fetch: plain footer without todayUsage
+  const beforeFoot = find(oUsage.render(mUsage.cx), "footer-summary");
+  assert.deepEqual(texts(beforeFoot), ["5732 calls"]);
+
+  // After fetchTodayUsage: Convention 2 total (13.4M + 908K + 216M = 230.308M -> 230M) with TOK prefix and $
+  await oUsage.fetchTodayUsage(mUsage.cx);
+  assert.equal(oUsage.todayUsage.totalTokens, 230308000);
+  const footTree = oUsage.render(mUsage.cx);
+  const foot = find(footTree, "footer-summary");
+  assert.ok(String(foot.__node.args.tooltip || "").includes("Today (since 00:00):"));
+  assert.ok(String(foot.__node.args.tooltip || "").includes("TOK 230M"));
+  assert.ok(String(foot.__node.args.tooltip || "").includes("In 13.4M · Out 908K · Cache 216M"));
+  assert.ok(String(foot.__node.args.tooltip || "").includes("$249.07"));
+  const tokEl = find(footTree, "footer-today-tokens");
+  const tokValEl = find(footTree, "footer-today-tokens-val");
+  const costEl = find(footTree, "footer-today-cost");
+  assert.deepEqual(texts(tokEl), ["TOK", "230M"]);
+  assert.equal(tokValEl.__node.args.font_family, "JetBrains Mono");
+  assert.deepEqual(texts(costEl), ["$249.07"]);
+  assert.equal(costEl.__node.args.font_family, "JetBrains Mono");
+
+  // Narrow viewport (< 330) drops "Today" word while keeping TOK + 230M
+  oUsage.size = { width: 300, height: 700 };
+  const midFootTree = oUsage.render(mUsage.cx);
+  assert.ok(!texts(find(midFootTree, "footer-summary")).includes("Today"));
+  assert.deepEqual(texts(find(midFootTree, "footer-today-tokens")), ["TOK", "230M"]);
+  assert.deepEqual(texts(find(midFootTree, "footer-today-cost")), ["$249.07"]);
+
+  // Ultra-narrow viewport (< 275) keeps TOK + 230M and compacts cost to integer
+  oUsage.size = { width: 250, height: 700 };
+  const narrowFootTree = oUsage.render(mUsage.cx);
+  assert.ok(!texts(find(narrowFootTree, "footer-summary")).includes("Today"));
+  assert.deepEqual(texts(find(narrowFootTree, "footer-today-tokens")), ["TOK", "230M"]);
+  assert.deepEqual(texts(find(narrowFootTree, "footer-today-cost")), ["$249"]);
+
+  // Switching target resets todayUsage cleanly, and 404 from an older gateway fails silently
+  oUsage.switchTarget("http://127.0.0.1:4525", mUsage.cx);
+  assert.equal(oUsage.todayUsage, null);
+  oUsage.loaded = true;
+  oUsage.offline = "";
+  usageResp = { code: 0, stdout: '{"error":"not found"}\n__HM_HTTP_STATUS__:404' };
+  const res404 = await oUsage.fetchTodayUsage(mUsage.cx);
+  assert.equal(res404, null);
+  assert.equal(oUsage.todayUsage, null);
+  assert.equal(oUsage.offline, "");
 });

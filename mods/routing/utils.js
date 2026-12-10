@@ -2058,3 +2058,108 @@ export function quotaWindowBarSpec(w, pal) {
   const valText = w?.unlimited ? "Unlimited" : exhausted ? "Exhausted" : `${Math.round(left)}%`;
   return { left, frac, exhausted, color, barColor, valText };
 }
+
+/**
+ * Resolve effective plan tier label for an upstream seat or quota entry.
+ * Uses explicit `rawPlan` when present; falls back to `"API"` for API-key
+ * configured providers (`kind` is `provider`/`api*`, or userless `plan`/`balance`).
+ * @param {any} rawPlan
+ * @param {any} kind
+ * @param {boolean} [hasUser]
+ */
+export function resolveEffectivePlan(rawPlan, kind, hasUser = false) {
+  const direct = String(rawPlan || "").trim();
+  if (direct) return direct;
+  const k = String(kind || "").trim().toLowerCase();
+  if (k === "provider" || k === "api" || k === "api_key" || k === "apikey") return "API";
+  if (!hasUser && (k === "plan" || k === "balance")) return "API";
+  return "";
+}
+
+/**
+ * Resolve subscription tier styling (neutral capsule box + restrained semantic text ink)
+ * for Quota rows, hover cards, request try rows, and Stage top-right corner pips.
+ * @param {any} plan
+ * @param {boolean} [light]
+ */
+export function planTierSpec(plan, light = false) {
+  const raw = String(plan || "").trim();
+  if (!raw) return null;
+  const lc = raw.toLowerCase();
+  const label = lc === "api"
+    ? "API"
+    : raw.replace(/\b([a-z])([a-z]*)\b/g, (_, ch, rest) => ch.toUpperCase() + rest);
+  const box = light
+    ? { bg: "#f3f4f6", border: "#d8dce3", cornerBg: "#f5f6f8", cornerBorder: "#d2d6de" }
+    : { bg: "#21252e", border: "#323844", cornerBg: "#21252e", cornerBorder: "#343a46" };
+  if (/\b(max|ultra)\b/.test(lc)) {
+    const corner = /\bultra\b/.test(lc) ? "ULTRA" : "MAX";
+    return { label, corner, tier: "max", isBasic: false, bold: true, color: light ? "#9a5812" : "#e2a84b", ...box };
+  }
+  if (/\bpro\b/.test(lc)) {
+    return { label, corner: "PRO", tier: "pro", isBasic: false, bold: false, color: light ? "#434e9e" : "#9da8f2", ...box };
+  }
+  if (/\b(team|enterprise|business|org)\b/.test(lc)) {
+    const corner = /\benterprise\b/.test(lc) ? "ENT" : /\bbusiness\b/.test(lc) ? "BIZ" : "TEAM";
+    return { label, corner, tier: "team", isBasic: false, bold: false, color: light ? "#1b6b63" : "#68c4b8", ...box };
+  }
+  if (/\bplus\b/.test(lc)) {
+    return { label, corner: "PLUS", tier: "plus", isBasic: false, bold: false, color: light ? "#1e5f8a" : "#70b5e6", ...box };
+  }
+  if (/^api(\b|\s)/.test(lc)) {
+    return { label, corner: "API", tier: "api", isBasic: false, bold: false, color: light ? "#475569" : "#cbd5e1", ...box };
+  }
+  return light
+    ? { label, corner: "", tier: "basic", isBasic: true, bold: false, color: "#8a9099", bg: "#f8f9fb", border: "#e5e7ec", cornerBg: "#f8f9fb", cornerBorder: "#e5e7ec" }
+    : { label, corner: "", tier: "basic", isBasic: true, bold: false, color: "#71717a", bg: "#1b1e25", border: "#282c35", cornerBg: "#1b1e25", cornerBorder: "#282c35" };
+}
+
+/**
+ * Render an inline subscription plan tier micro-badge.
+ * @param {NonNullable<ReturnType<typeof planTierSpec>>} spec
+ * @param {{ mini?: boolean, id?: string } | null} [opts]
+ */
+export function renderPlanBadge(spec, opts = null) {
+  const mini = Boolean(opts?.mini);
+  const el = div()
+    .when(Boolean(opts?.id), d => d.id(/** @type {string} */ (opts?.id)))
+    .px(mini ? 3.5 : 4)
+    .py(mini ? 0 : 0.5)
+    .rounded(mini ? 3.5 : 4)
+    .text_size(mini ? 8 : 8.5)
+    .bg(/** @type {import("gpui-kit").Color} */ (spec.bg))
+    .border(1)
+    .border_color(/** @type {import("gpui-kit").Color} */ (spec.border))
+    .text_color(/** @type {import("gpui-kit").Color} */ (spec.color))
+    .when(spec.bold, d => d.font_semibold())
+    .when(!spec.bold && !spec.isBasic, d => d.font_medium())
+    .flex_none()
+    .whitespace_nowrap()
+    .child(spec.label);
+  return el;
+}
+
+/**
+ * Format aggregate usage token counts compactly (e.g. 230M, 14.3M, 908K).
+ * @param {any} n
+ */
+export function fmtUsageTok(n) {
+  const v = Math.max(0, Number(n) || 0);
+  if (v >= 1e9) return `${(v / 1e9).toFixed(v >= 1e10 ? 1 : 2).replace(/\.0+$/, "")}B`;
+  if (v >= 1e6) return `${v >= 1e8 ? Math.round(v / 1e6) : (v / 1e6).toFixed(1).replace(/\.0$/, "")}M`;
+  if (v >= 1e3) return `${v >= 1e5 ? Math.round(v / 1e3) : (v / 1e3).toFixed(1).replace(/\.0$/, "")}K`;
+  return String(Math.round(v));
+}
+
+/**
+ * Format aggregate usage USD cost compactly (e.g. $249.07, <$0.01, $0).
+ * @param {any} cost
+ * @param {boolean} [compact]
+ */
+export function fmtUsageCost(cost, compact = false) {
+  const v = Math.max(0, Number(cost) || 0);
+  if (v === 0) return "$0";
+  if (v < 0.01) return "<$0.01";
+  if (compact && v >= 100) return `$${Math.round(v)}`;
+  return `$${v.toFixed(2)}`;
+}

@@ -524,7 +524,7 @@ test("account pills stay text-only without dots or icons, favor models on custom
   const cardMaskedTxt = texts(find(hoverMaskedTree, "acct-hover-card")).join(" ");
   assert.match(cardMaskedTxt, /ChatGPT/);
   assert.match(cardMaskedTxt, /codex/);
-  assert.match(cardMaskedTxt, /Plus/);
+  assert.doesNotMatch(cardMaskedTxt, /Plus/, "masked hover card hides plan tier");
   assert.match(cardMaskedTxt, /OAuth/);
   assert.match(cardMaskedTxt, /codex\/gpt-6\.1-sol/);
   assert.match(cardMaskedTxt, /Hidden \(Masked\)/);
@@ -534,12 +534,13 @@ test("account pills stay text-only without dots or icons, favor models on custom
   assert.equal(cardMaskedTxt.includes("@"), false, "masked hover card never exposes email addresses");
   o.hoveredAgent = null;
 
-  // Unmasked reveals account identity (`who`) in #acct-hover-card
+  // Unmasked reveals account identity (`who`) and plan tier in #acct-hover-card
   o.masked = false;
   const hoverShownTree = o.render(m.cx);
   assert.equal(find(hoverShownTree, "acct-pill-codex").__node.args.tooltip, undefined);
   const cardShownTxt = texts(find(hoverShownTree, "acct-hover-card")).join(" ");
   assert.ok(cardShownTxt.includes("user@example.invalid"));
+  assert.ok(cardShownTxt.includes("Plus"), "unmasked hover card reveals plan tier");
   assert.equal(cardShownTxt.includes("Hidden (Masked)"), false);
 
   // Higher-priority popovers hide #acct-hover-card cleanly

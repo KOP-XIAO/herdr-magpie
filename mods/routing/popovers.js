@@ -5,7 +5,7 @@ import {
   isDefaultLocalLoopback, isLoopbackOrigin, urlSchemeOf, createLocalGateway, isAutoRemoteLabel,
   resolveCliAgent, shortQuotaError, shortModelName, agentLabel, quotaWindowBarSpec,
   redactDiagnosticText, safeProviderName, iconNamed, iconEl, hueOf, rgba,
-  isLightTheme, statusPalette, surfaceTokens, effortTone,
+  isLightTheme, statusPalette, surfaceTokens, effortTone, resolveEffectivePlan, planTierSpec, renderPlanBadge,
 } from "./utils.js";
 import { computeBurnRate } from "./quota.js";
 
@@ -775,8 +775,10 @@ export const popoverMethods = {
       const rate = computeBurnRate(this.quotaHistory.get(provId), Date.now());
       const acctCards = accts.slice(0, 4).map((/** @type {any} */ q, /** @type {number} */ idx) => {
         const lbl = this.safeAcctAlias(q) || (!this.masked && q.user ? q.user : (accts.length > 1 ? `Account ${q.num || idx + 1}` : "Account"));
-        const planTxt = q.plan ? String(q.plan).replace(/\b([a-z])([a-z]*)\b/g, (_, a, b) => a.toUpperCase() + b) : "";
+        const effPlan = !this.masked ? resolveEffectivePlan(q.plan, q.kind, Boolean(String(q.user || "").trim())) : "";
+        const planTxt = effPlan ? (/^api$/i.test(effPlan) ? "API" : String(effPlan).replace(/\b([a-z])([a-z]*)\b/g, (_, a, b) => a.toUpperCase() + b)) : "";
         const showPlan = planTxt && planTxt.toLowerCase() !== lbl.toLowerCase();
+        const qPlanSpec = showPlan ? planTierSpec(planTxt, pal.light) : null;
         const dotCol = q.left != null
           ? (q.left < 10 ? pal.err : q.left < 30 ? pal.warn : pal.okDot)
           : (q.error && !q.balance ? pal.err : pal.okDot);
@@ -796,7 +798,9 @@ export const popoverMethods = {
           .child(h_flex().items_center().gap(5)
             .child(div().size(5).rounded(2.5).bg(dotCol).flex_none())
             .child(div().text_size(9.5).font_semibold().text_color(t.foreground).truncate().child(lbl))
-            .when(Boolean(showPlan), (el) => el.child(div().text_size(8.5).text_color(t.dim).flex_none().child(`· ${planTxt}`)))
+            .when(Boolean(qPlanSpec), (el) => el
+              .child(div().text_size(8.5).text_color(t.dim).flex_none().child("·"))
+              .child(renderPlanBadge(/** @type {any} */ (qPlanSpec), { mini: true })))
             .child(div().flex_1().min_w(4))
             .when(Boolean(q.balance), (el) => el.child(div().text_size(8.5).text_color(pal.ok).flex_none().child(String(q.balance)))))
           .children(winRows)
@@ -894,7 +898,8 @@ export const popoverMethods = {
             .child(div().text_size(11).font_semibold().text_color(t.foreground).truncate().min_w(0).child(info.safeName))
             .when(info.showProv, el => el.child(div().text_size(8.5).text_color(t.dim).flex_none().child(info.safeProv)))
             .child(div().flex_1().min_w(4))
-            .when(Boolean(info.planTxt), el => el.child(tagBadge(info.planTxt)))
+            .when(Boolean(info.planSpec), el => el.child(renderPlanBadge(info.planSpec, { id: "acct-hover-plan" })))
+            .when(!info.planSpec && Boolean(info.planTxt), el => el.child(tagBadge(info.planTxt)))
             .when(Boolean(info.kindTxt), el => el.child(tagBadge(info.kindTxt))),
           detailRows,
           this.selectedAcct === hoveredSeat.key ? "Click pill to clear filter" : "Click pill to filter requests",
