@@ -2154,6 +2154,18 @@ export function renderPlanBadge(spec, opts = null) {
   return el;
 }
 
+export const USAGE_PERIODS = /** @type {const} */ (["today", "7d", "30d", "all"]);
+/** @typedef {(typeof USAGE_PERIODS)[number]} UsagePeriod */
+/** @typedef {{ calls: number, input: number, output: number, cacheRead: number, cacheWrite: number, totalTokens: number, cost: number, dayKey: string | null, fetchedAt: number }} UsageSnapshot */
+
+/** @type {Record<UsagePeriod, {label: string, title: string}>} */
+export const USAGE_PERIOD_DISPLAY = {
+  today: { label: "1d", title: "Today (since 00:00)" },
+  "7d": { label: "7d", title: "Last 7 days" },
+  "30d": { label: "30d", title: "Last 30 days" },
+  all: { label: "All", title: "All time" },
+};
+
 /**
  * Format aggregate usage token counts compactly (e.g. 230M, 14.3M, 908K).
  * @param {any} n
@@ -2193,7 +2205,7 @@ export function usageDayKey(dt = new Date()) {
 export function fmtUsageCost(cost, compact = false) {
   const v = Math.max(0, Number(cost) || 0);
   if (v === 0) return "$0";
+  if (compact) return `$${Math.round(v)}`;
   if (v < 0.01) return "<$0.01";
-  if (compact && v >= 100) return `$${Math.round(v)}`;
   return `$${v.toFixed(2)}`;
 }

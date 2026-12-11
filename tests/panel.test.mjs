@@ -1209,14 +1209,14 @@ test("bare:true reveals the sheet, aligns the 32px header and shifts overlays up
   assert.equal(plainZone.__node.args.top, 30, "non-bare brand-notes-zone top is 30");
   assert.equal(plainZone.__node.args.top - bareZone.__node.args.top, 4, "overlays shift by exactly 4px");
 
-  // The brand dot and the muted toggle align with the sheet background, not t.surface.
+  // The brand dot ring and the muted toggle fill track the sheet background.
   const dot = bare.make({ ...cardState, brandStage: null, upd: { latest: "9.9.9" } }).render(bare.cx);
   assert.equal(find(dot, "brand-dot").__node.args.border_color, theme.background, "brand-dot ring uses panelBg");
   bareO.alertsEnabled = false;
   const muted = bareO.render(bare.cx);
   const alerts = find(muted, "toggle-alerts");
   assert.equal(alerts.__node.args.bg, theme.background, "muted toggle blends into the sheet");
-  assert.equal(alerts.__node.args.border_color, theme.background, "muted toggle border blends into the sheet");
+  assert.equal(alerts.__node.args.border_color, theme.border, "muted toggle keeps a visible outline on the sheet");
 });
 
 test("bare:true keeps cards and resting pills layered over t.background in every theme", async () => {
@@ -1448,10 +1448,12 @@ test("pack 2 UX polish: narrow Requests header keeps toggle-masked unclipped, of
   assert.ok(filters.methods.has("flex_1") && filters.args.min_w === 0 && filters.methods.has("overflow_hidden"),
     "filter chip container shrinks inside requests-header");
   assert.ok(clearChip.methods.has("flex_shrink") && clearChip.methods.has("overflow_hidden"));
-  assert.ok(find(narrowTree, "filter-active") && find(narrowTree, "filter-errors"));
-  assert.ok(maskedBtn.methods.has("flex_none") && maskedBtn.methods.has("px") && maskedBtn.methods.has("py")
-    && maskedBtn.methods.has("rounded") && maskedBtn.methods.has("hover"),
-    "toggle-masked stays flex_none with interactive hitbox padding and hover");
+  for (const node of [maskedBtn, clearChip, find(narrowTree, "filter-active").__node, find(narrowTree, "filter-errors").__node]) {
+    assert.deepEqual([node.args.h, node.args.rounded, node.args.border], [20, 5, 1], node.id);
+    assert.ok(node.methods.has("hover") && node.methods.has("cursor_pointer"), node.id);
+  }
+  assert.ok(maskedBtn.methods.has("flex_none") && maskedBtn.methods.has("px"),
+    "toggle-masked keeps its padded hitbox outside the shrinkable filters");
 
   // 2. Online viewportWidth (340px panel vs 306px inner stage) yields brand hover to avoid overlap and sizes popovers from viewportWidth
   o._rawPanelWidth = 340;
@@ -2438,90 +2440,304 @@ test("Plan tier & API badges use colored text in neutral boxes and bind to unmas
   assert.equal(find(darkTree, "acct-plan-claude-max").__node.args.text_color, "#e2a84b");
   assert.equal(find(darkTree, "acct-plan-kimi").__node.args.text_color, "#cbd5e1");
 
-  // 2. Footer daily Magpie usage (Convention 2 + ◈ + $) and silent fallback on 404
-  let usageResp = {
-    code: 0,
-    stdout: `${JSON.stringify({
-      period: "today",
-      calls: 1682,
-      input: 13400000,
-      output: 908000,
-      cache_read: 216000000,
-      cache_write: 0,
-      cost: 249.07,
-    })}\n__HM_HTTP_STATUS__:200`,
+});
+
+test("usage periods: footer typography and controls share one visual family", async () => {
+  const t = sheetTheme();
+  const { cx, draw, seed } = await usagePanel({ width: 360, theme: t });
+  assert.deepEqual(texts(find(draw(), "footer-summary")), ["5732 calls"]);
+  await seed();
+  const tree = draw();
+  const footer = find(tree, "footer-summary");
+  assert.deepEqual(texts(footer), ["5732 calls", "·", "1d", "7d", "30d", "All", "·", "230M", "·", "$42.65"]);
+  assert.equal(footer.__node.args.tooltip, "Today (since 00:00): 1,682 calls · 230M tokens (In 13.4M · Out 908K · Cache 216M) · $42.65");
+  assert.equal(find(tree, "footer-today-tokens-lbl"), null);
+  const groupNode = find(tree, "footer-usage-periods").__node;
+  const ink = footer.__node.kids.flatMap(el => el.__node === groupNode ? groupNode.kids : [el]);
+  ink.push(find(tree, "toggle-alerts").__node.kids.at(-1));
+  for (const child of ink) {
+    const { args, methods } = child.__node;
+    assert.equal(args.text_size, 10);
+    assert.ok(!methods.has("font_family") && !methods.has("font_medium") && !methods.has("font_semibold"));
+  }
+  const checkControl = (view, id, bg, color) => {
+    const { args } = find(view, id).__node;
+    assert.deepEqual([args.h, args.rounded, args.border, args.border_color, args.bg, args.text_color],
+      [20, 5, 1, t.border, bg, color], id);
+    const hover = {};
+    args.hover({ bg: value => { hover.bg = value; return { text_color: value => { hover.color = value; } }; } });
+    assert.deepEqual(hover, { bg: t.hover, color: t.foreground }, `${id} hover`);
   };
-  const mUsage = await loadMod({
-    theme: lightTheme,
-    exec: async (_bin, args) => {
-      const url = args.at(-1) || "";
-      if (url.includes("/v1/magpie/usage?period=today")) return usageResp;
-      return { code: 0, stdout: "{}\n__HM_HTTP_STATUS__:200" };
-    },
-  });
-  const oUsage = mUsage.make({ loaded: true, offline: "", configReady: true });
-  oUsage.size = { width: 340, height: 700 };
-  oUsage.totals = { requests: 5732, rerouted: 0, errors: 0 };
+  checkControl(tree, "toggle-masked", t.canvas, t.accent);
+  checkControl(tree, "toggle-alerts", t.canvas, t.accent);
+  const group = groupNode.args;
+  assert.deepEqual([group.h, group.rounded, group.border, group.border_color, group.bg], [20, 5, 1, t.border, t.surface]);
+  const header = find(tree, "header-control-group").__node;
+  assert.deepEqual([header.args.h, header.args.rounded, header.args.border, header.args.border_color, header.args.bg],
+    [22, 6, 1, t.border, t.canvas]);
+  assert.deepEqual(header.kids.map(el => el.__node.id), ["gateway-toggle", "header-control-divider", "refresh-all"]);
+  find(tree, "toggle-alerts").__node.args.on_click({}, cx);
+  find(tree, "toggle-masked").__node.args.on_click({}, cx);
+  checkControl(draw(), "toggle-masked", t.surface, t.dim);
+  checkControl(draw(), "toggle-alerts", t.surface, t.dim);
+});
 
-  // Before fetch: plain footer without todayUsage
-  const beforeFoot = find(oUsage.render(mUsage.cx), "footer-summary");
-  assert.deepEqual(texts(beforeFoot), ["5732 calls"]);
+const usagePath = "/v1/magpie/usage?period=";
+const usageReply = (period, fields, status = 200) => ({
+  code: 0,
+  stdout: `${JSON.stringify({ period, ...fields })}\n__HM_HTTP_STATUS__:${status}`,
+});
 
-  // After fetchTodayUsage: the cache records its local day key...
-  await oUsage.fetchTodayUsage(mUsage.cx);
-  assert.equal(oUsage.todayUsage.totalTokens, 230308000);
-  assert.ok(typeof oUsage.todayUsage.dayKey === "string" && oUsage.todayUsage.dayKey.length > 0,
-    "the usage cache stamps its local day key");
+async function usagePanel({ width = 400, theme, settings } = {}) {
+  const requests = [];
+  const m = await loadMod({ home: ROOT, theme, settings, exec: async (_bin, args) => {
+    const url = args.at(-1);
+    if (!url?.includes(usagePath)) return { code: 0, stdout: "{}" };
+    const { promise, resolve } = Promise.withResolvers();
+    requests.push({ url, resolve });
+    return promise;
+  } });
+  const { cx } = m;
+  const o = m.make({ loaded: true, offline: "", configReady: true, masked: false, _rawPanelWidth: width });
+  o.totals = { requests: 5732, rerouted: 0, errors: 0 };
+  const draw = () => o.render(cx);
+  const click = id => {
+    const control = find(draw(), id);
+    assert.ok(control, `the ${id} control is available`);
+    control.__node.args.on_click({}, cx);
+  };
+  const seed = () => {
+    const probe = o.fetchTodayUsage(cx);
+    requests[0].resolve(usageReply("today", { calls: 1682, input: 13400000, output: 908000, cache_read: 216000000, cost: 42.65 }));
+    return probe;
+  };
+  return { o, cx, requests, draw, click, seed };
+}
 
-  // ...but Masked mode (the default) hides today's spend entirely (Option A):
-  // the footer stays plain "N calls" with no TOK/$ and no usage tooltip.
-  const maskedFootTree = oUsage.render(mUsage.cx);
-  assert.deepEqual(texts(find(maskedFootTree, "footer-summary")), ["5732 calls"]);
-  assert.equal(find(maskedFootTree, "footer-today-tokens"), null);
-  assert.equal(find(maskedFootTree, "footer-today-cost"), null);
-  assert.equal(find(maskedFootTree, "footer-summary").__node.args.tooltip, undefined);
+test("usage periods: wide buttons fetch the selection and show cached totals instantly", async () => {
+  const { o, cx, draw, click, requests, seed } = await usagePanel();
+  const today = await seed();
+  const periods = find(draw(), "footer-usage-periods");
+  assert.deepEqual(texts(periods), ["1d", "7d", "30d", "All"]);
+  assert.deepEqual(periods.__node.kids.map(el => el.__node.args.tooltip),
+    ["Today (since 00:00)", "Last 7 days", "Last 30 days", "All time"]);
+  assert.equal(o.usagePeriod, "today");
+  assert.equal(o.todayUsage, today);
+  assert.equal(o.todayUsageAt, today.fetchedAt);
+  assert.equal(o.usageByPeriod.today, today);
+  assert.match(today.dayKey, /^\d+-\d+-\d+$/);
 
-  // Switching to Shown reveals Convention 2 total (13.4M + 908K + 216M = 230.308M -> 230M) with TOK prefix and $
-  oUsage.masked = false;
-  const footTree = oUsage.render(mUsage.cx);
-  const foot = find(footTree, "footer-summary");
-  assert.ok(String(foot.__node.args.tooltip || "").includes("Today (since 00:00):"));
-  assert.ok(String(foot.__node.args.tooltip || "").includes("TOK 230M"));
-  assert.ok(String(foot.__node.args.tooltip || "").includes("In 13.4M · Out 908K · Cache 216M"));
-  assert.ok(String(foot.__node.args.tooltip || "").includes("$249.07"));
-  const tokEl = find(footTree, "footer-today-tokens");
-  const tokValEl = find(footTree, "footer-today-tokens-val");
-  const costEl = find(footTree, "footer-today-cost");
-  assert.deepEqual(texts(tokEl), ["TOK", "230M"]);
-  assert.equal(tokValEl.__node.args.font_family, "JetBrains Mono");
-  assert.deepEqual(texts(costEl), ["$249.07"]);
-  assert.equal(costEl.__node.args.font_family, "JetBrains Mono");
+  const selected = () => find(draw(), "footer-usage-periods").__node.kids.filter(el => el.__node.args.border === 1).map(el => el.__node.id);
+  assert.deepEqual(selected(), ["footer-usage-period-today"]);
+  click("footer-usage-period-7d");
+  assert.deepEqual(selected(), ["footer-usage-period-7d"]);
+  assert.equal(requests[1]?.url, `${o.baseUrl}${usagePath}7d`, "the click bypasses the 15s polling limit");
+  const usageTexts = () => texts(find(draw(), "footer-summary")).slice(-3);
+  assert.deepEqual(usageTexts(), ["…", "·", "…"], "uncached figures wait without flashing away the selector");
+  const weekProbe = o.usageInFlight;
+  const deduped = o.fetchUsage(cx, "7d", { force: true });
+  assert.equal(requests.length, 2, "a forced same-period request is deduplicated");
+  const beforeReply = cx.redraws;
+  requests[1].resolve(usageReply("7d", { calls: 7267, input: 200000000, output: 5000000, cache_read: 60000000, cost: 282.65 }));
+  const week = await weekProbe;
+  assert.equal(await deduped, week);
+  assert.equal(o.usageByPeriod["7d"], week);
+  assert.equal(o.todayUsage, today, "loading a week does not disturb Today");
+  assert.ok(cx.redraws > beforeReply, "the visible reply wakes Routing");
+  assert.deepEqual(usageTexts(), ["265M", "·", "$282.65"]);
+  assert.match(find(draw(), "footer-summary").__node.args.tooltip, /^Last 7 days: 7,267 calls · 265M tokens/);
 
-  // Narrow viewport (< 330) drops "Today" word while keeping TOK + 230M
-  oUsage.size = { width: 300, height: 700 };
-  const midFootTree = oUsage.render(mUsage.cx);
-  assert.ok(!texts(find(midFootTree, "footer-summary")).includes("Today"));
-  assert.deepEqual(texts(find(midFootTree, "footer-today-tokens")), ["TOK", "230M"]);
-  assert.deepEqual(texts(find(midFootTree, "footer-today-cost")), ["$249.07"]);
+  click("footer-usage-period-today");
+  assert.equal(requests[2]?.url, `${o.baseUrl}${usagePath}today`);
+  assert.deepEqual(usageTexts(), ["230M", "·", "$42.65"], "cached Today is visible before its refresh completes");
+  requests[2].resolve(usageReply("today", { calls: 1700, input: 1000, cost: 43 }));
+  await o.usageInFlight;
+  assert.deepEqual(usageTexts(), ["1K", "·", "$43.00"]);
 
-  // Ultra-narrow viewport (< 275) keeps TOK + 230M and compacts cost to integer
-  oUsage.size = { width: 250, height: 700 };
-  const narrowFootTree = oUsage.render(mUsage.cx);
-  assert.ok(!texts(find(narrowFootTree, "footer-summary")).includes("Today"));
-  assert.deepEqual(texts(find(narrowFootTree, "footer-today-tokens")), ["TOK", "230M"]);
-  assert.deepEqual(texts(find(narrowFootTree, "footer-today-cost")), ["$249"]);
+  click("footer-usage-period-all");
+  requests[3].resolve(usageReply("all", {}, 405));
+  assert.equal(await o.usageInFlight, null);
+  assert.deepEqual(Object.keys(o.usageByPeriod), [], "unsupported clears all periods");
+  assert.equal(o.todayUsage, null);
+  assert.equal(o.todayUsageAt, 0);
+  assert.deepEqual(texts(find(draw(), "footer-summary")), ["5732 calls"]);
+  assert.equal(await o.fetchUsage(cx, "7d", { force: true }), null, "backoff also blocks forced fetches");
+  assert.equal(requests.length, 4);
+});
 
-  // Switching target resets todayUsage cleanly (and the unsupported backoff)
-  oUsage.switchTarget("http://127.0.0.1:4525", mUsage.cx);
-  assert.equal(oUsage.todayUsage, null);
-  assert.equal(oUsage.usageUnsupportedUntil, 0);
-  oUsage.loaded = true;
-  oUsage.offline = "";
-  usageResp = { code: 0, stdout: '{"error":"not found"}\n__HM_HTTP_STATUS__:404' };
-  const res404 = await oUsage.fetchTodayUsage(mUsage.cx);
-  assert.equal(res404, null);
-  assert.equal(oUsage.todayUsage, null);
-  assert.equal(oUsage.offline, "");
+test("usage periods: switching back to a still in-flight period reuses its probe (A-B-A)", async () => {
+  const { o, cx, draw, click, requests, seed } = await usagePanel();
+  await seed();
+  click("footer-usage-period-7d"); // requests[1] parks while unresolved
+  const weekProbe = o.usageInFlight;
+  click("footer-usage-period-30d"); // requests[2] parks while 7d is still in flight
+  const monthProbe = o.usageInFlight;
+  assert.equal(requests.length, 3);
+  click("footer-usage-period-7d"); // must reuse the parked 7d probe, not curl again
+  assert.equal(requests.length, 3, "the switch back reuses the in-flight 7d probe instead of firing a second curl");
+  assert.equal(o.usageInFlight, weekProbe, "the active slot is rebound to the reused probe");
+  assert.equal(o.usageInFlightPeriod, "7d");
+  // The stale 30d reply lands while the user is back on 7d: fully discarded.
+  requests[2].resolve(usageReply("30d", { calls: 5, input: 5000, cost: 0.5 }));
+  assert.equal(await monthProbe, null, "the stale 30d reply is discarded");
+  assert.equal(o.usageByPeriod["30d"], undefined, "the late reply never pollutes the cache");
+  assert.equal(o.usageInFlight, weekProbe, "the discarded reply does not clear the reused in-flight probe");
+  // The reused 7d probe is current again: it commits and repaints normally.
+  const redraws = cx.redraws;
+  requests[1].resolve(usageReply("7d", { calls: 7267, input: 200000000, output: 5000000, cache_read: 60000000, cost: 282.65 }));
+  const week = await weekProbe;
+  assert.ok(week && week.calls === 7267, "the reused probe's reply is written");
+  assert.equal(o.usageByPeriod["7d"], week);
+  assert.equal(o.usageInFlight, null, "the reused probe releases the in-flight slot");
+  assert.ok(cx.redraws > redraws, "the reused reply repaints Routing");
+  assert.deepEqual(texts(find(draw(), "footer-summary")).slice(-3), ["265M", "·", "$282.65"]);
+  // Both probes have settled now: a fresh switch starts a fresh request.
+  click("footer-usage-period-30d");
+  assert.equal(requests.length, 4, "after settling, the next switch probes again");
+  requests[3].resolve(usageReply("30d", { calls: 5, input: 5000, cost: 0.5 }));
+  assert.equal((await o.usageInFlight).calls, 5);
+});
+
+test("regression: sub-pixel width moves across footer breakpoints still re-layout", async () => {
+  const { o, cx, draw, seed } = await usagePanel({ width: 359.75 });
+  await seed();
+  assert.ok(find(draw(), "footer-usage-period-cycle"), "359.75 renders the narrow cycle button");
+  // 359.75 -> 360.25 crosses the 360 breakpoint despite the 0.5px delta.
+  find(draw(), "routing-main").__node.args.on_size_change({ width: 360.25, height: 0 }, cx);
+  assert.equal(o._rawPanelWidth, 360.25, "the sub-pixel move across 360 is applied");
+  assert.equal(find(draw(), "footer-usage-period-cycle"), null, "the cycle button becomes the segmented bar");
+  assert.ok(find(draw(), "footer-usage-periods"));
+  // 275.25 -> 274.75 crosses the cost breakpoint: integer amount, full-decimal tooltip.
+  find(draw(), "routing-main").__node.args.on_size_change({ width: 275.25, height: 0 }, cx);
+  assert.deepEqual(texts(find(draw(), "footer-usage-cost")), ["$42.65"]);
+  const redraws = cx.redraws;
+  find(draw(), "routing-main").__node.args.on_size_change({ width: 274.75, height: 0 }, cx);
+  assert.ok(cx.redraws > redraws, "crossing 275 schedules a redraw under the 1px tolerance");
+  assert.deepEqual(texts(find(draw(), "footer-usage-cost")), ["$43"]);
+  assert.match(find(draw(), "footer-summary").__node.args.tooltip, /\$42\.65/, "the tooltip keeps full decimals");
+  // Non-100% zoom: crossings must be judged on logical pixels (zoom 1.25).
+  const z = await usagePanel({ width: 449.75, settings: () => ({ zoom: 1.25 }) });
+  await z.seed();
+  assert.ok(find(z.draw(), "footer-usage-period-cycle"), "logical 359.8 renders the narrow cycle button at zoom 1.25");
+  find(z.draw(), "routing-main").__node.args.on_size_change({ width: 450.25, height: 0 }, z.cx);
+  assert.equal(z.o._rawPanelWidth, 450.25, "the sub-pixel move across logical 360 is applied at zoom 1.25");
+  assert.equal(find(z.draw(), "footer-usage-period-cycle"), null, "the cycle button becomes the segmented bar at zoom 1.25");
+  assert.ok(find(z.draw(), "footer-usage-periods"));
+  find(z.draw(), "routing-main").__node.args.on_size_change({ width: 344, height: 0 }, z.cx);
+  const zRedraws = z.cx.redraws;
+  find(z.draw(), "routing-main").__node.args.on_size_change({ width: 343.5, height: 0 }, z.cx);
+  assert.ok(z.cx.redraws > zRedraws, "crossing logical 275 schedules a redraw at zoom 1.25");
+  assert.deepEqual(texts(find(z.draw(), "footer-usage-cost")), ["$43"]);
+  assert.match(find(z.draw(), "footer-summary").__node.args.tooltip, /\$42\.65/, "the tooltip keeps full decimals at zoom 1.25");
+});
+
+test("usage periods: the wide selected segment keeps the shared hover feedback", async () => {
+  const t = sheetTheme();
+  const { cx, draw, seed } = await usagePanel({ width: 400, theme: t });
+  await seed();
+  const seg = find(draw(), "footer-usage-period-today").__node;
+  assert.ok(seg.methods.has("hover"), "the selected segment carries a hover callback");
+  let hoverBg;
+  seg.args.hover({ bg: (value) => { hoverBg = value; return value; } });
+  assert.equal(hoverBg, t.hover, "the selected segment hovers with the shared hover ink");
+  // Selection styling stays: border and foreground ink untouched by hover.
+  assert.equal(seg.args.border, 1);
+  assert.equal(seg.args.text_color, t.foreground);
+});
+
+test("usage periods: narrow footer cycles all four periods without an arrow", async () => {
+  const { o, cx, draw, click, requests, seed } = await usagePanel({ width: 359 });
+  await seed();
+  assert.equal(find(draw(), "footer-usage-periods"), null);
+  const id = "footer-usage-period-cycle";
+  assert.deepEqual(texts(find(draw(), id)), ["1d"]);
+  const { args } = find(draw(), id).__node;
+  assert.deepEqual([args.h, args.rounded, args.border, args.text_size], [20, 5, 1, 9.5]);
+  for (const [period, label] of [["7d", "7d"], ["30d", "30d"], ["all", "All"], ["today", "1d"]]) {
+    click(id);
+    assert.equal(o.usagePeriod, period);
+    assert.deepEqual(texts(find(draw(), id)), [label]);
+    assert.equal(requests.at(-1).url, `${o.baseUrl}${usagePath}${period}`);
+    requests.at(-1).resolve(usageReply(period, { calls: 1, input: 1000, cost: 42.65 }));
+    await o.usageInFlight;
+  }
+  assert.equal(requests.length, 5);
+  assert.deepEqual(texts(find(draw(), "footer-usage-cost")), ["$42.65"]);
+  const redraws = cx.redraws;
+  find(draw(), "routing-main").__node.args.on_size_change({ width: 274, height: 0 }, cx);
+  assert.ok(cx.redraws > redraws, "crossing the width breakpoint schedules a redraw");
+  assert.deepEqual(texts(find(draw(), "footer-usage-cost")), ["$43"]);
+});
+
+test("usage periods: a late old-period reply cannot alter the new period or its request", async () => {
+  const { o, cx, draw, click, requests, seed } = await usagePanel();
+  const today = await seed();
+  click("footer-usage-period-7d");
+  const week = o.usageInFlight;
+  const weekSeq = o.usageFetchSeq;
+  click("footer-usage-period-30d");
+  const month = o.usageInFlight;
+  assert.ok(o.usageFetchSeq > weekSeq && month !== week);
+  assert.equal(requests[2]?.url, `${o.baseUrl}${usagePath}30d`, "starts while the week request is still parked");
+  requests[1].resolve(usageReply("7d", {}, 404));
+  assert.equal(await week, null);
+  assert.equal(o.usageUnsupportedUntil, 0, "retired 404 cannot set gateway backoff");
+  assert.equal(o.usageInFlight, month, "the newer in-flight request is undisturbed by the retired finally");
+
+  click("footer-usage-period-all");
+  requests[3].resolve(usageReply("all", { calls: 99, input: 9000000, cost: 9 }));
+  await o.usageInFlight;
+  const rendered = () => texts(find(draw(), "footer-summary")).slice(-3);
+  assert.deepEqual(rendered(), ["9M", "·", "$9.00"]);
+  const redraws = cx.redraws;
+  requests[2].resolve(usageReply("30d", { calls: 5, input: 5000, cost: 0.5 }));
+  assert.equal(await month, null);
+  assert.equal(cx.redraws, redraws, "the retired reply does not repaint Routing");
+  assert.deepEqual(Object.keys(o.usageByPeriod).sort(), ["all", "today"]);
+  assert.equal(o.todayUsage, today);
+  assert.deepEqual(rendered(), ["9M", "·", "$9.00"]);
+
+  click("footer-usage-period-7d");
+  const oldTarget = o.usageInFlight;
+  const oldSeq = o.usageFetchSeq;
+  const base = "http://127.0.0.1:4525";
+  o.switchTarget(base, cx);
+  assert.equal(o.usagePeriod, "7d", "switching gateways preserves the selected period");
+  assert.ok(o.usageFetchSeq > oldSeq);
+  assert.deepEqual(Object.keys(o.usageByPeriod), []);
+  assert.equal(o.usageLastAttemptAt, 0);
+  const nextTarget = o.maybeFetchTodayUsage(cx);
+  assert.equal(requests[5]?.url, `${base}${usagePath}7d`, "the next scheduled probe uses the new gateway and selection");
+  requests[4].resolve(usageReply("7d", {}, 404));
+  assert.equal(await oldTarget, null);
+  assert.equal(o.usageInFlight, nextTarget);
+  assert.equal(o.usageUnsupportedUntil, 0);
+  requests[5].resolve(usageReply("7d", { calls: 10 }));
+  assert.equal((await nextTarget).calls, 10);
+
+  o.demo = true;
+  await o.loadDemo(cx);
+  assert.equal(o.usagePeriod, "today");
+  assert.deepEqual(Object.keys(o.usageByPeriod), []);
+});
+
+test("usage periods: Masked hides cached figures, tooltip and both selectors", async () => {
+  const { o, draw, click, seed } = await usagePanel();
+  await seed();
+  o.totals.rerouted = 2;
+  assert.ok(find(draw(), "footer-usage-periods"), "Shown exposes the selector when usage is available");
+  click("toggle-masked");
+  for (const width of [400, 359]) {
+    o._rawPanelWidth = width;
+    const tree = draw();
+    const footer = find(tree, "footer-summary");
+    assert.deepEqual(texts(footer), ["5732 calls · 2 retried"]);
+    assert.equal(footer.__node.args.tooltip, undefined);
+    for (const id of ["footer-usage-periods", "footer-usage-period-cycle", "footer-usage-tokens", "footer-usage-cost"]) {
+      assert.equal(find(tree, id), null);
+    }
+  }
+  assert.equal(o.todayUsage?.calls, 1682, "privacy hides but does not discard the cache");
 });
 
 test("regression: Today-usage probe is race-guarded and retired by loop restart and close", async () => {
@@ -2596,6 +2812,7 @@ test("regression: Today-usage probe is race-guarded and retired by loop restart 
   assert.equal(await parkedAtClose, null, "the reply parked across close() is discarded");
   assert.equal(m2.cx.redraws, redrawsAtClose, "the late reply triggers no repaint after close()");
   assert.equal(o2.todayUsage, null, "close() keeps todayUsage empty");
+  assert.deepEqual(Object.keys(o2.usageByPeriod), []);
   assert.equal(o2.usageInFlight, null);
 
   // A visible reply whose every root context is dead keeps the panel dirty:
@@ -2666,7 +2883,8 @@ test("regression: Today-usage scheduling limits attempts per 15s, backs off on 4
   assert.equal(o.maybeFetchTodayUsage(m.cx), null, "the backoff skips every probe");
   const after404 = o.render(m.cx);
   assert.ok(texts(find(after404, "footer-summary")).join(" ").includes("5732 calls"), "the footer falls back to N calls");
-  assert.equal(find(after404, "footer-today-tokens"), null);
+  assert.equal(find(after404, "footer-usage-periods"), null);
+  assert.equal(find(after404, "footer-usage-tokens"), null);
 
   // Strict shape: {period:"today"} alone or calls:null is not usage data.
   mode = "ok";
@@ -2681,8 +2899,8 @@ test("regression: Today-usage scheduling limits attempts per 15s, backs off on 4
   body = JSON.stringify({ period: "today", calls: 3, input: null, output: "x", cost: -1 });
   await o.fetchTodayUsage(m.cx);
   assert.deepEqual(
-    { ...o.todayUsage, dayKey: undefined },
-    { calls: 3, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: 0, dayKey: undefined },
+    { ...o.todayUsage, dayKey: undefined, fetchedAt: undefined },
+    { calls: 3, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: 0, dayKey: undefined, fetchedAt: undefined },
     "invalid numeric fields converge to 0, valid ones are kept");
 
   // Non-finite aggregates are rejected: each field alone is finite, but
@@ -2698,7 +2916,7 @@ test("regression: Today-usage scheduling limits attempts per 15s, backs off on 4
   o.todayUsage = { calls: 9, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: 0, dayKey: "2000-1-1" };
   o.todayUsageAt = Date.now();
   const staleTree = o.render(m.cx);
-  assert.equal(find(staleTree, "footer-today-tokens"), null, "a stale-day cache never renders as Today");
+  assert.deepEqual(texts(find(staleTree, "footer-usage-tokens")), ["…"], "a stale-day cache never renders as Today");
   body = JSON.stringify({ period: "today", calls: 7, input: 1, output: 1, cost: 0 });
   o.usageLastAttemptAt = 0;
   await o.fetchTodayUsage(m.cx);

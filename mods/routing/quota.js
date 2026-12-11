@@ -7,7 +7,7 @@ import {
   winLeftValue, quotaWindowBarSpec, nonLoopbackGatewayHost, redactDiagnosticText,
   iconNamed, iconEl, provLabel, safeProviderName, titleCase, agentLabel, shortQuotaError,
   statusPalette, surfaceTokens, resolveEffectivePlan, planTierSpec, renderPlanBadge,
-  usageDayKey,
+  USAGE_PERIODS, usageDayKey,
 } from "./utils.js";
 
 /**
@@ -20,7 +20,7 @@ const QUOTA_CHIP_COUNT_EST_EXTRA = 2;
 // Fixed reserve for the "+N" overflow badge's estimated width slack.
 const QUOTA_MORE_BADGE_RESERVE = 16;
 
-// Optional Today-usage endpoint scheduling: minimum gap between attempts
+// Optional usage endpoint scheduling: minimum gap between attempts
 // (per attempt, not per success), the backoff once a gateway has confirmed
 // /v1/magpie/usage is unsupported (404/405/501), and the JS-side race
 // deadline for a host exec that never settles (20s > the 15s curl budget).
@@ -898,44 +898,106 @@ export const quotaMethods = {
     return this.quotaInFlight;
   },
 
+  clearUsageCache() {
+    this.usageByPeriod = Object.create(null);
+    this.usageSupported = false;
+    // Dropping the cache retires every in-flight probe with it: none of them
+    // may commit into a cache that no longer exists.
+    this.retireInFlightProbes();
+  },
+
+  // Deactivate and forget every period-keyed in-flight probe reference.
+  // Called by all lifecycle teardown paths (clearUsageCache, retireUsageFetch,
+  // hence switchTarget / loadDemo / close / _restartLiveLoops); switching the
+  // selected period never calls it, so a parked probe stays reusable.
+  retireInFlightProbes() {
+    for (const key of Object.keys(this.usageInFlightByPeriod)) this.usageInFlightByPeriod[key].active = false;
+    this.usageInFlightByPeriod = Object.create(null);
+  },
+
+  retireUsageFetch() {
+    this.usageFetchSeq += 1;
+    this.usageInFlight = null;
+    this.usageInFlightPeriod = null;
+    this.retireInFlightProbes();
+  },
+
+  resetUsage() {
+    this.retireUsageFetch();
+    this.clearUsageCache();
+    this.usageLastAttemptAt = 0;
+    this.usageUnsupportedUntil = 0;
+  },
+
+  // The legacy direct Today probe skips the polling interval, not gateway backoff.
   async fetchTodayUsage(cx) {
-    if (this._closed || this.demo || this.configError || !parseDirectGatewayUrl(this.baseUrl).ok) return null;
-    if (this.usageInFlight) return this.usageInFlight;
-    // A cache stamped for an earlier local day is never "Today": evict it
-    // before a fresh probe so the footer cannot keep showing yesterday.
-    if (this.todayUsage && this.todayUsage.dayKey && this.todayUsage.dayKey !== usageDayKey()) {
-      this.todayUsage = null;
-      this.todayUsageAt = 0;
+    return this.fetchUsage(cx, "today", { force: true });
+  },
+
+  /**
+   * @param {any} cx
+   * @param {import("./utils.js").UsagePeriod} [period]
+   * @param {{force?: boolean}} [opts]
+   */
+  fetchUsage(cx, period = this.usagePeriod, { force = false } = {}) {
+    if (this._closed || this.demo || this.configError || !USAGE_PERIODS.includes(period) || !parseDirectGatewayUrl(this.baseUrl).ok) return null;
+    const now = Date.now();
+    if (now < this.usageUnsupportedUntil || (!force && now - this.usageLastAttemptAt < USAGE_ATTEMPT_MIN_MS)) return null;
+    // Deduplicate the real in-flight probes per period: switching away and
+    // back (7d -> 30d -> 7d) reuses the still-parked probe instead of firing a
+    // second curl for the same period. Only Today is day-keyed; the other
+    // periods stay reusable while their target epoch is unchanged, and their
+    // cache freshness is kept current by the polling loop refreshing the
+    // selected period on every tick.
+    const pending = this.usageInFlightByPeriod[period];
+    if (pending && pending.targetEpoch === this.targetEpoch
+      && (period !== "today" || pending.reqDayKey === usageDayKey())) {
+      // Rebind the active slot to the reused probe: it becomes the only
+      // committable generation again, so its reply commits when it lands.
+      for (const key of Object.keys(this.usageInFlightByPeriod)) this.usageInFlightByPeriod[key].active = false;
+      pending.active = true;
+      this.usageInFlight = pending.promise;
+      this.usageInFlightPeriod = period;
+      return pending.promise;
     }
+    if (this.usageInFlight) {
+      if (this.usageInFlightPeriod === period) return this.usageInFlight;
+      if (!force) return null;
+    }
+    const reqDayKey = period === "today" ? usageDayKey() : null;
+    // Only Today has a local-day boundary. Never show yesterday as Today.
+    if (reqDayKey && this.todayUsage?.dayKey && this.todayUsage.dayKey !== reqDayKey) this.todayUsage = null;
+
+    // A different explicitly requested period retires the previous probe.
+    // Its host exec may still finish, but its reply and finally are obsolete.
     const mySeq = ++this.usageFetchSeq;
     const startEpoch = this.targetEpoch;
-    // A request parked across local midnight carries yesterday's data: the
-    // reply must be dropped instead of being stamped onto today's dayKey.
-    const reqDayKey = usageDayKey();
-    // Attempt bookkeeping: the 15s budget is per attempt, not per success.
-    this.usageLastAttemptAt = Date.now();
-    this.usageInFlight = (async () => {
+    const entry = { seq: mySeq, targetEpoch: startEpoch, reqDayKey, period, active: true, promise: null };
+    // The new probe is the only committable generation. Parked probes of other
+    // periods stay referenced for later reuse but can no longer commit.
+    for (const key of Object.keys(this.usageInFlightByPeriod)) this.usageInFlightByPeriod[key].active = false;
+    this.usageInFlightByPeriod[period] = entry;
+    const canCommit = () => !this._closed && entry.active && startEpoch === this.targetEpoch
+      && (!reqDayKey || usageDayKey() === reqDayKey);
+    this.usageLastAttemptAt = now;
+    this.usageInFlightPeriod = period;
+    const myProbe = (async () => {
       try {
-        const usageUrl = `${this.baseUrl}/v1/magpie/usage?period=today`;
-        // Same JS-side fallback as the quota fetch: a host exec that never
-        // settles must not pin usageInFlight forever.
+        const usageUrl = `${this.baseUrl}/v1/magpie/usage?period=${encodeURIComponent(period)}`;
+        // A host exec that never settles must not pin usageInFlight forever.
         const r = await this.raceWithTimeout(cx, exec(
           "curl",
           ["-g", "--proto", "=http,https", "-sS", "--max-time", "12", "-w", `${CURL_STATUS_MARKER}%{http_code}`, "--", usageUrl],
           this.execOpts(15000),
         ), USAGE_FETCH_RACE_MS, "usage fetch");
-        if (this._closed || mySeq !== this.usageFetchSeq || startEpoch !== this.targetEpoch) return null;
-        // Cross-midnight discard: a suspended request that resolves on a later
-        // local day would paint yesterday's totals as "Today".
-        if (usageDayKey() !== reqDayKey) return null;
+        if (!canCommit()) return null;
         const d = parseCurlJsonResponse(r);
-        // Strict shape: a real "today" period plus at least one explicitly
-        // numeric core metric. {period:"today"} alone or calls:null is not
-        // usage data — it must not become a fake all-zero footer or NaN.
+        // Require the requested period and at least one numeric core metric:
+        // a bare {period:"today"} or calls:null is not a real zero total.
         if (!d || typeof d !== "object" || Array.isArray(d)) return null;
         /** @param {any} v */
         const isCoreNum = (v) => typeof v === "number" && Number.isFinite(v) && v >= 0;
-        if (d.period !== "today" || !(isCoreNum(d.calls) || isCoreNum(d.input) || isCoreNum(d.output) || isCoreNum(d.cost))) return null;
+        if (d.period !== period || !(isCoreNum(d.calls) || isCoreNum(d.input) || isCoreNum(d.output) || isCoreNum(d.cost))) return null;
         /** @param {any} v */
         const safeNum = (v) => (isCoreNum(v) ? v : 0);
         const input = safeNum(d.input);
@@ -945,51 +1007,40 @@ export const quotaMethods = {
         const totalTokens = input + output + cacheRead + cacheWrite;
         const cost = safeNum(d.cost);
         const calls = safeNum(d.calls);
-        // Each field can be finite on its own yet overflow the aggregate
-        // (input 1e308 + output 1e308 => Infinity): never cache a non-finite
-        // total, cost, or call count.
+        // Finite fields can still overflow the aggregate.
         if (!Number.isFinite(totalTokens) || !Number.isFinite(cost) || !Number.isFinite(calls)) return null;
-        // Parsing can cross midnight after the initial day check.
-        if (usageDayKey() !== reqDayKey) return null;
-        this.todayUsage = { calls, input, output, cacheRead, cacheWrite, totalTokens, cost, dayKey: reqDayKey };
-        this.todayUsageAt = Date.now();
-        // Only a currently visible panel may pull a root repaint now; a hidden
-        // one just stays dirty so its next show redraws the footer. The 250ms
-        // visibility cache must not smuggle a repaint through for a panel that
-        // was switched away while the request was in flight.
-        if (this.isPanelLiveVisible()) {
-          if (!this.notifyRoot?.(cx)) this._stageDirtyOnShow = true;
-        } else {
-          this._stageDirtyOnShow = true;
-        }
-        return this.todayUsage;
+        // Parsing can cross midnight after the initial Today check.
+        if (!canCommit()) return null;
+        const usage = { calls, input, output, cacheRead, cacheWrite, totalTokens, cost, dayKey: reqDayKey, fetchedAt: Date.now() };
+        this.usageByPeriod[period] = usage;
+        this.usageSupported = true;
+        this.notifyUsageFooter(cx);
+        return usage;
       } catch (err) {
-        // Optional endpoint: gateways without /v1/magpie/usage fail silently.
-        // A confirmed "unsupported" (404/405/501) also drops the hot cache so
-        // the footer falls back to "N calls", and backs off probing for five
-        // minutes instead of hammering every poll.
+        // Only the current request can declare this optional gateway endpoint
+        // unsupported. Drop all hot periods and do not probe again for 5min.
+        if (!canCommit()) return null;
         const status = Number(/** @type {any} */ (err)?.httpStatus);
         if (USAGE_UNSUPPORTED_STATUSES.includes(status)) {
-          if (usageDayKey() !== reqDayKey) return null;
           this.usageUnsupportedUntil = Date.now() + USAGE_UNSUPPORTED_BACKOFF_MS;
-          if (this.todayUsage || this.todayUsageAt) {
-            this.todayUsage = null;
-            this.todayUsageAt = 0;
-            if (this.isPanelLiveVisible()) {
-              if (!this.notifyRoot?.(cx)) this._stageDirtyOnShow = true;
-            } else {
-              this._stageDirtyOnShow = true;
-            }
-          }
+          const hadUsage = this.usageSupported || Object.keys(this.usageByPeriod).length > 0;
+          this.clearUsageCache();
+          if (hadUsage) this.notifyUsageFooter(cx);
         }
         return null;
-      } finally {
-        if (mySeq === this.usageFetchSeq) {
-          this.usageInFlight = null;
-        }
       }
-    })();
-    return this.usageInFlight;
+    })().finally(() => {
+      if (this.usageInFlightByPeriod[period] === entry) delete this.usageInFlightByPeriod[period];
+      // Clear the active slot only while it still points at this probe: a
+      // rebound (reused) or replaced slot belongs to another generation.
+      if (this.usageInFlight === myProbe) {
+        this.usageInFlight = null;
+        this.usageInFlightPeriod = null;
+      }
+    });
+    entry.promise = myProbe;
+    this.usageInFlight = myProbe;
+    return myProbe;
   },
 
   // The 250ms cache can still say "visible" right after a panel switch.
@@ -998,22 +1049,20 @@ export const quotaMethods = {
     return vis ? Boolean(vis.panelVisible) : this.isPanelVisible();
   },
 
+  notifyUsageFooter(cx) {
+    if (!this.isPanelLiveVisible() || !this.notifyRoot?.(cx)) this._stageDirtyOnShow = true;
+  },
+
   /**
-   * Shared scheduling entry for the optional Today-usage endpoint, used by
-   * both the trace poll (applyTraceSnapshot) and the quota loop
-   * (pollQuota). Enforces the unsupported-endpoint backoff, the 15s
-   * per-attempt rate limit, and the background mute gate: while the panel is
-   * hidden with alerts muted or background polling off, no new usage request
-   * is issued at all. Returns the fetch promise, or null when skipped.
+   * Shared trace/quota scheduling entry (legacy name). Refresh the selected
+   * period with the per-attempt limit; when hidden with alerts muted or
+   * background polling off, issue no new probe at all.
    * @param {any} cx
    */
   maybeFetchTodayUsage(cx) {
-    if (this._closed || this.demo || this.configError) return null;
-    if (typeof this.fetchTodayUsage !== "function") return null;
-    if (this.usageUnsupportedUntil && Date.now() < this.usageUnsupportedUntil) return null;
+    if (this._closed || this.demo || this.configError || Date.now() < this.usageUnsupportedUntil) return null;
     if (!this.isPanelLiveVisible() && (!this.alertsEnabled || this.backgroundPolling === "off")) return null;
-    if (Date.now() - (this.usageLastAttemptAt || 0) < USAGE_ATTEMPT_MIN_MS) return null;
-    return this.fetchTodayUsage(cx);
+    return this.fetchUsage(cx);
   },
 
   async pollQuota(cx, opts = {}) {

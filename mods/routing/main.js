@@ -22,7 +22,7 @@ import {
   hueOf, rgba, statusPalette, surfaceTokens, isLightTheme,
   normalizeSourceId, matchesRouteTag, formatRouteTagLabel,
   fmtTokValue, fmtMsValue, fmtElapsedValue, toksPerSValue, cacheHitValue,
-  fmtUsageTok, fmtUsageCost, fmtIntCommas, usageDayKey,
+  USAGE_PERIODS, USAGE_PERIOD_DISPLAY, fmtUsageTok, fmtUsageCost, fmtIntCommas, usageDayKey,
   redactDiagnosticText, nonLoopbackGatewayHost, nonLoopbackProviderHost,
   parseDirectGatewayUrl,
 } from "./utils.js";
@@ -213,9 +213,17 @@ export default class Routing extends View {
     /** @type {Record<string, any>} */
     this.quotas = {};
     this.quotasAt = 0;
-    this.todayUsage = null;
-    this.todayUsageAt = 0;
+    /** @type {import("./utils.js").UsagePeriod} */
+    this.usagePeriod = "today";
+    /** @type {Partial<Record<import("./utils.js").UsagePeriod, import("./utils.js").UsageSnapshot>>} */
+    this.usageByPeriod = Object.create(null);
+    this.usageSupported = false;
+    /** @type {Promise<import("./utils.js").UsageSnapshot | null> | null} */
     this.usageInFlight = null;
+    /** @type {import("./utils.js").UsagePeriod | null} */
+    this.usageInFlightPeriod = null;
+    /** Period-keyed physical in-flight probes, reusable when switching back. */
+    this.usageInFlightByPeriod = Object.create(null);
     this.usageFetchSeq = 0;
     this.usageLastAttemptAt = 0;
     this.usageUnsupportedUntil = 0;
@@ -551,6 +559,17 @@ export default class Routing extends View {
     void this.pollQuota(hostCx).catch(() => {});
   }
 
+  // Legacy Today access shares the same record as the period cache.
+  get todayUsage() { return this.usageByPeriod.today ?? null; }
+  set todayUsage(usage) {
+    if (usage) this.usageByPeriod.today = usage;
+    else delete this.usageByPeriod.today;
+  }
+  get todayUsageAt() { return this.todayUsage?.fetchedAt ?? 0; }
+  set todayUsageAt(at) {
+    if (this.todayUsage) this.todayUsage.fetchedAt = at;
+  }
+
   /** @param {any} [cx] */
   _restartLiveLoops(cx) {
     const nextPollEpoch = (this.pollEpoch = (this.pollEpoch || 0) + 1);
@@ -564,11 +583,8 @@ export default class Routing extends View {
     // blocked by a stale quotaInFlight/quotaBusy (mirrors switchTarget).
     this.quotaInFlight = null;
     this.quotaBusy = false;
-    // The same retirement for the optional Today-usage probe: bump the
-    // sequence so no old reply can overwrite fresh state, and drop the handle
-    // so a restarted loop is not blocked by a stale usageInFlight.
-    this.usageFetchSeq = (this.usageFetchSeq || 0) + 1;
-    this.usageInFlight = null;
+    // Retire the old usage probe without dropping the cache or backoff.
+    this.retireUsageFetch();
     if (this._closed || this.demo || checking?.()) return false;
     const hostCx = this._pollCx || cx || this._asyncCx;
     const wantTrace = Boolean(this._livePolling || this._bootPollingRequested);
@@ -597,14 +613,7 @@ export default class Routing extends View {
     this._agentMenuInflight?.clear();
     this.pollEpoch = (this.pollEpoch || 0) + 1;
     this.quotaPollEpoch = (this.quotaPollEpoch || 0) + 1;
-    // Same retirement for the Today-usage probe: no late reply may refill
-    // state or redraw after close().
-    this.usageFetchSeq = (this.usageFetchSeq || 0) + 1;
-    this.usageInFlight = null;
-    this.todayUsage = null;
-    this.todayUsageAt = 0;
-    this.usageLastAttemptAt = 0;
-    this.usageUnsupportedUntil = 0;
+    this.resetUsage();
     this.stopFrameTimer();
     if (typeof this._idleTimer?.cancel === "function") {
       try { this._idleTimer.cancel(); } catch (_) {}
@@ -1426,18 +1435,17 @@ export default class Routing extends View {
     this.notifyAll(cx, fromChild);
   }
 
-  /** @param {any} t */
-  renderMaskedToggle(t) {
-    return h_flex().id("toggle-masked").px(5).py(1).gap(4).rounded(4).items_center().flex_none()
+  /** @param {any} t @param {any} sf */
+  renderMaskedToggle(t, sf) {
+    const color = this.masked ? t.dim : t.accent;
+    return h_flex().id("toggle-masked").h(20).px(6).gap(4).rounded(5).items_center().flex_none()
+      .bg(this.masked ? sf.panelBg : sf.chipBg).border(1).border_color(t.border).text_color(color)
       .cursor_pointer()
-      .hover(s => s.bg(t.hover))
-      .tooltip(this.masked ? "Privacy masking ON — click to reveal account names, plans & today usage" : "Privacy masking OFF — click to mask account names, plans & today usage")
+      .hover(s => s.bg(t.hover).text_color(t.foreground))
+      .tooltip(this.masked ? "Privacy masking ON — click to reveal account names, plans & usage" : "Privacy masking OFF — click to mask account names, plans & usage")
       .on_click((_, cx2) => { cx2?.stop_propagation?.(); this.masked = !this.masked; this.notifyAll(cx2); })
-      .child(svg(`mods/routing/icons/${this.masked ? "eye-off" : "eye"}.svg`).size(11).flex_none()
-        .text_color(this.masked ? t.muted : t.accent))
-      .child(div().text_size(9.5).flex_none()
-        .text_color(this.masked ? t.muted : t.accent)
-        .child(this.masked ? "Masked" : "Shown"));
+      .child(svg(`mods/routing/icons/${this.masked ? "eye-off" : "eye"}.svg`).size(11).flex_none().text_color(color))
+      .child(div().text_size(9.5).flex_none().child(this.masked ? "Masked" : "Shown"));
   }
 
   /**
@@ -1698,6 +1706,95 @@ export default class Routing extends View {
       .child(Scrollbar.vertical("requests-list").absolute().inset_0());
   }
 
+  /** @param {import("./utils.js").UsagePeriod} period @param {any} cx */
+  selectUsagePeriod(period, cx) {
+    if (this._closed || this.demo || this.offline || this.masked || this.usagePeriod === period) return;
+    this.usagePeriod = period;
+    void this.fetchUsage(cx, period, { force: true });
+    this.notifyUsageFooter(cx);
+  }
+
+  /** @param {any} t @param {any} sf @param {boolean} narrow */
+  renderUsagePeriods(t, sf, narrow) {
+    const current = this.usagePeriod;
+    if (narrow) {
+      const { label, title } = USAGE_PERIOD_DISPLAY[current];
+      return h_flex().id("footer-usage-period-cycle").h(20).rounded(5).px(6).items_center().flex_none()
+        .bg(sf.chipBg).border(1).border_color(t.border).text_size(9.5).text_color(t.foreground)
+        .cursor_pointer().hover(s => s.bg(t.hover)).tooltip(`${title} — click to switch period`)
+        .on_click((_, cx2) => {
+          cx2.stop_propagation();
+          const next = (USAGE_PERIODS.indexOf(this.usagePeriod) + 1) % USAGE_PERIODS.length;
+          this.selectUsagePeriod(USAGE_PERIODS[next], cx2);
+        })
+        .child(label);
+    }
+    return h_flex().id("footer-usage-periods").h(20).rounded(5).p(2).gap(2).items_center().flex_none()
+      .bg(sf.panelBg).border(1).border_color(t.border)
+      .children(USAGE_PERIODS.map(period => {
+        const selected = period === current;
+        const { label, title } = USAGE_PERIOD_DISPLAY[period];
+        // Compensate for the selected border so the control does not resize.
+        return h_flex().id(`footer-usage-period-${period}`).h_full().px(selected ? 4 : 5).rounded(3)
+          .items_center().flex_none().text_size(10).text_color(selected ? t.foreground : t.dim)
+          .when(selected, el => el.bg(sf.chipBg).border(1).border_color(t.border).hover(s => s.bg(t.hover)))
+          .when(!selected, el => el.hover(s => s.bg(t.hover).text_color(t.foreground)))
+          .cursor_pointer().tooltip(title)
+          .on_click((_, cx2) => { cx2.stop_propagation(); this.selectUsagePeriod(period, cx2); })
+          .child(label);
+      }));
+  }
+
+  /** @param {any} t @param {any} pal @param {any} sf @param {number} panelW */
+  renderFooterSummary(t, pal, sf, panelW) {
+    const callsBase = `${this.totals.requests} calls`
+      + (this.totals.rerouted > 0 ? ` · ${this.totals.rerouted} retried` : "");
+    // Option A: masking hides both the usage figures and their controls.
+    if (this.masked || (!this.usageSupported && Object.keys(this.usageByPeriod).length === 0)) {
+      return div().id("footer-summary").text_size(10).text_color(t.dim).truncate().flex_1().min_w(0)
+        .child(callsBase);
+    }
+    const period = this.usagePeriod;
+    const cached = this.usageByPeriod[period];
+    const u = period === "today" && cached?.dayKey && cached.dayKey !== usageDayKey() ? null : cached;
+    const narrow = panelW < 360;
+    const callsTxt = panelW >= 390 ? callsBase : `${this.totals.requests} calls`;
+    const retryNote = (this.totals.rerouted > 0 && panelW < 390) ? ` (${this.totals.rerouted} retried in session)` : "";
+    const title = USAGE_PERIOD_DISPLAY[period].title;
+    const tokens = u ? fmtUsageTok(u.totalTokens) : "…";
+    const tip = u
+      ? `${title}: ${fmtIntCommas(u.calls)} calls · ${tokens} tokens (In ${fmtUsageTok(u.input)} · Out ${fmtUsageTok(u.output)} · Cache ${fmtUsageTok(u.cacheRead + u.cacheWrite)}) · ${fmtUsageCost(u.cost)}${retryNote}`
+      : `${title}: …${retryNote}`;
+    const dot = () => div().text_size(10).text_color(t.dim).flex_none().child("·");
+    return h_flex().id("footer-summary").gap(narrow ? 3 : 4).items_center().flex_1().min_w(0).overflow_hidden()
+      .tooltip(tip)
+      .child(div().text_size(10).text_color(t.dim).min_w(0).truncate().child(callsTxt))
+      .child(dot())
+      .child(this.renderUsagePeriods(t, sf, narrow))
+      .child(dot())
+      .child(div().id("footer-usage-tokens").text_size(10).text_color(t.muted).flex_none().whitespace_nowrap().child(tokens))
+      .child(dot())
+      .child(div().id("footer-usage-cost").text_size(10).text_color(pal.ok).flex_none().whitespace_nowrap()
+        .child(u ? fmtUsageCost(u.cost, panelW < 275) : "…"));
+  }
+
+  /** @param {any} t @param {any} pal @param {any} sf @param {number} panelW */
+  renderFooter(t, pal, sf, panelW) {
+    const alertsColor = this.alertsEnabled ? t.accent : t.dim;
+    return h_flex().px(12).py(6).gap(6).items_center().border_t(1).border_color(t.border)
+      .child(this.renderFooterSummary(t, pal, sf, panelW))
+      .child(h_flex().id("toggle-alerts").h(20).px(6).gap(4).rounded(5).items_center().flex_none()
+        .cursor_pointer()
+        .bg(this.alertsEnabled ? sf.chipBg : sf.panelBg).border(1).border_color(t.border).text_color(alertsColor)
+        .hover(s => s.bg(t.hover).text_color(t.foreground))
+        .tooltip(this.alertsEnabled
+          ? `Quota & error notifications ON (background polling: ${this.backgroundPolling}) — click to mute`
+          : "Notifications muted (background polling paused when hidden) — click to enable")
+        .on_click((_, cx2) => { cx2.stop_propagation(); this.toggleAlerts(cx2); })
+        .child(svg(`mods/routing/icons/${this.alertsEnabled ? "bell" : "bell-off"}.svg`).size(10.5).flex_none().text_color(alertsColor))
+        .child(div().text_size(10).child(this.alertsEnabled ? "Alerts" : "Muted")));
+  }
+
   renderBody() {
     const { winVisible, panelVisible } = this.readVisibility(this._visCache?.panelVisible === false);
     if (!this.demo) {
@@ -1724,6 +1821,7 @@ export default class Routing extends View {
     const sf = surfaceTokens(t, bare);
     const now = Date.now();
     const g = this.geometry();
+    const panelW = this.viewportWidth?.() || (g.W + 34);
     const views = this.derivedViews();
     const animNow = this.demo ? 620 : now;
     const stageChild = this._stageEntity
@@ -1815,9 +1913,17 @@ export default class Routing extends View {
           const rawH = Number(size?.height);
           let changed = false;
           if (Number.isFinite(rawW) && rawW > 0) {
-            if (Math.abs(rawW - (this._rawPanelWidth || 0)) >= 1) {
+            const prevW = this._rawPanelWidth || 0;
+            // The footer re-lays out at the 360 and 275 breakpoints in logical
+            // pixels: a sub-pixel move that crosses one must apply despite the
+            // 1px tolerance (e.g. 359.75 -> 360.25 or 275.25 -> 274.75).
+            const sObj = /** @type {any} */ (settings);
+            const z = Number(typeof sObj === "function" ? sObj()?.zoom : sObj?.zoom);
+            const zoom = Number.isFinite(z) && z > 0 ? z : 1;
+            const crossed = (bp) => (prevW / zoom < bp) !== (rawW / zoom < bp);
+            if (Math.abs(rawW - prevW) >= 1 || crossed(360) || crossed(275)) {
               this._rawPanelWidth = rawW;
-              if (this.offline) changed = true;
+              changed = true;
             }
           }
           if (Number.isFinite(rawH) && rawH > 0 && Math.abs(rawH - (this._rawPanelHeight || 0)) >= 2) {
@@ -1861,7 +1967,7 @@ export default class Routing extends View {
                   .on_click((_, cx2) => { cx2.stop_propagation(); this.spawnRecovery(cx2, (/** @type {any} */ cx3) => this.startMagpie(cx3), { local: true }); })
                   .child(this.startingGateway ? "Starting…" : "Start Magpie")))
               .child(div().flex_1().min_w(4))
-              .child(this.renderMaskedToggle(t))))
+              .child(this.renderMaskedToggle(t, sf))))
             .when(Boolean(startErrText), box => box.child(
               div().id("start-magpie-error").text_size(10).text_color(startErrColor).child(startErrText))));
         })
@@ -1907,7 +2013,6 @@ export default class Routing extends View {
                   .child(STAGE_STYLE_LABELS[this.stageStyle])))))
           .child(this.quotaPanel(t, sf))
           .child((() => {
-            const panelW = this.viewportWidth?.() || (g.W + 34);
             const narrowHeader = panelW <= 300;
             const showRecentCount = recentAll.length > 0 && (
               (panelW >= 300 && !(hasFilter && ((inFlightAll.length > 0 && errorRoutes.length > 0 && panelW < 360) || ((inFlightAll.length > 0 || errorRoutes.length > 0) && panelW < 325))))
@@ -1916,13 +2021,13 @@ export default class Routing extends View {
             return h_flex().id("requests-header").px(12).pt(2).pb(2).gap(5).items_center().min_w(0).overflow_hidden()
               .child(div().text_size(11).font_semibold().flex_none().child("Requests"))
               .child(h_flex().id("requests-filters").flex_1().min_w(0).gap(narrowHeader ? 3 : 5).items_center().overflow_hidden()
-                .when(hasFilter, el => el.child(h_flex().id("clear-filter").px(narrowHeader ? 4 : 5).py(1).gap(3).rounded(4).min_w(0).flex_shrink(1).overflow_hidden()
-                  .bg(sf.chipBg).border(1).border_color(t.border).items_center().cursor_pointer()
-                  .hover(s => s.bg(t.hover))
+                .when(hasFilter, el => el.child(h_flex().id("clear-filter").h(20).px(narrowHeader ? 4 : 5).gap(3).rounded(5).min_w(0).flex_shrink(1).overflow_hidden()
+                  .bg(sf.chipBg).border(1).border_color(t.border).text_color(t.accent).items_center().cursor_pointer()
+                  .hover(s => s.bg(t.hover).text_color(t.foreground))
                   .when(Boolean(this.selectedTag), el2 => el2.tooltip(`Filter: ${filterLabelShown || filterLabel} (click to clear filter)`))
                   .on_click((_, cx2) => { this.selectedAgent = null; this.selectedAcct = null; this.selectedSource = null; this.selectedTag = null; this.selectedTagMeta = null; this.statusFilter = null; this.notifyAll(cx2); })
                   .when(!sourceOnlyFilter, chip => chip.child(
-                    div().text_size(9.5).text_color(t.accent).max_w(narrowHeader ? 48 : 88).min_w(0).truncate().child(filterLabelShown || filterLabel)))
+                    div().text_size(9.5).max_w(narrowHeader ? 48 : 88).min_w(0).truncate().child(filterLabelShown || filterLabel)))
                   .when(sourceOnlyFilter, chip => chip.child(
                     div().id("clear-filter-source-swatch").w(3.5).h(10).rounded(2).bg(hueOf(this.selectedSource, isLightTheme(t))).flex_none()
                       .tooltip(this.masked
@@ -1930,82 +2035,25 @@ export default class Routing extends View {
                         : `${this.selectedSource} (click to clear filter)`)))
                   .child(div().text_size(9.5).text_color(t.dim).flex_none().child("×"))))
                 .when(inFlightAll.length > 0, el => el
-                  .child(div().id("filter-active").px(narrowHeader ? 3.5 : 4).py(0.5).rounded(4).text_size(9.5).flex_none().cursor_pointer()
+                  .child(h_flex().id("filter-active").h(20).px(narrowHeader ? 3.5 : 4).rounded(5).items_center().text_size(9.5).flex_none().cursor_pointer()
                     .bg(rgba(pal.warn, activeFilter === "active" ? 0.14 : 0.08))
-                    .border(1).border_color(activeFilter === "active" ? pal.warn : rgba(pal.warn, 0.28))
-                    .text_color(pal.warn)
-                    .hover(s => s.opacity(0.85))
+                    .border(1).border_color(t.border).text_color(pal.warn)
+                    .hover(s => s.bg(t.hover).text_color(t.foreground))
                     .on_click((_, cx2) => { this.statusFilter = activeFilter === "active" ? null : "active"; cx2.notify(); this.notifyRequests(cx2); })
                     .child(`${inFlightAll.length} active`)))
                 .when(showRecentCount, el => el
                   .child(div().text_size(9.5).text_color(t.dim).flex_none().child(`${recentAll.length} recent`)))
                 .when(errorRoutes.length > 0, el => el
-                  .child(div().id("filter-errors").px(narrowHeader ? 3.5 : 4).py(0.5).rounded(4).text_size(9.5).flex_none().cursor_pointer()
+                  .child(h_flex().id("filter-errors").h(20).px(narrowHeader ? 3.5 : 4).rounded(5).items_center().text_size(9.5).flex_none().cursor_pointer()
                     .bg(rgba(pal.err, activeFilter === "error" ? 0.14 : 0.08))
-                    .border(1).border_color(activeFilter === "error" ? pal.err : rgba(pal.err, 0.28))
-                    .text_color(pal.err)
-                    .hover(s => s.opacity(0.85))
+                    .border(1).border_color(t.border).text_color(pal.err)
+                    .hover(s => s.bg(t.hover).text_color(t.foreground))
                     .on_click((_, cx2) => { this.statusFilter = activeFilter === "error" ? null : "error"; cx2.notify(); this.notifyRequests(cx2); })
                     .child(`${errorRoutes.length} err`))))
-              .child(this.renderMaskedToggle(t));
+              .child(this.renderMaskedToggle(t, sf));
           })())
           .child(list)
-          .child((() => {
-            const panelW = this.viewportWidth?.() || (g.W + 34);
-            // Masked mode hides today's spend entirely (Option A): the footer
-            // falls back to plain "N calls" with no usage tooltip. A cache
-            // stamped for an earlier local day is never "Today" either.
-            const rawUsage = this.todayUsage;
-            const usageFresh = rawUsage && (!rawUsage.dayKey || rawUsage.dayKey === usageDayKey()) ? rawUsage : null;
-            const u = !this.masked ? usageFresh : null;
-            const callsBase = `${this.totals.requests} calls`
-              + (this.totals.rerouted > 0 ? ` · ${this.totals.rerouted} retried` : "");
-            let summaryEl;
-            if (!u) {
-              summaryEl = div().id("footer-summary").text_size(10).text_color(t.dim).truncate().flex_1().min_w(0)
-                .child(callsBase);
-            } else {
-              const narrowFoot = panelW < 330;
-              const ultraNarrowFoot = panelW < 275;
-              const tf = this.timeFontSpec();
-              const callsTxt = panelW >= 390 ? callsBase : `${this.totals.requests} calls`;
-              const retryNote = (this.totals.rerouted > 0 && panelW < 390)
-                ? ` (${this.totals.rerouted} retried in session)`
-                : "";
-              const cacheSum = (u.cacheRead || 0) + (u.cacheWrite || 0);
-              const tip = `Today (since 00:00): ${fmtIntCommas(u.calls)} calls · TOK ${fmtUsageTok(u.totalTokens)} (In ${fmtUsageTok(u.input)} · Out ${fmtUsageTok(u.output)} · Cache ${fmtUsageTok(cacheSum)}) · ${fmtUsageCost(u.cost, false)}${retryNote}`;
-              summaryEl = h_flex().id("footer-summary").gap(narrowFoot ? 3 : 4).items_center().flex_1().min_w(0).overflow_hidden()
-                .tooltip(tip)
-                // The call count is the truncatable part: TOK and $ keep
-                // flex_none() so their figures are never clipped first.
-                .child(div().text_size(10).text_color(t.dim).min_w(0).truncate().child(callsTxt))
-                .child(div().text_size(10).text_color(t.dim).flex_none().child("·"))
-                .when(!narrowFoot, row => row.child(div().text_size(9.5).text_color(t.dim).flex_none().child("Today")))
-                .child(h_flex().id("footer-today-tokens").gap(2.5).items_center().flex_none()
-                  .child(div().id("footer-today-tokens-lbl").font_family(tf.family).text_size(8.5).font_semibold().text_color(t.dim).flex_none().child("TOK"))
-                  .child(div().id("footer-today-tokens-val").font_family(tf.family).text_size(9.5).font_medium().text_color(t.muted).flex_none().whitespace_nowrap()
-                    .child(fmtUsageTok(u.totalTokens))))
-                .child(div().text_size(10).text_color(t.dim).flex_none().child("·"))
-                .child(div().id("footer-today-cost").font_family(tf.family).text_size(9.5).font_semibold()
-                  .text_color(pal.ok).flex_none().min_w(0).truncate().whitespace_nowrap()
-                  .child(fmtUsageCost(u.cost, ultraNarrowFoot)));
-            }
-            return h_flex().px(12).py(6).gap(6).items_center().border_t(1).border_color(t.border)
-              .child(summaryEl)
-              .child(h_flex().id("toggle-alerts").px(5).py(1).gap(3.5).rounded(4).items_center().flex_none()
-                .cursor_pointer()
-                .bg(this.alertsEnabled ? sf.chipBg : sf.panelBg)
-                .border(1).border_color(this.alertsEnabled ? t.border : sf.panelBg)
-                .text_color(this.alertsEnabled ? t.accent : t.dim)
-                .hover(s => s.bg(t.hover).text_color(t.foreground))
-                .tooltip(this.alertsEnabled
-                  ? `Quota & error notifications ON (background polling: ${this.backgroundPolling}) — click to mute`
-                  : "Notifications muted (background polling paused when hidden) — click to enable")
-                .on_click((_, cx2) => { cx2.stop_propagation(); this.toggleAlerts(cx2); })
-                .child(svg(`mods/routing/icons/${this.alertsEnabled ? "bell" : "bell-off"}.svg`).size(10.5).flex_none()
-                  .text_color(this.alertsEnabled ? t.accent : t.dim))
-                .child(div().text_size(9.5).child(this.alertsEnabled ? "Alerts" : "Muted")));
-          })())))
+          .child(this.renderFooter(t, pal, sf, panelW))))
       .when(showBrandNotes, el => el.child(this.renderBrandNotesCard(t, g, this.brandHasUpdate(), bare, sf)))
       .children(popoverChildren);
   }
