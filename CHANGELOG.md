@@ -9,6 +9,21 @@ together at one version.
 
 ## [Unreleased]
 
+## [0.16.12] - 2026-12-11
+
+### Added
+
+- **Four-period Magpie usage in the footer (`mods/routing/main.js`, `mods/routing/quota.js`, `mods/routing/gateway.js`, `mods/routing/utils.js`)**: the footer expands Today usage to `1d` / `7d` / `30d` / `All`, backed by `GET /v1/magpie/usage?period=today|7d|30d|all`. It uses an inline segmented control at widths of `360px` and above and an arrowless cycle button below `360px`. Below `275px`, spend rounds to a whole dollar in the row while the tooltip keeps the full formatted amount. Once usage is available, each period caches its totals separately: switching back shows them immediately, and uncached periods show `…`. Switching `A → B → A` reuses a still-valid in-flight probe for `A`; a Today probe is reused only while it is still on the same local day, so switching back to Today after midnight sends a new probe. Late replies for a superseded period cannot change the cache or the active request. Probes keep the 20s timeout and the 5-minute backoff on `404`/`405`/`501`; automatic polling keeps the 15s per-attempt limit. Today still checks the local day and discards replies that span midnight. Masked mode hides the usage figures, selector and tooltip. Switching gateways clears the cache but keeps the selected period; demo mode resets it to Today.
+
+### Changed
+
+- **Footer usage typography (`mods/routing/main.js`)**: removed the `TOK` label and mixed monospace styling. The usage readout now uses a consistent `10px` UI font for calls, token count and spend, with middle-dot (`·`) separators.
+- **Unified toggle and filter chips (`mods/routing/main.js`)**: `Masked` / `Shown`, `Alerts` / `Muted`, `#clear-filter` and the Active / Errors filters now share `h(20)`, `rounded(5)`, a `1px` theme border and matching hover feedback. Toggle outlines remain visible when off, and the joined gateway / refresh control in the header is unchanged.
+
+### Fixed
+
+- **Logical-pixel footer breakpoints (`mods/routing/main.js`)**: resize handling checks the `360px` and `275px` thresholds after dividing the previous and new widths by the effective zoom. Crossing either threshold triggers a redraw even when the width changes by less than `1px`, so the selector and cost format no longer stay in the previous layout after a subpixel resize.
+
 ## [0.16.11] - 2026-12-10
 
 ### Added
