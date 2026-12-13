@@ -639,7 +639,7 @@ export const requestMethods = {
     // The redact-host context of this route: the cached done labels (kind chip,
     // masked kind label) go through it, so a gateway switch that keeps the same
     // route object must invalidate the cache key and repaint at once.
-    const redactHostsKey = extraRedactHosts(this, r).join("\0");
+    const redactHostsKey = masked ? extraRedactHosts(this, r).join("\0") : "";
     const hasAcctRow = Boolean(acctRow);
     const acctKey = acctRow?.key;
     const acctName = acctRow?.name;

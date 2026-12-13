@@ -947,7 +947,14 @@ export default class Routing extends View {
     let delivered = false;
     if (forceNotify || changed || secTick) {
       this._lastAnimDrawAt = now;
-      delivered = this.notifyAll(cx2);
+      // The once-a-second tick only refreshes elapsed times, which only the
+      // request rows show: repaint that child, not the root, stage and quota
+      // panel with it. A child that cannot repaint falls back to a full wake.
+      if (secTick && !forceNotify && !changed && this._requestsEntity && this.notifyRequests(cx2)) {
+        delivered = true;
+      } else {
+        delivered = this.notifyAll(cx2);
+      }
       if (!delivered) { this.stopFrameTimer(); this._stageDirtyOnShow = true; }
     } else if (animating) {
       if (this.isWindowActive() || now < this._lastAnimDrawAt || now - this._lastAnimDrawAt >= BG_FRAME) {
@@ -1192,11 +1199,6 @@ export default class Routing extends View {
   wantsQuotaPolling(vis = null) {
     const { winVisible, panelVisible } = vis || this.readVisibility(true);
     return winVisible && (panelVisible || (this.alertsEnabled && (this.backgroundPolling === "all" || this.backgroundPolling === "quota")));
-  }
-
-  wantsBackgroundPolling() {
-    const vis = this.readVisibility(true);
-    return this.wantsTracePolling(vis) || this.wantsQuotaPolling(vis);
   }
 
   /** @param {"trace" | "quota"} [kind] */

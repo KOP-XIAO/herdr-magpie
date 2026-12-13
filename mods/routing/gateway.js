@@ -3,7 +3,7 @@ import { exec, hc, appHome, readTextFile, writeTextFile, notify, checking } from
 import {
   DEFAULT_BASE_URL, STAGE_STYLES, BACKGROUND_POLL_MODES, CURL_STATUS_MARKER, HTTP_REASONS,
   VersionedIconMap, parseGatewayInfo, loopbackBaseAliases, isDefaultLocalLoopback, isLoopbackOrigin,
-  urlSchemeOf, validateHerdrHost, parseDirectGatewayUrl, parseRemoteGatewayEndpoint, createLocalGateway, nonLoopbackGatewayHost,
+  validateHerdrHost, parseDirectGatewayUrl, parseRemoteGatewayEndpoint, createLocalGateway, nonLoopbackGatewayHost,
   parseHcMachines, normalizeGatewaysConfig, parseCurlJsonResponse,
   redactDiagnosticText, redactDisplayText, resolveCliAgent, agentLabel, shortModelName, stripAnsi, shellQuote,
   isSafeCliToken, parseAgentStatus, parseAgentModels, hueOf,
@@ -821,8 +821,11 @@ export const gatewayMethods = {
       this._stageRenderError = null;
       this._requestsRenderError = null;
     }
+    // A keepalive snapshot that moved nothing leaves the panel as drawn: the 1Hz
+    // frame tick keeps clocks and elapsed times current, so repainting the whole
+    // tree for it only costs an idle panel a full redraw per poll.
     if (panelVisible) {
-      this.notifyAll(cx);
+      if (reconnected || snapshotMoved || first || (Array.isArray(d.routes) && d.routes.length > 0)) this.notifyAll(cx);
     } else if (reconnected || snapshotMoved) {
       this._stageDirtyOnShow = true;
     }
@@ -832,7 +835,10 @@ export const gatewayMethods = {
     // Shared scheduling entry (quota.js): the unsupported-endpoint backoff,
     // the 15s per-attempt rate limit and the background mute gate all live in
     // maybeFetchTodayUsage, so both loops refresh the selected usage period.
-    if (opts?.fromPoll && Number(opts?.sentAfter) > 0 && this._quotaPolling) {
+    // Usage only changes when traffic moved; an idle keepalive skips the curl
+    // (the quota loop still refreshes the selected period on its own cadence).
+    if (opts?.fromPoll && Number(opts?.sentAfter) > 0 && this._quotaPolling
+      && (snapshotMoved || !this.usageByPeriod?.[this.usagePeriod])) {
       const usageP = this.maybeFetchTodayUsage?.(cx);
       if (usageP && typeof usageP.catch === "function") usageP.catch(() => {});
     }

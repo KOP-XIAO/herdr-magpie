@@ -1107,6 +1107,8 @@ export class LruMap extends Map {
    * @param {any} val
    */
   set(key, val) {
+    // A cache that may hold nothing stores nothing (it would otherwise grow without bound).
+    if (!(this.max > 0)) return this;
     if (super.has(key)) {
       super.delete(key);
     } else if (this.size >= this.max) {
@@ -1733,11 +1735,11 @@ let surfaceTokensSig = "";
  * @returns {Record<string, import("gpui-kit").Color>}
  */
 export const surfaceTokens = (t, bare) => {
-  const sig = surfaceTokenSig(t);
   if (!bare) return {
     panelBg: t.surface, cardBg: t.canvas, stagePillBg: t.canvas,
     chipBg: t.canvas, innerChipBg: t.surface, popBg: t.surface, popWellBg: t.canvas,
   };
+  const sig = surfaceTokenSig(t);
   if (t === surfaceTokensT && bare === surfaceTokensBare && sig === surfaceTokensSig && surfaceTokensVal !== null) return surfaceTokensVal;
   const bg = t.background;
   /**

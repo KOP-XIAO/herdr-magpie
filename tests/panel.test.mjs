@@ -3494,3 +3494,52 @@ test("hardening: a plan pip dims with its pill while other traffic is live, and 
   assert.notEqual(o2.geometry(), g1, "a gateway switch that keeps the same accounts array rebuilds the geometry");
   o2.close();
 });
+
+test("perf: an idle keepalive snapshot repaints nothing and skips the usage curl; a moved one does both", async () => {
+  const m = await loadMod();
+  const o = m.make({ loaded: false, offline: "" });
+  const snap = (seq, routes = []) => ({ object: "trace", seq, totals: { requests: seq, rerouted: 0, errors: 0 }, routes });
+  let usageCalls = 0;
+  o.maybeFetchTodayUsage = () => { usageCalls++; return null; };
+  o._quotaPolling = true;
+  o.usageByPeriod = { today: { calls: 1 } };
+  o.usagePeriod = "today";
+  assert.equal(o.applyTraceSnapshot(snap(1), m.cx, { sentAfter: 0, fromPoll: true }), true);
+  const afterFirst = m.cx.redraws;
+  assert.ok(afterFirst > 0, "the first snapshot paints the panel");
+  // same seq, no routes: nothing moved
+  assert.equal(o.applyTraceSnapshot(snap(1), m.cx, { sentAfter: 1, fromPoll: true }), true);
+  assert.equal(m.cx.redraws, afterFirst, "an idle keepalive does not repaint");
+  assert.equal(usageCalls, 0, "an idle keepalive does not re-fetch usage");
+  // new traffic: both happen
+  const route = { id: 7, agent: "codex", model: "gpt", done: true, status: 200, tries: [] };
+  assert.equal(o.applyTraceSnapshot(snap(2, [route]), m.cx, { sentAfter: 1, fromPoll: true }), true);
+  assert.ok(m.cx.redraws > afterFirst, "moved traffic repaints");
+  assert.equal(usageCalls, 1, "moved traffic refreshes usage");
+  // an empty usage cache still gets its first fetch on an idle snapshot
+  o.usageByPeriod = {};
+  o.applyTraceSnapshot(snap(2), m.cx, { sentAfter: 2, fromPoll: true });
+  assert.equal(usageCalls, 2);
+  o.close();
+});
+
+test("perf: the once-a-second tick repaints only the request rows; a forced or changed frame still repaints everything", async () => {
+  const m = await loadMod();
+  const o = m.make({ loaded: true, offline: "" });
+  o.routes.set(1, { id: 1, agent: "claude", time: new Date(Date.now() - 2000).toISOString(), done: false, tries: [] });
+  o._requestsEntity = {};
+  const calls = { requests: 0, all: 0 };
+  o.notifyRequests = () => { calls.requests++; return true; };
+  o.notifyAll = () => { calls.all++; return true; };
+  o.lastSecTick = 0;
+  assert.equal(o._stepFrame(m.cx), true);
+  assert.deepEqual(calls, { requests: 1, all: 0 }, "a seconds-only tick wakes the request rows alone");
+  o.lastSecTick = 0;
+  o.notifyRequests = () => { calls.requests++; return false; };
+  assert.equal(o._stepFrame(m.cx), true);
+  assert.equal(calls.all, 1, "a request child that cannot repaint falls back to the full wake");
+  o.lastSecTick = Date.now();
+  o._stepFrame(m.cx, { forceNotify: true });
+  assert.equal(calls.all, 2, "a forced frame repaints everything");
+  o.close();
+});
