@@ -210,6 +210,8 @@ export default class Routing extends View {
     this.expandedRouteId = null;
     this.requestsScroll = ScrollHandle.new();
     this.masked = true;
+    this._maskSaveFailed = false;
+    this._maskSaveGen = 0;
     this.loadMaskedPrefs();
     /** @type {Record<string, any>} */
     this.quotas = {};
@@ -1439,14 +1441,19 @@ export default class Routing extends View {
   /** @param {any} t @param {any} sf */
   renderMaskedToggle(t, sf) {
     const color = this.masked ? t.dim : t.accent;
+    const saveWarn = !this.demo && this._maskSaveFailed;
+    const pal = saveWarn ? statusPalette(t) : null;
     return h_flex().id("toggle-masked").h(20).px(6).gap(4).rounded(5).items_center().flex_none()
-      .bg(this.masked ? sf.panelBg : sf.chipBg).border(1).border_color(t.border).text_color(color)
+      .bg(this.masked ? sf.panelBg : sf.chipBg).border(1).border_color(saveWarn ? pal.err : t.border).text_color(saveWarn ? pal.err : color)
       .cursor_pointer()
       .hover(s => s.bg(t.hover).text_color(t.foreground))
-      .tooltip(this.masked ? "Privacy masking ON — click to reveal account names, plans & usage" : "Privacy masking OFF — click to mask account names, plans & usage")
+      .tooltip(saveWarn
+        ? "Preference not saved — restart restores the last saved setting"
+        : (this.masked ? "Privacy masking ON — click to reveal account names, plans & usage" : "Privacy masking OFF — click to mask account names, plans & usage"))
       .on_click((_, cx2) => { cx2?.stop_propagation?.(); this.toggleMasked(cx2); })
-      .child(svg(`mods/routing/icons/${this.masked ? "eye-off" : "eye"}.svg`).size(11).flex_none().text_color(color))
-      .child(div().text_size(9.5).flex_none().child(this.masked ? "Masked" : "Shown"));
+      .child(svg(`mods/routing/icons/${this.masked ? "eye-off" : "eye"}.svg`).size(11).flex_none().text_color(saveWarn ? pal.err : color))
+      .child(div().text_size(9.5).flex_none().child(this.masked ? "Masked" : "Shown"))
+      .when(saveWarn, row => row.child(div().text_size(9.5).flex_none().text_color(pal.err).child("· not saved")));
   }
 
   /**

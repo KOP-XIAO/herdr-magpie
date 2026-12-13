@@ -9,6 +9,10 @@ import {
   fmtRouteTime, elapsedSinceIso, redactDiagnosticText, nonLoopbackGatewayHost, nonLoopbackProviderHost,
   KIND_SHORT_LABELS, planTierSpec, renderPlanBadge,
 } from "./utils.js";
+
+const LIVE_ROW_GAP = 5;
+const LIVE_STAT_SPACER_MIN = 6;
+
 // The display label a kind filter carries: a known kind's short label, else
 // the raw kind text with its original casing preserved (never the lowercased
 // filter key), so #clear-filter shows what the chip itself draws.
@@ -840,7 +844,7 @@ export const requestMethods = {
         : src.kindLabel;
       const kindChipW = kindChipLabel ? Math.min(kindMaxW, this.estTextW(kindChipLabel, 8.5, true) + 11) : 0;
       const srcTagW = (!showSrcBar && !kindChipLabel) ? 0
-        : 5 + (showSrcBar ? (srcFilteredRow ? 8 : 7) : 0)
+        : LIVE_ROW_GAP + (showSrcBar ? (srcFilteredRow ? 8 : 7) : 0)
           + kindChipW
           + (showSrcBar && kindChipLabel ? 3 : 0);
       const line2AvailW = Math.max(76, line2W - srcTagW);
@@ -865,12 +869,35 @@ export const requestMethods = {
       if (!this.masked && liveBase.shown) activeMetaParts.push(liveBase.shown);
       const activeMetaRaw = activeMetaParts.length ? `· ${activeMetaParts.join(" · ")}` : "";
 
-      const activeLeftW = Math.max(0, line2AvailW - statW - 10);
+      const activeLeftW = Math.max(0, line2AvailW - statW - 2 * LIVE_ROW_GAP - LIVE_STAT_SPACER_MIN);
       const phaseW = activePhase ? this.estTextW(activePhase, 10, true) : 0;
       showPhase = !fallbackBadge && activeLeftW >= phaseW;
-      const activeMetaBudget = showPhase ? Math.floor((activeLeftW - phaseW - 4) * 0.88) : 0;
-      activeMetaTxt = (activeMetaRaw && activeMetaBudget >= 24)
-        ? this.fitText(activeMetaRaw, 10, activeMetaBudget, false) : "";
+      // The meta renders in the timestamp mono font (tf below), so fit it with
+      // the same mono metric — never the proportional fitText cache.
+      const activeMetaBudget = showPhase ? Math.max(0, activeLeftW - phaseW - 4) : 0;
+      if (activeMetaRaw && activeMetaBudget >= 24) {
+        const wMono = typeof this.timeTextW === "function"
+          ? (/** @param {string} s */ (s) => this.timeTextW(s))
+          : (/** @param {string} s */ (s) => this.estTextW(s, 10, false));
+        let txt = activeMetaRaw;
+        if (wMono(txt) > activeMetaBudget) {
+          const ell = "\u2026";
+          if (wMono(ell) <= activeMetaBudget) {
+            let lo = 0, hi = activeMetaRaw.length;
+            while (hi - lo > 1) {
+              const mid = (lo + hi) >> 1;
+              if (wMono(`${activeMetaRaw.slice(0, mid)}${ell}`) <= activeMetaBudget) lo = mid; else hi = mid;
+            }
+            if (lo > 0 && activeMetaRaw.charCodeAt(lo - 1) >= 0xd800 && activeMetaRaw.charCodeAt(lo - 1) <= 0xdbff) lo -= 1;
+            txt = lo > 0 ? `${activeMetaRaw.slice(0, lo)}${ell}` : "";
+          } else {
+            txt = "";
+          }
+        }
+        activeMetaTxt = txt;
+      } else {
+        activeMetaTxt = "";
+      }
 
       rowSrcTip = this.masked
         ? `${src.isSession ? "Session" : "Conversation"} (${srcFilteredRow ? "click to clear filter" : "click to filter"})`
@@ -964,7 +991,7 @@ export const requestMethods = {
         .when(Boolean(shownDoneTxt), row => row
           .child(div().flex_1().min_w(4))
           .child(div().text_size(10).text_color(t.dim).flex_none().whitespace_nowrap().child(shownDoneTxt)))))
-      .when(!r.done, el => el.child(h_flex().items_center().gap(5).pl(plW).min_w(0).overflow_hidden()
+      .when(!r.done, el => el.child(h_flex().items_center().gap(LIVE_ROW_GAP).pl(plW).min_w(0).overflow_hidden()
         .when(Boolean(rowSrcBadges), row => row.child(rowSrcBadges))
         .when(Boolean(fallbackBadge), row => row.child(
           div().px(4).py(1).rounded(5).flex_none()
@@ -977,7 +1004,7 @@ export const requestMethods = {
           .child(div().text_size(10).font_medium().text_color(pal.warn).flex_none().whitespace_nowrap().child(activePhase))
           .when(Boolean(activeMetaTxt), meta => meta.child(
             div().font_family(tf.family).text_size(tf.size).text_color(t.dim).flex_none().whitespace_nowrap().child(activeMetaTxt)))))
-        .child(div().flex_1().min_w(6))
+        .child(div().flex_1().min_w(LIVE_STAT_SPACER_MIN))
         .child(div().id(`req-stat-${r.id}`).font_family(tf.family).text_size(tf.size).text_color(t.dim).flex_none().whitespace_nowrap().child(stat))))
       .when(Boolean(detailBlock), el => el.child(detailBlock));
   },
