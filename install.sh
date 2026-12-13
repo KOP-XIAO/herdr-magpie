@@ -23,7 +23,11 @@ cleanup_install() {
   [ -z "$TMP_DIR" ] || rm -rf "$TMP_DIR"
   rm -f "$HERDR_HOME/mods/tabs-routing/.main.js.new" "$HERDR_HOME/mods/routing/.main.js.new" "$HERDR_HOME/mods/routing/.VERSION.new"
 }
-trap cleanup_install EXIT INT TERM
+# INT and TERM must end the script: a bare cleanup trap would delete the staged
+# files and then let the install carry on from them. exit runs the EXIT trap.
+trap cleanup_install EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 NO_SWITCH=false
 case "${HERDR_MAGPIE_NO_SWITCH:-}" in
@@ -69,10 +73,15 @@ if [ -z "$SRC_DIR" ]; then
       echo "install.sh: curl is needed to download the release, and is not on PATH." >&2
       exit 1
     fi
-    LATEST="$(curl -fsSLI ${CURL_PROTO_ARGS[@]+"${CURL_PROTO_ARGS[@]}"} -o /dev/null -w '%{url_effective}' --max-time 30 -- "$RELEASE_BASE/latest" 2>/dev/null || true)"
-    case "$LATEST" in
-      */tag/v*) V="${LATEST##*/tag/v}" ;;
-    esac
+    # three tries, like the downloads below: one dropped connection must not
+    # turn into "could not resolve a valid release version"
+    for _try in 1 2 3; do
+      LATEST="$(curl -fsSLI ${CURL_PROTO_ARGS[@]+"${CURL_PROTO_ARGS[@]}"} -o /dev/null -w '%{url_effective}' --max-time 30 -- "$RELEASE_BASE/latest" 2>/dev/null || true)"
+      case "$LATEST" in
+        */tag/v*) V="${LATEST##*/tag/v}"; break ;;
+      esac
+      if [ "$_try" -lt 3 ]; then sleep 2; fi
+    done
   fi
   if ! [[ "$V" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
     echo "install.sh: could not resolve a valid release version (got '${V}')." >&2
@@ -119,6 +128,15 @@ if [ -z "$SRC_DIR" ]; then
     exit 1
   fi
 
+  # a verified archive is still only unpacked if every entry stays inside the
+  # target folder and none is a link
+  BAD_ENTRY="$(tar tzf "$TMP_DIR/pkg.tgz" | awk '/^\// || /(^|\/)\.\.(\/|$)/ { print; exit }' || true)"
+  BAD_LINK="$(tar tvzf "$TMP_DIR/pkg.tgz" | awk '/^[lh]/ { print; exit }' || true)"
+  if [ -n "$BAD_ENTRY" ] || [ -n "$BAD_LINK" ]; then
+    echo "install.sh: the release archive has an unsafe entry (${BAD_ENTRY:-$BAD_LINK}); nothing was installed." >&2
+    exit 1
+  fi
+
   mkdir -p "$TMP_DIR/x"
   tar xzf "$TMP_DIR/pkg.tgz" -C "$TMP_DIR/x"
   SRC_DIR="$TMP_DIR/x/herdr-magpie-${V}"
@@ -126,6 +144,19 @@ if [ -z "$SRC_DIR" ]; then
     echo "install.sh: the release is missing its mods; nothing was installed." >&2
     exit 1
   fi
+fi
+
+# Both entry points and the layout must be there before anything is copied: a
+# tree missing one would otherwise fail halfway through the copy below.
+for need in mods/routing/main.js mods/tabs-routing/main.js; do
+  if [ ! -f "$SRC_DIR/$need" ]; then
+    echo "install.sh: $need is missing from the files to install; nothing was installed." >&2
+    exit 1
+  fi
+done
+if [ ! -d "$SRC_DIR/layouts" ]; then
+  echo "install.sh: layouts/ is missing from the files to install; nothing was installed." >&2
+  exit 1
 fi
 
 # Inside WSL this install only ever reaches the Linux filesystem. When Herdr
@@ -169,14 +200,25 @@ mkdir -p "$HERDR_HOME/layouts" "$HERDR_HOME/mods/routing" "$HERDR_HOME/mods/tabs
 # Copy non-entry siblings first, prune removed .js files, swap both main.js atomically,
 # and flip VERSION last so a running Herdr instance never hot-reloads an incomplete set
 # of modules, while keeping any user-configured mods/routing/config.json or other personal files intact.
+# Files a developer's clone carries that a release never does (they are in
+# .gitignore): editor typings, backups, error dumps. They stay out of the install.
+dev_artifact() {
+  case "$1" in
+    gpui-kit.d.ts|herdr.d.ts|.DS_Store|*.bak*|*.error|*.reset-*|*.old-*) return 0 ;;
+  esac
+  return 1
+}
 cp -r "$SRC_DIR/layouts/"* "$HERDR_HOME/layouts/"
 for src in "$SRC_DIR/mods/tabs-routing/"*; do
-  [ "$(basename "$src")" = "main.js" ] && continue
+  base="$(basename "$src")"
+  [ "$base" = "main.js" ] && continue
+  dev_artifact "$base" && continue
   cp -r "$src" "$HERDR_HOME/mods/tabs-routing/"
 done
 for src in "$SRC_DIR/mods/routing/"*; do
   base="$(basename "$src")"
   if [ "$base" = "config.json" ] || [ "$base" = "main.js" ] || [ "$base" = "VERSION" ]; then continue; fi
+  dev_artifact "$base" && continue
   cp -r "$src" "$HERDR_HOME/mods/routing/"
 done
 for mod in routing tabs-routing; do

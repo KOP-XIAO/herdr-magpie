@@ -857,11 +857,11 @@ export function packTree(version = treeVersion()) {
 // A PATH whose `herdr-app` is a stand-in that only writes down how it was
 // called. install.sh runs `herdr-app do layout.switch` when it finds the real
 // one, which would switch the layout of whoever is running the tests.
-export function stubHerdrApp() {
+export function stubHerdrApp({ exitCode = 0 } = {}) {
   const bin = tmpdir("bin");
   const log = path.join(bin, "calls.log");
   const shLog = log.replace(/\\/g, "/");
-  fs.writeFileSync(path.join(bin, "herdr-app"), `#!/bin/sh\nprintf '%s\\n' "$*" >> '${shLog}'\nexit 0\n`, { mode: 0o755 });
+  fs.writeFileSync(path.join(bin, "herdr-app"), `#!/bin/sh\nprintf '%s\\n' "$*" >> '${shLog}'\nexit ${Number(exitCode) | 0}\n`, { mode: 0o755 });
   return {
     PATH: `${bin}${path.delimiter}${withPosixPath(process.env.PATH)}`,
     calls: () => (fs.existsSync(log) ? fs.readFileSync(log, "utf8").trim().split(/\r?\n/).filter(Boolean) : []),

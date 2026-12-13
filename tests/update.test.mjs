@@ -625,6 +625,78 @@ test("install.sh, piped into bash, refuses an archive that fails its sha256 and 
   assert.ok(!fs.existsSync(tarLog), "tar was never even invoked: an archive that fails verification is never unpacked");
 });
 
+// a release archive of 9.9.9-shaped files plus one symlink entry
+function releaseWithLink(version) {
+  const name = `herdr-magpie-${version}`;
+  const stage = tmpdir("stage");
+  for (const [rel, text] of Object.entries(good)) {
+    const f = path.join(stage, name, rel);
+    fs.mkdirSync(path.dirname(f), { recursive: true });
+    fs.writeFileSync(f, text);
+  }
+  fs.symlinkSync("/etc/hosts", path.join(stage, name, "evil-link"));
+  const dir = tmpdir("rel");
+  const tgz = path.join(dir, `${name}.tar.gz`);
+  const r = spawnSync(TAR, ["czf", tgz, "-C", stage, name], { encoding: "utf8" });
+  assert.equal(r.status, 0, r.stderr);
+  fs.writeFileSync(`${tgz}.sha256`, `${sha256(tgz)}  ${name}.tar.gz\n`);
+  return dir;
+}
+
+test("install.sh, piped into bash, refuses a verified archive that carries a link and writes nothing", () => {
+  const dir = releaseWithLink("9.9.9");
+  const home = tmpdir("home");
+  const r = pipedInstall(dir, { home, version: "9.9.9" });
+  assert.notEqual(r.status, 0, "an unsafe entry is fatal");
+  assert.match(r.stderr, /unsafe entry/);
+  assert.ok(!r.stdout.includes("Installed herdr-magpie"));
+  assert.deepEqual(fs.readdirSync(home), [], "nothing was written into HERDR_APP_HOME");
+});
+
+test("the Unix updater refuses a verified archive that carries a link and leaves the install as it was", async () => {
+  await assertRefused(releaseWithLink("9.9.9"), "9.9.9", /link entry/);
+});
+
+test("install.sh from a clone leaves developer-only files out of the install", () => {
+  const src = unpack(packTree(), V);
+  fs.writeFileSync(path.join(src, "mods/routing/gpui-kit.d.ts"), "// dev typings\n");
+  fs.writeFileSync(path.join(src, "mods/tabs-routing/herdr.d.ts"), "// dev typings\n");
+  fs.writeFileSync(path.join(src, "mods/routing/stage.js.bak"), "// backup\n");
+  fs.writeFileSync(path.join(src, "mods/routing/crash.error"), "boom\n");
+  const home = tmpdir("home");
+  const stub = stubHerdrApp();
+  const r = spawnSync(POSIX_BASH, [path.join(src, "install.sh")], { encoding: "utf8", env: { ...process.env, PATH: stub.PATH, HERDR_APP_HOME: home } });
+  assert.equal(r.status, 0, r.stderr);
+  for (const f of ["mods/routing/gpui-kit.d.ts", "mods/tabs-routing/herdr.d.ts", "mods/routing/stage.js.bak", "mods/routing/crash.error"]) {
+    assert.ok(!fs.existsSync(path.join(home, f)), `${f} stays out of the install`);
+  }
+  assert.ok(fs.existsSync(path.join(home, "mods/routing/stage.js")), "the real modules are installed");
+  assert.ok(fs.existsSync(path.join(home, "mods/routing/types.d.ts")), "a tracked .d.ts is not mistaken for a dev artifact");
+});
+
+test("install.sh stops before touching the install when herdr-app check rejects the mods", () => {
+  const src = unpack(packTree(), V);
+  const home = tmpdir("home");
+  const stub = stubHerdrApp({ exitCode: 1 });
+  const r = spawnSync(POSIX_BASH, [path.join(src, "install.sh")], { encoding: "utf8", env: { ...process.env, PATH: stub.PATH, HERDR_APP_HOME: home } });
+  assert.notEqual(r.status, 0, "a failing check is fatal");
+  assert.ok(!r.stdout.includes("Installed herdr-magpie"));
+  assert.deepEqual(fs.readdirSync(home), [], "nothing was written over the existing install");
+  assert.match(stub.calls()[0], /^check /, "the check came first");
+});
+
+test("install.sh from a tree without an entry point installs nothing", () => {
+  const src = unpack(packTree(), V);
+  fs.rmSync(path.join(src, "mods/tabs-routing/main.js"));
+  const home = tmpdir("home");
+  const stub = stubHerdrApp();
+  const r = spawnSync(POSIX_BASH, [path.join(src, "install.sh")], { encoding: "utf8", env: { ...process.env, PATH: stub.PATH, HERDR_APP_HOME: home } });
+  assert.notEqual(r.status, 0);
+  assert.match(r.stderr, /mods\/tabs-routing\/main\.js is missing/);
+  assert.deepEqual(fs.readdirSync(home), [], "no half install");
+  assert.deepEqual(stub.calls(), [], "herdr-app was never asked to check a broken tree");
+});
+
 // --- Windows: the platform the panel runs on -----------------------------------
 // herdr's window() answers the platform; the harness hands it in. On Windows
 // there is no /bin/sh and no /dev/null, so the mod phrases its probes and its
@@ -1420,8 +1492,10 @@ test("install.ps1 and updater.js support --no-switch, prune stale js in both mod
   assert.ok(winPs.includes(".Trim() -split"), "Windows updater trims leading/trailing whitespace before splitting sha256");
 
   // Delayed atomic VERSION swap ordering in Unix updater & install.sh, plus uppercase sha256 normalization & signal traps.
-  assert.ok(sh.includes('trap \'rm -rf "$T"; rm -f "$H/mods/tabs-routing/.main.js.new" "$H/mods/routing/.main.js.new" "$H/mods/routing/.VERSION.new"\' EXIT INT TERM'),
-    "Unix updater cleans temp dir and staged .new files on EXIT INT TERM");
+  assert.ok(sh.includes('trap \'rm -rf "$T"; rm -f "$H/mods/tabs-routing/.main.js.new" "$H/mods/routing/.main.js.new" "$H/mods/routing/.VERSION.new"\' EXIT'),
+    "Unix updater cleans temp dir and staged .new files on EXIT");
+  assert.ok(sh.includes("trap 'exit 130' INT") && sh.includes("trap 'exit 143' TERM"),
+    "Unix updater ends on INT and TERM (the EXIT trap then cleans) instead of carrying on");
   assert.ok(sh.includes("tr 'A-F' 'a-f'"), "Unix updater normalizes uppercase sha256 digests");
   assert.ok(sh.indexOf('mv -f "$H/mods/routing/.VERSION.new" "$H/mods/routing/VERSION"')
     > sh.indexOf('mv -f "$H/mods/routing/.main.js.new" "$H/mods/routing/main.js"'),
@@ -1491,7 +1565,7 @@ test("pack 4 hardening: installers and updaters lock HTTPS curl with --, quote W
 
   // 3. Unix EXIT trap cleans all three staged .new files in both install.sh and updater.js.
   for (const staged of ["mods/tabs-routing/.main.js.new", "mods/routing/.main.js.new", "mods/routing/.VERSION.new"]) {
-    assert.ok(shSrc.includes(staged) && shSrc.indexOf(staged) < shSrc.indexOf("trap cleanup_install EXIT INT TERM"),
+    assert.ok(shSrc.includes(staged) && shSrc.indexOf(staged) < shSrc.indexOf("trap cleanup_install EXIT"),
       `install.sh cleanup_install trap removes ${staged}`);
     assert.ok(shUpd.includes(staged), `Unix updater trap removes ${staged}`);
   }
