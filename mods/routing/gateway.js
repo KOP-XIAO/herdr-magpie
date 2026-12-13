@@ -536,7 +536,7 @@ export const gatewayMethods = {
     this.expandedProviders = new Set((d.expandedProviders || []).map(String));
     this.expandedAccounts = new Set((d.expandedAccounts || []).map(String));
     this.providerOrder = [];
-    this.accountOrder = {};
+    this.accountOrder = Object.create(null);
     this.masked = d.masked !== false;
     this.alertsEnabled = d.alertsEnabled !== false;
     this.updateChecking = false;

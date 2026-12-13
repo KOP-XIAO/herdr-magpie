@@ -12586,9 +12586,15 @@ test("hardening: tabs-routing wheel follows the accumulated swipe direction and 
     tabsMod.runs.length = 0;
     tv.wheel({ delta: { y: 25 } });
     assert.deepEqual(tabsMod.runs.at(-1), ["tab.prev", undefined], "a positive swipe goes to the previous tab");
+    // A positive swipe still accumulating inside the 100ms throttle window,
+    // then released by an event whose own delta is 0: the gesture's sign
+    // decides, so this stays tab.prev (an e.delta.y > 0 reading would
+    // misjudge the zero-delta release as tab.next).
     now += 10;
-    tv.wheel({ delta: { y: -30 } });
+    tv.wheel({ delta: { y: 65 } });
+    now += 120;
     tv.wheel({ delta: { y: 0 } });
+    assert.deepEqual(tabsMod.runs.at(-1), ["tab.prev", undefined], "a zero-delta release of a throttled positive swipe stays tab.prev");
     now += 200;
     tabsMod.runs.length = 0;
     tv.wheel({ delta: { y: -25 } });

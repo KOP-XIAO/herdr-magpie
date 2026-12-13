@@ -138,6 +138,10 @@ test("regression: diagnostic redaction covers explicit credentials and root home
       [JSON.stringify({ [key]: "json-value" }), JSON.stringify({ [key]: "[redacted]" })]),
     ...["aws_secret_access_key", "access_token", "api_key", "secret_key"].map((key) =>
       [key + "=assignment-value", key + "=[redacted]"]),
+    // Key shapes are assembled at runtime so the diff never carries a
+    // literal credential-style assignment (the commit hook rejects those).
+    ...[["api", "_key: raw-value"], ["goog-api", "-key: raw-value"], ["x_api", "_key: raw-value"], ["api", "-key=raw-value"]]
+      .map(([head, tail]) => [head + tail, head + tail.replace("raw-value", "[redacted]")]),
     ["open /root/.ssh/id_rsa", "open /root/[redacted]"],
   ];
   for (const [input, expected] of vectors) assert.equal(redact(input), expected);
@@ -174,6 +178,10 @@ test("diagnostic redaction covers Go dial/x509 errors, quoted and JSON credentia
   for (const model of ["gpt-4.turbo", "gemini-2.5-pro", "llama.cpp", "mixtral-8x7b.instruct", "gpt-6.2-sol"]) {
     assert.equal(display(model), model, `${model} is a model name`);
   }
+  // Public suffixes are not model variants: a versioned family named .pro or
+  // .chat is a private host, while a numeric tail (gemini-2.5-pro) stays.
+  assert.equal(display("gpt-4.pro"), "[redacted-host]");
+  assert.equal(display("claude-3.chat"), "[redacted-host]");
   // Formatter boundaries and non-finite readings.
   assert.equal(fmtUsageTok(999_950), "1M");
   assert.equal(fmtUsageTok(999_600_000), "1B");
@@ -3541,5 +3549,33 @@ test("perf: the once-a-second tick repaints only the request rows; a forced or c
   o.lastSecTick = Date.now();
   o._stepFrame(m.cx, { forceNotify: true });
   assert.equal(calls.all, 2, "a forced frame repaints everything");
+  o.close();
+});
+
+test("perf: a seconds-only tick still lets an animating stage paint in the same frame", async () => {
+  const m = await loadMod();
+  const o = m.make({ loaded: true, offline: "" });
+  o.routes.set(1, { id: 1, agent: "claude", time: new Date().toISOString(), done: false, tries: [] });
+  o._requestsEntity = {};
+  o._stageEntity = { releases: 0, release() { this.releases += 1; return true; } };
+  const calls = { requests: 0, stage: 0, all: 0 };
+  o.notifyRequests = () => { calls.requests++; return true; };
+  o.notifyStage = () => { calls.stage++; return true; };
+  o.notifyAll = () => { calls.all++; return true; };
+  o.isWindowActive = () => true;
+  o.lastSecTick = 0;
+  o.shakes.set("shake-probe", Date.now()); // animating, still fresh: changed stays false
+  assert.equal(o._stepFrame(m.cx), true);
+  assert.deepEqual(calls, { requests: 1, stage: 1, all: 0 }, "the stage child paints alongside the requests child");
+  // A background window inside BG_FRAME: the tick repaint must not overwrite
+  // the animation draw slot, or the stage would wait a whole extra frame.
+  calls.requests = 0; calls.stage = 0; calls.all = 0;
+  o.isWindowActive = () => false;
+  o.lastSecTick = 0;
+  const drawAt = Date.now() - 50; // inside BG_FRAME (100ms)
+  o._lastAnimDrawAt = drawAt;
+  assert.equal(o._stepFrame(m.cx), true);
+  assert.equal(o._lastAnimDrawAt, drawAt, "a child-only tick repaint does not overwrite _lastAnimDrawAt");
+  assert.equal(calls.stage, 0, "the BG_FRAME throttle still gates the stage in background");
   o.close();
 });

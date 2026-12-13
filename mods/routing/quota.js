@@ -790,7 +790,7 @@ export const quotaMethods = {
         list.splice(toIdx, 0, from);
         const prevOrder = /** @type {any} */ (this.accountOrder)?.[provId];
         const keep = Array.isArray(prevOrder) ? prevOrder.filter((/** @type {string} */ k) => !list.includes(k)) : [];
-        this.accountOrder = { ...this.accountOrder, [provId]: [...list, ...keep] };
+        this.accountOrder = Object.assign(Object.create(null), this.accountOrder, { [provId]: [...list, ...keep] });
         this.saveQuotaPrefs();
         return true;
       }
@@ -836,11 +836,11 @@ export const quotaMethods = {
         if (target.balance || target.balanceError) return false;
         const cu = cur.user.trim().toLowerCase();
         const cal = cur.alias.trim().toLowerCase();
-        // Same account when both sides name the same user, or (without users)
-        // the same alias. Alias is only a tie-break: an alias present on one
-        // side must not split one user's subscription and balance rows.
+        // Same account when both sides name the same user, or — with no user
+        // on either side — the same alias. An alias must never merge rows of
+        // different users: it only tie-breaks two userless rows.
         if (u && cu) return u === cu;
-        if (al && cal) return al === cal;
+        if (!u && !cu && al && cal) return al === cal;
         if ((u || al) && (cu || cal)) return false;
         return true;
       });
@@ -1241,7 +1241,7 @@ export const quotaMethods = {
           // Like poll(): back off and retry instead of leaving the quota loop
           // (and the usage refresh riding on it) dead until the next restart.
           if (this._closed || myQuotaEpoch !== this.quotaPollEpoch) return;
-          try { console?.error?.("[routing] quota loop error", this.masked ? redactDiagnosticText(/** @type {any} */ (e)?.message ?? e) : e); } catch (_) {}
+          try { console?.error?.("[routing] quota loop error", this.masked ? redactDiagnosticText(/** @type {any} */ (e)?.message ?? e, [nonLoopbackGatewayHost(this.effectiveGatewayBaseUrl?.() || this.baseUrl), this.remote]) : e); } catch (_) {}
           await this.sleepWithWaiters(cx, 4000, this._quotaSleepWaiters);
           if (this._closed || myQuotaEpoch !== this.quotaPollEpoch) return;
         }

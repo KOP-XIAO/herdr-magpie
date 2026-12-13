@@ -783,10 +783,11 @@ export const popoverMethods = {
       // The card is at most 312px wide minus border and two paddings (30px); a
       // window row also needs ~104px for value, reset text and gaps. Shrink the
       // name and bar together so a narrow panel keeps the reset time on screen
-      // (the 68 + 64 split is unchanged whenever the card is wide enough).
+      // (the 68 + 64 split is unchanged whenever the card is wide enough, and a
+      // 200px panel's row still fits inside hoverInnerW - 104).
       const hoverPanelW = this.viewportWidth?.() || (g.W + 34);
       const hoverInnerW = Math.min(312, Math.max(1, hoverPanelW - 20)) - 30;
-      const winSpace = Math.max(70, Math.min(132, hoverInnerW - 104));
+      const winSpace = Math.max(36, Math.min(132, hoverInnerW - 104));
       const winNameW = Math.round(winSpace * 68 / 132);
       const winBarW = winSpace - winNameW;
       const acctCards = accts.slice(0, 4).map((/** @type {any} */ q, /** @type {number} */ idx) => {

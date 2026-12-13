@@ -1122,6 +1122,18 @@ test("hardening: Total quotas keep their reset time, reset times sort by time, a
   assert.equal(g.p.accounts[0].balance, "$5.00");
 });
 
+test("hardening: a shared alias never merges a balance into accounts of different users", () => {
+  const g = o.groupQuotaEntries([
+    { provider: "p", user: "a@x.com", alias: "Shared", windows: [{ name: "5 hours", remaining: 70 }] },
+    { provider: "p", user: "b@x.com", alias: "Shared", windows: [{ name: "5 hours", remaining: 40 }] },
+    { provider: "p", alias: "Shared", balance: "$5.00", kind: "balance" },
+  ]);
+  const users = g.p.accounts.filter((a) => a.user);
+  assert.equal(users.length, 2, "both user accounts stay separate");
+  assert.ok(users.every((a) => !a.balance && !a.balanceError), "alias alone never attaches a balance to a user account");
+  assert.equal(g.p.accounts.filter((a) => a.balance === "$5.00").length, 1, "the userless balance row survives as its own entry");
+});
+
 test("hardening: masked mode hides URL- and host-shaped account aliases", () => {
   const m = mod.make();
   m.masked = true;
@@ -1188,15 +1200,41 @@ test("hardening: dragging providers and accounts keeps the saved rank of ones th
   m.overProvider = "a";
   m.finishProviderDrag(null, ["a", "b", "c"]);
   assert.deepEqual(m.providerOrder, ["c", "a", "b", "offscreen"]);
+  assert.equal(Object.getPrototypeOf(m.accountOrder), null, "a fresh accountOrder starts prototype-free");
   m.accountOrder = { p: ["k1", "k2", "k3", "unseen"] };
   m.dragAcct = { prov: "p", key: "k3" };
   m.overAcct = "k1";
   m.finishAcctDrag("p", null, ["k1", "k2", "k3"]);
   assert.deepEqual(m.accountOrder.p, ["k3", "k1", "k2", "unseen"]);
+  assert.equal(Object.getPrototypeOf(m.accountOrder), null, "a reordered accountOrder keeps a null prototype");
+});
+
+test("hardening: the quota loop error log masks the gateway and remote hosts in Masked mode", async () => {
+  const m = await loadMod();
+  const o = m.make({ loaded: true, offline: "", baseUrl: "https://edge-gw.corp.internal:8443", masked: true });
+  o.remote = "gwbox";
+  o.wantsQuotaPolling = () => true;
+  o.fetchQuotas = async () => {};
+  o.maybeFetchTodayUsage = () => { throw new Error("upstream gwbox refused the refresh"); };
+  o.sleepWithWaiters = async () => {};
+  const logs = [];
+  const origError = console.error;
+  console.error = (...args) => { logs.push(args); o._closed = true; };
+  try {
+    await o.pollQuota(m.cx);
+  } finally {
+    console.error = origError;
+  }
+  assert.equal(logs.length, 1, "the loop error is logged exactly once");
+  assert.equal(logs[0][0], "[routing] quota loop error");
+  const logged = String(logs[0][1]);
+  assert.doesNotMatch(logged, /gwbox|edge-gw\.corp\.internal/, "the remote and gateway hosts are masked");
+  assert.match(logged, /\[redacted-host\]/);
+  o.close();
 });
 
 test("hardening: the quota hover card scales its window rows to a narrow panel and lets the account header shrink", async () => {
-  const nameWidths = async (width) => {
+  const rowWidths = async (width) => {
     const { p, cx } = await panel({ quotaOpen: false, size: { width, height: 600 } });
     p.hoveredQuotaProv = "agy-cli";
     const card = find(p.render(cx), "quota-hover-card");
@@ -1206,17 +1244,25 @@ test("hardening: the quota hover card scales its window rows to a narrow panel a
       if (Array.isArray(el)) { el.forEach(walk); return; }
       const n = el?.__node;
       if (!n) return;
-      if (n.args.text_size === 8.5 && typeof n.args.w === "number") found.push(n.args.w);
+      if (n.args.text_size === 8.5 && typeof n.args.w === "number") found.push({ kind: "name", w: n.args.w });
+      if (n.args.h === 4 && typeof n.args.w === "number") found.push({ kind: "bar", w: n.args.w });
       n.kids.forEach(walk);
     };
     walk(card);
     return found;
   };
-  const wide = await nameWidths(420);
-  const narrow = await nameWidths(200);
-  assert.ok(wide.length > 0 && narrow.length > 0, "window name cells render");
-  assert.ok(wide.every((w) => w === 68), "a wide panel keeps the 68px name column");
-  assert.ok(narrow.every((w) => w < 68), "a narrow panel shrinks the name column");
+  const names = (rows) => rows.filter((r) => r.kind === "name").map((r) => r.w);
+  const bars = (rows) => rows.filter((r) => r.kind === "bar").map((r) => r.w);
+  const wide = await rowWidths(420);
+  const narrow = await rowWidths(200);
+  assert.ok(names(wide).length > 0 && names(narrow).length > 0, "window name cells render");
+  assert.ok(names(wide).every((w) => w === 68), "a wide panel keeps the 68px name column");
+  assert.ok(names(narrow).every((w) => w < 68), "a narrow panel shrinks the name column");
+  // A 200px panel (hoverInnerW = 150) keeps name + bar inside hoverInnerW - 104.
+  const narrowBar = bars(narrow)[0];
+  assert.ok(narrowBar > 0, "the window bar renders on a narrow panel");
+  assert.ok(names(narrow)[0] + narrowBar <= 46, `a 200px panel row fits in 46px (got ${names(narrow)[0]} + ${narrowBar})`);
+  assert.equal(bars(wide)[0], 64, "a wide panel keeps the 64px bar column");
 });
 
 test("hardening: right-clicking inside the agent and gateway menus does not fall through to the backdrop", async () => {

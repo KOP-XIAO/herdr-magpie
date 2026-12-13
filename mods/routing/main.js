@@ -243,7 +243,7 @@ export default class Routing extends View {
     /** @type {string[]} */
     this.providerOrder = [];
     /** @type {Record<string, string[]>} */
-    this.accountOrder = {};
+    this.accountOrder = Object.create(null);
     /** @type {string | null} */
     this.dragProvider = null;
     /** @type {string | null} */
@@ -945,18 +945,22 @@ export default class Routing extends View {
     const secTick = inFlightAny && (now < this.lastSecTick || now - this.lastSecTick >= 1000);
     if (secTick) this.lastSecTick = now;
     let delivered = false;
+    // The once-a-second tick only refreshes elapsed times, which only the
+    // request rows show: repaint that child, not the root, stage and quota
+    // panel with it. A child that cannot repaint falls back to a full wake.
+    // A child-only repaint is not an animation draw: _lastAnimDrawAt stays
+    // put, so the animating branch below can still paint the stage this frame.
+    const childOnly = secTick && !forceNotify && !changed && this._requestsEntity && this.notifyRequests(cx2);
     if (forceNotify || changed || secTick) {
-      this._lastAnimDrawAt = now;
-      // The once-a-second tick only refreshes elapsed times, which only the
-      // request rows show: repaint that child, not the root, stage and quota
-      // panel with it. A child that cannot repaint falls back to a full wake.
-      if (secTick && !forceNotify && !changed && this._requestsEntity && this.notifyRequests(cx2)) {
+      if (childOnly) {
         delivered = true;
       } else {
+        this._lastAnimDrawAt = now;
         delivered = this.notifyAll(cx2);
       }
       if (!delivered) { this.stopFrameTimer(); this._stageDirtyOnShow = true; }
-    } else if (animating) {
+    }
+    if (animating && (!(forceNotify || changed || secTick) || childOnly)) {
       if (this.isWindowActive() || now < this._lastAnimDrawAt || now - this._lastAnimDrawAt >= BG_FRAME) {
         this._lastAnimDrawAt = now;
         let rootRepainted = false;

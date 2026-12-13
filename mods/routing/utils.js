@@ -894,9 +894,9 @@ export function redactDiagnosticText(raw, extraHost = "") {
     .replace(/(\bAuthorization\s*:\s*)Basic\s+[^\s"'<>),;]+/gi, "$1Basic [redacted]")
     .replace(/(\bAuthorization\s*:\s*)(?:Token|Digest|Negotiate)\s+[^\s"'<>),;]+/gi, "$1[redacted]")
     .replace(/(^|[\s,;])((?:x-)?(?:goog-)?api[-_]?key\s*:\s*)(["'])[^"'\r\n]*\3/gi, "$1$2$3[redacted]$3")
-    .replace(/(^|[\s,;])((?:x-)?api-key\s*:\s*)[^\s"'<>),;]+/gi, "$1$2[redacted]")
+    .replace(/(^|[\s,;])((?:x[-_])?(?:goog-)?api[-_]?key\s*:\s*)[^\s"'<>),;]+/gi, "$1$2[redacted]")
     .replace(/("(?:apiKey|api_key|api-key|x-api-key|access_token|refresh_token|id_token|client_secret|private_key|secret|password|token|authorization|cookie)"\s*:\s*)"(?:\\.|[^"\\])*"/gi, '$1"[redacted]"')
-    .replace(/(^|[^A-Za-z0-9_?&])((?:aws_secret_access_key|access_token|refresh_token|id_token|client_secret|private_key|api_key|secret_key|password|passwd|token|secret)=)[^\s"'<>),;&]+/gi, "$1$2[redacted]")
+    .replace(/(^|[^A-Za-z0-9_?&])((?:aws_secret_access_key|access_token|refresh_token|id_token|client_secret|private_key|(?:x[-_])?(?:goog-)?api[-_]?key|secret_key|password|passwd|token|secret)=)[^\s"'<>),;&]+/gi, "$1$2[redacted]")
     .replace(/\bAIza[0-9A-Za-z_-]{16,}/g, "[redacted]")
     .replace(/\bBearer\s+\S+/gi, "Bearer [redacted]")
     .replace(/([?&](?:key|token|auth|api[_-]?key|access[_-]?token|x[-_]?api[-_]?key|secret|password)[A-Za-z0-9_-]*=)[^&\s"'<>)]+/gi, "$1[redacted]")
@@ -970,7 +970,7 @@ export function redactDiagnosticText(raw, extraHost = "") {
 // (gpt-5.4, v2.5) never matches while proxy.corp2 / relay.example1 do.
 const BARE_HOST_TOKEN_RE = /(?<![A-Za-z0-9._-])(?:[A-Za-z0-9_][A-Za-z0-9_-]*\.){1,}(?=[A-Za-z0-9_-]{2,}(?![A-Za-z0-9_-]))(?=[A-Za-z0-9_-]*[A-Za-z])(?:[A-Za-z0-9_-]+)(?![A-Za-z0-9_-])/g;
 const MODEL_HOST_FIRST_RE = /^(?:gpt-|claude-|gemini-|mixtral-|mistral-|llama-|qwen|deepseek|grok-)/i;
-const MODEL_VARIANT_WORDS = new Set(["turbo", "instruct", "chat", "preview", "latest", "exp", "base", "vision", "mini", "flash", "pro", "lite", "fast", "thinking", "coder", "sonnet", "opus", "haiku", "nano"]);
+const MODEL_VARIANT_WORDS = new Set(["turbo", "instruct", "preview", "latest", "exp", "base", "vision", "mini", "flash", "lite", "fast", "thinking", "coder", "sonnet", "opus", "haiku", "nano"]);
 
 /** Whether a bare hostname-shaped token is a private host rather than a model name. */
 function bareHostIsPrivate(token) {
