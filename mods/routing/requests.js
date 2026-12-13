@@ -7,7 +7,7 @@ import {
   computeTimingPhases, rgba, effortTone, normEffortKey, routeSourceInfo, routeSourceColor, describeRouteKind, rawKindKey, kindHasShortLabel, provLabel,
   routeAffinityTag,
   fmtRouteTime, elapsedSinceIso, redactDiagnosticText, nonLoopbackGatewayHost, nonLoopbackProviderHost,
-  KIND_SHORT_LABELS, planTierSpec, renderPlanBadge,
+  KIND_SHORT_LABELS, planTierSpec, renderPlanBadge, FALLBACK_AGENT_KEY, redactDisplayText,
 } from "./utils.js";
 
 const LIVE_ROW_GAP = 5;
@@ -26,7 +26,7 @@ const kindFilterRawLabel = (kindRaw) => {
 
 // One key for a missing agent everywhere on the stage and the request list,
 // so both never hash "" and "agent" into two different colour slots.
-export const FALLBACK_AGENT_KEY = "agent";
+export { FALLBACK_AGENT_KEY };
 
 /**
  * The extra-host list a Masked redaction runs against: the gateway's own
@@ -106,13 +106,16 @@ function layoutRowHeader(app, rowInnerW, time, agentDisp, acct, cleanModel, grou
 function buildRouteDisplayFields(app, r, acctRow) {
   const agent = r.agent || "?";
   const agentDisp = agentLabel(agent);
-  const group = r.group?.ref || r.group?.id || "";
+  const hosts = app.masked ? extraRedactHosts(app, r) : [];
+  const displayText = (text) => app.masked ? redactDisplayText(text, hosts) : text;
+  const rawGroup = r.group?.ref || r.group?.id || "";
+  const group = displayText(rawGroup);
   const seat = acctRow || app.seatEntry(r, r.tries?.at(-1));
   const acct = seat ? app.seatDisplayName(seat) : app.seatDisplayName(null, r.provider || "?");
   const rawModel = r.served || r.model || "";
-  const displayModel = (rawModel && rawModel !== group) ? rawModel : ((acctRow || seat)?.model || "");
-  const model = displayModel || rawModel || "?";
-  const cleanModel = shortModelName(displayModel, r.provider, (acctRow || seat)?.name || r.provider);
+  const displayModel = (rawModel && rawModel !== rawGroup) ? rawModel : ((acctRow || seat)?.model || "");
+  const model = displayText(displayModel || rawModel || "?");
+  const cleanModel = displayText(shortModelName(displayModel, r.provider, (acctRow || seat)?.name || r.provider));
   const badgeRaw = (group && cleanModel && group !== cleanModel)
     ? `${group} · ${cleanModel}`
     : (cleanModel || group || "");
@@ -130,14 +133,14 @@ function buildRouteDisplayFields(app, r, acctRow) {
   const shown = !app.masked && whoSrc?.who && whoSrc.who !== whoSrc.name
     ? whoSrc.who : null;
   const modelDiff = Boolean(r.model && r.served && r.served !== r.model && !r.model.endsWith(`/${r.served}`));
-  const modelLabel = modelDiff ? `${r.model} → ${r.served}` : model;
+  const modelLabel = modelDiff ? displayText(`${r.model} → ${r.served}`) : model;
   // The redacted display label of a collapsed-row kind chip: an unknown custom
   // kind has no short label, so the chip draws the raw text and Masked mode
   // must draw its redacted form. Known kinds draw their safe short label and
   // are left alone, so the row-cache key stays stable.
   const kindChipRaw = rawKindKey(r);
   const maskedKindLabel = (app.masked && src.kindLabel && kindChipRaw && !kindHasShortLabel(kindChipRaw))
-    ? redactDiagnosticText(kindChipRaw, extraRedactHosts(app, r))
+    ? redactDisplayText(kindChipRaw, extraRedactHosts(app, r))
     : "";
   const metrics = [
     r.ttft != null ? `TTFT ${app.fmtMs(r.ttft)}` : null,
@@ -348,7 +351,7 @@ function renderExpandedDetail(app, r, state) {
     const affCol = r.affinity.kept ? pal.ok : pal.warn;
     const affText = r.affinity.kept
       ? `Affinity kept${r.affinity.cacheRead > 0 ? ` (${app.fmtTok(r.affinity.cacheRead)})` : ""}`
-      : `Affinity: ${app.masked ? redactDiagnosticText(affWhyRaw || "rerouted", extraRedactHosts(app, r)) : (affWhyRaw || "rerouted")}`;
+      : `Affinity: ${app.masked ? redactDisplayText(affWhyRaw || "rerouted", extraRedactHosts(app, r)) : (affWhyRaw || "rerouted")}`;
     const affExplain = r.affinity.kept
       ? `Sticky seat preserved for prompt cache${r.affinity.cacheRead > 0 ? ` (${app.fmtTok(r.affinity.cacheRead)} read)` : ""}`
       : (affWhy === "first"
@@ -357,7 +360,7 @@ function renderExpandedDetail(app, r, state) {
     // Masked: custom why/effort/kind text is diagnostic, so it goes through the
     // same redaction as every other diagnostic string; the filter key keeps the
     // raw value for exact matching.
-    const affExplainTxt = app.masked ? redactDiagnosticText(affExplain, extraRedactHosts(app, r)) : affExplain;
+    const affExplainTxt = app.masked ? redactDisplayText(affExplain, extraRedactHosts(app, r)) : affExplain;
     const affTip = `${affExplainTxt} (${affSel ? "click to clear filter" : "click to filter"})`;
     bList.push(div().id(`detail-affinity-${r.id}`).px(5).py(1).rounded(4).text_size(8.5).cursor_pointer()
       .bg(affSel ? rgba(affCol, pal.light ? 0.16 : 0.22) : sf.innerChipBg)
@@ -407,7 +410,7 @@ function renderExpandedDetail(app, r, state) {
     const effNorm = normEffortKey(r.effort);
     const effTag = `effort:${effNorm}`;
     const effSel = app.selectedTag === effTag;
-    const effRaw = app.masked ? redactDiagnosticText(String(r.effort), extraRedactHosts(app, r)) : String(r.effort);
+    const effRaw = app.masked ? redactDisplayText(String(r.effort), extraRedactHosts(app, r)) : String(r.effort);
     const effTip = `Reasoning effort: ${effRaw} (${effSel ? "click to clear filter" : "click to filter"})`;
     bList.push(div().id(`detail-effort-${r.id}`).px(5).py(1).rounded(4).text_size(8.5).cursor_pointer()
       .bg(rgba(eff.color, effSel ? (pal.light ? 0.18 : 0.26) : (pal.light ? 0.08 : 0.14)))
@@ -461,11 +464,11 @@ function renderExpandedDetail(app, r, state) {
     });
     // Masked: kind text on chips and tooltips goes through redaction like every
     // other diagnostic string; the `kind:<raw>` filter key stays exact.
-    const kindDescTxt = app.masked && kindDesc ? redactDiagnosticText(kindDesc, extraRedactHosts(app, r)) : kindDesc;
+    const kindDescTxt = app.masked && kindDesc ? redactDisplayText(kindDesc, extraRedactHosts(app, r)) : kindDesc;
     // The raw key keeps its original case, so the username-path redaction (which
     // is case-sensitive) sees the text as written; only the filter key and the
     // description lookup use the normalised one.
-    const kindRawTxt = app.masked ? redactDiagnosticText(rawKindKey(r), extraRedactHosts(app, r)) : rawKindKey(r);
+    const kindRawTxt = app.masked ? redactDisplayText(rawKindKey(r), extraRedactHosts(app, r)) : rawKindKey(r);
     const kindTip = `${kindDescTxt ? `${kindDescTxt} [${kindRawTxt}]` : `Kind: ${kindRawTxt}`} (${kindSel ? "click to clear filter" : "click to filter"})`;
     if (src.kindLabel) {
       /** @type {import("gpui-kit").Color} */
@@ -840,7 +843,7 @@ export const requestMethods = {
       // from the redacted display label the chip actually draws.
       const kindRaw = rawKindKey(r);
       kindChipLabel = (this.masked && src.kindLabel && kindRaw && !kindHasShortLabel(kindRaw))
-        ? redactDiagnosticText(kindRaw, extraRedactHosts(this, r))
+        ? redactDisplayText(kindRaw, extraRedactHosts(this, r))
         : src.kindLabel;
       const kindChipW = kindChipLabel ? Math.min(kindMaxW, this.estTextW(kindChipLabel, 8.5, true) + 11) : 0;
       const srcTagW = (!showSrcBar && !kindChipLabel) ? 0
@@ -932,10 +935,10 @@ export const requestMethods = {
           const kindTag = `kind:${src.kind}`;
           const kindFiltered = this.selectedTag === kindTag;
           const kindDesc = describeRouteKind(src.kind);
-          const kindDescTxt = this.masked && kindDesc ? redactDiagnosticText(kindDesc, extraRedactHosts(this, r)) : kindDesc;
+          const kindDescTxt = this.masked && kindDesc ? redactDisplayText(kindDesc, extraRedactHosts(this, r)) : kindDesc;
           // The chip body draws the redacted display label, matching the width
           // budget and the tooltip; the filter key stays the raw one.
-          const kindRawTxt = this.masked ? redactDiagnosticText(rawKindKey(r), extraRedactHosts(this, r)) : rawKindKey(r);
+          const kindRawTxt = this.masked ? redactDisplayText(rawKindKey(r), extraRedactHosts(this, r)) : rawKindKey(r);
           const kindTip = `${kindDescTxt ? `${kindDescTxt} [${kindRawTxt}]` : `Kind: ${kindRawTxt}`} (${kindFiltered ? "click to clear filter" : "click to filter"})`;
           return el.child(
             div().id(`req-kind-${r.id}`).px(4.5).py(0.5).rounded(3.5).text_size(8.5).font_medium().flex_none()

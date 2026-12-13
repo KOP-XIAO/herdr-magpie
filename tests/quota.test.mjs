@@ -27,6 +27,110 @@ function read(account, compact = false) {
 }
 const stack = (h5, d7) => ({ windows: [W("5 hours", h5, "2030-01-19T15:00:00Z"), W("7 days", d7, "2030-01-24T13:00:00Z")] });
 
+test("regression: quota remaining values clamp, and non-finite readings stay an unknown third state", () => {
+  const pal = { ok: GREEN, warn: GOLD, err: RED, muted: "#8a8f98" };
+  // Finite readings clamp into [0, 100].
+  for (const [remaining, expected] of [[-20, 0], [250, 100], ["25", 25]]) {
+    const r = read({ windows: [{ name: "5 hours", remaining }] });
+    assert.equal(r.q.left, expected);
+    assert.doesNotMatch(r.text, /NaN|-[0-9]|250%/);
+    assert.deepEqual(r.colors, [expected === 0 ? RED : expected < 30 ? GOLD : GREEN]);
+    const spec = mod.exports.quotaWindowBarSpec({ remaining }, pal);
+    assert.equal(spec.left, expected);
+    assert.ok(Number.isFinite(spec.frac) && spec.frac >= 0 && spec.frac <= 1);
+    if (!expected) assert.equal(spec.color, RED, "exhaustion cannot light green");
+  }
+  // A non-finite reading is unknown, never zero: no Exhausted, no red 0%.
+  for (const remaining of ["n/a", Infinity, NaN]) {
+    assert.equal(mod.exports.winLeftValue({ remaining }), null);
+    const r = read({ windows: [{ name: "5 hours", remaining }] });
+    assert.equal(r.q.left, null);
+    assert.equal(r.text, null, "an unknown window reads as nothing, not 0%");
+    const spec = mod.exports.quotaWindowBarSpec({ remaining }, pal);
+    assert.equal(spec.left, null);
+    assert.equal(spec.valText, "\u2014");
+    assert.equal(spec.exhausted, false);
+    assert.notEqual(spec.color, GREEN, "unknown cannot light green");
+    assert.equal(spec.color, pal.muted, "unknown bars take the muted ink");
+  }
+  // normalizeQuotaItem with a non-finite reported left renders nothing.
+  const unknownItem = o.normalizeQuotaItem({ provider: "p", left: "n/a" });
+  assert.equal(unknownItem.left, null);
+  assert.equal(o.quotaRead(unknownItem.allow), null, "an unknown reading never reads Exhausted");
+  // Reported {left} values: finite ones clamp, non-finite ones stay unknown.
+  assert.equal(read({ left: -20 }).q.left, 0);
+  assert.equal(read({ left: 250 }).q.left, 100);
+  assert.equal(read({ left: "bad" }).q.left, null);
+  assert.equal(read({ left: "bad" }).text, null);
+  // used-only windows follow the same rules.
+  for (const [used, expected] of [["bad", null], [-20, 100], [250, 0], ["25", 75]]) {
+    assert.equal(o.winLeft({ used }), expected);
+  }
+  assert.equal(o.winLeft({}), 100, "absent usage keeps the established default");
+  assert.equal(o.winLeft({ unlimited: true, remaining: "bad" }), 100);
+  // maybeAlertQuota ignores unknown readings — no alert, no record, no
+  // cooldown spent — so the next real reading still alerts Low Quota.
+  const before = mod.notes.length;
+  o.maybeAlertQuota("p", "Provider", null, 900_000);
+  o.maybeAlertQuota("p", "Provider", NaN, 900_000);
+  assert.equal(mod.notes.length, before, "unknown readings raise no alert");
+  assert.equal(o.prevQuotaLeft.has("p"), false, "unknown readings are not recorded");
+  assert.equal(o.prevQuotaTier.has("p"), false, "unknown readings burn no cooldown tier");
+  // 5 minutes later a real 12% reading still alerts: had the unknown call
+  // been recorded as 0%/exhausted with its cooldown stamp, this one would
+  // be suppressed instead (and an Exhausted alert would already have fired).
+  o.maybeAlertQuota("p", "Provider", 12, 1_200_000);
+  assert.equal(mod.notes.length, before + 1, "the next real reading still alerts");
+  assert.match(mod.notes.at(-1).title, /Low Quota: Provider/);
+  o.prevQuotaLeft.delete("p");
+  o.prevQuotaTier.delete("p");
+  o.alertCooldowns.delete("q:p");
+});
+
+test("regression: an unknown long window guards its pool — a spent short window reads paused, never Exhausted", () => {
+  // 5 hours at 0 beside a 7 days whose reading is "n/a": the unknown long
+  // window may outlast every known one, so the spent short window pauses the
+  // pool and the 0 never reaches maybeAlertQuota as an Exhausted reading.
+  const q = o.normalizeQuotaItem({ provider: "mix-guard", windows: [W("5 hours", 0, "2030-01-19T15:00:00Z"), W("7 days", "n/a", "2030-01-24T13:00:00Z")] });
+  assert.equal(q.allow.length, 1);
+  assert.notEqual(q.allow[0].state, "spent", "an unknown longer window blocks the spent verdict");
+  assert.equal(q.allow[0].state, "paused", "the spent short window pauses the pool");
+  assert.equal(q.left, null, "no finite left ever reaches the alert math");
+  const r = o.quotaRead(q.allow);
+  assert.ok(r, "the pool still reads");
+  assert.doesNotMatch(r.segs.map((s) => s.text).join(" "), /Exhausted/);
+  // maybeAlertQuota sees left null: no alert, no record, no cooldown burned.
+  const before = mod.notes.length;
+  o.maybeAlertQuota("mix-guard", "Mix Guard", q.left, 900_000);
+  assert.equal(mod.notes.length, before, "an unknown long window raises no Quota Exhausted alert");
+  assert.equal(o.prevQuotaLeft.has("mix-guard"), false, "nothing is recorded");
+  assert.equal(o.alertCooldowns.has("q:mix-guard"), false, "no cooldown is burned");
+  // The contrast path is untouched: a known 7 days at 80 still reads
+  // "0% · 80%" — the short window's 0 is a pace, not an exhaustion.
+  const c = read(stack(0, 80));
+  assert.equal(c.text, "0% · 80%");
+  // The same null-left pool summed across two accounts of one vendor: the
+  // group summary must not let account order decide which reading survives.
+  const savedQuotas = o.quotas;
+  try {
+    const mixedAcct = o.normalizeQuotaItem({ provider: "mix-group", windows: [W("5 hours", 0, "2030-01-19T15:00:00Z"), W("7 days", "n/a", "2030-01-24T13:00:00Z")] });
+    const knownAcct = o.normalizeQuotaItem({ provider: "mix-group", windows: stack(0, 80).windows });
+    const spentAcct = o.normalizeQuotaItem({ provider: "mix-group", windows: [W("7 days", 0, "2030-01-24T13:00:00Z")] });
+    const groupRead = (accounts) => {
+      o.quotas = { "mix-group": { provider: "mix-group", name: "Mix Group", accounts } };
+      const s = o.quotaPanelModel({}, 380, 0).provById.get("mix-group").summary;
+      const r = o.quotaRead(s.allow);
+      return r ? r.segs.map((g) => g.text).join(" ") : null;
+    };
+    assert.equal(groupRead([mixedAcct, knownAcct]), "0% · 80%", "the known 80% long window survives whichever account comes first");
+    assert.equal(groupRead([knownAcct, mixedAcct]), "0% · 80%", "…and whichever account comes second");
+    assert.equal(groupRead([spentAcct, mixedAcct]), "0%", "a spent 7 days never drags the paused pool to Exhausted");
+    assert.equal(groupRead([mixedAcct, spentAcct]), "0%", "…in either account order");
+  } finally {
+    o.quotas = savedQuotas;
+  }
+});
+
 test("a window's length is read off its name", () => {
   const spans = { "5 hours": 5, "5h": 5, "1 day": 24, "7 days": 168, "Gemini · 7 days": 168, weekly: 168, "30 min": 0.5, "1 month": 720 };
   for (const [name, hours] of Object.entries(spans)) assert.equal(o.winSpan(name), hours, name);

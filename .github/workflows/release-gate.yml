@@ -109,6 +109,8 @@ jobs:
             node --check $_.FullName
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
+          node --check scripts/windows-offline-gate.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Check install.ps1 PowerShell syntax
         shell: pwsh
@@ -125,9 +127,30 @@ jobs:
             exit 1
           }
 
-      - name: Run tests
+      - name: Run tests (including every released updater, zero skips)
+        shell: pwsh
+        env:
+          HM_REQUIRE_UPDATERS: "1"
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $files = Get-ChildItem -Path tests/*.test.mjs | ForEach-Object { $_.FullName }
+          $lines = & node --test --test-reporter=tap @files 2>&1
+          $code = $LASTEXITCODE
+          $lines | ForEach-Object { Write-Output $_ }
+          if ($code -ne 0) { exit $code }
+          $output = $lines -join "`n"
+          if ($output -notmatch '(?m)^# tests ([1-9][0-9]*)\r?$') { throw 'Missing test count' }
+          $count = $Matches[1]
+          if ($output -notmatch ('(?m)^# pass ' + $count + '\r?$') -or
+              $output -notmatch '(?m)^# fail 0\r?$' -or
+              $output -notmatch '(?m)^# cancelled 0\r?$' -or
+              $output -notmatch '(?m)^# skipped 0\r?$' -or
+              $output -notmatch '(?m)^# todo 0\r?$') {
+            throw 'Windows gate requires all tests passing with zero skipped/cancelled/todo tests'
+          }
+
+      - name: Offline Windows install and generated updater runtime gate
         shell: pwsh
         run: |
-          $files = Get-ChildItem -Path tests/*.test.mjs | ForEach-Object { $_.FullName }
-          node --test --test-reporter=spec @files
+          node scripts/windows-offline-gate.mjs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

@@ -18,12 +18,12 @@ import {
   STAGE_STYLE_LABELS,
   LruMap, VersionedMap, VersionedIconMap, createLocalGateway,
   fmtCheckAgo, fmtUntilText, isModVisibleInLayout,
-  agentLabel,
+  agentLabel, FALLBACK_AGENT_KEY,
   hueOf, rgba, statusPalette, surfaceTokens, isLightTheme,
   normalizeSourceId, matchesRouteTag, formatRouteTagLabel,
   fmtTokValue, fmtMsValue, fmtElapsedValue, toksPerSValue, cacheHitValue,
   USAGE_PERIODS, USAGE_PERIOD_DISPLAY, fmtUsageTok, fmtUsageCost, fmtIntCommas, usageDayKey,
-  redactDiagnosticText, nonLoopbackGatewayHost, nonLoopbackProviderHost,
+  redactDiagnosticText, redactDisplayText, nonLoopbackGatewayHost, nonLoopbackProviderHost,
   parseDirectGatewayUrl,
 } from "./utils.js";
 import { gatewayMethods } from "./gateway.js";
@@ -1591,7 +1591,7 @@ export default class Routing extends View {
       }
     }
     for (const r of inFlightAllUnfiltered) {
-      const agent = r.agent || "agent";
+      const agent = r.agent || FALLBACK_AGENT_KEY;
       if (this.agentIndex(agent) < 0) continue;
       liveAgents.add(agent);
       const key = this.seatEntry(r, r.tries?.[r.tries.length - 1])?.key;
@@ -1659,7 +1659,7 @@ export default class Routing extends View {
       }
     }
     const filterLabelShown = (this.masked && filterLabel && !this.selectedAgent && !this.selectedAcct)
-      ? redactDiagnosticText(filterLabel, filterRedactHosts)
+      ? redactDisplayText(filterLabel, filterRedactHosts)
       : filterLabel;
     const sourceOnlyFilter = !this.selectedAgent && !this.selectedAcct && !this.selectedTag && Boolean(this.selectedSource);
     const hasFilter = Boolean(filterLabel) || sourceOnlyFilter;
