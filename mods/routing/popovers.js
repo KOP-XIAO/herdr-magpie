@@ -4,7 +4,7 @@ import {
   DEFAULT_BASE_URL, UPDATE_REPO, HEADER_GUTTER, HEADER_TOP, BRAND_HEIGHT, RELEASE_NOTES_BULLETS,
   isDefaultLocalLoopback, isLoopbackOrigin, urlSchemeOf, createLocalGateway, isAutoRemoteLabel,
   resolveCliAgent, shortQuotaError, shortModelName, agentLabel, quotaWindowBarSpec,
-  redactDiagnosticText, safeProviderName, iconNamed, iconEl, hueOf, rgba,
+  redactDiagnosticText, redactDisplayText, nonLoopbackGatewayHost, safeProviderName, iconNamed, iconEl, hueOf, rgba,
   isLightTheme, statusPalette, surfaceTokens, effortTone, resolveEffectivePlan, planTierSpec, renderPlanBadge,
 } from "./utils.js";
 import { computeBurnRate } from "./quota.js";
@@ -266,7 +266,7 @@ export const popoverMethods = {
     const { label, tooltip, interactive, opacity } = this.brandCapsuleState(hasUpdate);
     const intent = hasUpdate ? "install" : "check";
     const safeErr = this.updateError
-      ? (this.masked ? redactDiagnosticText(this.updateError) : this.updateError)
+      ? (this.masked ? redactDiagnosticText(this.updateError) : this.updateError).slice(0, 160)
       : "";
     return this.brandVersionNode("brand-pill", opacity).px(6).rounded_full()
       .text_size(10.5).font_semibold()
@@ -288,7 +288,7 @@ export const popoverMethods = {
   renderBrandNotesCard(t, g, hasUpdate, bare, sf) {
     const headerTop = bare ? 6 : HEADER_TOP;
     const safeErr = this.updateError
-      ? (this.masked ? redactDiagnosticText(this.updateError) : this.updateError)
+      ? (this.masked ? redactDiagnosticText(this.updateError) : this.updateError).slice(0, 160)
       : "";
     const items = (this.relNotes.items || []).slice(0, RELEASE_NOTES_BULLETS);
     const notesRows = items.map((it) => {
@@ -483,6 +483,7 @@ export const popoverMethods = {
       const cliAgent = m.cliAgent || resolveCliAgent(m.agent);
       const isBusy = Boolean(m.busy || (cliAgent && this.agentWrites.has(cliAgent)));
       const models = m.models || [];
+      const gwHosts = [nonLoopbackGatewayHost(this.effectiveGatewayBaseUrl?.() || this.baseUrl), this.remote];
       const activeModel = models.find((/** @type {any} */ x) =>
         m.currentModel && (x.id === m.currentModel || x.id.endsWith(`/${m.currentModel}`)));
       const efforts = activeModel?.efforts?.length
@@ -548,6 +549,9 @@ export const popoverMethods = {
                 const isCur = Boolean(m.currentModel && (mod.id === m.currentModel || mod.id.endsWith(`/${m.currentModel}`)));
                 const slash = typeof mod.id === "string" ? mod.id.indexOf("/") : -1;
                 const fallbackLabel = slash > 0 ? shortModelName(mod.id, mod.id.slice(0, slash)) : (mod.id || "");
+                // A custom relay/provider model can embed a private host.
+                const modLabel = this.masked ? redactDisplayText(mod.label || fallbackLabel, gwHosts) : (mod.label || fallbackLabel);
+                const modIdTxt = this.masked ? redactDisplayText(mod.id, gwHosts) : mod.id;
                 return h_flex().id(`pick-model-${mod.id}`).flex_none().px(6).py(4).gap(6).rounded(5).items_center()
                   .bg(isCur ? t.selected : sf.popWellBg)
                   .border(1).border_color(isCur ? t.accent : t.border)
@@ -556,8 +560,8 @@ export const popoverMethods = {
                     .on_click((_, cx2) => { cx2.stop_propagation(); this.spawnAction(cx2, (/** @type {any} */ cx3) => this.setAgentModel(m.agent, mod.id, cx3)); }))
                   .child(div().size(5).rounded(2.5).bg(isCur ? t.accent : t.dim).flex_none())
                   .child(div().text_size(10).when(isCur, e => e.font_semibold()).text_color(isCur ? t.foreground : t.muted).truncate().flex_1().min_w(0)
-                    .child(mod.label || fallbackLabel))
-                  .child(div().text_size(8.5).text_color(t.dim).max_w(118).truncate().flex_none().child(mod.id));
+                    .child(modLabel))
+                  .child(div().text_size(8.5).text_color(t.dim).max_w(118).truncate().flex_none().child(modIdTxt));
               }))))));
     }
     if (showGatewayMenu) {

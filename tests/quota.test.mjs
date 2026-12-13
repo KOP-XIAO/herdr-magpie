@@ -8,7 +8,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
-import { loadMod, texts, find, ROOT } from "./harness.mjs";
+import { loadMod, texts, find, ROOT, storage } from "./harness.mjs";
 
 const RED = "#e26a6a", GOLD = "#d4b06a", GREEN = "#34d399";
 const mod = await loadMod();
@@ -1060,4 +1060,75 @@ test("GPUI scrollbar footgun guard rejects overflow_*_scrollbar() in harness and
   p.close();
   const rc = fs.readFileSync(path.join(ROOT, "scripts/release-check.sh"), "utf8");
   assert.match(rc, /overflow_\(\?:\[xy\]_\)\?scrollbar/);
+});
+
+test("hardening: unknown windows keep a real colour, empty readings are unknown, and bad resetsIn never throws", () => {
+  // no muted/dim/text in the palette: the unknown bar still gets a colour
+  const spec = mod.exports.quotaWindowBarSpec({ remaining: "n/a" }, { ok: GREEN, warn: GOLD, err: RED });
+  assert.equal(typeof spec.color, "string");
+  assert.equal(typeof spec.barColor, "string");
+  assert.equal(spec.left, null);
+  // "" and false are not zero
+  for (const bad of ["", "  ", false]) {
+    assert.equal(mod.exports.winLeftValue({ remaining: bad }), null, JSON.stringify(bad));
+  }
+  assert.equal(mod.exports.winLeftValue({ used: "" }), null);
+  assert.equal(read({ left: "" }).q.left, null, "an empty reported left is unknown, not Exhausted");
+  assert.equal(read({ left: "" }).text, null);
+  // a bad resetsIn is skipped instead of throwing out of the whole refresh
+  for (const resetsIn of ["bad", NaN, Infinity, 1e20, ""]) {
+    const q = o.normalizeQuotaItem({ provider: "p", windows: [{ name: "5 hours", remaining: 50, resetsIn, resetsAt: "2030-01-01T00:00:00Z" }] }, 1_800_000_000_000);
+    assert.equal(q.windows[0].resetsAt, "2030-01-01T00:00:00Z", );
+  }
+  const ok = o.normalizeQuotaItem({ provider: "p", windows: [{ name: "5 hours", remaining: 50, resetsIn: 60 }] }, 1_800_000_000_000);
+  assert.equal(ok.windows[0].resetsAt, new Date(1_800_000_000_000 + 60_000).toISOString());
+});
+
+test("hardening: prototype-named providers, windows and stored orders cannot corrupt quota state", async () => {
+  assert.equal(o.winSpan("constructor"), null);
+  assert.equal(o.winSpan("Pool · __proto__"), null);
+  assert.equal(o.winSpan("weekly"), 168);
+  const grouped = o.groupQuotaEntries([
+    { provider: "toString", windows: [{ name: "5 hours", remaining: 40 }] },
+    { provider: "constructor", windows: [{ name: "5 hours", remaining: 60 }] },
+    { provider: "__proto__", windows: [{ name: "5 hours", remaining: 80 }] },
+  ]);
+  assert.deepEqual(Object.keys(grouped).sort(), ["__proto__", "constructor", "toString"]);
+  assert.equal(grouped.toString.accounts[0].left, 40);
+  assert.equal(grouped.constructor.accounts[0].left, 60);
+  // stored account order keeps only string arrays and no prototype key
+  const stored = storage(new Map([["routing.quotaPrefs", '{"accountOrder":{"__proto__":["evil"],"good":["a",2],"bad":"x"}}']]));
+  const loaded = (await loadMod({ home: ROOT, store: stored })).make();
+  assert.deepEqual(Object.keys(loaded.accountOrder), ["good"]);
+  assert.deepEqual(loaded.accountOrder.good, ["a", "2"]);
+  assert.equal(Object.getPrototypeOf(loaded.accountOrder), null);
+});
+
+test("hardening: Total quotas keep their reset time, reset times sort by time, and one user's rows merge across alias", () => {
+  const q = o.normalizeQuotaItem({ provider: "p", windows: [{ name: "Total", remaining: 40, resetsAt: "2030-02-01T00:00:00Z" }] });
+  assert.equal(q.leftResetsAt, "2030-02-01T00:00:00Z");
+  // 10:00+08:00 is 02:00Z: earlier than 05:00Z although it sorts later as a string
+  const mixed = o.normalizeQuotaItem({ provider: "p", windows: [
+    { name: "5 hours", remaining: 0, resetsAt: "2030-01-01T05:00:00Z", pool: "a" },
+    { name: "7 days", remaining: 0, resetsAt: "2030-01-01T10:00:00+08:00", pool: "b" },
+  ] });
+  assert.equal(mixed.leftResetsAt, "2030-01-01T10:00:00+08:00");
+  // a subscription and a balance row of the same user merge even if only one names an alias
+  const g = o.groupQuotaEntries([
+    { provider: "p", user: "Alice@x.com", alias: "Work", windows: [{ name: "5 hours", remaining: 70 }] },
+    { provider: "p", user: "alice@x.com", balance: "$5.00", kind: "balance" },
+  ]);
+  assert.equal(g.p.accounts.length, 1);
+  assert.equal(g.p.accounts[0].balance, "$5.00");
+});
+
+test("hardening: masked mode hides URL- and host-shaped account aliases", () => {
+  const m = mod.make();
+  m.masked = true;
+  assert.equal(m.safeAcctAlias({ alias: "Work" }), "Work");
+  assert.equal(m.safeAcctAlias({ alias: "https://proxy.corp.internal" }), "");
+  assert.equal(m.safeAcctAlias({ alias: "relay.corp.internal" }), "");
+  assert.equal(m.safeAcctAlias({ alias: "a@b.co" }), "");
+  m.masked = false;
+  assert.equal(m.safeAcctAlias({ alias: "https://proxy.corp.internal" }), "https://proxy.corp.internal");
 });

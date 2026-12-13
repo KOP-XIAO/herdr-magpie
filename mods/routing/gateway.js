@@ -5,7 +5,7 @@ import {
   VersionedIconMap, parseGatewayInfo, loopbackBaseAliases, isDefaultLocalLoopback, isLoopbackOrigin,
   urlSchemeOf, validateHerdrHost, parseDirectGatewayUrl, parseRemoteGatewayEndpoint, createLocalGateway, nonLoopbackGatewayHost,
   parseHcMachines, normalizeGatewaysConfig, parseCurlJsonResponse,
-  redactDiagnosticText, resolveCliAgent, agentLabel, shortModelName, stripAnsi, shellQuote,
+  redactDiagnosticText, redactDisplayText, resolveCliAgent, agentLabel, shortModelName, stripAnsi, shellQuote,
   isSafeCliToken, parseAgentStatus, parseAgentModels, hueOf,
 } from "./utils.js";
 
@@ -919,7 +919,13 @@ export const gatewayMethods = {
         // A throw anywhere in one iteration (even before the exec try/catch)
         // must never exit poll(): back off and let the while loop retry.
         if (this._closed || myPollEpoch !== this.pollEpoch) return;
-        try { console?.error?.("[routing] poll loop error", e); } catch (_) {}
+        try {
+          // Masked mode keeps raw URLs/hosts/tokens out of the host log too.
+          const logErr = this.masked
+            ? redactDiagnosticText(/** @type {any} */ (e)?.message ?? e, [nonLoopbackGatewayHost(this.effectiveGatewayBaseUrl?.() || this.baseUrl), this.remote])
+            : e;
+          console?.error?.("[routing] poll loop error", logErr);
+        } catch (_) {}
         this.failCount = (this.failCount || 0) + 1;
         this.markPollActivity();
         await this.sleepWithWaiters(cx, 4000, this._backoffWaiters);
@@ -2465,7 +2471,8 @@ export const gatewayMethods = {
             currentEffort: resolvedEffort || this.agentMenu.currentEffort,
           };
         }
-        notify({ title: agentLabel(agentId), level: "success", timeout: 3500, body: `Model → ${modelId}` });
+        notify({ title: agentLabel(agentId), level: "success", timeout: 3500,
+          body: `Model → ${this.masked ? redactDisplayText(modelId, [nonLoopbackGatewayHost(this.effectiveGatewayBaseUrl?.() || this.baseUrl), this.remote]) : modelId}` });
       } else {
         const msg = this.masked
           ? `Failed to switch model${r?.code != null ? ` (exit ${r.code})` : ""}`

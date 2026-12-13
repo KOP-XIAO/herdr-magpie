@@ -4,7 +4,7 @@ import { exec, notify } from "herdr";
 import {
   QUOTA_POLL_MS, QUOTA_POLL_BG_MS, CURL_STATUS_MARKER, ICON_PATTERNS, HTTP_REASONS,
   hashCreate, hashNum, hashStr, hashVal, parseCurlJsonResponse, parseDirectGatewayUrl,
-  winLeftValue, quotaWindowBarSpec, nonLoopbackGatewayHost, redactDiagnosticText,
+  winLeftValue, quotaWindowBarSpec, nonLoopbackGatewayHost, redactDiagnosticText, redactDisplayText,
   iconNamed, iconEl, provLabel, safeProviderName, titleCase, agentLabel, shortQuotaError,
   statusPalette, surfaceTokens, resolveEffectivePlan, planTierSpec, renderPlanBadge,
   USAGE_PERIODS, usageDayKey, FALLBACK_AGENT_KEY,
@@ -43,6 +43,44 @@ function formatQuotaPanelError(app, e) {
   ];
   return redactDiagnosticText(rawMsg, extraHost);
 }
+
+/**
+ * Epoch ms of an ISO timestamp, or Infinity when absent/unparseable, so
+ * mixed-offset or malformed values order by time, never as raw strings.
+ * @param {any} iso
+ */
+function tsOrInf(iso) {
+  const t = iso ? Date.parse(String(iso)) : NaN;
+  return Number.isFinite(t) ? t : Infinity;
+}
+
+/**
+ * Chronological copy of an ISO timestamp list (earliest first).
+ * @param {any[]} list
+ */
+function sortIso(list) {
+  return [...list].sort((a, b) => {
+    const ta = tsOrInf(a), tb = tsOrInf(b);
+    return ta === tb ? 0 : ta < tb ? -1 : 1;
+  });
+}
+
+/**
+ * A finite number from a number or a non-empty numeric string; everything
+ * else ("", false, null, NaN, Infinity) is unknown, never 0.
+ * @param {any} v
+ * @returns {number | null}
+ */
+function finiteOrNull(v) {
+  if (typeof v === "number") return Number.isFinite(v) ? v : null;
+  if (typeof v === "string" && v.trim() !== "") {
+    const n = Number(v);
+    return Number.isFinite(n) ? n : null;
+  }
+  return null;
+}
+
+const WIN_SPAN_WORDS = Object.assign(Object.create(null), { hourly: 1, daily: 24, weekly: 168, monthly: 720 });
 
 /**
  * Pure side-effect-free burn-rate computation over a provider's sample array.
@@ -164,6 +202,7 @@ export const quotaMethods = {
     if (!alias) return "";
     if (!this.masked) return alias;
     if (alias.includes("@")) return "";
+    if (alias.includes("://") || redactDisplayText(alias) !== alias) return "";
     if (alias.toLowerCase() === String(q?.user || "").trim().toLowerCase()) return "";
     return alias;
   },
@@ -174,7 +213,7 @@ export const quotaMethods = {
 
   winSpan(name) {
     const tail = String(name || "").split("·").pop().trim().toLowerCase();
-    const word = { hourly: 1, daily: 24, weekly: 168, monthly: 720 }[tail];
+    const word = WIN_SPAN_WORDS[tail];
     if (word) return word;
     const m = /^(\d+(?:\.\d+)?)\s*(min|mins|minute|minutes|h|hr|hrs|hour|hours|d|day|days|w|wk|wks|week|weeks|mo|month|months)$/.exec(tail);
     if (!m) return null;
@@ -217,7 +256,7 @@ export const quotaMethods = {
       /** @param {any} s */
       const isSpent = (s) => !s.w.unlimited && Math.round(this.winLeft(s.w)) <= 0;
       const spent = stack.filter(isSpent);
-      const resets = spent.map((/** @type {any} */ s) => s.w.resetsAt).filter(Boolean).sort();
+      const resets = sortIso(spent.map((/** @type {any} */ s) => s.w.resetsAt).filter(Boolean));
       // An unknown window may outlast the longest known one: then a spent
       // known window pauses the pool instead of exhausting it, and the 0 is
       // never handed to maybeAlertQuota as an Exhausted reading.
@@ -280,19 +319,26 @@ export const quotaMethods = {
   normalizeQuotaItem(p, now = Date.now()) {
     const provider = String(p?.provider || p?.id || "unknown");
     const baseProvider = provider.replace(/^remote-magpie\//, "");
-    const windows = (p?.windows || []).map((/** @type {any} */ w) => ({
-      name: w.name || "",
-      remaining: w.remaining,
-      used: w.used,
-      resetsAt: w.resetsIn != null ? new Date(now + w.resetsIn * 1000).toISOString() : (w.resetsAt || ""),
-      pool: w.pool || "",
-      text: Boolean(w.text),
-      display: w.display || "",
-      amount: w.amount,
-      limit: w.limit,
-      unit: w.unit || "",
-      unlimited: Boolean(w.unlimited),
-    }));
+    const windows = (p?.windows || []).map((/** @type {any} */ w) => {
+      // resetsIn counts seconds from now: only a finite number is a time, so a
+      // bad value can neither throw (Invalid Date) nor invent a "resets now".
+      const resetsIn = finiteOrNull(w.resetsIn);
+      const resetsDate = resetsIn != null ? new Date(now + resetsIn * 1000) : null;
+      const resetsFromIn = resetsDate && Number.isFinite(resetsDate.getTime()) ? resetsDate.toISOString() : "";
+      return {
+        name: w.name || "",
+        remaining: w.remaining,
+        used: w.used,
+        resetsAt: resetsFromIn || (w.resetsAt || ""),
+        pool: w.pool || "",
+        text: Boolean(w.text),
+        display: w.display || "",
+        amount: w.amount,
+        limit: w.limit,
+        unit: w.unit || "",
+        unlimited: Boolean(w.unlimited),
+      };
+    });
     const totalExact = windows.find((/** @type {any} */ w) => w.name === "Total" && !w.text);
     const totalCredits = windows.find((/** @type {any} */ w) => /^total\s+credits$/i.test(w.name) && !w.text);
     const total = totalExact || totalCredits;
@@ -335,10 +381,10 @@ export const quotaMethods = {
     const held = reported || byTotal ? [] : this.allowances(avgSource);
     // A non-finite reading is unknown: no spent/0 entry, the panel shows
     // nothing rather than a false Exhausted.
-    const reportedLeft = Number(p?.left);
+    const reportedLeft = finiteOrNull(p?.left);
     const totalLeft = byTotal ? this.winLeft(total) : null;
     const allow = reported
-      ? (Number.isFinite(reportedLeft) ? single(Math.max(0, Math.min(100, reportedLeft))) : [])
+      ? (reportedLeft != null ? single(Math.max(0, Math.min(100, reportedLeft))) : [])
       : byTotal
         ? (totalLeft != null && Number.isFinite(totalLeft) ? single(totalLeft, total.resetsAt) : [])
         : held;
@@ -346,9 +392,11 @@ export const quotaMethods = {
     // carries left null, and Math.min(..., null) would coerce it to 0.
     const finiteLefts = allow.map((/** @type {any} */ h) => h.left).filter((v) => typeof v === "number" && Number.isFinite(v));
     const shownLeft = finiteLefts.length ? Math.min(...finiteLefts) : null;
-    const heldResets = held.map((/** @type {any} */ h) => h.resetsAt).filter(Boolean).sort();
-    const blockedResets = held.filter((/** @type {any} */ h) => Math.round(h.left) <= 0).map((/** @type {any} */ h) => h.resetsAt).filter(Boolean).sort();
-    const leftResetsAt = held.length === 1 ? held[0].resetsAt : (blockedResets[0] || heldResets[0] || "");
+    // byTotal keeps its single allowance (and reset time) in `allow`, not `held`.
+    const resetSrc = byTotal ? allow : held;
+    const heldResets = sortIso(resetSrc.map((/** @type {any} */ h) => h.resetsAt).filter(Boolean));
+    const blockedResets = sortIso(resetSrc.filter((/** @type {any} */ h) => typeof h.left === "number" && Math.round(h.left) <= 0).map((/** @type {any} */ h) => h.resetsAt).filter(Boolean));
+    const leftResetsAt = resetSrc.length === 1 ? resetSrc[0].resetsAt : (blockedResets[0] || heldResets[0] || "");
     return {
       provider,
       baseProvider,
@@ -381,7 +429,14 @@ export const quotaMethods = {
       if (Array.isArray(d?.expandedAccounts)) this.expandedAccounts = new Set(d.expandedAccounts.map(String));
       if (Array.isArray(d?.providerOrder)) this.providerOrder = d.providerOrder.map(String);
       if (d?.accountOrder && typeof d.accountOrder === "object" && !Array.isArray(d.accountOrder)) {
-        this.accountOrder = d.accountOrder;
+        // Prototype-free and string-only: a stored "__proto__"/"constructor"
+        // key or a non-array value must not reach the ordering code.
+        const ao = Object.create(null);
+        for (const k of Object.keys(d.accountOrder)) {
+          if (k === "__proto__" || !Array.isArray(d.accountOrder[k])) continue;
+          ao[k] = d.accountOrder[k].map(String);
+        }
+        this.accountOrder = ao;
       }
     } catch (_) { /* ignore storage errors */ }
   },
@@ -497,10 +552,11 @@ export const quotaMethods = {
             if (rank !== rankB) return rank - rankB;
             return a.pool.localeCompare(b.pool);
           }
-          return Date.parse(a.w.resetsAt || "9999") - Date.parse(b.w.resetsAt || "9999");
+          const ta = tsOrInf(a.w.resetsAt), tb = tsOrInf(b.w.resetsAt);
+          return ta === tb ? 0 : ta < tb ? -1 : 1;
         })
         .slice(0, 10);
-      const nextReset = q.leftResetsAt || wins.map((/** @type {any} */ x) => x.w.resetsAt).filter(Boolean).sort()[0];
+      const nextReset = q.leftResetsAt || sortIso(wins.map((/** @type {any} */ x) => x.w.resetsAt).filter(Boolean))[0];
       const bars = wins.map((/** @type {any} */ { w }) => {
         const label = titleCase(w.name);
         const { frac, color, barColor, valText } = quotaWindowBarSpec(w, pal);
@@ -741,7 +797,7 @@ export const quotaMethods = {
 
   groupQuotaEntries(items, now = Date.now()) {
     /** @type {Record<string, any>} */
-    const grouped = {};
+    const grouped = Object.create(null);
     /**
      * @param {any} target
      * @param {any} balEntry
@@ -772,7 +828,12 @@ export const quotaMethods = {
         if (target.balance || target.balanceError) return false;
         const cu = cur.user.trim().toLowerCase();
         const cal = cur.alias.trim().toLowerCase();
-        if ((u || al) && (cu || cal)) return u === cu && al === cal;
+        // Same account when both sides name the same user, or (without users)
+        // the same alias. Alias is only a tie-break: an alias present on one
+        // side must not split one user's subscription and balance rows.
+        if (u && cu) return u === cu;
+        if (al && cal) return al === cal;
+        if ((u || al) && (cu || cal)) return false;
         return true;
       });
       if (matchIdx >= 0) {
@@ -1305,11 +1366,14 @@ export const quotaMethods = {
     if (now - lastAt < 2 * 60 * 1000) return;
     this.rememberAlertCooldown(key, now);
     const reason = HTTP_REASONS[r.status] ? ` ${HTTP_REASONS[r.status]}` : "";
+    const errBody = `${agentLabel(r.agent || FALLBACK_AGENT_KEY)} → ${acct} (${r.status}${reason})`;
     notify({
       title: "Magpie Request Failed",
       level: "error",
       timeout: 6000,
-      body: `${agentLabel(r.agent || FALLBACK_AGENT_KEY)} → ${acct} (${r.status}${reason})`,
+      body: this.masked
+        ? redactDisplayText(errBody, [nonLoopbackGatewayHost(this.effectiveGatewayBaseUrl?.() || this.baseUrl), this.remote])
+        : errBody,
     });
   },
 

@@ -487,9 +487,12 @@ export const updaterMethods = {
       if (this._closed) return;
       const rawErr = String(/** @type {any} */ (e)?.message ?? e);
       const errText = this.masked ? redactDiagnosticText(rawErr) : rawErr;
-      this.updateError = errText.slice(0, 160);
+      // Keep more than is shown: a later Masked toggle redacts the stored text
+      // before it is cut for display, so a secret straddling the visible edge
+      // is matched whole instead of leaking a truncated fragment.
+      this.updateError = errText.slice(0, 480);
       notify({ title: "herdr-magpie update failed", level: "error", timeout: 9000,
-        body: `${this.updateError}\nhttps://github.com/${UPDATE_REPO}/releases/latest` });
+        body: `${errText.slice(0, 160)}\nhttps://github.com/${UPDATE_REPO}/releases/latest` });
     } finally {
       this.updateBusy = false;
       if (!this._closed) {

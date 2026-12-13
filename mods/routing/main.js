@@ -2107,7 +2107,9 @@ export default class Routing extends View {
     const pal = statusPalette(t);
     const bare = this.isBare();
     const sf = surfaceTokens(t, bare);
-    const extraHost = this.masked ? nonLoopbackGatewayHost(this.effectiveGatewayBaseUrl?.() || this.baseUrl) : "";
+    const extraHost = this.masked
+      ? [nonLoopbackGatewayHost(this.effectiveGatewayBaseUrl?.() || this.baseUrl), this.remote]
+      : "";
     const msg = redactDiagnosticText(err?.message || err || "Unknown render error", extraHost) || "Unknown render error";
     return div().id("routing-error-boundary").relative().size_full().min_h(0).overflow_hidden()
       .text_color(t.foreground)

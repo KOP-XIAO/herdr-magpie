@@ -148,6 +148,51 @@ test("regression: diagnostic redaction covers explicit credentials and root home
   }
 });
 
+test("diagnostic redaction covers Go dial/x509 errors, quoted and JSON credentials, and non-http URL schemes", async () => {
+  const { exports: { redactDiagnosticText: redact, redactDisplayText: display, fmtUsageTok, fmtUsageCost, fmtTokValue, fmtMsValue, planTierSpec } } = await loadMod();
+  assert.doesNotMatch(redact("dial tcp proxy.corp.internal:443: connect: connection refused"), /corp\.internal/);
+  assert.equal(redact("dial tcp 127.0.0.1:3425: connect: connection refused"), "dial tcp 127.0.0.1:3425: connect: connection refused");
+  assert.equal(redact("dial tcp localhost:3425: connect: connection refused"), "dial tcp localhost:3425: connect: connection refused");
+  const x509 = redact("x509: certificate is valid for *.corp.internal, not relay.corp.internal");
+  assert.doesNotMatch(x509, /corp\.internal/);
+  assert.match(x509, /^x509: certificate is valid for \[redacted-host\], not \[redacted-host\]$/);
+  assert.equal(redact('x-api-key: "sk_live_secret12345"'), 'x-api-key: "[redacted]"');
+  assert.equal(redact("Authorization: Token my-secret-token-value"), "Authorization: [redacted]");
+  const json = redact('{"x-api-key": "mysecretvalue", "refresh_token": "rt_secret123", "model": "gpt-5.4"}');
+  assert.doesNotMatch(json, /mysecretvalue|rt_secret123/);
+  assert.match(json, /"model": "gpt-5\.4"/);
+  assert.equal(redact("token=supersecret123 password=hunter2"), "token=[redacted] password=[redacted]");
+  assert.equal(redact("max_tokens=5"), "max_tokens=5", "only a whole token key is a credential");
+  assert.doesNotMatch(redact("socks4://proxy.corp.internal:1080"), /corp\.internal/);
+  assert.doesNotMatch(redact("ssh://alice@bastion.corp.internal:22"), /alice|bastion/);
+  assert.equal(redact("http://localhost:3425/v1"), "http://localhost:3425/v1", "loopback http stays readable");
+  assert.equal(redact("/users/kopshawn/.config/magpie/providers.json"), "/users/[redacted]/.config/magpie/providers.json");
+  // A model-family prefix alone is not a model name: only a versioned one is.
+  for (const host of ["claude-relay.pro", "gpt-proxy.chat", "deepseek-gw.dev1"]) {
+    assert.equal(display(host), "[redacted-host]", `${host} is a private host`);
+  }
+  for (const model of ["gpt-4.turbo", "gemini-2.5-pro", "llama.cpp", "mixtral-8x7b.instruct", "gpt-6.2-sol"]) {
+    assert.equal(display(model), model, `${model} is a model name`);
+  }
+  // Formatter boundaries and non-finite readings.
+  assert.equal(fmtUsageTok(999_950), "1M");
+  assert.equal(fmtUsageTok(999_600_000), "1B");
+  assert.equal(fmtUsageTok(1_200_000_000), "1.2B");
+  assert.equal(fmtUsageTok(Infinity), "0");
+  assert.equal(fmtUsageCost(Infinity), "$0");
+  assert.equal(fmtUsageCost(0.45, true), "<$1");
+  assert.equal(fmtUsageCost(42.4, true), "$42");
+  assert.equal(fmtTokValue(999_500), "1.0M");
+  assert.equal(fmtTokValue(Infinity), "—");
+  assert.equal(fmtMsValue(59_990), "1.0m");
+  assert.equal(fmtMsValue(NaN), "—");
+  // Underscore and glued multiplier plan names reach their tiers.
+  for (const [plan, tier] of [["claude_max", "max"], ["max_5x", "max"], ["max20x", "max"], ["api_key", "api"], ["Max", "max"], ["Team", "team"], ["maximum", "basic"]]) {
+    assert.equal(planTierSpec(plan, true).tier, tier, plan);
+  }
+  assert.equal(planTierSpec("claude_max", true).label, "Claude Max");
+});
+
 test("the demo stage draws, top to bottom", async () => {
   const { line } = await demo();
   const s = line();

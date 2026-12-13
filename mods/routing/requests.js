@@ -252,8 +252,9 @@ function formatRouteDiagnostic(app, r, state, phases) {
   }
   const text = lines.join("\n");
   if (!app.masked) return text;
-  const extraHost = nonLoopbackGatewayHost(app.effectiveGatewayBaseUrl?.() || app.baseUrl);
-  return redactDiagnosticText(text, extraHost);
+  // Diagnostic (not display) redaction: the summary carries durations like "6.4s"
+  // that the bare-domain display pass would mistake for hosts.
+  return redactDiagnosticText(text, extraRedactHosts(app, r));
 }
 
 /**
