@@ -364,6 +364,10 @@ export const gatewayMethods = {
     }
     if (cfg?.demo) {
       this.demo = true;
+      // Demo adoption brings its own display defaults from the moment it is
+      // recognized: a remembered Shown preference must not unmask the demo
+      // until a parsed fixture says otherwise.
+      this.masked = true;
       this.stopFrameTimer();
       if (typeof this._idleTimer?.cancel === "function") {
         try { this._idleTimer.cancel(); } catch (_) {}
@@ -420,7 +424,9 @@ export const gatewayMethods = {
     } catch (e) {
       if (this._closed) return;
       const rawErr = String(e);
-      const errText = this.masked ? redactDiagnosticText(rawErr) : rawErr;
+      // Demo errors are always masked: a remembered Shown preference must not
+      // expose demo.json paths/URLs on the demo entry.
+      const errText = redactDiagnosticText(rawErr);
       this.offline = `demo.json: ${errText.slice(0, 160)}`;
       this._stageRenderError = null;
       this._requestsRenderError = null;
@@ -510,6 +516,7 @@ export const gatewayMethods = {
     this.releaseNotesLoading = false;
     this.loaded = true;
     this.configReady = true;
+    this._offlineFault = null;
     this.offline = "";
     this.startGatewayError = null;
     this._stageRenderError = null;
@@ -594,6 +601,7 @@ export const gatewayMethods = {
     this.loaded = false;
     this.failCount = 0;
     const hadStageErr = Boolean(this._stageRenderError || this._requestsRenderError);
+    this._offlineFault = null;
     this.offline = "Connecting to Magpie…";
     this._stageRenderError = null;
     this._requestsRenderError = null;
@@ -763,6 +771,7 @@ export const gatewayMethods = {
     this.traceOkSeq += 1;
     const reconnected = Boolean(this.offline);
     if (reconnected && fromPoll) this.maybeCheckUpdate(cx, "online");
+    this._offlineFault = null;
     this.offline = "";
     this.startGatewayError = null;
     this.recompute();
@@ -820,6 +829,7 @@ export const gatewayMethods = {
             continue;
           }
           if (this.configError || !parseDirectGatewayUrl(this.baseUrl).ok) {
+            this._offlineFault = null;
             this.offline = "Invalid gateway configuration";
             this._stageRenderError = null;
             this._requestsRenderError = null;
@@ -880,23 +890,17 @@ export const gatewayMethods = {
             if (sentGen !== this.traceGen || sentOkSeq !== this.traceOkSeq) continue;
           }
           if (!this.routes.size || this.failCount >= 3) {
-            const scope = (this.remote || !isLoopbackOrigin(this.baseUrl)) ? "Remote" : "Local";
-            const httpStatus = /** @type {any} */ (e)?.httpStatus;
-            let detail;
-            if (this.masked) {
-              if (Number.isInteger(httpStatus)) {
-                detail = `HTTP ${httpStatus}${HTTP_REASONS[httpStatus] ? ` ${HTTP_REASONS[httpStatus]}` : ""}`;
-              } else {
-                const extraHost = nonLoopbackGatewayHost(this.effectiveGatewayBaseUrl?.() || this.baseUrl);
-                detail = redactDiagnosticText(
-                  /** @type {any} */ (e)?.message || String(e),
-                  this.remote ? [extraHost, this.remote] : extraHost,
-                );
-              }
-            } else {
-              detail = /** @type {any} */ (e)?.message || String(e);
-            }
-            this.offline = `${scope} trace error: ${String(detail).slice(0, 240)}`;
+            // Cache the raw fault so toggling the mask can re-render an
+            // already-shown error in the same frame instead of leaking the
+            // Shown text until the next poll round.
+            this._offlineFault = {
+              scope: (this.remote || !isLoopbackOrigin(this.baseUrl)) ? "Remote" : "Local",
+              httpStatus: /** @type {any} */ (e)?.httpStatus,
+              message: /** @type {any} */ (e)?.message || String(e),
+              extraHost: nonLoopbackGatewayHost(this.effectiveGatewayBaseUrl?.() || this.baseUrl),
+              remote: this.remote,
+            };
+            this.offline = this._formatTraceOffline(this._offlineFault);
             this._stageRenderError = null;
             this._requestsRenderError = null;
             this.loaded = false;
@@ -1016,6 +1020,82 @@ export const gatewayMethods = {
     if (!this._closed) {
       try { cx?.notify?.(); } catch (_) {}
     }
+  },
+
+  /**
+   * Format either stored fault using the current mask and the original target.
+   * @param {{ scope: string, httpStatus?: number, message: string, extraHost: string, remote: string | null }
+   *   | { kind: "unreachable", invalid: boolean, baseUrl: string }} f
+   */
+  _formatTraceOffline(f) {
+    if ("kind" in f) {
+      // Retry/start unreachable cards carry their redaction context (target,
+      // config validity) so the mask toggle re-renders them under the CURRENT
+      // state instead of freezing the string generated at fault time.
+      if (f.invalid) return "Invalid gateway configuration";
+      return (this.masked && !isLoopbackOrigin(f.baseUrl))
+        ? "Magpie gateway unreachable"
+        : `Magpie gateway unreachable (${f.baseUrl})`;
+    }
+    let detail;
+    if (this.masked) {
+      if (Number.isInteger(f.httpStatus)) {
+        detail = `HTTP ${f.httpStatus}${HTTP_REASONS[f.httpStatus] ? ` ${HTTP_REASONS[f.httpStatus]}` : ""}`;
+      } else {
+        detail = redactDiagnosticText(f.message, f.remote ? [f.extraHost, f.remote] : f.extraHost);
+      }
+    } else {
+      detail = f.message;
+    }
+    return `${f.scope} trace error: ${String(detail).slice(0, 240)}`;
+  },
+
+  applyOfflineMask() {
+    // A stale fault must never overwrite a newer demo or non-fault state.
+    if (!this._offlineFault || this.demo || !this.offline) return;
+    this.offline = this._formatTraceOffline(this._offlineFault);
+  },
+
+  loadMaskedPrefs() {
+    try {
+      const v = typeof localStorage !== "undefined" ? localStorage.getItem("routing.masked") : null;
+      if (v === "false" || v === "0") this.masked = false;
+      else if (v === "true" || v === "1") this.masked = true;
+    } catch (_) { /* ignore storage errors */ }
+  },
+
+  saveMaskedPrefs() {
+    if (this.demo) return;
+    this._maskSaveFailed = false;
+    const gen = ++this._maskSaveGen;
+    const failSave = () => {
+      // Stale callbacks from an older save must never overwrite a newer state.
+      if (this._maskSaveGen !== gen || this._closed || this.demo) return;
+      this._maskSaveFailed = true;
+      try { this.notifyRoot(null); } catch (_) {}
+    };
+    try {
+      if (typeof localStorage !== "undefined") {
+        localStorage.setItem("routing.masked", this.masked ? "true" : "false");
+        // setItem only updates the in-memory cache; flush() rejects when the
+        // background disk write fails. Surface that so the user knows the
+        // preference will not survive a restart — without showing error text.
+        if (typeof localStorage.flush === "function") {
+          const pending = localStorage.flush();
+          if (pending && typeof pending.then === "function") pending.then(() => {}, failSave);
+        }
+      }
+    } catch (_) {
+      failSave();
+    }
+  },
+
+  toggleMasked(cx) {
+    this.masked = !this.masked;
+    // Re-render an already-shown trace fault under the new mask in this frame.
+    this.applyOfflineMask();
+    this.saveMaskedPrefs();
+    this.notifyAll(cx);
   },
 
   async runMagpieCli(args, timeout = 12000) {
@@ -1767,9 +1847,11 @@ export const gatewayMethods = {
     const startEpoch = this.targetEpoch;
     const startOkSeq = this.traceOkSeq;
     const prevOffline = this.offline;
+    const prevFault = this._offlineFault;
     const prevFails = this.failCount || 0;
     this.startGatewayError = null;
     this.failCount = 0;
+    this._offlineFault = null;
     this.offline = "Connecting to Magpie…";
     this._stageRenderError = null;
     this._requestsRenderError = null;
@@ -1800,6 +1882,9 @@ export const gatewayMethods = {
             this.configError = false;
             this._diskConfigCorrupt = false;
             this.demo = true;
+            // Same demo-entry default as initTarget: the fixture decides the
+            // mask once it parses, never the remembered preference.
+            this.masked = true;
             this._livePolling = false;
             this._quotaPolling = false;
             this._bootPollingRequested = false;
@@ -1862,14 +1947,23 @@ export const gatewayMethods = {
     }
     if (!this.loaded && this.offline === "Connecting to Magpie…" && this.traceOkSeq === activeOkSeq) {
       this.failCount = moved ? 1 : Math.max(prevFails, 1);
-      const unreachableMsg = (this.configError || !parseDirectGatewayUrl(this.baseUrl).ok)
-        ? "Invalid gateway configuration"
-        : (this.masked && !isLoopbackOrigin(this.baseUrl))
-          ? "Magpie gateway unreachable"
-          : `Magpie gateway unreachable (${this.baseUrl})`;
-      this.offline = (!moved && prevOffline && prevOffline !== "Connecting to Magpie…")
-        ? prevOffline
-        : unreachableMsg;
+      const restorePrev = !moved && Boolean(prevOffline) && prevOffline !== "Connecting to Magpie…";
+      if (restorePrev && prevFault) {
+        // Re-render the cached fault under the CURRENT mask: the toggle may
+        // have flipped while this retry was in flight, and the old string
+        // could be raw text the user has since masked.
+        this._offlineFault = prevFault;
+        this.offline = this._formatTraceOffline(prevFault);
+      } else if (restorePrev) {
+        this.offline = prevOffline;
+      } else {
+        this._offlineFault = {
+          kind: "unreachable",
+          invalid: Boolean(this.configError) || !parseDirectGatewayUrl(this.baseUrl).ok,
+          baseUrl: this.baseUrl,
+        };
+        this.offline = this._formatTraceOffline(this._offlineFault);
+      }
       if (!this._closed) {
         try { cx?.notify?.(); } catch (_) {}
       }
@@ -1967,9 +2061,8 @@ export const gatewayMethods = {
       }
       if (!this.loaded && this.offline === "Connecting to Magpie…") {
         this.failCount = Math.max(this.failCount || 0, 1);
-        this.offline = (this.masked && !isLoopbackOrigin(this.baseUrl))
-          ? "Magpie gateway unreachable"
-          : `Magpie gateway unreachable (${this.baseUrl})`;
+        this._offlineFault = { kind: "unreachable", invalid: false, baseUrl: this.baseUrl };
+        this.offline = this._formatTraceOffline(this._offlineFault);
       }
       this.startGatewayError = { kind: "pending" };
       return false;

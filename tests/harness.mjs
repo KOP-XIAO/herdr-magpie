@@ -95,7 +95,7 @@ function recorder(label, seed) {
         // ones the frame actually asked for, and border_color the ring's.
         if (["opacity", "cursor_pointer", "text_color", "bg", "tooltip", "on_hover", "on_click",
           "on_mouse_down", "on_mouse_up", "on_window_mouse_up", "on_size_change", "on_key_down", "track_focus",
-          "pt", "pb", "ml", "track_scroll", "flex_none", "overflow_y_scroll", "font_semibold",
+          "pt", "pb", "pl", "ml", "gap", "track_scroll", "flex_none", "overflow_y_scroll", "font_semibold",
           "text_size", "font_medium", "font_family", "border", "rounded", "hover",
           "size", "left", "right", "top", "bottom", "h", "w", "min_w", "max_w", "min_h", "max_h", "flex_shrink", "border_color", "loop", "transition"].includes(k)) {
           // loop("opacity", {from,to}) keeps the whole spec, so a breathing

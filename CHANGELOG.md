@@ -9,6 +9,17 @@ together at one version.
 
 ## [Unreleased]
 
+## [0.16.13] - 2026-12-11
+
+### Changed
+
+- The routing panel remembers your Masked/Shown choice across reloads and updates. A fresh install still starts masked. Request stats and detail metrics now use the same monospace digits as the timestamp. Thanks to @KOP-XIAO for [PR #19](https://github.com/dorokuma/herdr-magpie/pull/19).
+
+### Fixed
+
+- Switching to Masked immediately hides sensitive details in an existing connection error, including after a failed Retry. If the preference cannot be saved, the panel keeps the current choice for this session and shows a warning. Demo mode uses its own visibility setting and never changes your saved preference.
+- In-flight request rows now fit the token counts to the space left after the phase label, spacer and elapsed time, so narrow panels truncate the counts without clipping the last digit or ellipsis.
+
 ## [0.16.12] - 2026-12-11
 
 ### Added

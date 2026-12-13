@@ -12352,3 +12352,222 @@ test("regression: seat identity never borrows a foreign quota, key kinds are API
   assert.ok(fallbackBadge, "the try row still renders a badge without its own snapshot");
   assert.deepEqual(texts(fallbackBadge), ["Team"], "seat resolution fills in when no snapshot exists");
 });
+
+test("PR19-1: toggling back to Masked re-renders an already-shown trace fault in the same frame", async () => {
+  // A Shown-state poll fault caches raw diagnostics; switching back to Masked
+  // must re-mask the existing error text immediately, without waiting for the
+  // next poll round.
+  const m = await loadMod({ exec: async () => ({ code: 60, stdout: "", stderr: "Could not resolve: dns-a.corp.internal; connect to 2001:db8::dead:beef port 8443" }) });
+  m.cx.sleep = (ms) => (ms >= 4000 ? new Promise(() => {}) : Promise.resolve());
+  const o = m.make({ configReady: true, baseUrl: "https://edge-gw.corp.internal:8443", explicitBaseUrl: true, masked: false });
+  const pollP = o.poll(m.cx);
+  await flushMicrotasks(6);
+  assert.match(o.offline, /corp\.internal/, "the Shown fault keeps the raw diagnostic until the mask changes");
+  const redrawsBefore = m.cx.redraws;
+  o.toggleMasked(m.cx);
+  assert.equal(o.masked, true, "toggle flips the session mask");
+  assert.ok(m.cx.redraws > redrawsBefore, "the toggle repaints in the same frame");
+  assert.match(o.offline, /\[redacted-host\]/, "switching to Masked re-masks the cached fault immediately");
+  assert.doesNotMatch(o.offline, /corp\.internal/, "no raw host leaks after toggling back to Masked");
+  o.close();
+  await pollP;
+});
+
+test("PR19-2: demo.json errors stay masked on the real demo entry even when Shown is remembered", async () => {
+  // The remembered Shown preference must never unmask the real demo entry
+  // (initTarget with demo:true): demo adoption brings its own safe defaults,
+  // the demo stays preference-silent, and a normal reload still restores Shown.
+  const demoHome = tmpdir("pr19-demo-shown");
+  fs.mkdirSync(path.join(demoHome, "mods/routing"), { recursive: true });
+  fs.writeFileSync(path.join(demoHome, "mods/routing/config.json"), '{"demo":true}\n');
+  fs.copyFileSync(path.join(ROOT, "mods/routing/demo.json"), path.join(demoHome, "mods/routing/demo.json"));
+  const st = storage(new Map([["routing.masked", "false"]]));
+  const m = await loadMod({ home: demoHome, store: st });
+  const origRead = m.env.readTextFile;
+  m.env.readTextFile = async (p) => {
+    if (String(p).endsWith("demo.json")) throw new Error("EACCES opening C:\\Users\\John Doe\\demo.json");
+    return origRead(p);
+  };
+  const o = m.make();
+  await o.initTarget(m.cx);
+  assert.equal(o.demo, true, "the real demo entry runs through initTarget");
+  assert.equal(o.masked, true, "the demo entry adopts its own masked default instead of the remembered Shown");
+  assert.equal(st.data.get("routing.masked"), "false", "entering demo never rewrites the stored preference");
+  assert.match(o.offline, /^demo\.json: /);
+  assert.doesNotMatch(o.offline, /John Doe/, "demo.json errors never leak raw paths under a remembered Shown");
+  assert.ok(o.offline.includes("C:\\Users\\[redacted]\\demo.json"), o.offline);
+  // The rendered UI shows the demo's own safe state from the first frame.
+  const toggle = find(o.render(m.cx), "toggle-masked");
+  assert.ok(texts(toggle).includes("Masked"), "the failed demo renders the Masked default");
+  // Demo stays preference-silent: toggling writes zero storage.
+  o.toggleMasked(m.cx);
+  assert.equal(st.data.get("routing.masked"), "false", "demo toggle writes zero preferences");
+  assert.ok(!o._maskSaveFailed, "demo save path stays quiet");
+  // A legitimate fixture with masked:false still displays unmasked by design.
+  const demoHome2 = tmpdir("pr19-demo-unmasked");
+  fs.mkdirSync(path.join(demoHome2, "mods/routing"), { recursive: true });
+  fs.writeFileSync(path.join(demoHome2, "mods/routing/config.json"), '{"demo":true}\n');
+  fs.writeFileSync(path.join(demoHome2, "mods/routing/demo.json"), '{"masked": false}');
+  const m2 = await loadMod({ home: demoHome2, store: storage(new Map([["routing.masked", "false"]])) });
+  const o2 = m2.make();
+  await o2.initTarget(m2.cx);
+  assert.equal(o2.loaded, true, "a valid demo fixture loads");
+  assert.equal(o2.masked, false, "a legitimate fixture with masked:false displays by design");
+  o2.close();
+  // A normal (non-demo) reload restores the remembered Shown.
+  const mNorm = await loadMod({ home: ROOT, store: st });
+  assert.equal(mNorm.make().masked, false, "normal reload restores the remembered Shown");
+  o.close();
+});
+
+test("PR19-3: masked preference save failures surface visibly without leaking, stale flush callbacks cannot overwrite", async () => {
+  // Async persistence rejection (localStorage.flush) -> visible warning,
+  // error content never shown.
+  const st = storage(new Map([["routing.masked", "false"]]));
+  const persist = deferred();
+  st.flush = async () => { await persist.promise; throw new Error("synthetic-persist-error"); };
+  const home = tmpdir("mask-warning");
+  const m = await loadMod({ home, store: st });
+  const o = m.make({ configReady: true, configError: true, offline: "Invalid gateway configuration" });
+  const button = () => find(o.render(m.cx), "toggle-masked");
+  assert.ok(texts(button()).includes("Shown"));
+  button().__node.args.on_click({}, m.cx);
+  assert.equal(st.data.get("routing.masked"), "true", "setItem updates the cache before the disk write settles");
+  const redrawsBeforeFailure = m.cx.redraws;
+  persist.resolve();
+  await flushMicrotasks();
+  const toggle = button(), label = texts(toggle).join(" "), tip = toggle.__node.args.tooltip;
+  assert.match(label, /Masked.*not saved/i, "flush rejection is surfaced instead of staying silent");
+  assert.match(tip, /not saved/i);
+  assert.doesNotMatch(label + " " + tip, /synthetic-persist-error/);
+  assert.ok(m.cx.redraws > redrawsBeforeFailure, "late failure wakes the root without another click");
+
+  // Retry adopts a repaired demo config in the same panel. Demo has nothing to save.
+  const dir = path.join(home, "mods/routing");
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, "config.json"), '{"demo":true}');
+  fs.writeFileSync(path.join(dir, "demo.json"), '{}');
+  assert.equal(await o.retryGateway(m.cx), true);
+  assert.equal(o.demo, true);
+  const demoToggle = button();
+  assert.doesNotMatch(texts(demoToggle).join(" ") + " " + demoToggle.__node.args.tooltip, /not saved/i,
+    "demo must not inherit the live save warning");
+  o.close();
+
+  // Synchronous setItem throw -> immediate warning in the same frame.
+  const st2 = storage();
+  st2.setItem = () => { throw new Error("QuotaExceededError"); };
+  const m2 = await loadMod({ home: ROOT, store: st2 });
+  const o2 = m2.make({ loaded: true, offline: "" });
+  o2.toggleMasked(m2.cx);
+  assert.equal(o2._maskSaveFailed, true, "sync setItem failure is surfaced immediately");
+  o2.close();
+
+  // A successful save stays quiet, and a stale rejection from an older save
+  // can never re-flag a newer successful save.
+  const st3 = storage();
+  let rejectFirst;
+  const firstPromise = new Promise((_res, rej) => { rejectFirst = rej; });
+  let flushCalls = 0;
+  st3.flush = () => { flushCalls += 1; return flushCalls === 1 ? firstPromise : Promise.resolve(); };
+  const m3 = await loadMod({ home: ROOT, store: st3 });
+  const o3 = m3.make({ loaded: true, offline: "" });
+  o3.toggleMasked(m3.cx);
+  o3.toggleMasked(m3.cx);
+  await flushMicrotasks();
+  assert.equal(st3.data.get("routing.masked"), "true", "the latest state was saved");
+  rejectFirst(new Error("stale write failed"));
+  await flushMicrotasks();
+  assert.doesNotMatch(texts(find(o3.render(m3.cx), "toggle-masked")).join(" "), /not saved/i);
+  st3.flush = () => Promise.reject(new Error("late failure after close"));
+  o3.toggleMasked(m3.cx);
+  o3.close();
+  const redrawsAtClose = m3.cx.redraws;
+  await flushMicrotasks();
+  assert.equal(m3.cx.redraws, redrawsAtClose, "late rejection must not repaint a closed panel");
+});
+
+test("PR19-4: active streaming meta fits the mono width it actually renders with", async () => {
+  const m = await loadMod({
+    home: ROOT,
+    window: () => ({ platform: "linux", visible: true }),
+    layout: () => ({ id: "root", children: [{ id: "routing", hidden: false, content: { mod: "routing" } }] }),
+  });
+  const o = m.make({ loaded: true, offline: "" });
+  const now = Date.now();
+  o.routes.set(3, {
+    id: 3, agent: "codex", model: "codex/gpt-6.2-sol", served: "codex/gpt-6.2-sol",
+    time: new Date(now - 31400).toISOString(), done: false,
+    firstReasoning: 800, firstText: 3200, estTok: 4063, bytes: 557988,
+    prompt: { tokens: 146304 }, tries: [{ id: "codex", name: "Codex", done: false }],
+  });
+  // Sum the actual row's children, gaps, and padding, including the flexible
+  // spacer's minimum. Reusing the fitter's budget would hide an omitted child.
+  o.size = { width: 200, height: 600 };
+  const line = find(o.render(m.cx), "req-row-3").__node.kids[1].__node;
+  const [group, spacer, stat] = line.kids;
+  const [phase, meta] = texts(group);
+  const rowInnerW = o.geometry().W + 10;
+  const fixedW = line.args.pl + (line.kids.length - 1) * line.args.gap + spacer.__node.args.min_w
+    + o.timeTextW(texts(stat)[0]) + o.estTextW(phase, group.__node.kids[0].__node.args.text_size, true)
+    + (group.__node.kids.length - 1) * group.__node.args.gap;
+  assert.equal(phase, "Streaming");
+  assert.ok(meta?.endsWith("\u2026"), "meta truncates to the mono budget instead of overflowing");
+  assert.ok(fixedW + o.timeTextW(meta) <= rowInnerW,
+    `streaming meta uses ${o.timeTextW(meta)}px but the whole row leaves ${rowInnerW - fixedW}px`);
+  // Wider rows keep the full text verbatim (existing behavior preserved).
+  o.size = { width: 246, height: 600 };
+  const wide = texts(find(o.render(m.cx), "req-row-3").__node.kids[1]);
+  assert.ok(wide.includes("· 146k in · ~4.1k out"), "W=246 keeps the full meta verbatim");
+});
+
+test("PR19-5: retry unreachable cards and restored trace faults follow the current privacy mask", async () => {
+  // A reachable non-loopback target whose Retry exhausts: the card must
+  // re-render under the CURRENT mask, not the string frozen at fault time.
+  const m = await loadMod({
+    exec: async (_cmd, args = []) => {
+      const joined = args.join(" ");
+      if (joined.includes("/v1/magpie/trace")) return { code: 60, stdout: "", stderr: "connect refused" };
+      return { code: 0, stdout: JSON.stringify({ data: [] }) };
+    },
+  });
+  const o = m.make({ configReady: true, baseUrl: "https://edge-gw.corp.internal:8443", explicitBaseUrl: true, masked: false });
+  await o.retryGateway(m.cx);
+  assert.equal(o.offline, "Magpie gateway unreachable (https://edge-gw.corp.internal:8443)", "the Shown retry card shows the target");
+  let shown = texts(o.render(m.cx)).join(" ");
+  assert.ok(shown.includes("edge-gw.corp.internal"), "the unmasked card renders the target address");
+  o.toggleMasked(m.cx);
+  assert.equal(o.offline, "Magpie gateway unreachable", "switching to Masked re-renders the retry card without the address");
+  shown = texts(o.render(m.cx)).join(" ");
+  assert.ok(!shown.includes("corp.internal"), "no raw target leaks after toggling to Masked");
+  o.close();
+
+  // A restored trace fault re-renders under the mask CURRENT at restore time,
+  // even when the user flipped the toggle while the Retry was in flight.
+  const gate = deferred();
+  const m2 = await loadMod({
+    exec: async (_cmd, args = []) => {
+      const joined = args.join(" ");
+      if (joined.includes("/v1/magpie/trace")) return gate.promise;
+      return { code: 0, stdout: JSON.stringify({ data: [] }) };
+    },
+  });
+  const o2 = m2.make({
+    configReady: true, baseUrl: "https://edge-gw.corp.internal:8443", explicitBaseUrl: true, masked: false,
+    loaded: false, failCount: 3,
+    offline: "Remote trace error: Could not resolve: dns-a.corp.internal; connect to 2001:db8::dead:beef",
+    _offlineFault: {
+      scope: "Remote", httpStatus: undefined,
+      message: "Could not resolve: dns-a.corp.internal; connect to 2001:db8::dead:beef",
+      extraHost: "edge-gw.corp.internal", remote: null,
+    },
+  });
+  const p = o2.retryGateway(m2.cx);
+  await flushMicrotasks(8);
+  o2.toggleMasked(m2.cx); // flip to Masked while the retry's trace is parked
+  gate.resolve({ code: 60, stdout: "", stderr: "connect refused" });
+  await p;
+  assert.match(o2.offline, /\[redacted-host\]/, "the restored fault re-renders redacted");
+  assert.doesNotMatch(o2.offline, /corp\.internal|dead:beef/, "the mid-retry Masked flip hides the restored raw diagnostic");
+  o2.close();
+});

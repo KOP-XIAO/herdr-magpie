@@ -9,6 +9,10 @@ import {
   fmtRouteTime, elapsedSinceIso, redactDiagnosticText, nonLoopbackGatewayHost, nonLoopbackProviderHost,
   KIND_SHORT_LABELS, planTierSpec, renderPlanBadge,
 } from "./utils.js";
+
+const LIVE_ROW_GAP = 5;
+const LIVE_STAT_SPACER_MIN = 6;
+
 // The display label a kind filter carries: a known kind's short label, else
 // the raw kind text with its original casing preserved (never the lowercased
 // filter key), so #clear-filter shows what the chip itself draws.
@@ -273,6 +277,7 @@ function formatRouteDiagnostic(app, r, state, phases) {
 function renderExpandedDetail(app, r, state) {
   const { t, pal, sf, rowInnerW, src, modelLabel, metrics, detailRuleText, detailRuleTooltip, fromChild = false } = state;
   const detailBarW = Math.max(120, Math.round(rowInnerW - 22));
+  const tf = typeof app.timeFontSpec === "function" ? app.timeFontSpec() : { family: "JetBrains Mono", size: 9.5 };
   const copied = app._copiedRouteId === r.id;
 
   /** @type {any} */
@@ -298,19 +303,19 @@ function renderExpandedDetail(app, r, state) {
       .child(h_flex().items_center().justify_between().text_size(9.5).min_w(0).gap(6)
         .child(div().font_semibold().text_color(t.foreground).flex_none().child(pWin > 0 ? "Context" : "Prompt"))
         .child(h_flex().items_center().justify_end().flex_1().min_w(0).overflow_hidden()
-          .child(div().text_color(t.dim).min_w(0).truncate().child(pWin > 0
+          .child(div().text_color(t.dim).min_w(0).truncate().font_family(tf.family).child(pWin > 0
             ? `${app.fmtTok(pTok)} / ${app.fmtTok(pWin)}`
             : app.fmtTok(pTok)))
           .when(pPct != null, el => el
-            .child(div().text_color(t.dim).flex_none().child(" · "))
-            .child(div().text_color(pCol).font_semibold().flex_none().child(`${pPct}%`)))
+            .child(div().text_color(t.dim).flex_none().font_family(tf.family).child(" · "))
+            .child(div().text_color(pCol).font_semibold().flex_none().font_family(tf.family).child(`${pPct}%`)))
           .when(showTurns, el => el
-            .child(div().text_color(t.dim).flex_none().child(` · ${r.prompt.turns}t`)))))
+            .child(div().text_color(t.dim).flex_none().font_family(tf.family).child(` · ${r.prompt.turns}t`)))))
       .when(Boolean(barEl), (el) => el.child(barEl))
       .when(topLegend.length > 0, (el) => el.child(h_flex().gap(8).items_center().flex_wrap()
         .children(topLegend.map((lg) => h_flex().gap(3).items_center().text_size(8.5).text_color(t.dim)
           .child(div().size(5).rounded(2.5).bg(lg.color).flex_none())
-          .child(`${lg.kind} ${lg.pct}%`)))));
+          .child(div().font_family(tf.family).child(`${lg.kind} ${lg.pct}%`))))));
   }
 
   /** @type {any} */
@@ -323,12 +328,12 @@ function renderExpandedDetail(app, r, state) {
     timingBlock = v_flex().gap(4).mt(2).pt(5).border_t(1).border_color(t.border)
       .child(h_flex().items_center().justify_between().text_size(9.5).min_w(0).gap(6)
         .child(div().font_semibold().text_color(t.foreground).flex_none().child("Timing"))
-        .child(div().text_color(t.dim).flex_none().child(`${app.fmtMs(Math.round(r.ms))} total`)))
+        .child(div().text_color(t.dim).flex_none().font_family(tf.family).child(`${app.fmtMs(Math.round(r.ms))} total`)))
       .when(Boolean(tBar), (el) => el.child(tBar))
       .child(h_flex().gap(8).items_center().flex_wrap()
         .children(phases.map((p) => h_flex().gap(3).items_center().text_size(8.5).text_color(t.dim)
           .child(div().size(5).rounded(2.5).bg(p.color).flex_none())
-          .child(`${p.label} ${app.fmtMs(p.ms)}`))));
+          .child(div().font_family(tf.family).child(`${p.label} ${app.fmtMs(p.ms)}`)))));
   }
 
   const bList = [];
@@ -536,13 +541,13 @@ function renderExpandedDetail(app, r, state) {
     const tCol = !tr.done ? pal.pulse : tFail ? pal.err : pal.okDot;
     const tStat = !tr.done ? "active" : `${tr.status || "ok"}${tr.ms ? ` · ${app.fmtMs(tr.ms)}` : ""}`;
     return h_flex().gap(5).items_center().text_size(9.5).min_w(0)
-      .child(div().text_color(t.dim).flex_none().child(`#${idx + 1}`))
+      .child(div().text_color(t.dim).flex_none().font_family(tf.family).child(`#${idx + 1}`))
       .child(div().size(4).rounded(2).bg(tCol).flex_none())
       .child(div().text_color(t.foreground).truncate().min_w(0).when(!showTryPlan, el => el.flex_1()).child(tName))
       .when(showTryPlan, el => el
         .child(renderPlanBadge(/** @type {any} */ (tryPlanSpec), { mini: true, id: `detail-try-plan-${r.id}-${idx}` }))
         .child(div().flex_1().min_w(4)))
-      .child(div().text_color(tFail ? pal.err : t.dim).flex_none().child(tStat));
+      .child(div().text_color(tFail ? pal.err : t.dim).flex_none().font_family(tf.family).child(tStat));
   });
   const diagFooter = (diagBadges || tryRows.length)
     ? v_flex().gap(3)
@@ -606,7 +611,7 @@ function renderExpandedDetail(app, r, state) {
           }
         })
         .child(copied ? "Copied" : "Copy")))
-    .when(Boolean(metrics), el => el.child(div().text_size(9.5).text_color(t.dim).min_w(0).truncate().child(metrics)))
+    .when(Boolean(metrics), el => el.child(div().id(`detail-metrics-${r.id}`).font_family(tf.family).text_size(9.5).text_color(t.dim).min_w(0).truncate().child(metrics)))
     .when(Boolean(detailRuleText), el => el.child(div().id(`detail-rule-${r.id}`).text_size(8.5).text_color(t.dim).min_w(0).truncate()
       .when(Boolean(detailRuleTooltip), rEl => rEl.tooltip(detailRuleTooltip))
       .child(detailRuleText)))
@@ -717,7 +722,7 @@ export const requestMethods = {
         + kindChipW
         + (showSrcBar && kindChipLabel ? 3 : 0);
     const line2AvailW = Math.max(76, Math.max(100, rowInnerW - plW) - srcTagW);
-    const statW = this.estTextW(base.statDone, 10, false);
+    const statW = typeof this.timeTextW === "function" ? this.timeTextW(base.statDone) : this.estTextW(base.statDone, 10, false);
     const remShown = (!masked && base.shown) ? (line2AvailW - statW - 8) : 0;
     const shownDoneTxt = remShown >= 28 ? this.fitText(base.shown, 10, Math.min(120, remShown), false) : "";
     const rowSrcTip = masked
@@ -839,11 +844,11 @@ export const requestMethods = {
         : src.kindLabel;
       const kindChipW = kindChipLabel ? Math.min(kindMaxW, this.estTextW(kindChipLabel, 8.5, true) + 11) : 0;
       const srcTagW = (!showSrcBar && !kindChipLabel) ? 0
-        : 5 + (showSrcBar ? (srcFilteredRow ? 8 : 7) : 0)
+        : LIVE_ROW_GAP + (showSrcBar ? (srcFilteredRow ? 8 : 7) : 0)
           + kindChipW
           + (showSrcBar && kindChipLabel ? 3 : 0);
       const line2AvailW = Math.max(76, line2W - srcTagW);
-      const statW = this.estTextW(stat, 10, false);
+      const statW = typeof this.timeTextW === "function" ? this.timeTextW(stat) : this.estTextW(stat, 10, false);
       const fbRem = line2AvailW - statW - 14;
       const fbPreferModelOnly = Boolean(group && cleanModel && group !== cleanModel
         && fbRem - hdr.groupPrefixW < Math.min(this.estTextW(cleanModel, 9.5, false), 26));
@@ -864,12 +869,35 @@ export const requestMethods = {
       if (!this.masked && liveBase.shown) activeMetaParts.push(liveBase.shown);
       const activeMetaRaw = activeMetaParts.length ? `· ${activeMetaParts.join(" · ")}` : "";
 
-      const activeLeftW = Math.max(0, line2AvailW - statW - 10);
+      const activeLeftW = Math.max(0, line2AvailW - statW - 2 * LIVE_ROW_GAP - LIVE_STAT_SPACER_MIN);
       const phaseW = activePhase ? this.estTextW(activePhase, 10, true) : 0;
       showPhase = !fallbackBadge && activeLeftW >= phaseW;
-      const activeMetaBudget = showPhase ? (activeLeftW - phaseW - 4) : 0;
-      activeMetaTxt = (activeMetaRaw && activeMetaBudget >= 24)
-        ? this.fitText(activeMetaRaw, 10, activeMetaBudget, false) : "";
+      // The meta renders in the timestamp mono font (tf below), so fit it with
+      // the same mono metric — never the proportional fitText cache.
+      const activeMetaBudget = showPhase ? Math.max(0, activeLeftW - phaseW - 4) : 0;
+      if (activeMetaRaw && activeMetaBudget >= 24) {
+        const wMono = typeof this.timeTextW === "function"
+          ? (/** @param {string} s */ (s) => this.timeTextW(s))
+          : (/** @param {string} s */ (s) => this.estTextW(s, 10, false));
+        let txt = activeMetaRaw;
+        if (wMono(txt) > activeMetaBudget) {
+          const ell = "\u2026";
+          if (wMono(ell) <= activeMetaBudget) {
+            let lo = 0, hi = activeMetaRaw.length;
+            while (hi - lo > 1) {
+              const mid = (lo + hi) >> 1;
+              if (wMono(`${activeMetaRaw.slice(0, mid)}${ell}`) <= activeMetaBudget) lo = mid; else hi = mid;
+            }
+            if (lo > 0 && activeMetaRaw.charCodeAt(lo - 1) >= 0xd800 && activeMetaRaw.charCodeAt(lo - 1) <= 0xdbff) lo -= 1;
+            txt = lo > 0 ? `${activeMetaRaw.slice(0, lo)}${ell}` : "";
+          } else {
+            txt = "";
+          }
+        }
+        activeMetaTxt = txt;
+      } else {
+        activeMetaTxt = "";
+      }
 
       rowSrcTip = this.masked
         ? `${src.isSession ? "Session" : "Conversation"} (${srcFilteredRow ? "click to clear filter" : "click to filter"})`
@@ -959,11 +987,11 @@ export const requestMethods = {
         .child(div().id(`req-time-${r.id}`).font_family(tf.family).text_size(tf.size).text_color(t.dim).flex_none().whitespace_nowrap().child(time)))
       .when(r.done, el => el.child(h_flex().items_center().gap(5).pl(plW).min_w(0).overflow_hidden()
         .when(Boolean(rowSrcBadges), row => row.child(rowSrcBadges))
-        .child(div().text_size(10).text_color(failed ? pal.err : t.dim).min_w(0).truncate().child(stat))
+        .child(div().id(`req-stat-${r.id}`).font_family(tf.family).text_size(tf.size).text_color(failed ? pal.err : t.dim).min_w(0).truncate().child(stat))
         .when(Boolean(shownDoneTxt), row => row
           .child(div().flex_1().min_w(4))
           .child(div().text_size(10).text_color(t.dim).flex_none().whitespace_nowrap().child(shownDoneTxt)))))
-      .when(!r.done, el => el.child(h_flex().items_center().gap(5).pl(plW).min_w(0).overflow_hidden()
+      .when(!r.done, el => el.child(h_flex().items_center().gap(LIVE_ROW_GAP).pl(plW).min_w(0).overflow_hidden()
         .when(Boolean(rowSrcBadges), row => row.child(rowSrcBadges))
         .when(Boolean(fallbackBadge), row => row.child(
           div().px(4).py(1).rounded(5).flex_none()
@@ -975,9 +1003,9 @@ export const requestMethods = {
         .when(showPhase, row => row.child(h_flex().items_center().gap(4).min_w(0).overflow_hidden()
           .child(div().text_size(10).font_medium().text_color(pal.warn).flex_none().whitespace_nowrap().child(activePhase))
           .when(Boolean(activeMetaTxt), meta => meta.child(
-            div().text_size(10).text_color(t.dim).flex_none().whitespace_nowrap().child(activeMetaTxt)))))
-        .child(div().flex_1().min_w(6))
-        .child(div().text_size(10).text_color(t.dim).flex_none().whitespace_nowrap().child(stat))))
+            div().font_family(tf.family).text_size(tf.size).text_color(t.dim).flex_none().whitespace_nowrap().child(activeMetaTxt)))))
+        .child(div().flex_1().min_w(LIVE_STAT_SPACER_MIN))
+        .child(div().id(`req-stat-${r.id}`).font_family(tf.family).text_size(tf.size).text_color(t.dim).flex_none().whitespace_nowrap().child(stat))))
       .when(Boolean(detailBlock), el => el.child(detailBlock));
   },
 };
