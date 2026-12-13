@@ -9,6 +9,24 @@ together at one version.
 
 ## [Unreleased]
 
+## [0.16.14] - 2026-12-13
+
+### Performance
+
+- Skipped idle full-panel redraws and redundant usage fetches in `applyTraceSnapshot()`, narrowed the per-second elapsed-time repaints in `_stepFrame` to the requests view without suppressing Stage animation frames, removed the unused `wantsBackgroundPolling()`, and guarded `LruMap.set` against non-positive capacities.
+
+### Changed
+
+- Synced `README.md` and `README.zh-CN.md` with Masked persistence, the four-period usage footer, and the Shown-mode plan / `API` badges, and aligned the `Makefile` `check` / `release-check` targets.
+
+### Fixed
+
+- Hardened Masked redaction across diagnostics, display labels, popovers, `#clear-filter`, Stage pills and hovers, quota alerts and logs, and updater errors — covering Google `AIza` keys, `Authorization` schemes, `x_api_key` / `goog-api-key` in colon, equals and JSON forms, non-HTTP URL schemes, `/root/` and `/users/` paths, and private bare hostnames — while keeping real model names like `gemini-2.5-pro` and `gpt-4.turbo` intact.
+- Hardened quota parsing and bounds: finite percentages clamp to `[0, 100]`, non-finite readings are treated as an unknown third state (`null` / `—`), mixed unknown/zero windows no longer falsely mark accounts exhausted, prototype-free maps (`accountOrder`, `groupQuotaEntries`, `WIN_SPAN_WORDS`) stay on `Object.create(null)`, `resetsAt` ordering is chronological, and alias grouping merges balance rows only when neither side names a user, and `planTierSpec` / formatter boundaries are tightened.
+- Resolved lifecycle and UI races: `retryGateway()` recovery and gate release, `raceWithTimeout` cleanup on `close()`, `loadDemo()` / `switchTarget()` state retirement, `handleGatewayEscape()` pending-delete ordering, `pollQuota()` post-resume backoff, NTP clock-rollback clamps, pre-midnight stale-day usage replacement, off-screen drag-reorder preservation, live-zoom `stageWidth()`, the narrow `#quota-hover-card` layout, and `tabs-routing` wheel direction and stray mouse-up handling.
+- Hardened `install.sh`, `mods/routing/updater.js`, `scripts/release-check.sh`, and `scripts/windows-offline-gate.mjs`: archive path-traversal and symlink/hardlink rejection, split signal traps (`EXIT` / `INT` / `TERM`), HTTPS-only curls with retries, dev-artifact exclusion on local clone installs, strict zero-skip TAP enforcement, and clean Windows PowerShell 5.1 `PSModulePath` handling on `windows-latest`.
+- Thanks to @KOP-XIAO for [PR #20](https://github.com/dorokuma/herdr-magpie/pull/20).
+
 ## [0.16.13] - 2026-12-11
 
 ### Changed
