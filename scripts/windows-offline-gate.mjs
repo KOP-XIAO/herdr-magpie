@@ -8,7 +8,11 @@ import { loadMod, fakeRelease, offline, sha256, tmpdir, treeFiles, treeVersion, 
 assert.equal(process.platform, "win32", "run this gate on windows-latest");
 const home = tmpdir("Windows Herdr home with spaces");
 const scratch = tmpdir("Windows offline gate");
-const env = { ...process.env, HERDR_APP_HOME: home, HERDR_MAGPIE_NO_SWITCH: "1" };
+// Strip inherited PSModulePath so pwsh 7's module paths don't break Windows PowerShell 5.1 autoloading (e.g. Get-FileHash).
+const env = Object.fromEntries(
+  Object.entries({ ...process.env, HERDR_APP_HOME: home, HERDR_MAGPIE_NO_SWITCH: "1" })
+    .filter(([key]) => key.toLowerCase() !== "psmodulepath")
+);
 const quote = (value) => "'" + String(value).replace(/'/g, "''") + "'";
 function powershell(command) {
   const r = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", command],
