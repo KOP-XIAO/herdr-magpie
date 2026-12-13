@@ -279,10 +279,13 @@ export default class Tabs extends View {
     s.acc += e.delta.y;
     const need = s.steps ? 60 : 20;
     if (Math.abs(s.acc) < need || now - s.last < 100) return;
+    // The direction is the gesture's (the accumulated sign): a throttled swipe
+    // can be released by a later event whose own delta.y is 0 or opposite.
+    const prev = s.acc > 0;
     s.acc -= Math.sign(s.acc) * need;
     s.steps++;
     s.last = now;
-    run(e.delta.y > 0 ? "tab.prev" : "tab.next");
+    run(prev ? "tab.prev" : "tab.next");
   }
 
   // The first space follows the saved layout clicks. Only a space switch
@@ -459,7 +462,9 @@ export default class Tabs extends View {
         .on_mouse_up("left", () => {
           const from = this.pressed; this.pressed = null;
           if (from && from !== c.id && shown.some(tab => tab.id === from)) run("tab.move", { id: from, index: i + 1 });
-          else run("tab.select", { id: c.id });
+          // A button released here after a press that began elsewhere (a text
+          // selection dragged out of a pane) is not a click on this tab.
+          else if (from === c.id) run("tab.select", { id: c.id });
         })
         .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); openOverlay({ mod: "menu", kind: "popup", width: 200, props: { tab: "tab", target: { id: c.id, space: space.id } } }); })
         .when(Boolean(program?.icon), el => el.child(div().flex_none().opacity(c.active ? 1 : 0.6)

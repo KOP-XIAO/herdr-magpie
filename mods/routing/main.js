@@ -79,8 +79,8 @@ class StageView extends View {
         const scheduleCx = host.rootCx();
         const retryRender = (/** @type {any} */ cx2) => {
           if (host._closed) return;
-          const notifyCx = host.rootCx(cx2);
-          try { notifyCx?.notify?.(); } catch (_) {}
+          // Any live Routing context may repaint; a stale stored root cx falls through.
+          host.notifyRoot(cx2);
         };
         try {
           scheduleCx?.timer?.after?.(0, retryRender, { owner: host });
@@ -126,8 +126,8 @@ class RequestsView extends View {
         const scheduleCx = host.rootCx();
         const retryRender = (/** @type {any} */ cx2) => {
           if (host._closed) return;
-          const notifyCx = host.rootCx(cx2);
-          try { notifyCx?.notify?.(); } catch (_) {}
+          // Any live Routing context may repaint; a stale stored root cx falls through.
+          host.notifyRoot(cx2);
         };
         try {
           scheduleCx?.timer?.after?.(0, retryRender, { owner: host });
@@ -647,6 +647,14 @@ export default class Routing extends View {
     this._menuFocus = null;
     this._pollCx = null;
     this._rootCx = null;
+    this._asyncCx = null;
+    // Deadlines armed by raceWithTimeout must not outlive the panel.
+    if (this._raceHandles) {
+      for (const h of this._raceHandles) {
+        try { /** @type {any} */ (h)?.cancel?.(); } catch (_) {}
+      }
+      this._raceHandles.clear();
+    }
     this.releaseStageEntity();
     this.releaseRequestsEntity();
     // A closed panel has no parent left to retry the inline fallbacks against.
@@ -660,6 +668,25 @@ export default class Routing extends View {
       const z = Number(typeof sObj === "function" ? sObj()?.zoom : sObj?.zoom);
       const zoom = Number.isFinite(z) && z > 0 ? z : 1;
       return this._rawPanelWidth / zoom;
+    }
+    return this.size?.width || 336;
+  }
+
+  /**
+   * Logical stage width. The #stage box reports raw window pixels once; a zoom
+   * change moves no box edge, so the logical width is re-derived from the raw
+   * size with the live zoom (as viewportWidth() does) instead of being frozen
+   * at the zoom of the last measurement. A width set directly on `this.size`
+   * after the last measurement stays authoritative.
+   */
+  stageWidth() {
+    const raw = this._rawStageWidth;
+    const atZoom = this._rawStageZoom;
+    if (raw > 0 && atZoom > 0 && Math.abs(this.size?.width - raw / atZoom) < 0.01) {
+      const sObj = /** @type {any} */ (settings);
+      const z = Number(typeof sObj === "function" ? sObj()?.zoom : sObj?.zoom);
+      const zoom = Number.isFinite(z) && z > 0 ? z : 1;
+      return raw / zoom;
     }
     return this.size?.width || 336;
   }
@@ -900,8 +927,10 @@ export default class Routing extends View {
       this.trimRoutes();
       this.recompute();
     }
-    for (const [k, t0] of this.shakes) if (now - t0 > 450) { this.shakes.delete(k); changed = true; }
-    for (const [k, t0] of this.ticks) if (now - t0 > 400) { this.ticks.delete(k); changed = true; }
+    // A wall-clock step back (NTP / VM resume) leaves t0 in the future: expire
+    // those entries too, or they would pin the frame loop and the shake offset.
+    for (const [k, t0] of this.shakes) if (now < t0 || now - t0 > 450) { this.shakes.delete(k); changed = true; }
+    for (const [k, t0] of this.ticks) if (now < t0 || now - t0 > 400) { this.ticks.delete(k); changed = true; }
     let inFlightAny = false;
     for (const r of this.routes.values()) { if (!r.done) { inFlightAny = true; break; } }
     const stageMounted = !this.offline;
@@ -1615,7 +1644,7 @@ export default class Routing extends View {
     const filtering = Boolean(this.selectedAgent || this.selectedAcct || this.selectedSource || this.selectedTag);
     /** @param {any} r */
     const matchesFilter = (r) => {
-      if (this.selectedAgent && r.agent !== this.selectedAgent) return false;
+      if (this.selectedAgent && (r.agent || FALLBACK_AGENT_KEY) !== this.selectedAgent) return false;
       if (this.selectedAcct) {
         const hit = (r.tries || []).some((/** @type {any} */ tr) =>
           tr.id === this.selectedAcct || this.seatEntry(r, tr)?.key === this.selectedAcct);
@@ -1807,10 +1836,14 @@ export default class Routing extends View {
     const { winVisible, panelVisible } = this.readVisibility(this._visCache?.panelVisible === false);
     if (!this.demo) {
       this.syncVisibility(winVisible, panelVisible);
-      if (panelVisible && this._stageDirtyOnShow && (this._stageEntity || this._requestsEntity)) {
+      if (panelVisible && this._stageDirtyOnShow && (this._stageEntity || this._requestsEntity) && !this._showFlushScheduled) {
         if (typeof this._asyncCx?.timer?.after === "function") {
           try {
+            // One pending flush at a time: every render while dirty would
+            // otherwise queue another 0ms notifyAll behind the same repaint.
+            this._showFlushScheduled = true;
             this._asyncCx.timer.after(0, (/** @type {any} */ cx3) => {
+              this._showFlushScheduled = false;
               // Force a fresh visibility read: a cached miss (up to 250ms old)
               // must not drop a repaint for a panel that is visible right now.
               if (this._closed || !this.readVisibility(true).panelVisible) return;
@@ -1819,7 +1852,7 @@ export default class Routing extends View {
               // flush keeps _stageDirtyOnShow set for the next attempt.
               if (this.notifyAll(cx3)) this._stageDirtyOnShow = false;
             });
-          } catch (_) {}
+          } catch (_) { this._showFlushScheduled = false; }
         }
       }
     }
@@ -1997,10 +2030,17 @@ export default class Routing extends View {
             .child(((el2) => (Array.isArray(stageChild) ? el2.children(stageChild) : el2.child(stageChild)))(
               div().relative().w_full().h(g.H)
                 .id("stage").on_size_change((size, cx2) => {
+                  const rawW = Number(size?.width), rawH = Number(size?.height);
+                  // A transient 0x0 (or non-finite) layout pass must not overwrite
+                  // the last real measurement and relayout everything at width 0.
+                  if (!(Number.isFinite(rawW) && rawW > 0 && Number.isFinite(rawH) && rawH > 0)) return;
                   const sObj = /** @type {any} */ (settings);
-                  const zoom = Number(typeof sObj === "function" ? sObj()?.zoom : sObj?.zoom) || 1;
-                  const w = size.width / zoom, h = size.height / zoom;
+                  const z = Number(typeof sObj === "function" ? sObj()?.zoom : sObj?.zoom);
+                  const zoom = Number.isFinite(z) && z > 0 ? z : 1;
+                  const w = rawW / zoom, h = rawH / zoom;
                   const widthChanged = Math.abs(w - this.size.width) >= 0.5;
+                  this._rawStageWidth = rawW;
+                  this._rawStageZoom = zoom;
                   this.size = { width: w, height: h };
                   if (widthChanged) this.notifyAll(cx2);
                 })
@@ -2047,7 +2087,7 @@ export default class Routing extends View {
                     .bg(rgba(pal.warn, activeFilter === "active" ? 0.14 : 0.08))
                     .border(1).border_color(t.border).text_color(pal.warn)
                     .hover(s => s.bg(t.hover).text_color(t.foreground))
-                    .on_click((_, cx2) => { this.statusFilter = activeFilter === "active" ? null : "active"; cx2.notify(); this.notifyRequests(cx2); })
+                    .on_click((_, cx2) => { this.statusFilter = activeFilter === "active" ? null : "active"; cx2.notify(); if (this._requestsEntity && !this.notifyRequests(cx2)) this.releaseRequestsEntity(); })
                     .child(`${inFlightAll.length} active`)))
                 .when(showRecentCount, el => el
                   .child(div().text_size(9.5).text_color(t.dim).flex_none().child(`${recentAll.length} recent`)))
@@ -2056,7 +2096,7 @@ export default class Routing extends View {
                     .bg(rgba(pal.err, activeFilter === "error" ? 0.14 : 0.08))
                     .border(1).border_color(t.border).text_color(pal.err)
                     .hover(s => s.bg(t.hover).text_color(t.foreground))
-                    .on_click((_, cx2) => { this.statusFilter = activeFilter === "error" ? null : "error"; cx2.notify(); this.notifyRequests(cx2); })
+                    .on_click((_, cx2) => { this.statusFilter = activeFilter === "error" ? null : "error"; cx2.notify(); if (this._requestsEntity && !this.notifyRequests(cx2)) this.releaseRequestsEntity(); })
                     .child(`${errorRoutes.length} err`))))
               .child(this.renderMaskedToggle(t, sf));
           })())

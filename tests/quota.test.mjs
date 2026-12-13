@@ -1132,3 +1132,107 @@ test("hardening: masked mode hides URL- and host-shaped account aliases", () => 
   m.masked = false;
   assert.equal(m.safeAcctAlias({ alias: "https://proxy.corp.internal" }), "https://proxy.corp.internal");
 });
+
+test("hardening: burn rate measures from the latest upward reset and ignores future samples", () => {
+  const now = 10_000_000_000;
+  const min = 60_000;
+  // 90 -> 40 -> (reset) 100 -> 70 over the last 20 minutes: the burn is 30% in 20 min
+  const afterReset = mod.exports.computeBurnRate([
+    { ts: now - 50 * min, left: 90 }, { ts: now - 40 * min, left: 40 },
+    { ts: now - 20 * min, left: 100 }, { ts: now, left: 70 },
+  ], now);
+  assert.equal(afterReset.pctPerHr, 90);
+  // a sample stamped after now (clock stepped back) is not part of the window
+  const future = mod.exports.computeBurnRate([
+    { ts: now - 30 * min, left: 80 }, { ts: now, left: 50 }, { ts: now + 30 * min, left: 0 },
+  ], now);
+  assert.equal(future.pctPerHr, 60);
+});
+
+test("hardening: an unknown reading keeps the alert tier, and 0.4% is Exhausted like the panel draws it", () => {
+  const m = mod.make();
+  const before = mod.notes.length;
+  m.quotas = { tierp: { name: "Tier P", accounts: [{ left: 0, windows: [] }] } };
+  m.alertsEnabled = true;
+  m.maybeAlertQuota("tierp", "Tier P", 0.4, 5_000_000);
+  assert.equal(mod.notes.length, before + 1);
+  assert.match(mod.notes.at(-1).title, /Quota Exhausted: Tier P/);
+  assert.equal(m.prevQuotaTier.get("tierp"), "exhausted");
+  // one transient unreadable poll must not forget the tier: the next 0% is no fresh escalation
+  m.quotas = { tierp: { name: "Tier P", accounts: [{ left: null, windows: [] }] } };
+  m.recordQuotaTelemetry(5_060_000);
+  assert.equal(m.prevQuotaTier.get("tierp"), "exhausted", "an unknown reading keeps the tier");
+  m.maybeAlertQuota("tierp", "Tier P", 0, 5_120_000);
+  assert.equal(mod.notes.length, before + 1, "the 15 minute cooldown still holds");
+});
+
+test("hardening: a clock stepped back neither pins the usage backoff nor mutes alert cooldowns", () => {
+  const m = mod.make();
+  m.usageUnsupportedUntil = 9_000_000_000_000;
+  assert.equal(m.usageBackoffActive(1_000), true);
+  assert.ok(m.usageUnsupportedUntil < 9_000_000_000_000, "the backoff is clamped to its own maximum");
+  m.usageUnsupportedUntil = 0;
+  assert.equal(m.usageBackoffActive(1_000), false);
+  // an alert stamped in the future (clock rolled back) does not hide the next alert
+  const before = mod.notes.length;
+  m.alertsEnabled = true;
+  m.alertCooldowns.set("q:rollback", 9_000_000_000_000);
+  m.maybeAlertQuota("rollback", "Rollback", 5, 1_000);
+  assert.equal(mod.notes.length, before + 1);
+});
+
+test("hardening: dragging providers and accounts keeps the saved rank of ones this gateway does not list", () => {
+  const m = mod.make();
+  m.providerOrder = ["a", "b", "c", "offscreen"];
+  m.dragProvider = "c";
+  m.overProvider = "a";
+  m.finishProviderDrag(null, ["a", "b", "c"]);
+  assert.deepEqual(m.providerOrder, ["c", "a", "b", "offscreen"]);
+  m.accountOrder = { p: ["k1", "k2", "k3", "unseen"] };
+  m.dragAcct = { prov: "p", key: "k3" };
+  m.overAcct = "k1";
+  m.finishAcctDrag("p", null, ["k1", "k2", "k3"]);
+  assert.deepEqual(m.accountOrder.p, ["k3", "k1", "k2", "unseen"]);
+});
+
+test("hardening: the quota hover card scales its window rows to a narrow panel and lets the account header shrink", async () => {
+  const nameWidths = async (width) => {
+    const { p, cx } = await panel({ quotaOpen: false, size: { width, height: 600 } });
+    p.hoveredQuotaProv = "agy-cli";
+    const card = find(p.render(cx), "quota-hover-card");
+    assert.ok(card);
+    const found = [];
+    const walk = (el) => {
+      if (Array.isArray(el)) { el.forEach(walk); return; }
+      const n = el?.__node;
+      if (!n) return;
+      if (n.args.text_size === 8.5 && typeof n.args.w === "number") found.push(n.args.w);
+      n.kids.forEach(walk);
+    };
+    walk(card);
+    return found;
+  };
+  const wide = await nameWidths(420);
+  const narrow = await nameWidths(200);
+  assert.ok(wide.length > 0 && narrow.length > 0, "window name cells render");
+  assert.ok(wide.every((w) => w === 68), "a wide panel keeps the 68px name column");
+  assert.ok(narrow.every((w) => w < 68), "a narrow panel shrinks the name column");
+});
+
+test("hardening: right-clicking inside the agent and gateway menus does not fall through to the backdrop", async () => {
+  const { p, cx } = await panel({ quotaOpen: false });
+  p.gatewayMenuOpen = true;
+  const gw = find(p.render(cx), "gateway-menu-popover");
+  assert.equal(typeof gw.__node.args.on_mouse_down_right, "function");
+  const stops = cx.stops;
+  gw.__node.args.on_mouse_down_right({}, cx);
+  assert.equal(cx.stops, stops + 1, "the gateway menu stops a right click");
+  p.closeMenus(cx);
+  await p.openAgentMenu("codex", 0, cx);
+  const agent = find(p.render(cx), "agent-menu-popover");
+  assert.ok(agent, "agent menu is open");
+  assert.equal(typeof agent.__node.args.on_mouse_down_right, "function");
+  const stops2 = cx.stops;
+  agent.__node.args.on_mouse_down_right({}, cx);
+  assert.equal(cx.stops, stops2 + 1, "the agent menu stops a right click");
+});

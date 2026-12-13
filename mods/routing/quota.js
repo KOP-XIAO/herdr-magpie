@@ -90,7 +90,12 @@ const WIN_SPAN_WORDS = Object.assign(Object.create(null), { hourly: 1, daily: 24
 export function computeBurnRate(raw, now) {
   if (!raw?.length) return null;
   const cutoff = now - 60 * 60 * 1000;
-  const pts = raw.filter((/** @type {any} */ p) => p.ts >= cutoff);
+  let pts = raw.filter((/** @type {any} */ p) => p.ts >= cutoff && p.ts <= now);
+  // A quota that reset upward mid-window starts a new draw-down: measure only
+  // from the latest reset, or the earlier (higher) readings hide the burn.
+  for (let i = pts.length - 1; i > 0; i--) {
+    if (pts[i].left > pts[i - 1].left + 5) { pts = pts.slice(i); break; }
+  }
   if (pts.length < 2) return null;
   const first = pts[0], last = pts[pts.length - 1];
   const dtMs = last.ts - first.ts;
@@ -755,7 +760,8 @@ export const quotaMethods = {
       if (fromIdx >= 0 && toIdx >= 0 && fromIdx !== toIdx) {
         list.splice(fromIdx, 1);
         list.splice(toIdx, 0, from);
-        this.providerOrder = list;
+        // Keep the saved rank of providers this gateway does not list.
+        this.providerOrder = [...list, ...(this.providerOrder || []).filter((id) => !list.includes(id))];
         this.saveQuotaPrefs();
         return true;
       }
@@ -782,7 +788,9 @@ export const quotaMethods = {
       if (fromIdx >= 0 && toIdx >= 0 && fromIdx !== toIdx) {
         list.splice(fromIdx, 1);
         list.splice(toIdx, 0, from);
-        this.accountOrder = { ...this.accountOrder, [provId]: list };
+        const prevOrder = /** @type {any} */ (this.accountOrder)?.[provId];
+        const keep = Array.isArray(prevOrder) ? prevOrder.filter((/** @type {string} */ k) => !list.includes(k)) : [];
+        this.accountOrder = { ...this.accountOrder, [provId]: [...list, ...keep] };
         this.saveQuotaPrefs();
         return true;
       }
@@ -1038,7 +1046,7 @@ export const quotaMethods = {
   fetchUsage(cx, period = this.usagePeriod, { force = false } = {}) {
     if (this._closed || this.demo || this.configError || !USAGE_PERIODS.includes(period) || !parseDirectGatewayUrl(this.baseUrl).ok) return null;
     const now = Date.now();
-    if (now < this.usageUnsupportedUntil || (!force && now - this.usageLastAttemptAt < USAGE_ATTEMPT_MIN_MS)) return null;
+    if (this.usageBackoffActive(now) || (!force && now >= this.usageLastAttemptAt && now - this.usageLastAttemptAt < USAGE_ATTEMPT_MIN_MS)) return null;
     // Deduplicate the real in-flight probes per period: switching away and
     // back (7d -> 30d -> 7d) reuses the still-parked probe instead of firing a
     // second curl for the same period. Only Today is day-keyed; the other
@@ -1057,8 +1065,13 @@ export const quotaMethods = {
       return pending.promise;
     }
     if (this.usageInFlight) {
-      if (this.usageInFlightPeriod === period) return this.usageInFlight;
-      if (!force) return null;
+      if (this.usageInFlightPeriod === period) {
+        // A Today probe from before midnight can never commit: start a fresh
+        // one for the new day instead of handing its doomed promise back.
+        const cur = this.usageInFlightByPeriod[period];
+        const staleDay = period === "today" && Boolean(cur) && cur.reqDayKey !== usageDayKey();
+        if (!staleDay) return this.usageInFlight;
+      } else if (!force) return null;
     }
     const reqDayKey = period === "today" ? usageDayKey() : null;
     // Only Today has a local-day boundary. Never show yesterday as Today.
@@ -1139,6 +1152,18 @@ export const quotaMethods = {
     return myProbe;
   },
 
+  /**
+   * Whether the gateway's unsupported-usage backoff still holds. A wall clock
+   * that stepped back would otherwise stretch it past its 5 minutes.
+   * @param {number} now
+   */
+  usageBackoffActive(now) {
+    if (this.usageUnsupportedUntil - now > USAGE_UNSUPPORTED_BACKOFF_MS) {
+      this.usageUnsupportedUntil = now + USAGE_UNSUPPORTED_BACKOFF_MS;
+    }
+    return now < this.usageUnsupportedUntil;
+  },
+
   // The 250ms cache can still say "visible" right after a panel switch.
   isPanelLiveVisible() {
     const vis = typeof this.readVisibility === "function" ? this.readVisibility(true) : null;
@@ -1156,7 +1181,7 @@ export const quotaMethods = {
    * @param {any} cx
    */
   maybeFetchTodayUsage(cx) {
-    if (this._closed || this.demo || this.configError || Date.now() < this.usageUnsupportedUntil) return null;
+    if (this._closed || this.demo || this.configError || this.usageBackoffActive(Date.now())) return null;
     if (!this.isPanelLiveVisible() && (!this.alertsEnabled || this.backgroundPolling === "off")) return null;
     return this.fetchUsage(cx);
   },
@@ -1176,6 +1201,7 @@ export const quotaMethods = {
           this.quotaPaused = false;
           continue;
         }
+        try {
         if (this.configError || this.targetDiscovering || !parseDirectGatewayUrl(this.baseUrl).ok) {
           await new Promise((r) => { this._quotaSleepWaiters.add(r); });
           if (this._closed || myQuotaEpoch !== this.quotaPollEpoch) return;
@@ -1210,6 +1236,14 @@ export const quotaMethods = {
             continue;
           }
           break;
+        }
+        } catch (e) {
+          // Like poll(): back off and retry instead of leaving the quota loop
+          // (and the usage refresh riding on it) dead until the next restart.
+          if (this._closed || myQuotaEpoch !== this.quotaPollEpoch) return;
+          try { console?.error?.("[routing] quota loop error", this.masked ? redactDiagnosticText(/** @type {any} */ (e)?.message ?? e) : e); } catch (_) {}
+          await this.sleepWithWaiters(cx, 4000, this._quotaSleepWaiters);
+          if (this._closed || myQuotaEpoch !== this.quotaPollEpoch) return;
         }
       }
     } finally {
@@ -1267,9 +1301,10 @@ export const quotaMethods = {
     for (const [provId, group] of Object.entries(quotas)) {
       const left = this.tightestQuotaLeft(group);
       if (left == null) {
+        // The burn-rate samples are void, but the alert tier is kept: dropping
+        // it would let the next real 0% read as a fresh escalation and skip
+        // the 15 minute cooldown of the Exhausted alert already shown.
         this.quotaHistory.delete(provId);
-        this.prevQuotaLeft.delete(provId);
-        this.prevQuotaTier.delete(provId);
         continue;
       }
       let hist = (this.quotaHistory.get(provId) || []).filter((/** @type {any} */ p) => p.ts >= cutoff);
@@ -1312,9 +1347,11 @@ export const quotaMethods = {
     // never alert on it, never spend the cooldown a real alert needs.
     if (left == null || !Number.isFinite(left)) return;
     const prev = this.prevQuotaLeft.get(provId);
+    // The panel draws Math.round(left) <= 0 as Exhausted: alert on the same line.
+    const outOf = (/** @type {number} */ v) => Math.round(v) <= 0;
     const prevTier = this.prevQuotaTier.get(provId)
-      || (prev === undefined ? "ok" : prev <= 0 ? "exhausted" : prev <= 15 ? "low" : "ok");
-    const tier = left <= 0 ? "exhausted" : left <= 15 ? "low" : "ok";
+      || (prev === undefined ? "ok" : outOf(prev) ? "exhausted" : prev <= 15 ? "low" : "ok");
+    const tier = outOf(left) ? "exhausted" : left <= 15 ? "low" : "ok";
     this.prevQuotaLeft.set(provId, left);
     this.prevQuotaTier.set(provId, tier);
     if (!this.alertsEnabled || this.demo || tier === "ok") return;
@@ -1322,15 +1359,15 @@ export const quotaMethods = {
     const escalated = tier === "exhausted" && prevTier !== "exhausted";
     const key = `q:${provId}`;
     const lastAt = this.alertCooldowns.get(key) || 0;
-    if (!escalated && now - lastAt < 15 * 60 * 1000) return;
+    if (!escalated && lastAt <= now && now - lastAt < 15 * 60 * 1000) return;
     this.rememberAlertCooldown(key, now);
     const rate = this.burnRateOf(provId, now);
     const tail = rate ? ` · ~${rate.pctPerHr}%/h` : "";
     notify({
-      title: left <= 0 ? `Quota Exhausted: ${label}` : `Low Quota: ${label}`,
-      level: left <= 0 ? "error" : "warning",
+      title: tier === "exhausted" ? `Quota Exhausted: ${label}` : `Low Quota: ${label}`,
+      level: tier === "exhausted" ? "error" : "warning",
       timeout: 7000,
-      body: left <= 0 ? `0% remaining${tail}` : `${Math.round(left)}% remaining${tail}`,
+      body: tier === "exhausted" ? `0% remaining${tail}` : `${Math.round(left)}% remaining${tail}`,
     });
   },
 
@@ -1363,7 +1400,7 @@ export const quotaMethods = {
       : (acctRow?.name || seat?.name || safeProvider || "provider");
     const key = `err:${seat?.key || safeProvider || "provider"}`;
     const lastAt = this.alertCooldowns.get(key) || 0;
-    if (now - lastAt < 2 * 60 * 1000) return;
+    if (lastAt <= now && now - lastAt < 2 * 60 * 1000) return;
     this.rememberAlertCooldown(key, now);
     const reason = HTTP_REASONS[r.status] ? ` ${HTTP_REASONS[r.status]}` : "";
     const errBody = `${agentLabel(r.agent || FALLBACK_AGENT_KEY)} → ${acct} (${r.status}${reason})`;
@@ -1403,7 +1440,7 @@ export const quotaMethods = {
   },
 
   quotaPanel(t, sf = surfaceTokens(t, false)) {
-    const W = this.size.width || 336;
+    const W = this.stageWidth() || 336;
     const pal = statusPalette(t);
     const now = Date.now();
     const M = this.quotaPanelModel(t, W, now);

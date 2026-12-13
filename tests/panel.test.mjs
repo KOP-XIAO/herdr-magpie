@@ -3415,3 +3415,82 @@ test("regression: plan badge IDs never collide with quota row containers, and co
   const src = readFileSync(`${ROOT}/mods/routing/main.js`, "utf8");
   assert.doesNotMatch(src, /toLocaleString/, "main.js formats integers without toLocaleString");
 });
+
+test("hardening: stageWidth follows the live zoom, and a 0x0 layout pass never overwrites the last measurement", async () => {
+  let zoom = 1;
+  const m = await loadMod({ settings: () => ({ zoom }) });
+  const o = m.make({ loaded: true, offline: "" });
+  const stage = () => find(o.render(m.cx), "stage").__node.args.on_size_change;
+  stage()({ width: 500, height: 200 }, m.cx);
+  assert.equal(o.stageWidth(), 500);
+  zoom = 1.25;
+  assert.equal(o.stageWidth(), 400, "a zoom change re-derives the logical width from the raw one");
+  // transient 0x0 / non-finite passes are ignored
+  stage()({ width: 0, height: 0 }, m.cx);
+  stage()({ width: NaN, height: 100 }, m.cx);
+  assert.equal(o.stageWidth(), 400);
+  // a width set directly on size stays authoritative
+  o.size = { width: 300, height: 200 };
+  assert.equal(o.stageWidth(), 300);
+  o.close();
+});
+
+test("hardening: Escape dismisses a pending gateway delete before it closes the menu", async () => {
+  const m = await loadMod();
+  const o = m.make({ loaded: true, offline: "" });
+  o.gateways = [
+    { id: "local", kind: "local", name: "Localhost", remote: null, baseUrl: "http://127.0.0.1:3425" },
+    { id: "remote-a", kind: "remote", name: "Box A", remote: "box-a", baseUrl: "http://127.0.0.1:3425" },
+  ];
+  o.gatewayMenuOpen = true;
+  o._pendingDeleteGatewayId = "remote-a";
+  o.handleGatewayEscape(m.cx);
+  assert.equal(o._pendingDeleteGatewayId, null, "the first Escape only disarms the delete");
+  assert.equal(o.gatewayMenuOpen, true, "the menu stays open");
+  o.handleGatewayEscape(m.cx);
+  assert.equal(o.gatewayMenuOpen, false, "the second Escape closes the menu");
+  o.close();
+});
+
+test("hardening: the agent filter matches routes whose agent is unnamed", async () => {
+  const m = await loadMod();
+  const o = m.make({ loaded: true, offline: "" });
+  o.routes.set(1, { id: 1, model: "gpt", done: true, status: 200, tries: [] });
+  o.routes.set(2, { id: 2, agent: "pig", model: "gpt", done: true, status: 200, tries: [] });
+  o.recompute();
+  const key = Object.keys(m.exports).includes("FALLBACK_AGENT_KEY") ? m.exports.FALLBACK_AGENT_KEY : "agent";
+  o.selectedAgent = key;
+  const st = o.requestsFilterState();
+  assert.deepEqual(st.recentAll.map((r) => r.id), [1], "only the unnamed-agent route matches the fallback key");
+  o.close();
+});
+
+test("hardening: a plan pip dims with its pill while other traffic is live, and the gateway host keys the stage geometry", async () => {
+  const m = await loadMod();
+  const o = m.make({ loaded: true, offline: "", configReady: true, masked: false });
+  o.size = { width: 340, height: 700 };
+  o.agents = [{ id: "codex", color: "#5e6ad2" }, { id: "claude", color: "#d97706" }];
+  o.accounts = [
+    { key: "codex-pro", name: "ChatGPT", provider: "codex", plan: "pro", model: "gpt-6.2-astra" },
+    { key: "claude-max", name: "Claude", provider: "claude", plan: "Max 20x", model: "claude-opus-4-6" },
+  ];
+  const pipOpacity = () => find(o.render(m.cx), "acct-plan-codex-pro")?.__node.args.opacity;
+  assert.ok(find(o.render(m.cx), "acct-plan-codex-pro"), "the pip renders on the paid seat");
+  assert.equal(pipOpacity(), undefined, "an idle stage leaves the pip at full strength");
+  o.routes.set(902, { id: 902, agent: "claude", account: "claude-max", time: Date.now(), done: false, model: "claude-opus-4-6",
+    tries: [{ id: "claude-max", name: "Claude", done: false }] });
+  o._derived = null;
+  assert.equal(pipOpacity(), 0.48, "with other traffic live the idle pill's pip dims with it");
+  o.close();
+
+  // masked geometry is keyed by the gateway host the pill text is redacted against
+  const o2 = m.make({ loaded: true, offline: "", configReady: true, masked: true, baseUrl: "http://gw-one.corp.example:3425" });
+  o2.size = { width: 340, height: 700 };
+  o2.agents = [{ id: "codex", color: "#5e6ad2" }];
+  o2.accounts = [{ key: "a", name: "ChatGPT", provider: "codex", model: "gw-one.corp.example/gpt" }];
+  const g1 = o2.geometry();
+  assert.equal(o2.geometry(), g1, "an unchanged gateway reuses the cached geometry");
+  o2.baseUrl = "http://gw-two.corp.example:3425";
+  assert.notEqual(o2.geometry(), g1, "a gateway switch that keeps the same accounts array rebuilds the geometry");
+  o2.close();
+});

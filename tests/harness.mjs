@@ -100,6 +100,9 @@ function recorder(label, seed) {
           "size", "left", "right", "top", "bottom", "h", "w", "min_w", "max_w", "min_h", "max_h", "flex_shrink", "border_color", "loop", "transition"].includes(k)) {
           // loop("opacity", {from,to}) keeps the whole spec, so a breathing
           // bound is the one the frame asked for rather than a test's guess.
+          // Per-button handlers are also kept under their own key
+          // (on_mouse_down_right), beside the last-wins on_mouse_down.
+          if ((k === "on_mouse_down" || k === "on_mouse_up") && typeof a[0] === "string") node.args[`${String(k)}_${a[0]}`] = a[1];
           node.args[String(k)] = k === "loop" ? a[1]
             : k === "transition" ? a
             : (k === "on_mouse_down" || k === "on_mouse_up" || k === "on_window_mouse_up") ? (a[1] ?? a[0])

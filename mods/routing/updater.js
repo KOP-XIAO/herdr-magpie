@@ -17,16 +17,19 @@ export const updaterMethods = {
       if (!raw) return;
       const d = JSON.parse(raw);
       if (typeof d?.latest === "string" && SEMVER.test(d.latest)) this.upd.latest = d.latest;
-      if (Number.isFinite(d?.checkedAt)) this.upd.checkedAt = d.checkedAt;
-      if (Number.isFinite(d?.triedAt)) this.upd.triedAt = d.triedAt;
-      if (Number.isFinite(d?.fails)) this.upd.fails = d.fails;
+      // Same bounds as loadReleaseNotes: a negative or fractional stored count
+      // would index the retry table with undefined and silence retries for good.
+      if (Number.isFinite(d?.checkedAt) && d.checkedAt >= 0) this.upd.checkedAt = d.checkedAt;
+      if (Number.isFinite(d?.triedAt) && d.triedAt >= 0) this.upd.triedAt = d.triedAt;
+      if (Number.isFinite(d?.fails) && d.fails >= 0) this.upd.fails = Math.floor(d.fails);
       if (typeof d?.seen === "string") this.upd.seen = d.seen;
     } catch (_) { /* ignore storage errors */ }
   },
 
   saveUpdateState() {
     try {
-      if (typeof localStorage === "undefined") return;
+      // A demo's reset update state must not overwrite the person's own.
+      if (this.demo || typeof localStorage === "undefined") return;
       localStorage.setItem("routing.update", JSON.stringify(this.upd));
     } catch (_) { /* ignore storage errors */ }
   },

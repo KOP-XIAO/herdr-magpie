@@ -5,7 +5,7 @@ import {
   PAD, ROW_H, MAX_AGENTS, MAX_ACCOUNTS, PNG_ICONS, MONO_SVGS,
   provLabel, resolveIconName, iconNamed, agentLabel, resolveCliAgent,
   shortModelName, hueOf, easeIO, rgba, isLightTheme, resolveEffectivePlan, planTierSpec,
-  FALLBACK_AGENT_KEY, safeProviderName, redactDisplayText,
+  FALLBACK_AGENT_KEY, safeProviderName, redactDisplayText, nonLoopbackGatewayHost,
 } from "./utils.js";
 import { extraRedactHosts } from "./requests.js";
 
@@ -154,7 +154,7 @@ export const stageMethods = {
   },
 
   acctPillLayout(W, agentW = null) {
-    if (W === undefined) W = this.size.width || 336;
+    if (W === undefined) W = this.stageWidth();
     const ax = W < 280 ? 2 : 5;
     if (agentW == null) {
       const agentNeed = (this.agents || []).reduce(
@@ -429,14 +429,17 @@ export const stageMethods = {
   geometry() {
     const W = (this.offline && this._rawPanelWidth > 0 && typeof this.viewportWidth === "function")
       ? this.viewportWidth()
-      : (this.size.width || 336);
+      : this.stageWidth();
     const agents = /** @type {any[]} */ (this.agents || []);
     const accounts = /** @type {any[]} */ (this.accounts || []);
     const cliWritable = Boolean(this.cliControlState?.().writable);
+    // Pill model text is redacted against the gateway host while masked, so a
+    // gateway switch that keeps the same accounts array must not reuse it.
+    const gwHost = this.masked ? String(nonLoopbackGatewayHost(this.effectiveGatewayBaseUrl?.() || this.baseUrl) || "") : "";
     const memo = this._geoCache;
     if (memo && memo.W === W && memo.agents === agents && memo.accounts === accounts
       && memo.agentsN === agents.length && memo.accountsN === accounts.length
-      && memo.masked === this.masked && memo.cliWritable === cliWritable) {
+      && memo.masked === this.masked && memo.cliWritable === cliWritable && memo.gwHost === gwHost) {
       return memo.g;
     }
     const n = Math.max(1, agents.length, accounts.length);
@@ -465,7 +468,7 @@ export const stageMethods = {
     };
     this._geoCache = {
       W, agents, accounts, agentsN: agents.length, accountsN: accounts.length,
-      masked: this.masked, cliWritable, g,
+      masked: this.masked, cliWritable, gwHost, g,
     };
     return g;
   },
@@ -1093,7 +1096,8 @@ export const stageMethods = {
     const shake = (key) => {
       const t0 = this.shakes.get(key);
       if (t0 === undefined) return 0;
-      const p = (now - t0) / 450;
+      // A clock stepped back leaves t0 ahead of now: never extrapolate to a huge offset.
+      const p = Math.max(0, (now - t0) / 450);
       return p < .2 ? -5 * p / .2 : p < .4 ? -5 + 9 * (p - .2) / .2 : p < .6 ? 4 - 6 * (p - .4) / .2 : p < .8 ? -2 + 3 * (p - .6) / .2 : 1 - (p - .8) / .2;
     };
 
@@ -1247,6 +1251,8 @@ export const stageMethods = {
           .text_size(6).font_medium()
           .text_color(/** @type {import("gpui-kit").Color} */ (cornerSpec.color))
           .whitespace_nowrap()
+          // The pip floats beside its pill, so it dims with the pill it belongs to.
+          .when(!hot && hasLive && !hovered && !selected, el => el.opacity(0.48))
           .child(cornerSpec.corner));
       }
     }

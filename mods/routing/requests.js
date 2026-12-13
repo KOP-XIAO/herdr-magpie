@@ -853,7 +853,9 @@ export const requestMethods = {
           + (showSrcBar && kindChipLabel ? 3 : 0);
       const line2AvailW = Math.max(76, line2W - srcTagW);
       const statW = typeof this.timeTextW === "function" ? this.timeTextW(stat) : this.estTextW(stat, 10, false);
-      const fbRem = line2AvailW - statW - 14;
+      // Beside the elapsed stat the badge costs its own chrome (px 4 + 1px border,
+      // both sides = 10) plus the two row gaps and the minimum spacer.
+      const fbRem = line2AvailW - statW - 10 - 2 * LIVE_ROW_GAP - LIVE_STAT_SPACER_MIN;
       const fbPreferModelOnly = Boolean(group && cleanModel && group !== cleanModel
         && fbRem - hdr.groupPrefixW < Math.min(this.estTextW(cleanModel, 9.5, false), 26));
       const fbChosen = fbPreferModelOnly ? cleanModel : badgeRaw;
