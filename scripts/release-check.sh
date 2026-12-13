@@ -396,7 +396,7 @@ else
   fi
 fi
 
-if [ "$MODE" != ci ] && [ -n "$OUT" ] && [ "$fail" -eq 0 ]; then
+if [ "$MODE" != ci ] && [ -n "$OUT" ] && [ "$fail" -eq 0 ] && { [ "$STATE" = candidate ] || [ "$STATE" = tagged ]; }; then
   # every step of the export is checked on its own: a failed write must
   # never end up behind a READY verdict. install.sh and install.ps1 are
   # read out of the HEAD commit, not the working tree, so a dirty or
@@ -426,6 +426,8 @@ if [ "$MODE" != ci ] && [ -n "$OUT" ] && [ "$fail" -eq 0 ]; then
   if [ "$EXPORTED" = yes ]; then
     printf '\nLeft in %s:\n  %s\n  %s\n  %s\n  %s\n' "$OUT" "$A" "$A.sha256" install.sh install.ps1
   fi
+elif [ "$MODE" != ci ] && [ -n "$OUT" ] && [ "$fail" -eq 0 ]; then
+  echo "Skipping export to $OUT (state=$STATE)"
 fi
 
 if [ "$MODE" = ci ]; then

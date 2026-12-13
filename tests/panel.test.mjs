@@ -18,6 +18,136 @@ async function demo() {
   return { o, cx: m.cx, draw, line: () => draw().join(" | ") };
 }
 
+test("regression: masked request models and Stage hovers hide identities and hosts without masking versions", async () => {
+  const m = await loadMod();
+  const o = m.make({ loaded: true, offline: "", masked: true, size: { width: 220, height: 600 } });
+  const r = { id: 701, agent: "pig", model: "alice@corp.example/gpt", served: "https://relay.secret.example/v1",
+    provider: "relay.secret.example", group: { ref: "relay.secret.example" }, done: true, status: 200,
+    tries: [{ id: "relay.secret.example", model: "alice@corp.example/gpt", done: true, status: 200 }] };
+  o.routes.set(r.id, r);
+  o.recompute();
+  const privateText = /relay\.secret\.example|alice@corp\.example/;
+  const tooltips = (tree) => {
+    const out = [];
+    const walk = (el) => {
+      if (Array.isArray(el)) { el.forEach(walk); return; }
+      const n = el?.__node;
+      if (!n) return;
+      if (typeof n.args.tooltip === "string") out.push(n.args.tooltip);
+      n.kids.forEach(walk);
+    };
+    walk(tree);
+    return out;
+  };
+  for (const done of [true, false]) {
+    r.done = done;
+    o.recompute();
+    let tree = o.render(m.cx);
+    const row = find(tree, "req-row-701");
+    assert.ok(row, "the real folded request row is drawn");
+    assert.doesNotMatch(texts(row).join(" "), privateText);
+    const tips = tooltips(row);
+    assert.ok(tips.length > 0, "truncated badge has a real tooltip");
+    assert.doesNotMatch(tips.join(" "), privateText);
+    assert.ok(tips.some((s) => s.includes("[redacted")), "tooltip carries the redaction marker");
+    o.expandedRouteId = r.id;
+    tree = o.render(m.cx);
+    const detail = find(tree, "req-detail-701");
+    assert.ok(detail, "expanded header is drawn");
+    assert.doesNotMatch(texts(detail).join(" "), privateText);
+    o.expandedRouteId = null;
+  }
+  const seat = o.accounts[0];
+  assert.ok(seat && o.agents[0], "route produces both Stage endpoints");
+  assert.doesNotMatch(JSON.stringify(o.seatHoverInfo(seat)), privateText);
+  assert.doesNotMatch(o.agentHoverInfo(o.agents[0]).routeTxt, privateText);
+  for (const [state, id] of [[{ hoveredAcct: seat.key }, "acct-hover-card"], [{ hoveredAgent: "pig" }, "agent-hover-card"]]) {
+    o.hoveredAcct = null; o.hoveredAgent = null;
+    Object.assign(o, state);
+    const card = find(o.render(m.cx), id);
+    assert.ok(card, id + " is drawn");
+    assert.doesNotMatch(texts(card).join(" "), privateText);
+  }
+  // The Stage account pill draws display text too: the private host and
+  // identity never reach the pill under Masked mode.
+  o.hoveredAcct = null; o.hoveredAgent = null;
+  const pill = find(o.render(m.cx), `acct-pill-${seat.key}`);
+  assert.ok(pill, "the Stage account pill is drawn");
+  assert.doesNotMatch(texts(pill).join(" "), privateText);
+  for (const name of [r.provider, r.served, "alice@corp.example", "203.0.113.7", "[2001:db8::7]"]) {
+    assert.equal(m.exports.safeProviderName(name, name, true), "Provider");
+    assert.equal(o.seatDisplayName({ name, provider: name }), "Provider");
+  }
+  for (const name of ["Anthropic", "OpenAI", "OpenRouter", "GitHub Copilot", "Google", "DeepSeek", "localhost", "127.0.0.1"]) {
+    assert.equal(m.exports.safeProviderName(name, name, true), name);
+    assert.equal(o.seatDisplayName({ name, provider: name }), name);
+  }
+  for (const model of ["claude-opus-4-6", "gemini-2.5-pro", "gpt-5.4", "qwen3-coder", "v2.5", "4.5"]) {
+    Object.assign(r, { model, served: model, provider: "OpenAI", group: null });
+    o.recompute();
+    assert.ok(o.doneRowModel(r, null, 220, 230, false).modelLabel.includes(model), model + " survives masking");
+    assert.ok(o.agentHoverInfo(o.agents[0]).routeTxt.includes(model));
+  }
+  // Bare-domain heuristic: private hosts with underscores or digit-final
+  // labels are intercepted, while real model names survive.
+  const redactDisplay = m.exports.redactDisplayText;
+  for (const host of ["proxy_1.example.com", "api_v2.example.com", "proxy.corp2", "relay.example1", "my_service.default.svc.cluster.local"]) {
+    assert.equal(redactDisplay(`upstream ${host} is down`), "upstream [redacted-host] is down", host + " is intercepted");
+    assert.equal(m.exports.safeProviderName(host, host, true), "Provider", host + " masks as Provider");
+  }
+  for (const model of ["gpt-4.turbo", "llama.cpp", "mixtral-8x7b.instruct", "gpt-5.4", "gemini-2.5-pro", "claude-3.5-sonnet", "deepseek-v3.1", "qwen2.5-coder", "llama-3.3-70b"]) {
+    assert.equal(redactDisplay(`use ${model} now`), `use ${model} now`, model + " survives");
+  }
+  for (const keep of ["localhost", "127.0.0.1"]) {
+    assert.equal(m.exports.safeProviderName(keep, keep, true), keep, keep + " stays as-is");
+  }
+  // A custom kind is display text: its private host is redacted on the chip,
+  // the hover card and failed-request alerts alike.
+  Object.assign(r, { kind: "relay.secret.example", model: "gpt", served: "gpt", provider: "OpenAI", group: null });
+  o.recompute();
+  o.expandedRouteId = r.id;
+  const kindTree = o.render(m.cx);
+  const kindChip = find(kindTree, `detail-kind-${r.id}`);
+  assert.ok(kindChip, "the custom kind chip is drawn");
+  assert.doesNotMatch(texts(kindChip).join(" "), privateText);
+  assert.match(texts(kindChip).join(" "), /\[redacted/);
+  o.expandedRouteId = null;
+  const kindHover = JSON.stringify(o.seatHoverInfo({ ...seat, kind: "relay.secret.example" }));
+  assert.doesNotMatch(kindHover, privateText);
+  assert.match(kindHover, /\[redacted/);
+  const errBefore = m.notes.length;
+  o.maybeAlertError({ id: 901, agent: "pig", provider: "proxy.corp2", done: true, status: 429,
+    tries: [{ id: "t-901", name: "T", provider: "proxy.corp2", done: true, status: 429 }] }, 200_000);
+  assert.equal(m.notes.length, errBefore + 1, "the failed-request alert still fires");
+  assert.doesNotMatch(m.notes.at(-1).body, /proxy\.corp2/);
+  assert.match(m.notes.at(-1).body, /\bprovider\b/);
+  o.masked = false;
+  assert.equal(m.exports.safeProviderName("relay.secret.example", null, false), "relay.secret.example");
+});
+
+test("regression: diagnostic redaction covers explicit credentials and root home paths", async () => {
+  const { exports: { redactDiagnosticText: redact } } = await loadMod();
+  const vectors = [
+    ["AIza" + "A".repeat(20), "[redacted]"],
+    ["AIza" + "A".repeat(20) + "_-", "[redacted]"],
+    ["(access_token=boundary-value)", "(access_token=[redacted])"],
+    ["aUtHoRiZaTiOn: bAsIc YWxpY2U6c2VjcmV0", "aUtHoRiZaTiOn: Basic [redacted]"],
+    ["X-Api-Key: header-value", "X-Api-Key: [redacted]"],
+    ["api-key: another-value", "api-key: [redacted]"],
+    ...["apiKey", "api_key", "access_token", "secret", "password", "token"].map((key) =>
+      [JSON.stringify({ [key]: "json-value" }), JSON.stringify({ [key]: "[redacted]" })]),
+    ...["aws_secret_access_key", "access_token", "api_key", "secret_key"].map((key) =>
+      [key + "=assignment-value", key + "=[redacted]"]),
+    ["open /root/.ssh/id_rsa", "open /root/[redacted]"],
+  ];
+  for (const [input, expected] of vectors) assert.equal(redact(input), expected);
+  assert.equal(redact('note access_token=value next'), 'note access_token=[redacted] next');
+  assert.equal(redact('{"model":"gpt-5.4","note":"ordinary"}'), '{"model":"gpt-5.4","note":"ordinary"}');
+  for (const url of ["https://127.0.0.1/root/status", "http://localhost/root/status", "http://[::1]/root/status"]) {
+    assert.equal(redact(url), url, "loopback URL paths are not root home paths");
+  }
+});
+
 test("the demo stage draws, top to bottom", async () => {
   const { line } = await demo();
   const s = line();
@@ -2092,6 +2222,39 @@ test("masked mode redacts custom kind/why/effort text in rows, details and the c
   assert.ok(!String(eff411.__node.args.tooltip || "").includes("custom@corp.example"), "the effort tooltip redacts its own sensitive value");
   assert.ok(String(eff411.__node.args.tooltip || "").includes("[redacted]"), "the effort tooltip carries its own redaction marker");
 
+  // Bare non-provider hostnames in custom kind/effort/affinity text: with
+  // provider "OpenAI" (not a host) no redact-host context names them, so the
+  // #clear-filter label and tooltip must go through display redaction — the
+  // bare host never survives the filter bar or its tooltip.
+  {
+    const t = await tracePanel([
+      srcRoute(431, {
+        provider: "OpenAI",
+        kind: "relay via relay.secret.example",
+        effort: "via proxy.corp2",
+        affinity: { kept: false, why: "failover proxy.corp2", turn: 1 },
+      }),
+    ]);
+    t.o.expandedRouteId = 431;
+    for (const [chipId, raw] of [
+      ["detail-kind-431", "relay.secret.example"],
+      ["detail-effort-431", "proxy.corp2"],
+      ["detail-affinity-431", "proxy.corp2"],
+    ]) {
+      find(t.draw(), chipId).__node.args.on_click({}, t.m.cx);
+      const shown = t.o.requestsFilterState().filterLabelShown;
+      assert.ok(!shown.includes(raw), `the filter label redacts ${raw} out of the ${chipId} filter`);
+      assert.ok(shown.includes("[redacted-host]"), `the filter label carries the host marker for ${chipId}`);
+      const chip = find(t.draw(), "clear-filter");
+      const chipText = texts(chip).join(" | ");
+      assert.ok(!chipText.includes(raw), `the #clear-filter label redacts ${raw} for the ${chipId} filter`);
+      assert.ok(chipText.includes("[redacted-host]"), `the #clear-filter label carries the host marker for ${chipId}`);
+      const tip = String(chip.__node.args.tooltip || "");
+      assert.ok(!tip.includes(raw), `the #clear-filter tooltip redacts ${raw} for the ${chipId} filter`);
+      assert.ok(tip.includes("[redacted-host]"), `the #clear-filter tooltip carries the host marker for ${chipId}`);
+    }
+  }
+
   // Unmasked mode shows the custom strings verbatim again.
   o.masked = false;
   o.expandedRouteId = 411;
@@ -2325,11 +2488,12 @@ test("done-row cache invalidates when the redact-host context changes under a ga
   const first = o._rowModelCache.get(r);
   assert.ok(first, "the first real draw caches the done row");
 
-  // Under the initial gateway the kind's own host is not in the redact set, so
-  // the first draw shows the raw kind text with no marker.
+  // Under Masked mode the kind chip redacts bare hostnames as display text
+  // regardless of the current gateway context: the kind's private host never
+  // survives unredacted, on any gateway.
   const chipBefore = texts(find(treeBefore, "req-kind-601")).join(" | ");
-  assert.ok(chipBefore.includes("GW-One.corp.example"), "the first draw shows the raw kind text");
-  assert.ok(!chipBefore.includes("[redacted-host]"), "the first draw carries no redaction marker");
+  assert.ok(chipBefore.includes("[redacted-host]"), "the first draw already redacts the kind's bare host");
+  assert.ok(!chipBefore.includes("GW-One.corp.example"), "the kind's private host never survives unredacted");
 
   // A second draw at exactly the same geometry reuses the very same model.
   o.render(m.cx);

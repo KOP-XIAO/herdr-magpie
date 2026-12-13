@@ -5,11 +5,13 @@ import {
   PAD, ROW_H, MAX_AGENTS, MAX_ACCOUNTS, PNG_ICONS, MONO_SVGS,
   provLabel, resolveIconName, iconNamed, agentLabel, resolveCliAgent,
   shortModelName, hueOf, easeIO, rgba, isLightTheme, resolveEffectivePlan, planTierSpec,
+  FALLBACK_AGENT_KEY, safeProviderName, redactDisplayText,
 } from "./utils.js";
+import { extraRedactHosts } from "./requests.js";
 
 // The key a missing agent hashes under, shared with the request list so both
 // never land in two different colour slots.
-export const FALLBACK_AGENT_KEY = "agent";
+export { FALLBACK_AGENT_KEY };
 
 /**
  * Stage layout, flight animation physics, wire geometry, and stage element builder.
@@ -77,7 +79,7 @@ export const stageMethods = {
     const onStageAgents = new Set(agents.map((a) => a.id));
     const accounts = [], seen = new Map();
     for (const r of ordered) {
-      if (!onStageAgents.has(r.agent || "agent")) continue;
+      if (!onStageAgents.has(r.agent || FALLBACK_AGENT_KEY)) continue;
       const tries = r.tries || [];
       for (let i = tries.length - 1; i >= 0; i--) {
         const seat = this.seatEntry(r, tries[i]);
@@ -162,7 +164,10 @@ export const stageMethods = {
     }
     const BORDER = 2, PAD_X = 5, SEP_GAP = 4, SEP_W = 1, DIVIDER_W = SEP_GAP * 2 + SEP_W;
     const rows = (this.accounts || []).map((a) => {
-      const model = shortModelName(a?.model, a?.provider || a?.key, a?.name);
+      const rawModel = shortModelName(a?.model, a?.provider || a?.key, a?.name);
+      // Masked mode: the pill's model text is display text, so a private host
+      // it may carry is redacted here exactly as the hover card does.
+      const model = this.masked ? redactDisplayText(rawModel, extraRedactHosts(this, a)) : rawModel;
       const name = this.seatDisplayName(a);
       const nameW = this.estTextW(name, 11, true);
       const modelW = model ? this.estTextW(model, 9.5, false) : 0;
@@ -221,7 +226,7 @@ export const stageMethods = {
     const normalized = label.trim().toLowerCase();
     const who = provLabel(seat?.who).trim().toLowerCase();
     const fallback = seat?.nameIsIdentity ? String(seat.name || "").trim().toLowerCase() : "";
-    if (label.includes("@") || normalized === who || normalized === fallback) return "";
+    if (safeProviderName(provider, label, true) !== label || normalized === who || normalized === fallback) return "";
     return label;
   },
 
@@ -230,7 +235,8 @@ export const stageMethods = {
     if (!this.masked) return name;
     const who = provLabel(seat?.who).trim().toLowerCase();
     const identity = seat?.nameIsIdentity || (!seat?.name && Boolean(seat?.key)) || (who && name.trim().toLowerCase() === who);
-    return identity || name.includes("@") ? (this.seatProviderLabel(provider, seat) || "Provider") : name;
+    return identity || safeProviderName(provider, name, true) !== name
+      ? (this.seatProviderLabel(provider, seat) || "Provider") : name;
   },
 
   resolveSeatQuotaAcct(a) {
@@ -300,6 +306,11 @@ export const stageMethods = {
     let kindTxt = "";
     if (rawKind && !(this.masked && rawKind.includes("@"))) {
       kindTxt = KIND_LABELS[kindKey] || titleWords(rawKind);
+      // A custom kind is display text: under Masked mode it may carry a
+      // private hostname, so it goes through the display redaction.
+      if (this.masked && !KIND_LABELS[kindKey]) {
+        kindTxt = redactDisplayText(rawKind, extraRedactHosts(this, a));
+      }
       if (
         kindTxt.toLowerCase() === safeName.toLowerCase() ||
         (planTxt && kindTxt.toLowerCase() === planTxt.toLowerCase()) ||
@@ -326,7 +337,8 @@ export const stageMethods = {
       acctIsHidden = true;
     }
 
-    const rawModel = String(a.model || "").trim();
+    const model = String(a.model || "").trim();
+    const rawModel = this.masked ? redactDisplayText(model, extraRedactHosts(this, a)) : model;
 
     let activeCount = 0, recentCount = 0, errCount = 0;
     for (const r of this.routes.values()) {
@@ -369,7 +381,7 @@ export const stageMethods = {
     let activeCount = 0, recentCount = 0, errCount = 0;
     let latestActive = null, latestDone = null;
     for (const r of this.routes.values()) {
-      if ((r.agent || "agent") !== a.id) continue;
+      if ((r.agent || FALLBACK_AGENT_KEY) !== a.id) continue;
       if (!r.done) {
         activeCount++;
         if (!latestActive || r.id > latestActive.id) latestActive = r;
@@ -388,7 +400,8 @@ export const stageMethods = {
       const seatRow = onStage || (lastTry ? this.seatEntry(latestRoute, lastTry) : null);
       const safeSeatName = this.seatDisplayName(seatRow, seatRow?.provider || latestRoute.provider);
       const rawModel = String(latestRoute.served || latestRoute.model || seatRow?.model || "").trim();
-      routeTxt = [safeSeatName, rawModel].filter(Boolean).join(" · ");
+      const model = this.masked ? redactDisplayText(rawModel, extraRedactHosts(this, latestRoute)) : rawModel;
+      routeTxt = [safeSeatName, model].filter(Boolean).join(" · ");
     }
     const statParts = [];
     if (activeCount) statParts.push(`${activeCount} active`);
@@ -538,7 +551,7 @@ export const stageMethods = {
     const seat = this.seatEntry(r, r.tries?.[i]);
     if (!seat) return null;
     if (this.acctIndex(seat.key) >= 0) return seat.key;
-    if (this.agentIndex(r.agent || "agent") >= 0 && this.accounts.length < MAX_ACCOUNTS) {
+    if (this.agentIndex(r.agent || FALLBACK_AGENT_KEY) >= 0 && this.accounts.length < MAX_ACCOUNTS) {
       this.accounts.push(seat);
       return seat.key;
     }
@@ -804,7 +817,7 @@ export const stageMethods = {
     }
     for (const r of this.routes.values()) {
       if (r.done) continue;
-      const agent = r.agent || "agent";
+      const agent = r.agent || FALLBACK_AGENT_KEY;
       if (this.agentIndex(agent) < 0) continue;
       const key = this.seatEntry(r, r.tries?.[r.tries.length - 1])?.key;
       if (!key || this.acctIndex(key) < 0) continue;
@@ -816,7 +829,7 @@ export const stageMethods = {
     const focusAcct = this.hoveredAcct || this.selectedAcct;
     if (focusAgent || focusAcct) {
       for (const r of this.routes.values()) {
-        const agent = r.agent || "agent";
+        const agent = r.agent || FALLBACK_AGENT_KEY;
         const key = this.seatEntry(r, r.tries?.[r.tries.length - 1])?.key;
         if (!key || this.agentIndex(agent) < 0 || this.acctIndex(key) < 0) continue;
         const matchFocus = (focusAgent && agent === focusAgent) ||

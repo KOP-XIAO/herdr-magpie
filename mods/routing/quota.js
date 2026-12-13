@@ -7,7 +7,7 @@ import {
   winLeftValue, quotaWindowBarSpec, nonLoopbackGatewayHost, redactDiagnosticText,
   iconNamed, iconEl, provLabel, safeProviderName, titleCase, agentLabel, shortQuotaError,
   statusPalette, surfaceTokens, resolveEffectivePlan, planTierSpec, renderPlanBadge,
-  USAGE_PERIODS, usageDayKey,
+  USAGE_PERIODS, usageDayKey, FALLBACK_AGENT_KEY,
 } from "./utils.js";
 
 /**
@@ -183,11 +183,24 @@ export const quotaMethods = {
   },
 
   allowances(windows) {
-    const stacks = new Map(), out = [];
+    const stacks = new Map(), out = [], unknownMaxSpan = new Map();
     for (const w of windows) {
+      const left = this.winLeft(w);
+      // A window whose usage is not a finite number is unknown, never spent:
+      // it leaves the allowance math instead of reading as 0%.
+      if (left == null) {
+        // An unknown window with a known span still guards its pool: while it
+        // may outlast every known window, a spent known window alone cannot
+        // declare the pool exhausted.
+        const span = this.winSpan(w.name);
+        if (span != null) {
+          const key = (w.pool || (w.name.includes("·") ? w.name.split("·")[0] : "")).trim().toLowerCase();
+          unknownMaxSpan.set(key, Math.max(unknownMaxSpan.get(key) || 0, span));
+        }
+        continue;
+      }
       const span = this.winSpan(w.name);
       if (span == null) {
-        const left = this.winLeft(w);
         out.push({ label: `w:${String(w.name || "").toLowerCase()}`, left, resetsAt: w.resetsAt || "",
           long: null, pace: null, state: !w.unlimited && Math.round(left) <= 0 ? "spent" : "ok" });
         continue;
@@ -205,13 +218,17 @@ export const quotaMethods = {
       const isSpent = (s) => !s.w.unlimited && Math.round(this.winLeft(s.w)) <= 0;
       const spent = stack.filter(isSpent);
       const resets = spent.map((/** @type {any} */ s) => s.w.resetsAt).filter(Boolean).sort();
+      // An unknown window may outlast the longest known one: then a spent
+      // known window pauses the pool instead of exhausting it, and the 0 is
+      // never handed to maybeAlertQuota as an Exhausted reading.
+      const hasUnknownLonger = (unknownMaxSpan.get(key) || 0) > longest.span;
       out.push({
         label: `s:${key}`,
-        left: spent.length ? 0 : this.winLeft(longest.w),
+        left: spent.length ? (hasUnknownLonger ? null : 0) : this.winLeft(longest.w),
         resetsAt: spent.length ? (resets[resets.length - 1] || "") : (longest.w.resetsAt || ""),
         long: part(longest),
         pace: shortest === longest ? null : part(shortest),
-        state: isSpent(longest) ? "spent" : spent.length ? "paused" : "ok",
+        state: isSpent(longest) && !hasUnknownLonger ? "spent" : spent.length ? "paused" : "ok",
       });
     }
     return out;
@@ -292,7 +309,8 @@ export const quotaMethods = {
         const prefix = cleanName.split("·")[0].trim().toLowerCase();
         key = `group:${prefix}|${w.resetsAt || cleanName}`;
       } else {
-        const pctKey = Math.round(this.winLeft(w) * 10);
+        const pctLeft = this.winLeft(w);
+        const pctKey = pctLeft == null ? "u" : Math.round(pctLeft * 10);
         key = w.resetsAt ? `at:${w.resetsAt}|${pctKey}` : `no:${cleanName}`;
       }
       const cur = groups.get(key);
@@ -315,8 +333,19 @@ export const quotaMethods = {
     const single = (left, resetsAt) => [/** @type {any} */ ({ label: "s:", left, resetsAt: resetsAt || "", long: null, pace: null,
       state: Math.round(left) <= 0 ? "spent" : "ok" })];
     const held = reported || byTotal ? [] : this.allowances(avgSource);
-    const allow = reported ? single(Number(p.left)) : byTotal ? single(this.winLeft(total), total.resetsAt) : held;
-    const shownLeft = allow.length ? Math.min(...allow.map((/** @type {any} */ h) => h.left)) : null;
+    // A non-finite reading is unknown: no spent/0 entry, the panel shows
+    // nothing rather than a false Exhausted.
+    const reportedLeft = Number(p?.left);
+    const totalLeft = byTotal ? this.winLeft(total) : null;
+    const allow = reported
+      ? (Number.isFinite(reportedLeft) ? single(Math.max(0, Math.min(100, reportedLeft))) : [])
+      : byTotal
+        ? (totalLeft != null && Number.isFinite(totalLeft) ? single(totalLeft, total.resetsAt) : [])
+        : held;
+    // Only finite readings feed the shown number: an unknown-guarded pool
+    // carries left null, and Math.min(..., null) would coerce it to 0.
+    const finiteLefts = allow.map((/** @type {any} */ h) => h.left).filter((v) => typeof v === "number" && Number.isFinite(v));
+    const shownLeft = finiteLefts.length ? Math.min(...finiteLefts) : null;
     const heldResets = held.map((/** @type {any} */ h) => h.resetsAt).filter(Boolean).sort();
     const blockedResets = held.filter((/** @type {any} */ h) => Math.round(h.left) <= 0).map((/** @type {any} */ h) => h.resetsAt).filter(Boolean).sort();
     const leftResetsAt = held.length === 1 ? held[0].resetsAt : (blockedResets[0] || heldResets[0] || "");
@@ -430,8 +459,13 @@ export const quotaMethods = {
       for (const a of accts) for (const h of a.allow || []) {
         const label = oneEach ? "" : h.label;
         const cur = best.get(label);
-        const better = !cur || h.left > cur.left
-          || (h.left === cur.left && (h.long?.left ?? 0) > (cur.long?.left ?? 0));
+        // A null left (an unknown long window guarding a spent short one) must
+        // not win or lose on coercion: compare through ?? 0, and when left and
+        // the long window tie, a paused pool outranks a spent one.
+        const hLeft = h.left ?? 0, curLeft = cur?.left ?? 0;
+        const hLong = h.long?.left ?? 0, curLong = cur?.long?.left ?? 0;
+        const better = !cur || hLeft > curLeft
+          || (hLeft === curLeft && (hLong > curLong || (hLong === curLong && h.state !== "spent" && cur.state === "spent")));
         if (better) best.set(label, h);
       }
       const allow = [...best.values()];
@@ -807,7 +841,8 @@ export const quotaMethods = {
               if (has5h) continue;
               const w7d = a.windows.find((/** @type {any} */ w) =>
                 w.name.includes("·") && w.name.split("·")[0].trim().toLowerCase() === prefix && /7\s*d/i.test(w.name));
-              if (w7d && this.winLeft(w7d) <= 0) {
+              const w7dLeft = w7d ? this.winLeft(w7d) : null;
+              if (w7d && w7dLeft != null && w7dLeft <= 0) {
                 a.windows.push({
                   name: tpl.name, used: 100, remaining: 0, resetsAt: w7d.resetsAt || "",
                   pool: w7d.pool || tpl.pool || "", text: false, display: "", unit: "", unlimited: false,
@@ -1212,6 +1247,9 @@ export const quotaMethods = {
   },
 
   maybeAlertQuota(provId, label, left, now = Date.now()) {
+    // An unknown (non-finite) reading is not a quota state: never record it,
+    // never alert on it, never spend the cooldown a real alert needs.
+    if (left == null || !Number.isFinite(left)) return;
     const prev = this.prevQuotaLeft.get(provId);
     const prevTier = this.prevQuotaTier.get(provId)
       || (prev === undefined ? "ok" : prev <= 0 ? "exhausted" : prev <= 15 ? "low" : "ok");
@@ -1258,7 +1296,9 @@ export const quotaMethods = {
       ? provLabel(lastTry?.provider || tryMeta?.provider || "")
       : safeProvider;
     const acct = this.masked
-      ? ((maskedProvider.includes("@") ? "" : maskedProvider) || "provider")
+      ? ((safeProviderName(maskedProvider, maskedProvider, true) === "Provider" && maskedProvider !== "Provider")
+          ? "provider"
+          : (maskedProvider || "provider"))
       : (acctRow?.name || seat?.name || safeProvider || "provider");
     const key = `err:${seat?.key || safeProvider || "provider"}`;
     const lastAt = this.alertCooldowns.get(key) || 0;
@@ -1269,7 +1309,7 @@ export const quotaMethods = {
       title: "Magpie Request Failed",
       level: "error",
       timeout: 6000,
-      body: `${agentLabel(r.agent || "agent")} → ${acct} (${r.status}${reason})`,
+      body: `${agentLabel(r.agent || FALLBACK_AGENT_KEY)} → ${acct} (${r.status}${reason})`,
     });
   },
 

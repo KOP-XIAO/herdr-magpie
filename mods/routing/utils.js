@@ -861,6 +861,9 @@ export function parseCurlJsonResponse(r) {
   }
 }
 
+// One missing-agent key for Stage and Requests; legacy modules re-export it.
+export const FALLBACK_AGENT_KEY = "agent";
+
 const CERT_NAME_STOP_RE = /^(?:127\.0\.0\.1|localhost|\[?::1\]?|\[redacted|(?:matches|match|does|do|is|was|are|not|no|in|on|at|for|of|from|to|with|and|or|has|had|have|mismatch|verification|verify|check|checked|failed|error|missing|empty|invalid|unknown))$/i;
 
 /**
@@ -871,9 +874,17 @@ export function redactDiagnosticText(raw, extraHost = "") {
   let out = String(raw ?? "")
     .replace(/(:\/\/)[^/\s@]+@/g, "$1***@")
     .replace(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g, "[redacted]")
+    .replace(/(\bAuthorization\s*:\s*)Basic\s+[^\s"'<>),;]+/gi, "$1Basic [redacted]")
+    .replace(/(^|[\s,;])((?:x-)?api-key\s*:\s*)[^\s"'<>),;]+/gi, "$1$2[redacted]")
+    .replace(/("(?:apiKey|api_key|access_token|secret|password|token)"\s*:\s*)"(?:\\.|[^"\\])*"/gi, '$1"[redacted]"')
+    .replace(/(^|[^A-Za-z0-9_?&])((?:aws_secret_access_key|access_token|api_key|secret_key)=)[^\s"'<>),;&]+/gi, "$1$2[redacted]")
+    .replace(/\bAIza[0-9A-Za-z_-]{16,}/g, "[redacted]")
     .replace(/\bBearer\s+\S+/gi, "Bearer [redacted]")
     .replace(/([?&](?:key|token|auth|api[_-]?key|access[_-]?token|x[-_]?api[-_]?key|secret|password)[A-Za-z0-9_-]*=)[^&\s"'<>)]+/gi, "$1[redacted]")
     .replace(/\b(?:s[k]-[A-Za-z0-9._-]{4,}|tok_[A-Za-z0-9._-]{4,}|gh[pousr]_[A-Za-z0-9_]{6,}|github_pat_[A-Za-z0-9_]{6,}|xox[baprs]-[A-Za-z0-9-]+|AKIA[0-9A-Z]{8,}|ya29\.[A-Za-z0-9._-]+|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{4,})\b/g, "[redacted]")
+    // Consume whole URL tokens so a loopback /root/ URL path stays intact.
+    .replace(/[A-Za-z][A-Za-z0-9+.-]*:\/\/[^\s"'<>)]+|(?<![A-Za-z0-9_/.:-])\/root\/[^\s"'<>);,]+/g,
+      (token) => token.startsWith("/root/") ? "/root/[redacted]" : token)
     .replace(/(?:https?|socks5h?|wss?|file):\/\/[^\s"'<>)]+/gi, (url) => {
       const m = /^(?:https?|wss?):\/\/(?:\*\*\*@)?(127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(?:\/[^\s"'<>)]*)?$/i.exec(url);
       return m ? url : "[redacted-url]";
@@ -927,6 +938,42 @@ export function redactDiagnosticText(raw, extraHost = "") {
     }
   }
   return out;
+}
+
+// A hostname-shaped token: two or more dot-separated labels, each of letters,
+// digits or underscores with internal hyphens, and a final label of 2+
+// characters containing at least one letter — so a numeric version tail
+// (gpt-5.4, v2.5) never matches while proxy.corp2 / relay.example1 do.
+const BARE_HOST_TOKEN_RE = /(?<![A-Za-z0-9._-])(?:[A-Za-z0-9_][A-Za-z0-9_-]*\.){1,}(?=[A-Za-z0-9_-]{2,}(?![A-Za-z0-9_-]))(?=[A-Za-z0-9_-]*[A-Za-z])(?:[A-Za-z0-9_-]+)(?![A-Za-z0-9_-])/g;
+const MODEL_HOST_FIRST_RE = /^(?:gpt-|claude-|gemini-|mixtral-|mistral-|llama-|qwen|deepseek|grok-)/i;
+const MODEL_VARIANT_WORDS = new Set(["turbo", "instruct", "chat", "preview", "latest", "exp", "base", "vision", "mini", "flash", "pro", "lite", "fast", "thinking", "coder", "sonnet", "opus", "haiku", "nano"]);
+
+/** Whether a bare hostname-shaped token is a private host rather than a model name. */
+function bareHostIsPrivate(token) {
+  if (token.toLowerCase() === "localhost") return false;
+  if (/^llama\.cpp$/i.test(token)) return false;
+  const segs = token.split(".");
+  if (segs.length === 2 && MODEL_HOST_FIRST_RE.test(segs[0])) {
+    const last = segs[1];
+    const word = last.slice(last.lastIndexOf("-") + 1).toLowerCase();
+    // A known model family with a variant word or a version-like tail
+    // (gemini-2.5-pro, llama-3.3-70b) is a model name, not a host.
+    if (MODEL_VARIANT_WORDS.has(word) || /\d/.test(last)) return false;
+  }
+  return true;
+}
+
+/**
+ * Mask display text as diagnostics plus bare domains, while keeping real
+ * model names (gpt-4.turbo, llama.cpp, mixtral-8x7b.instruct, gemini-2.5-pro)
+ * and numeric version tails intact. Diagnostic host-context matching stays
+ * unchanged.
+ * @param {unknown} raw
+ * @param {unknown} [extraHost]
+ */
+export function redactDisplayText(raw, extraHost = "") {
+  return redactDiagnosticText(raw, extraHost)
+    .replace(BARE_HOST_TOKEN_RE, (token) => bareHostIsPrivate(token) ? "[redacted-host]" : token);
 }
 
 /** @type {Array<[RegExp, string]>} */
@@ -1274,14 +1321,14 @@ export const iconEl = (id, size, color, customMap) => iconNamed(resolveIconName(
 export const provLabel = (name) => String(name ?? "").replace(/\s*\(local\b[^)]*\)\s*$/i, "") || String(name ?? "");
 
 /**
- * Return a safe provider display name, masking email-shaped group names when `masked` is enabled.
+ * Return a safe provider display name, hiding identities, URLs and non-local hosts in Masked mode.
  * @param {any} id
  * @param {any} [name]
  * @param {boolean} [masked]
  */
 export const safeProviderName = (id, name, masked = false) => {
   const label = provLabel(name || id);
-  return masked && label.includes("@") ? "Provider" : label;
+  return masked && (label.includes("@") || label.includes("://") || redactDisplayText(label) !== label) ? "Provider" : label;
 };
 
 const TITLE_MEMO = new LruMap(512);
@@ -2032,15 +2079,17 @@ export function isSafeCliToken(v) {
 }
 
 /**
- * Compute remaining percentage [0..100] for one quota window object.
+ * Compute remaining percentage [0..100] for one quota window object. A value
+ * that is not a finite number is unknown, so it yields `null` — never 0,
+ * which would read as exhausted.
  * @param {any} w
- * @returns {number}
+ * @returns {number|null}
  */
 export function winLeftValue(w) {
   if (w?.unlimited) return 100;
-  if (w?.remaining != null) return w.remaining;
-  if (w?.used != null) return Math.max(0, 100 - w.used);
-  return 100;
+  if (w?.remaining == null && w?.used == null) return 100;
+  const left = w?.remaining != null ? Number(w.remaining) : 100 - Number(w.used);
+  return Number.isFinite(left) ? Math.max(0, Math.min(100, left)) : null;
 }
 
 /**
@@ -2050,6 +2099,11 @@ export function winLeftValue(w) {
  */
 export function quotaWindowBarSpec(w, pal) {
   const left = winLeftValue(w);
+  if (left == null || !Number.isFinite(left)) {
+    // Unknown usage: a muted "—" bar, never "Exhausted" and never green.
+    const unknown = pal.muted || pal.dim || pal.text;
+    return { left: null, frac: 0, exhausted: false, valText: "—", color: unknown, barColor: unknown };
+  }
   const frac = w?.unlimited ? 1 : Math.max(0, Math.min(1, left / 100));
   const exhausted = !w?.unlimited && Math.round(left) <= 0;
   const color = w?.unlimited ? pal.ok : left < 10 ? pal.err : left < 30 ? pal.warn : pal.ok;
