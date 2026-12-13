@@ -12571,3 +12571,68 @@ test("PR19-5: retry unreachable cards and restored trace faults follow the curre
   assert.doesNotMatch(o2.offline, /corp\.internal|dead:beef/, "the mid-retry Masked flip hides the restored raw diagnostic");
   o2.close();
 });
+
+test("hardening: tabs-routing wheel follows the accumulated swipe direction and a stray mouse-up is not a tab click", async () => {
+  const tabsMod = await loadTabsMod({
+    spaces: () => [{ id: "s1", active: true, tabs: [{ id: "t1", name: "one", active: true }, { id: "t2", name: "two", active: false }] }],
+  });
+  const tv = new tabsMod.Tabs();
+  tv.init({}, tabsMod.cx);
+  // a throttled swipe released by an event whose own delta is 0: the gesture's sign decides
+  const realNow = Date.now;
+  let now = 1_000_000;
+  Date.now = () => now;
+  try {
+    tabsMod.runs.length = 0;
+    tv.wheel({ delta: { y: 25 } });
+    assert.deepEqual(tabsMod.runs.at(-1), ["tab.prev", undefined], "a positive swipe goes to the previous tab");
+    // A positive swipe still accumulating inside the 100ms throttle window,
+    // then released by an event whose own delta is 0: the gesture's sign
+    // decides, so this stays tab.prev (an e.delta.y > 0 reading would
+    // misjudge the zero-delta release as tab.next).
+    tabsMod.runs.length = 0;
+    now += 10;
+    tv.wheel({ delta: { y: 65 } });
+    now += 120;
+    tv.wheel({ delta: { y: 0 } });
+    assert.deepEqual(tabsMod.runs.at(-1), ["tab.prev", undefined], "a zero-delta release of a throttled positive swipe stays tab.prev");
+    now += 200;
+    tabsMod.runs.length = 0;
+    tv.wheel({ delta: { y: -25 } });
+    assert.deepEqual(tabsMod.runs.at(-1), ["tab.next", undefined], "a negative swipe goes to the next tab");
+  } finally {
+    Date.now = realNow;
+  }
+  // a button released over a tab after a press that began elsewhere selects nothing
+  const tree = tv.render(tabsMod.cx);
+  const tab = find(tree, "tab-t2");
+  assert.ok(tab, "tab-t2 renders");
+  tabsMod.runs.length = 0;
+  tv.pressed = null;
+  tab.__node.args.on_mouse_up_left({}, tabsMod.cx);
+  assert.equal(tabsMod.runs.some(([c]) => c === "tab.select"), false, "an unpressed release is not a click");
+  tab.__node.args.on_mouse_down_left({ click_count: 1 }, tabsMod.cx);
+  tab.__node.args.on_mouse_up_left({}, tabsMod.cx);
+  assert.deepEqual(tabsMod.runs.filter(([c]) => c === "tab.select"), [["tab.select", { id: "t2" }]], "press and release on the same tab still selects it");
+});
+
+test("hardening: loadDemo retires the live target's in-flight work and clears its filters", async () => {
+  const m = await loadMod({ home: ROOT });
+  const o = m.make({ loaded: true, offline: "" });
+  o.selectedAgent = "codex";
+  o.selectedAcct = "x";
+  o.statusFilter = "error";
+  o.shakes.set("k", 1);
+  const epoch = o.targetEpoch || 0, gen = o.traceGen, quotaSeq = o.quotaFetchSeq || 0;
+  o.agentWrites.set("codex", { pending: true });
+  await o.loadDemo(m.cx);
+  assert.ok(o.targetEpoch > epoch, "a late live reply for the old target is now stale");
+  assert.ok(o.traceGen > gen);
+  assert.ok((o.quotaFetchSeq || 0) > quotaSeq);
+  assert.equal(o.agentWrites.size, 0);
+  assert.equal(o.shakes.size, 0);
+  assert.equal(o.selectedAgent, null);
+  assert.equal(o.selectedAcct, null);
+  assert.equal(o.statusFilter, null);
+  o.close();
+});

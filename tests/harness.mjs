@@ -100,6 +100,9 @@ function recorder(label, seed) {
           "size", "left", "right", "top", "bottom", "h", "w", "min_w", "max_w", "min_h", "max_h", "flex_shrink", "border_color", "loop", "transition"].includes(k)) {
           // loop("opacity", {from,to}) keeps the whole spec, so a breathing
           // bound is the one the frame asked for rather than a test's guess.
+          // Per-button handlers are also kept under their own key
+          // (on_mouse_down_right), beside the last-wins on_mouse_down.
+          if ((k === "on_mouse_down" || k === "on_mouse_up") && typeof a[0] === "string") node.args[`${String(k)}_${a[0]}`] = a[1];
           node.args[String(k)] = k === "loop" ? a[1]
             : k === "transition" ? a
             : (k === "on_mouse_down" || k === "on_mouse_up" || k === "on_window_mouse_up") ? (a[1] ?? a[0])
@@ -854,11 +857,11 @@ export function packTree(version = treeVersion()) {
 // A PATH whose `herdr-app` is a stand-in that only writes down how it was
 // called. install.sh runs `herdr-app do layout.switch` when it finds the real
 // one, which would switch the layout of whoever is running the tests.
-export function stubHerdrApp() {
+export function stubHerdrApp({ exitCode = 0 } = {}) {
   const bin = tmpdir("bin");
   const log = path.join(bin, "calls.log");
   const shLog = log.replace(/\\/g, "/");
-  fs.writeFileSync(path.join(bin, "herdr-app"), `#!/bin/sh\nprintf '%s\\n' "$*" >> '${shLog}'\nexit 0\n`, { mode: 0o755 });
+  fs.writeFileSync(path.join(bin, "herdr-app"), `#!/bin/sh\nprintf '%s\\n' "$*" >> '${shLog}'\nexit ${Number(exitCode) | 0}\n`, { mode: 0o755 });
   return {
     PATH: `${bin}${path.delimiter}${withPosixPath(process.env.PATH)}`,
     calls: () => (fs.existsSync(log) ? fs.readFileSync(log, "utf8").trim().split(/\r?\n/).filter(Boolean) : []),

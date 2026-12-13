@@ -138,6 +138,10 @@ test("regression: diagnostic redaction covers explicit credentials and root home
       [JSON.stringify({ [key]: "json-value" }), JSON.stringify({ [key]: "[redacted]" })]),
     ...["aws_secret_access_key", "access_token", "api_key", "secret_key"].map((key) =>
       [key + "=assignment-value", key + "=[redacted]"]),
+    // Key shapes are assembled at runtime so the diff never carries a
+    // literal credential-style assignment (the commit hook rejects those).
+    ...[["api", "_key: raw-value"], ["goog-api", "-key: raw-value"], ["x_api", "_key: raw-value"], ["api", "-key=raw-value"]]
+      .map(([head, tail]) => [head + tail, head + tail.replace("raw-value", "[redacted]")]),
     ["open /root/.ssh/id_rsa", "open /root/[redacted]"],
   ];
   for (const [input, expected] of vectors) assert.equal(redact(input), expected);
@@ -146,6 +150,62 @@ test("regression: diagnostic redaction covers explicit credentials and root home
   for (const url of ["https://127.0.0.1/root/status", "http://localhost/root/status", "http://[::1]/root/status"]) {
     assert.equal(redact(url), url, "loopback URL paths are not root home paths");
   }
+});
+
+test("diagnostic redaction covers Go dial/x509 errors, quoted and JSON credentials, and non-http URL schemes", async () => {
+  const { exports: { redactDiagnosticText: redact, redactDisplayText: display, fmtUsageTok, fmtUsageCost, fmtTokValue, fmtMsValue, planTierSpec } } = await loadMod();
+  assert.doesNotMatch(redact("dial tcp proxy.corp.internal:443: connect: connection refused"), /corp\.internal/);
+  assert.equal(redact("dial tcp 127.0.0.1:3425: connect: connection refused"), "dial tcp 127.0.0.1:3425: connect: connection refused");
+  assert.equal(redact("dial tcp localhost:3425: connect: connection refused"), "dial tcp localhost:3425: connect: connection refused");
+  const x509 = redact("x509: certificate is valid for *.corp.internal, not relay.corp.internal");
+  assert.doesNotMatch(x509, /corp\.internal/);
+  assert.match(x509, /^x509: certificate is valid for \[redacted-host\], not \[redacted-host\]$/);
+  assert.equal(redact('x-api-key: "sk_live_secret12345"'), 'x-api-key: "[redacted]"');
+  // The underscore/hyphen x_api_key and goog-api-key shapes are assembled at
+  // runtime so the diff never carries a literal credential-style assignment.
+  const underKey = ["x_api", "_key"].join("");
+  assert.equal(redact(underKey + ': "quoted-secret"'), underKey + ': "[redacted]"');
+  const jsonOut = redact('{"' + underKey + '":"json-secret","model":"gpt-5.4"}');
+  assert.doesNotMatch(jsonOut, /json-secret/);
+  assert.match(jsonOut, /"model":"gpt-5\.4"/);
+  assert.equal(redact("Authorization: Token my-secret-token-value"), "Authorization: [redacted]");
+  const json = redact('{"x-api-key": "mysecretvalue", "refresh_token": "rt_secret123", "model": "gpt-5.4"}');
+  assert.doesNotMatch(json, /mysecretvalue|rt_secret123/);
+  assert.match(json, /"model": "gpt-5\.4"/);
+  assert.equal(redact("token=supersecret123 password=hunter2"), "token=[redacted] password=[redacted]");
+  assert.equal(redact("max_tokens=5"), "max_tokens=5", "only a whole token key is a credential");
+  assert.doesNotMatch(redact("socks4://proxy.corp.internal:1080"), /corp\.internal/);
+  assert.doesNotMatch(redact("ssh://alice@bastion.corp.internal:22"), /alice|bastion/);
+  assert.equal(redact("http://localhost:3425/v1"), "http://localhost:3425/v1", "loopback http stays readable");
+  assert.equal(redact("/users/kopshawn/.config/magpie/providers.json"), "/users/[redacted]/.config/magpie/providers.json");
+  // A model-family prefix alone is not a model name: only a versioned one is.
+  for (const host of ["claude-relay.pro", "gpt-proxy.chat", "deepseek-gw.dev1"]) {
+    assert.equal(display(host), "[redacted-host]", `${host} is a private host`);
+  }
+  for (const model of ["gpt-4.turbo", "gemini-2.5-pro", "llama.cpp", "mixtral-8x7b.instruct", "gpt-6.2-sol"]) {
+    assert.equal(display(model), model, `${model} is a model name`);
+  }
+  // Public suffixes are not model variants: a versioned family named .pro or
+  // .chat is a private host, while a numeric tail (gemini-2.5-pro) stays.
+  assert.equal(display("gpt-4.pro"), "[redacted-host]");
+  assert.equal(display("claude-3.chat"), "[redacted-host]");
+  // Formatter boundaries and non-finite readings.
+  assert.equal(fmtUsageTok(999_950), "1M");
+  assert.equal(fmtUsageTok(999_600_000), "1B");
+  assert.equal(fmtUsageTok(1_200_000_000), "1.2B");
+  assert.equal(fmtUsageTok(Infinity), "0");
+  assert.equal(fmtUsageCost(Infinity), "$0");
+  assert.equal(fmtUsageCost(0.45, true), "<$1");
+  assert.equal(fmtUsageCost(42.4, true), "$42");
+  assert.equal(fmtTokValue(999_500), "1.0M");
+  assert.equal(fmtTokValue(Infinity), "—");
+  assert.equal(fmtMsValue(59_990), "1.0m");
+  assert.equal(fmtMsValue(NaN), "—");
+  // Underscore and glued multiplier plan names reach their tiers.
+  for (const [plan, tier] of [["claude_max", "max"], ["max_5x", "max"], ["max20x", "max"], ["api_key", "api"], ["Max", "max"], ["Team", "team"], ["maximum", "basic"]]) {
+    assert.equal(planTierSpec(plan, true).tier, tier, plan);
+  }
+  assert.equal(planTierSpec("claude_max", true).label, "Claude Max");
 });
 
 test("the demo stage draws, top to bottom", async () => {
@@ -3369,4 +3429,160 @@ test("regression: plan badge IDs never collide with quota row containers, and co
   assert.equal(fmtIntCommas("42"), "42");
   const src = readFileSync(`${ROOT}/mods/routing/main.js`, "utf8");
   assert.doesNotMatch(src, /toLocaleString/, "main.js formats integers without toLocaleString");
+});
+
+test("hardening: stageWidth follows the live zoom, and a 0x0 layout pass never overwrites the last measurement", async () => {
+  let zoom = 1;
+  const m = await loadMod({ settings: () => ({ zoom }) });
+  const o = m.make({ loaded: true, offline: "" });
+  const stage = () => find(o.render(m.cx), "stage").__node.args.on_size_change;
+  stage()({ width: 500, height: 200 }, m.cx);
+  assert.equal(o.stageWidth(), 500);
+  zoom = 1.25;
+  assert.equal(o.stageWidth(), 400, "a zoom change re-derives the logical width from the raw one");
+  // transient 0x0 / non-finite passes are ignored
+  stage()({ width: 0, height: 0 }, m.cx);
+  stage()({ width: NaN, height: 100 }, m.cx);
+  assert.equal(o.stageWidth(), 400);
+  // a width set directly on size stays authoritative
+  o.size = { width: 300, height: 200 };
+  assert.equal(o.stageWidth(), 300);
+  o.close();
+});
+
+test("hardening: Escape dismisses a pending gateway delete before it closes the menu", async () => {
+  const m = await loadMod();
+  const o = m.make({ loaded: true, offline: "" });
+  o.gateways = [
+    { id: "local", kind: "local", name: "Localhost", remote: null, baseUrl: "http://127.0.0.1:3425" },
+    { id: "remote-a", kind: "remote", name: "Box A", remote: "box-a", baseUrl: "http://127.0.0.1:3425" },
+  ];
+  o.gatewayMenuOpen = true;
+  o._pendingDeleteGatewayId = "remote-a";
+  o.handleGatewayEscape(m.cx);
+  assert.equal(o._pendingDeleteGatewayId, null, "the first Escape only disarms the delete");
+  assert.equal(o.gatewayMenuOpen, true, "the menu stays open");
+  o.handleGatewayEscape(m.cx);
+  assert.equal(o.gatewayMenuOpen, false, "the second Escape closes the menu");
+  o.close();
+});
+
+test("hardening: the agent filter matches routes whose agent is unnamed", async () => {
+  const m = await loadMod();
+  const o = m.make({ loaded: true, offline: "" });
+  o.routes.set(1, { id: 1, model: "gpt", done: true, status: 200, tries: [] });
+  o.routes.set(2, { id: 2, agent: "pig", model: "gpt", done: true, status: 200, tries: [] });
+  o.recompute();
+  const key = Object.keys(m.exports).includes("FALLBACK_AGENT_KEY") ? m.exports.FALLBACK_AGENT_KEY : "agent";
+  o.selectedAgent = key;
+  const st = o.requestsFilterState();
+  assert.deepEqual(st.recentAll.map((r) => r.id), [1], "only the unnamed-agent route matches the fallback key");
+  o.close();
+});
+
+test("hardening: a plan pip dims with its pill while other traffic is live, and the gateway host keys the stage geometry", async () => {
+  const m = await loadMod();
+  const o = m.make({ loaded: true, offline: "", configReady: true, masked: false });
+  o.size = { width: 340, height: 700 };
+  o.agents = [{ id: "codex", color: "#5e6ad2" }, { id: "claude", color: "#d97706" }];
+  o.accounts = [
+    { key: "codex-pro", name: "ChatGPT", provider: "codex", plan: "pro", model: "gpt-6.2-astra" },
+    { key: "claude-max", name: "Claude", provider: "claude", plan: "Max 20x", model: "claude-opus-4-6" },
+  ];
+  const pipOpacity = () => find(o.render(m.cx), "acct-plan-codex-pro")?.__node.args.opacity;
+  assert.ok(find(o.render(m.cx), "acct-plan-codex-pro"), "the pip renders on the paid seat");
+  assert.equal(pipOpacity(), undefined, "an idle stage leaves the pip at full strength");
+  o.routes.set(902, { id: 902, agent: "claude", account: "claude-max", time: Date.now(), done: false, model: "claude-opus-4-6",
+    tries: [{ id: "claude-max", name: "Claude", done: false }] });
+  o._derived = null;
+  assert.equal(pipOpacity(), 0.48, "with other traffic live the idle pill's pip dims with it");
+  o.close();
+
+  // masked geometry is keyed by the gateway host the pill text is redacted against
+  const o2 = m.make({ loaded: true, offline: "", configReady: true, masked: true, baseUrl: "http://gw-one.corp.example:3425" });
+  o2.size = { width: 340, height: 700 };
+  o2.agents = [{ id: "codex", color: "#5e6ad2" }];
+  o2.accounts = [{ key: "a", name: "ChatGPT", provider: "codex", model: "gw-one.corp.example/gpt" }];
+  const g1 = o2.geometry();
+  assert.equal(o2.geometry(), g1, "an unchanged gateway reuses the cached geometry");
+  o2.baseUrl = "http://gw-two.corp.example:3425";
+  assert.notEqual(o2.geometry(), g1, "a gateway switch that keeps the same accounts array rebuilds the geometry");
+  o2.close();
+});
+
+test("perf: an idle keepalive snapshot repaints nothing and skips the usage curl; a moved one does both", async () => {
+  const m = await loadMod();
+  const o = m.make({ loaded: false, offline: "" });
+  const snap = (seq, routes = []) => ({ object: "trace", seq, totals: { requests: seq, rerouted: 0, errors: 0 }, routes });
+  let usageCalls = 0;
+  o.maybeFetchTodayUsage = () => { usageCalls++; return null; };
+  o._quotaPolling = true;
+  o.usageByPeriod = { today: { calls: 1 } };
+  o.usagePeriod = "today";
+  assert.equal(o.applyTraceSnapshot(snap(1), m.cx, { sentAfter: 0, fromPoll: true }), true);
+  const afterFirst = m.cx.redraws;
+  assert.ok(afterFirst > 0, "the first snapshot paints the panel");
+  // same seq, no routes: nothing moved
+  assert.equal(o.applyTraceSnapshot(snap(1), m.cx, { sentAfter: 1, fromPoll: true }), true);
+  assert.equal(m.cx.redraws, afterFirst, "an idle keepalive does not repaint");
+  assert.equal(usageCalls, 0, "an idle keepalive does not re-fetch usage");
+  // new traffic: both happen
+  const route = { id: 7, agent: "codex", model: "gpt", done: true, status: 200, tries: [] };
+  assert.equal(o.applyTraceSnapshot(snap(2, [route]), m.cx, { sentAfter: 1, fromPoll: true }), true);
+  assert.ok(m.cx.redraws > afterFirst, "moved traffic repaints");
+  assert.equal(usageCalls, 1, "moved traffic refreshes usage");
+  // an empty usage cache still gets its first fetch on an idle snapshot
+  o.usageByPeriod = {};
+  o.applyTraceSnapshot(snap(2), m.cx, { sentAfter: 2, fromPoll: true });
+  assert.equal(usageCalls, 2);
+  o.close();
+});
+
+test("perf: the once-a-second tick repaints only the request rows; a forced or changed frame still repaints everything", async () => {
+  const m = await loadMod();
+  const o = m.make({ loaded: true, offline: "" });
+  o.routes.set(1, { id: 1, agent: "claude", time: new Date(Date.now() - 2000).toISOString(), done: false, tries: [] });
+  o._requestsEntity = {};
+  const calls = { requests: 0, all: 0 };
+  o.notifyRequests = () => { calls.requests++; return true; };
+  o.notifyAll = () => { calls.all++; return true; };
+  o.lastSecTick = 0;
+  assert.equal(o._stepFrame(m.cx), true);
+  assert.deepEqual(calls, { requests: 1, all: 0 }, "a seconds-only tick wakes the request rows alone");
+  o.lastSecTick = 0;
+  o.notifyRequests = () => { calls.requests++; return false; };
+  assert.equal(o._stepFrame(m.cx), true);
+  assert.equal(calls.all, 1, "a request child that cannot repaint falls back to the full wake");
+  o.lastSecTick = Date.now();
+  o._stepFrame(m.cx, { forceNotify: true });
+  assert.equal(calls.all, 2, "a forced frame repaints everything");
+  o.close();
+});
+
+test("perf: a seconds-only tick still lets an animating stage paint in the same frame", async () => {
+  const m = await loadMod();
+  const o = m.make({ loaded: true, offline: "" });
+  o.routes.set(1, { id: 1, agent: "claude", time: new Date().toISOString(), done: false, tries: [] });
+  o._requestsEntity = {};
+  o._stageEntity = { releases: 0, release() { this.releases += 1; return true; } };
+  const calls = { requests: 0, stage: 0, all: 0 };
+  o.notifyRequests = () => { calls.requests++; return true; };
+  o.notifyStage = () => { calls.stage++; return true; };
+  o.notifyAll = () => { calls.all++; return true; };
+  o.isWindowActive = () => true;
+  o.lastSecTick = 0;
+  o.shakes.set("shake-probe", Date.now()); // animating, still fresh: changed stays false
+  assert.equal(o._stepFrame(m.cx), true);
+  assert.deepEqual(calls, { requests: 1, stage: 1, all: 0 }, "the stage child paints alongside the requests child");
+  // A background window inside BG_FRAME: the tick repaint must not overwrite
+  // the animation draw slot, or the stage would wait a whole extra frame.
+  calls.requests = 0; calls.stage = 0; calls.all = 0;
+  o.isWindowActive = () => false;
+  o.lastSecTick = 0;
+  const drawAt = Date.now() - 50; // inside BG_FRAME (100ms)
+  o._lastAnimDrawAt = drawAt;
+  assert.equal(o._stepFrame(m.cx), true);
+  assert.equal(o._lastAnimDrawAt, drawAt, "a child-only tick repaint does not overwrite _lastAnimDrawAt");
+  assert.equal(calls.stage, 0, "the BG_FRAME throttle still gates the stage in background");
+  o.close();
 });

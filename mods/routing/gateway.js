@@ -3,9 +3,9 @@ import { exec, hc, appHome, readTextFile, writeTextFile, notify, checking } from
 import {
   DEFAULT_BASE_URL, STAGE_STYLES, BACKGROUND_POLL_MODES, CURL_STATUS_MARKER, HTTP_REASONS,
   VersionedIconMap, parseGatewayInfo, loopbackBaseAliases, isDefaultLocalLoopback, isLoopbackOrigin,
-  urlSchemeOf, validateHerdrHost, parseDirectGatewayUrl, parseRemoteGatewayEndpoint, createLocalGateway, nonLoopbackGatewayHost,
+  validateHerdrHost, parseDirectGatewayUrl, parseRemoteGatewayEndpoint, createLocalGateway, nonLoopbackGatewayHost,
   parseHcMachines, normalizeGatewaysConfig, parseCurlJsonResponse,
-  redactDiagnosticText, resolveCliAgent, agentLabel, shortModelName, stripAnsi, shellQuote,
+  redactDiagnosticText, redactDisplayText, resolveCliAgent, agentLabel, shortModelName, stripAnsi, shellQuote,
   isSafeCliToken, parseAgentStatus, parseAgentModels, hueOf,
 } from "./utils.js";
 
@@ -71,12 +71,26 @@ export const gatewayMethods = {
         if (handle) break;
       }
     });
-    if (!handle) return promise;
+    if (!handle) {
+      // A host that scheduled the callback but returned no handle would turn
+      // the later reject into an unhandled rejection of a promise nobody holds.
+      settled = true;
+      timedOut.catch(() => {});
+      return promise;
+    }
     const raced = Promise.race([promise, timedOut]);
+    // Remember the live handle so close() can cancel a deadline that would
+    // otherwise stay armed for up to its full duration after the panel closed.
+    const liveHandles = this._raceHandles || (this._raceHandles = new Set());
+    liveHandles.add(handle);
+    const release = () => {
+      settled = true;
+      liveHandles.delete(handle);
+      try { handle?.cancel?.(); } catch (_) {}
+    };
     // Cancel via then() rather than finally(): a settled fast promise must not
     // cost an extra microtask hop (poll backoff timing is load-bearing).
-    raced.then(() => { settled = true; try { handle?.cancel?.(); } catch (_) {} },
-      () => { settled = true; try { handle?.cancel?.(); } catch (_) {} });
+    raced.then(release, release);
     return raced;
   },
 
@@ -413,6 +427,23 @@ export const gatewayMethods = {
 
   async loadDemo(cx) {
     if (this._closed) return;
+    // Entering demo retires everything a live target still has in flight: late
+    // trace/quota replies and agent writes must not repaint the fixture.
+    this.targetEpoch = (this.targetEpoch || 0) + 1;
+    this.traceGen += 1;
+    this.traceRefreshSeq = (this.traceRefreshSeq || 0) + 1;
+    this.quotaFetchSeq = (this.quotaFetchSeq || 0) + 1;
+    this.discoverySeq += 1;
+    this.agentMenuGen += 1;
+    this.agentWrites.clear();
+    this.shakes.clear();
+    this.ticks.clear();
+    this.statusFilter = null;
+    this.selectedAgent = null;
+    this.selectedAcct = null;
+    this.selectedSource = null;
+    this.selectedTag = null;
+    this.selectedTagMeta = null;
     this.usagePeriod = "today";
     this.resetUsage();
     const now = Date.now();
@@ -505,7 +536,7 @@ export const gatewayMethods = {
     this.expandedProviders = new Set((d.expandedProviders || []).map(String));
     this.expandedAccounts = new Set((d.expandedAccounts || []).map(String));
     this.providerOrder = [];
-    this.accountOrder = {};
+    this.accountOrder = Object.create(null);
     this.masked = d.masked !== false;
     this.alertsEnabled = d.alertsEnabled !== false;
     this.updateChecking = false;
@@ -612,6 +643,11 @@ export const gatewayMethods = {
     this.dragAcct = null;
     this.overAcct = null;
     this.dragSeq = (this.dragSeq || 0) + 1;
+    this._quotaDragTag = false;
+    this.statusFilter = null;
+    this._wirePhase?.clear?.();
+    this._wirePhaseCursor = 0;
+    this._streamFocusFlow = false;
     this.resetBrandZone();
     this.routes.clear();
     this.flights.clear();
@@ -785,8 +821,11 @@ export const gatewayMethods = {
       this._stageRenderError = null;
       this._requestsRenderError = null;
     }
+    // A keepalive snapshot that moved nothing leaves the panel as drawn: the 1Hz
+    // frame tick keeps clocks and elapsed times current, so repainting the whole
+    // tree for it only costs an idle panel a full redraw per poll.
     if (panelVisible) {
-      this.notifyAll(cx);
+      if (reconnected || snapshotMoved || first || (Array.isArray(d.routes) && d.routes.length > 0)) this.notifyAll(cx);
     } else if (reconnected || snapshotMoved) {
       this._stageDirtyOnShow = true;
     }
@@ -796,7 +835,10 @@ export const gatewayMethods = {
     // Shared scheduling entry (quota.js): the unsupported-endpoint backoff,
     // the 15s per-attempt rate limit and the background mute gate all live in
     // maybeFetchTodayUsage, so both loops refresh the selected usage period.
-    if (opts?.fromPoll && Number(opts?.sentAfter) > 0 && this._quotaPolling) {
+    // Usage only changes when traffic moved; an idle keepalive skips the curl
+    // (the quota loop still refreshes the selected period on its own cadence).
+    if (opts?.fromPoll && Number(opts?.sentAfter) > 0 && this._quotaPolling
+      && (snapshotMoved || !this.usageByPeriod?.[this.usagePeriod])) {
       const usageP = this.maybeFetchTodayUsage?.(cx);
       if (usageP && typeof usageP.catch === "function") usageP.catch(() => {});
     }
@@ -919,7 +961,13 @@ export const gatewayMethods = {
         // A throw anywhere in one iteration (even before the exec try/catch)
         // must never exit poll(): back off and let the while loop retry.
         if (this._closed || myPollEpoch !== this.pollEpoch) return;
-        try { console?.error?.("[routing] poll loop error", e); } catch (_) {}
+        try {
+          // Masked mode keeps raw URLs/hosts/tokens out of the host log too.
+          const logErr = this.masked
+            ? redactDiagnosticText(/** @type {any} */ (e)?.message ?? e, [nonLoopbackGatewayHost(this.effectiveGatewayBaseUrl?.() || this.baseUrl), this.remote])
+            : e;
+          console?.error?.("[routing] poll loop error", logErr);
+        } catch (_) {}
         this.failCount = (this.failCount || 0) + 1;
         this.markPollActivity();
         await this.sleepWithWaiters(cx, 4000, this._backoffWaiters);
@@ -1337,6 +1385,12 @@ export const gatewayMethods = {
     cx?.stop_propagation?.();
     if (this.addGatewayOpen) {
       this.cancelAddGateway(cx);
+      return;
+    }
+    // A pending delete confirmation is dismissed first; the menu stays open.
+    if (this._pendingDeleteGatewayId) {
+      this._pendingDeleteGatewayId = null;
+      cx?.notify?.();
       return;
     }
     this.closeMenus(cx);
@@ -1872,6 +1926,7 @@ export const gatewayMethods = {
         this._diskConfigCorrupt = false;
         this._applyNormalizedTarget(normalizeGatewaysConfig(null));
         this._gatewaysHydrated = true;
+        this._beginRecoveryDiscovery();
         this.switchTarget(this.baseUrl, cx, { preserveGatewayMenu: true });
         moved = true;
         reloadedConfig = true;
@@ -1908,6 +1963,7 @@ export const gatewayMethods = {
             this._applyNormalizedTarget(inspected.norm);
             this._gatewaysHydrated = true;
             this.saveGatewaysBackup();
+            this._beginRecoveryDiscovery();
             this.switchTarget(this.baseUrl, cx, { preserveGatewayMenu: true });
             moved = true;
             reloadedConfig = true;
@@ -1917,7 +1973,19 @@ export const gatewayMethods = {
     }
     const expectedAfterReload = moved ? this.targetEpoch : startEpoch;
     if (!this.configError && !this.explicitBaseUrl) {
-      const discMoved = await this.discoverGateway({ allowReset: true, cx, expectedEpoch: expectedAfterReload }).catch(() => false);
+      const retrySwitchSeq = this.gatewaySwitchSeq || 0;
+      let discMoved = false;
+      try {
+        discMoved = await this.discoverGateway({ allowReset: true, cx, expectedEpoch: expectedAfterReload }).catch(() => false);
+      } finally {
+        // Release the discovery gate the recovery branch raised, unless a
+        // newer gateway switch has taken it over meanwhile.
+        if ((this.gatewaySwitchSeq || 0) === retrySwitchSeq && this.targetDiscovering) {
+          this.targetDiscovering = false;
+          this.wakeBackoff?.();
+          this.wakeQuotaSleep?.();
+        }
+      }
       if (this._closed) return false;
       if (!discMoved && this.targetEpoch !== expectedAfterReload) {
         return Boolean(this.loaded && !this.offline);
@@ -1969,6 +2037,19 @@ export const gatewayMethods = {
       }
     }
     return Boolean(this.loaded && !this.offline);
+  },
+
+  /**
+   * A fixed config.json re-targets the panel the way a gateway switch does:
+   * drop the previous target's discovery state and hold the poll loops until
+   * discoverGateway has answered, so they never probe an undiscovered address.
+   */
+  _beginRecoveryDiscovery() {
+    this.discoveredBaseUrl = null;
+    this.gatewayMeta = null;
+    this.discoverySeq += 1;
+    this.localProviderIcons = new Map();
+    this.targetDiscovering = !this.explicitBaseUrl;
   },
 
   async startMagpie(cx) {
@@ -2465,7 +2546,8 @@ export const gatewayMethods = {
             currentEffort: resolvedEffort || this.agentMenu.currentEffort,
           };
         }
-        notify({ title: agentLabel(agentId), level: "success", timeout: 3500, body: `Model → ${modelId}` });
+        notify({ title: agentLabel(agentId), level: "success", timeout: 3500,
+          body: `Model → ${this.masked ? redactDisplayText(modelId, [nonLoopbackGatewayHost(this.effectiveGatewayBaseUrl?.() || this.baseUrl), this.remote]) : modelId}` });
       } else {
         const msg = this.masked
           ? `Failed to switch model${r?.code != null ? ` (exit ${r.code})` : ""}`

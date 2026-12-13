@@ -115,13 +115,13 @@ if [ "$MODE" = published ]; then
     else bad "the tagged commit is on origin/main" "origin/main is ${RMAIN:0:7}; git fetch origin, or the release commit was not pushed"; fi
   fi
 
-  LATEST=$(retry curl -fsSLI --max-time 15 -o /dev/null -w '%{url_effective}' "https://github.com/$REPO/releases/latest" 2>/dev/null) || LATEST=""
+  LATEST=$(retry curl -fsSLI --proto =https --proto-redir =https --max-time 15 -o /dev/null -w '%{url_effective}' -- "https://github.com/$REPO/releases/latest" 2>/dev/null) || LATEST=""
   if [ "$LATEST" = "https://github.com/$REPO/releases/tag/v$V" ]; then ok "github.com/$REPO/releases/latest is v$V (published: not a draft, not a prerelease)"
   else bad "github.com/$REPO/releases/latest is v$V" "it is '${LATEST:-unreachable}'" "a draft or prerelease is never 'latest', and the update pill only looks there"; fi
 
   A="herdr-magpie-$V.tar.gz"
   U="https://github.com/$REPO/releases/download/v$V/$A"
-  if retry curl -fsSL --max-time 120 -o "$WORK/$A" "$U" 2>/dev/null && retry curl -fsSL --max-time 30 -o "$WORK/$A.sha256" "$U.sha256" 2>/dev/null; then
+  if retry curl -fsSL --proto =https --proto-redir =https --max-time 120 -o "$WORK/$A" -- "$U" 2>/dev/null && retry curl -fsSL --proto =https --proto-redir =https --max-time 30 -o "$WORK/$A.sha256" -- "$U.sha256" 2>/dev/null; then
     ok "the release carries $A and $A.sha256"
     # the one-line installers are release assets of their own: without them
     # curl -fsSL https://dorokuma.github.io/hm | bash has nothing to fetch.
@@ -129,7 +129,7 @@ if [ "$MODE" = published ]; then
     # what was published, and HEAD may have moved since (or never have been
     # the release commit at all).
     for I in install.sh install.ps1; do
-      if retry curl -fsSL --max-time 30 -o "$WORK/dl-$I" "https://github.com/$REPO/releases/download/v$V/$I" 2>/dev/null; then
+      if retry curl -fsSL --proto =https --proto-redir =https --max-time 30 -o "$WORK/dl-$I" -- "https://github.com/$REPO/releases/download/v$V/$I" 2>/dev/null; then
         if git cat-file -p "${TAGC}:$I" > "$WORK/tagged-$I" 2>/dev/null && cmp -s "$WORK/dl-$I" "$WORK/tagged-$I"; then
           ok "the release carries $I, byte for byte the one tagged v$V"
         else
@@ -139,7 +139,7 @@ if [ "$MODE" = published ]; then
         bad "the release carries $I, byte for byte the one tagged v$V" "could not download https://github.com/$REPO/releases/download/v$V/$I" "without it, the one-line installer has nothing to fetch"
       fi
     done
-    WANT=$(cut -d' ' -f1 < "$WORK/$A.sha256")
+    WANT=$(awk '{print $1; exit}' "$WORK/$A.sha256" | tr -d '[:space:]' | tr 'A-F' 'a-f')
     if [ -n "$WANT" ] && [ "$WANT" = "$(sha "$WORK/$A")" ]; then ok "the archive matches its .sha256"; else bad "the archive matches its .sha256" "published $WANT" "actual    $(sha "$WORK/$A")"; fi
     mkdir -p "$WORK/got" "$WORK/want"
     if tar xzf "$WORK/$A" -C "$WORK/got" 2>/dev/null && git -c core.autocrlf=false archive --prefix="herdr-magpie-$V/" "v$V" | tar x -C "$WORK/want" && diff -r "$WORK/got" "$WORK/want" >"$WORK/diff" 2>&1; then
@@ -237,6 +237,8 @@ section "Sources"
 for f in mods/routing/*.js mods/tabs-routing/*.js; do
   if ERR=$(node --check "$f" 2>&1); then ok "$f parses"; else bad "$f parses" "$(head -3 <<<"$ERR")"; fi
 done
+check "install.sh parses (bash -n)" bash -n install.sh
+if [ -f scripts/windows-offline-gate.mjs ]; then check "scripts/windows-offline-gate.mjs parses" node --check scripts/windows-offline-gate.mjs; fi
 if PURITY_HITS=$(node -e '
 const fs = require("fs"), path = require("path");
 function stripComments(src) {
@@ -339,9 +341,17 @@ fi
 for f in layouts/Magpie.json mods/routing/mod.json mods/tabs-routing/mod.json mods/routing/demo.json mods/routing/config.example.json; do
   check "$f is valid JSON" node -e 'JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"))' "$f"
 done
+HERDR_APP_BIN=""
 if command -v herdr-app >/dev/null 2>&1; then
+  HERDR_APP_BIN=herdr-app
+else
+  for c in "${HOME:-}/.local/bin/herdr-app" /opt/homebrew/bin/herdr-app /usr/local/bin/herdr-app /Applications/Herdr.app/Contents/MacOS/herdr-app; do
+    if [ -x "$c" ]; then HERDR_APP_BIN="$c"; break; fi
+  done
+fi
+if [ -n "$HERDR_APP_BIN" ]; then
   for m in mods/routing mods/tabs-routing; do
-    if ERR=$(herdr-app check "$m" 2>&1); then ok "herdr-app check $m"; else bad "herdr-app check $m" "$(tail -5 <<<"$ERR")"; fi
+    if ERR=$("$HERDR_APP_BIN" check "$m" 2>&1); then ok "herdr-app check $m"; else bad "herdr-app check $m" "$(tail -5 <<<"$ERR")"; fi
   done
 else
   skipped "herdr-app check (Herdr is not installed here): run this gate once on a machine that has it"
@@ -362,34 +372,37 @@ fi
 
 # ------------------------------------------------------------------------------
 section "Tests"
+# Reads $WORK/tests (spec reporter output of a passing run): the updater lines,
+# then one verdict. A skipped, cancelled or todo test is a failure under the
+# gate: it means something was not actually run.
+summarize_tests() {
+  local N S C T
+  N=$(awk '$1 == "ℹ" && $2 == "pass" {print $3}' "$WORK/tests")
+  S=$(awk '$1 == "ℹ" && $2 == "skipped" {print $3}' "$WORK/tests")
+  C=$(awk '$1 == "ℹ" && $2 == "cancelled" {print $3}' "$WORK/tests")
+  T=$(awk '$1 == "ℹ" && $2 == "todo" {print $3}' "$WORK/tests")
+  if [[ "${N:-}" =~ ^[0-9]+$ ]] && [[ "${S:-}" =~ ^[0-9]+$ ]] && [[ "${C:-}" =~ ^[0-9]+$ ]] && [[ "${T:-}" =~ ^[0-9]+$ ]]; then
+    grep -E '^ +✔ v[0-9]' "$WORK/tests" | sed -E 's/^ *✔ (v[0-9.]+) → ([0-9.]+).*/  ok    the updater shipped in \1 installs \2/'
+    if [ "$S" -eq 0 ] && [ "$C" -eq 0 ] && [ "$T" -eq 0 ]; then ok "node --test tests/*.test.mjs: $N passed"
+    else bad "no test is skipped, cancelled or left todo under the gate" "$S skipped, $C cancelled, $T todo:" "$(grep -E '^﹣' "$WORK/tests" | head -5)"; fi
+  else
+    bad "node --test summary was parsed" "expected numeric pass/skipped/cancelled/todo counts, got pass='${N:-}' skipped='${S:-}' cancelled='${C:-}' todo='${T:-}'"
+  fi
+}
 # HM_RELEASE_DIR: the update tests install the archive packed above rather than
 # packing the working tree again. --ci packs no archive: the tests run against
 # the working tree. HM_REQUIRE_UPDATERS: finding no released updater in git
 # history fails instead of being skipped.
 if [ "$MODE" = ci ]; then
   if env -u HM_RELEASE_DIR -u FORCE_COLOR NO_COLOR=1 HM_REQUIRE_UPDATERS=1 node --test --test-reporter=spec tests/*.test.mjs >"$WORK/tests" 2>&1; then
-    N=$(awk '$1 == "ℹ" && $2 == "pass" {print $3}' "$WORK/tests")
-    S=$(awk '$1 == "ℹ" && $2 == "skipped" {print $3}' "$WORK/tests")
-    if [[ "${N:-}" =~ ^[0-9]+$ ]] && [[ "${S:-}" =~ ^[0-9]+$ ]]; then
-      grep -E '^ +✔ v[0-9]' "$WORK/tests" | sed -E 's/^ *✔ (v[0-9.]+) → ([0-9.]+).*/  ok    the updater shipped in \1 installs \2/'
-      if [ "$S" -eq 0 ]; then ok "node --test tests/*.test.mjs: $N passed"; else bad "no test is skipped under the gate" "$S skipped:" "$(grep -E '^﹣' "$WORK/tests" | head -5)"; fi
-    else
-      bad "node --test summary was parsed" "expected numeric pass/skipped counts, got pass='${N:-}' skipped='${S:-}'"
-    fi
+    summarize_tests
   else
     cat "$WORK/tests"
     bad "node --test tests/*.test.mjs" "see the output above"
   fi
 else
   if env -u FORCE_COLOR NO_COLOR=1 HM_RELEASE_DIR="$WORK" HM_REQUIRE_UPDATERS=1 node --test --test-reporter=spec tests/*.test.mjs >"$WORK/tests" 2>&1; then
-    N=$(awk '$1 == "ℹ" && $2 == "pass" {print $3}' "$WORK/tests")
-    S=$(awk '$1 == "ℹ" && $2 == "skipped" {print $3}' "$WORK/tests")
-    if [[ "${N:-}" =~ ^[0-9]+$ ]] && [[ "${S:-}" =~ ^[0-9]+$ ]]; then
-      grep -E '^ +✔ v[0-9]' "$WORK/tests" | sed -E 's/^ *✔ (v[0-9.]+) → ([0-9.]+).*/  ok    the updater shipped in \1 installs \2/'
-      if [ "$S" -eq 0 ]; then ok "node --test tests/*.test.mjs: $N passed"; else bad "no test is skipped under the gate" "$S skipped:" "$(grep -E '^﹣' "$WORK/tests" | head -5)"; fi
-    else
-      bad "node --test summary was parsed" "expected numeric pass/skipped counts, got pass='${N:-}' skipped='${S:-}'"
-    fi
+    summarize_tests
   else
     cat "$WORK/tests"
     bad "node --test tests/*.test.mjs" "see the output above"

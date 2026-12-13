@@ -4,7 +4,7 @@ import {
   DEFAULT_BASE_URL, UPDATE_REPO, HEADER_GUTTER, HEADER_TOP, BRAND_HEIGHT, RELEASE_NOTES_BULLETS,
   isDefaultLocalLoopback, isLoopbackOrigin, urlSchemeOf, createLocalGateway, isAutoRemoteLabel,
   resolveCliAgent, shortQuotaError, shortModelName, agentLabel, quotaWindowBarSpec,
-  redactDiagnosticText, safeProviderName, iconNamed, iconEl, hueOf, rgba,
+  redactDiagnosticText, redactDisplayText, nonLoopbackGatewayHost, safeProviderName, iconNamed, iconEl, hueOf, rgba,
   isLightTheme, statusPalette, surfaceTokens, effortTone, resolveEffectivePlan, planTierSpec, renderPlanBadge,
 } from "./utils.js";
 import { computeBurnRate } from "./quota.js";
@@ -266,7 +266,7 @@ export const popoverMethods = {
     const { label, tooltip, interactive, opacity } = this.brandCapsuleState(hasUpdate);
     const intent = hasUpdate ? "install" : "check";
     const safeErr = this.updateError
-      ? (this.masked ? redactDiagnosticText(this.updateError) : this.updateError)
+      ? (this.masked ? redactDiagnosticText(this.updateError) : this.updateError).slice(0, 160)
       : "";
     return this.brandVersionNode("brand-pill", opacity).px(6).rounded_full()
       .text_size(10.5).font_semibold()
@@ -288,7 +288,7 @@ export const popoverMethods = {
   renderBrandNotesCard(t, g, hasUpdate, bare, sf) {
     const headerTop = bare ? 6 : HEADER_TOP;
     const safeErr = this.updateError
-      ? (this.masked ? redactDiagnosticText(this.updateError) : this.updateError)
+      ? (this.masked ? redactDiagnosticText(this.updateError) : this.updateError).slice(0, 160)
       : "";
     const items = (this.relNotes.items || []).slice(0, RELEASE_NOTES_BULLETS);
     const notesRows = items.map((it) => {
@@ -483,6 +483,7 @@ export const popoverMethods = {
       const cliAgent = m.cliAgent || resolveCliAgent(m.agent);
       const isBusy = Boolean(m.busy || (cliAgent && this.agentWrites.has(cliAgent)));
       const models = m.models || [];
+      const gwHosts = [nonLoopbackGatewayHost(this.effectiveGatewayBaseUrl?.() || this.baseUrl), this.remote];
       const activeModel = models.find((/** @type {any} */ x) =>
         m.currentModel && (x.id === m.currentModel || x.id.endsWith(`/${m.currentModel}`)));
       const efforts = activeModel?.efforts?.length
@@ -507,6 +508,8 @@ export const popoverMethods = {
             this.closeMenus(cx2);
           }
         })
+        // The backdrop closes on a right click too: one inside the popover is not outside it.
+        .on_mouse_down("right", (_e, cx2) => cx2.stop_propagation())
         .on_mouse_down("left", (_e, cx2) => cx2.stop_propagation())
         .child(h_flex().items_center().gap(6)
           .child(iconEl(m.agent, 13, hueOf(m.agent, pal.light), this.providerIcons))
@@ -548,6 +551,9 @@ export const popoverMethods = {
                 const isCur = Boolean(m.currentModel && (mod.id === m.currentModel || mod.id.endsWith(`/${m.currentModel}`)));
                 const slash = typeof mod.id === "string" ? mod.id.indexOf("/") : -1;
                 const fallbackLabel = slash > 0 ? shortModelName(mod.id, mod.id.slice(0, slash)) : (mod.id || "");
+                // A custom relay/provider model can embed a private host.
+                const modLabel = this.masked ? redactDisplayText(mod.label || fallbackLabel, gwHosts) : (mod.label || fallbackLabel);
+                const modIdTxt = this.masked ? redactDisplayText(mod.id, gwHosts) : mod.id;
                 return h_flex().id(`pick-model-${mod.id}`).flex_none().px(6).py(4).gap(6).rounded(5).items_center()
                   .bg(isCur ? t.selected : sf.popWellBg)
                   .border(1).border_color(isCur ? t.accent : t.border)
@@ -556,8 +562,8 @@ export const popoverMethods = {
                     .on_click((_, cx2) => { cx2.stop_propagation(); this.spawnAction(cx2, (/** @type {any} */ cx3) => this.setAgentModel(m.agent, mod.id, cx3)); }))
                   .child(div().size(5).rounded(2.5).bg(isCur ? t.accent : t.dim).flex_none())
                   .child(div().text_size(10).when(isCur, e => e.font_semibold()).text_color(isCur ? t.foreground : t.muted).truncate().flex_1().min_w(0)
-                    .child(mod.label || fallbackLabel))
-                  .child(div().text_size(8.5).text_color(t.dim).max_w(118).truncate().flex_none().child(mod.id));
+                    .child(modLabel))
+                  .child(div().text_size(8.5).text_color(t.dim).max_w(118).truncate().flex_none().child(modIdTxt));
               }))))));
     }
     if (showGatewayMenu) {
@@ -602,6 +608,7 @@ export const popoverMethods = {
         .on_key_down((e, cx2) => {
           if (keyNameOf(e) === "escape") this.handleGatewayEscape(cx2);
         })
+        .on_mouse_down("right", (_e, cx2) => cx2.stop_propagation())
         .on_mouse_down("left", (_e, cx2) => {
           cx2.stop_propagation();
           if (this._pendingDeleteGatewayId) {
@@ -773,6 +780,16 @@ export const popoverMethods = {
       const group = quotasMap[provId];
       const accts = this.orderedAccounts(provId, group.accounts || []);
       const rate = computeBurnRate(this.quotaHistory.get(provId), Date.now());
+      // The card is at most 312px wide minus border and two paddings (30px); a
+      // window row also needs ~104px for value, reset text and gaps. Shrink the
+      // name and bar together so a narrow panel keeps the reset time on screen
+      // (the 68 + 64 split is unchanged whenever the card is wide enough, and a
+      // 200px panel's row still fits inside hoverInnerW - 104).
+      const hoverPanelW = this.viewportWidth?.() || (g.W + 34);
+      const hoverInnerW = Math.min(312, Math.max(1, hoverPanelW - 20)) - 30;
+      const winSpace = Math.max(36, Math.min(132, hoverInnerW - 104));
+      const winNameW = Math.round(winSpace * 68 / 132);
+      const winBarW = winSpace - winNameW;
       const acctCards = accts.slice(0, 4).map((/** @type {any} */ q, /** @type {number} */ idx) => {
         const lbl = this.safeAcctAlias(q) || (!this.masked && q.user ? q.user : (accts.length > 1 ? `Account ${q.num || idx + 1}` : "Account"));
         const effPlan = !this.masked ? resolveEffectivePlan(q.plan, q.kind, Boolean(String(q.user || "").trim())) : "";
@@ -787,17 +804,17 @@ export const popoverMethods = {
           const { frac, color: col, barColor: barCol, valText: valTxt } = quotaWindowBarSpec(w, pal);
           const resetTxt = w.resetsAt ? this.fmtUntil(w.resetsAt) : "";
           return h_flex().items_center().gap(5)
-            .child(div().w(68).text_size(8.5).text_color(t.muted).flex_none().truncate().child(w.name || "Window"))
-            .child(div().w(64).h(4).rounded(2).bg(t.border).flex_none()
-              .when(frac > 0, (el) => el.child(div().h_full().rounded(2).w(Math.max(2, Math.round(64 * frac))).bg(barCol || col))))
+            .child(div().w(winNameW).text_size(8.5).text_color(t.muted).flex_none().truncate().child(w.name || "Window"))
+            .child(div().w(winBarW).h(4).rounded(2).bg(t.border).flex_none()
+              .when(frac > 0, (el) => el.child(div().h_full().rounded(2).w(Math.max(2, Math.round(winBarW * frac))).bg(barCol || col))))
             .child(div().text_size(8.5).font_semibold().text_color(col).flex_none().child(valTxt))
             .child(div().flex_1().min_w(2))
             .when(Boolean(resetTxt), (el) => el.child(div().text_size(8).text_color(t.dim).flex_none().child(resetTxt)));
         });
         return v_flex().flex_none().p(6).gap(3).rounded(6).bg(sf.popWellBg).border(1).border_color(t.border)
-          .child(h_flex().items_center().gap(5)
+          .child(h_flex().items_center().gap(5).min_w(0)
             .child(div().size(5).rounded(2.5).bg(dotCol).flex_none())
-            .child(div().text_size(9.5).font_semibold().text_color(t.foreground).truncate().child(lbl))
+            .child(div().text_size(9.5).font_semibold().text_color(t.foreground).truncate().min_w(0).child(lbl))
             .when(Boolean(qPlanSpec), (el) => el
               .child(div().text_size(8.5).text_color(t.dim).flex_none().child("·"))
               .child(renderPlanBadge(/** @type {any} */ (qPlanSpec), { mini: true })))

@@ -252,8 +252,9 @@ function formatRouteDiagnostic(app, r, state, phases) {
   }
   const text = lines.join("\n");
   if (!app.masked) return text;
-  const extraHost = nonLoopbackGatewayHost(app.effectiveGatewayBaseUrl?.() || app.baseUrl);
-  return redactDiagnosticText(text, extraHost);
+  // Diagnostic (not display) redaction: the summary carries durations like "6.4s"
+  // that the bare-domain display pass would mistake for hosts.
+  return redactDiagnosticText(text, extraRedactHosts(app, r));
 }
 
 /**
@@ -638,7 +639,7 @@ export const requestMethods = {
     // The redact-host context of this route: the cached done labels (kind chip,
     // masked kind label) go through it, so a gateway switch that keeps the same
     // route object must invalidate the cache key and repaint at once.
-    const redactHostsKey = extraRedactHosts(this, r).join("\0");
+    const redactHostsKey = masked ? extraRedactHosts(this, r).join("\0") : "";
     const hasAcctRow = Boolean(acctRow);
     const acctKey = acctRow?.key;
     const acctName = acctRow?.name;
@@ -852,7 +853,9 @@ export const requestMethods = {
           + (showSrcBar && kindChipLabel ? 3 : 0);
       const line2AvailW = Math.max(76, line2W - srcTagW);
       const statW = typeof this.timeTextW === "function" ? this.timeTextW(stat) : this.estTextW(stat, 10, false);
-      const fbRem = line2AvailW - statW - 14;
+      // Beside the elapsed stat the badge costs its own chrome (px 4 + 1px border,
+      // both sides = 10) plus the two row gaps and the minimum spacer.
+      const fbRem = line2AvailW - statW - 10 - 2 * LIVE_ROW_GAP - LIVE_STAT_SPACER_MIN;
       const fbPreferModelOnly = Boolean(group && cleanModel && group !== cleanModel
         && fbRem - hdr.groupPrefixW < Math.min(this.estTextW(cleanModel, 9.5, false), 26));
       const fbChosen = fbPreferModelOnly ? cleanModel : badgeRaw;

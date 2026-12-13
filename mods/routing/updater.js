@@ -17,16 +17,19 @@ export const updaterMethods = {
       if (!raw) return;
       const d = JSON.parse(raw);
       if (typeof d?.latest === "string" && SEMVER.test(d.latest)) this.upd.latest = d.latest;
-      if (Number.isFinite(d?.checkedAt)) this.upd.checkedAt = d.checkedAt;
-      if (Number.isFinite(d?.triedAt)) this.upd.triedAt = d.triedAt;
-      if (Number.isFinite(d?.fails)) this.upd.fails = d.fails;
+      // Same bounds as loadReleaseNotes: a negative or fractional stored count
+      // would index the retry table with undefined and silence retries for good.
+      if (Number.isFinite(d?.checkedAt) && d.checkedAt >= 0) this.upd.checkedAt = d.checkedAt;
+      if (Number.isFinite(d?.triedAt) && d.triedAt >= 0) this.upd.triedAt = d.triedAt;
+      if (Number.isFinite(d?.fails) && d.fails >= 0) this.upd.fails = Math.floor(d.fails);
       if (typeof d?.seen === "string") this.upd.seen = d.seen;
     } catch (_) { /* ignore storage errors */ }
   },
 
   saveUpdateState() {
     try {
-      if (typeof localStorage === "undefined") return;
+      // A demo's reset update state must not overwrite the person's own.
+      if (this.demo || typeof localStorage === "undefined") return;
       localStorage.setItem("routing.update", JSON.stringify(this.upd));
     } catch (_) { /* ignore storage errors */ }
   },
@@ -333,7 +336,10 @@ export const updaterMethods = {
       `V=${q(version)}`,
       `U="https://github.com/${UPDATE_REPO}/releases/download/v$V/herdr-magpie-$V.tar.gz"`,
       'T=$(mktemp -d)',
-      'trap \'rm -rf "$T"; rm -f "$H/mods/tabs-routing/.main.js.new" "$H/mods/routing/.main.js.new" "$H/mods/routing/.VERSION.new"\' EXIT INT TERM',
+      'trap \'rm -rf "$T"; rm -f "$H/mods/tabs-routing/.main.js.new" "$H/mods/routing/.main.js.new" "$H/mods/routing/.VERSION.new"\' EXIT',
+      // INT and TERM must end the script (a bare cleanup trap would let it carry on)
+      "trap 'exit 130' INT",
+      "trap 'exit 143' TERM",
       // a connection to GitHub that drops mid-handshake is common on some
       // networks; three tries each, in the shell so any curl can do it
       'get() { n=0; until curl -fsSL --proto =https --proto-redir =https --max-time "$1" -o "$2" -- "$3"; do'
@@ -344,6 +350,10 @@ export const updaterMethods = {
       'if command -v sha256sum >/dev/null 2>&1; then GOT=$(sha256sum "$T/pkg.tgz" | cut -d" " -f1 | tr \'A-F\' \'a-f\');'
         + ' else GOT=$(shasum -a 256 "$T/pkg.tgz" | cut -d" " -f1 | tr \'A-F\' \'a-f\'); fi',
       '[ -n "$WANT" ] && [ "$WANT" = "$GOT" ] || { echo "checksum mismatch" >&2; exit 1; }',
+      // a verified archive is still only unpacked if every entry stays inside the
+      // target folder and none is a link
+      'if tar tzf "$T/pkg.tgz" | awk \'/^\\// || /(^|\\/)\\.\\.(\\/|$)/ { f = 1 } END { exit !f }\'; then echo "the release archive has an unsafe entry" >&2; exit 1; fi',
+      'if tar tvzf "$T/pkg.tgz" | awk \'/^[lh]/ { f = 1 } END { exit !f }\'; then echo "the release archive has a link entry" >&2; exit 1; fi',
       'X="$T/x"; mkdir -p "$X"',
       'tar xzf "$T/pkg.tgz" -C "$X" --strip-components=1',
       '[ -f "$X/mods/routing/main.js" ] && [ -f "$X/mods/tabs-routing/main.js" ]'
@@ -487,9 +497,12 @@ export const updaterMethods = {
       if (this._closed) return;
       const rawErr = String(/** @type {any} */ (e)?.message ?? e);
       const errText = this.masked ? redactDiagnosticText(rawErr) : rawErr;
-      this.updateError = errText.slice(0, 160);
+      // Keep more than is shown: a later Masked toggle redacts the stored text
+      // before it is cut for display, so a secret straddling the visible edge
+      // is matched whole instead of leaking a truncated fragment.
+      this.updateError = errText.slice(0, 480);
       notify({ title: "herdr-magpie update failed", level: "error", timeout: 9000,
-        body: `${this.updateError}\nhttps://github.com/${UPDATE_REPO}/releases/latest` });
+        body: `${errText.slice(0, 160)}\nhttps://github.com/${UPDATE_REPO}/releases/latest` });
     } finally {
       this.updateBusy = false;
       if (!this._closed) {

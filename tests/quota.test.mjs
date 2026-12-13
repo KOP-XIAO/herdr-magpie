@@ -8,7 +8,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
-import { loadMod, texts, find, ROOT } from "./harness.mjs";
+import { loadMod, texts, find, ROOT, storage } from "./harness.mjs";
 
 const RED = "#e26a6a", GOLD = "#d4b06a", GREEN = "#34d399";
 const mod = await loadMod();
@@ -1060,4 +1060,225 @@ test("GPUI scrollbar footgun guard rejects overflow_*_scrollbar() in harness and
   p.close();
   const rc = fs.readFileSync(path.join(ROOT, "scripts/release-check.sh"), "utf8");
   assert.match(rc, /overflow_\(\?:\[xy\]_\)\?scrollbar/);
+});
+
+test("hardening: unknown windows keep a real colour, empty readings are unknown, and bad resetsIn never throws", () => {
+  // no muted/dim/text in the palette: the unknown bar still gets a colour
+  const spec = mod.exports.quotaWindowBarSpec({ remaining: "n/a" }, { ok: GREEN, warn: GOLD, err: RED });
+  assert.equal(typeof spec.color, "string");
+  assert.equal(typeof spec.barColor, "string");
+  assert.equal(spec.left, null);
+  // "" and false are not zero
+  for (const bad of ["", "  ", false]) {
+    assert.equal(mod.exports.winLeftValue({ remaining: bad }), null, JSON.stringify(bad));
+  }
+  assert.equal(mod.exports.winLeftValue({ used: "" }), null);
+  assert.equal(read({ left: "" }).q.left, null, "an empty reported left is unknown, not Exhausted");
+  assert.equal(read({ left: "" }).text, null);
+  // a bad resetsIn is skipped instead of throwing out of the whole refresh
+  for (const resetsIn of ["bad", NaN, Infinity, 1e20, ""]) {
+    const q = o.normalizeQuotaItem({ provider: "p", windows: [{ name: "5 hours", remaining: 50, resetsIn, resetsAt: "2030-01-01T00:00:00Z" }] }, 1_800_000_000_000);
+    assert.equal(q.windows[0].resetsAt, "2030-01-01T00:00:00Z", );
+  }
+  const ok = o.normalizeQuotaItem({ provider: "p", windows: [{ name: "5 hours", remaining: 50, resetsIn: 60 }] }, 1_800_000_000_000);
+  assert.equal(ok.windows[0].resetsAt, new Date(1_800_000_000_000 + 60_000).toISOString());
+});
+
+test("hardening: prototype-named providers, windows and stored orders cannot corrupt quota state", async () => {
+  assert.equal(o.winSpan("constructor"), null);
+  assert.equal(o.winSpan("Pool · __proto__"), null);
+  assert.equal(o.winSpan("weekly"), 168);
+  const grouped = o.groupQuotaEntries([
+    { provider: "toString", windows: [{ name: "5 hours", remaining: 40 }] },
+    { provider: "constructor", windows: [{ name: "5 hours", remaining: 60 }] },
+    { provider: "__proto__", windows: [{ name: "5 hours", remaining: 80 }] },
+  ]);
+  assert.deepEqual(Object.keys(grouped).sort(), ["__proto__", "constructor", "toString"]);
+  assert.equal(grouped.toString.accounts[0].left, 40);
+  assert.equal(grouped.constructor.accounts[0].left, 60);
+  // stored account order keeps only string arrays and no prototype key
+  const stored = storage(new Map([["routing.quotaPrefs", '{"accountOrder":{"__proto__":["evil"],"good":["a",2],"bad":"x"}}']]));
+  const loaded = (await loadMod({ home: ROOT, store: stored })).make();
+  assert.deepEqual(Object.keys(loaded.accountOrder), ["good"]);
+  assert.deepEqual(loaded.accountOrder.good, ["a", "2"]);
+  assert.equal(Object.getPrototypeOf(loaded.accountOrder), null);
+});
+
+test("hardening: Total quotas keep their reset time, reset times sort by time, and one user's rows merge across alias", () => {
+  const q = o.normalizeQuotaItem({ provider: "p", windows: [{ name: "Total", remaining: 40, resetsAt: "2030-02-01T00:00:00Z" }] });
+  assert.equal(q.leftResetsAt, "2030-02-01T00:00:00Z");
+  // 10:00+08:00 is 02:00Z: earlier than 05:00Z although it sorts later as a string
+  const mixed = o.normalizeQuotaItem({ provider: "p", windows: [
+    { name: "5 hours", remaining: 0, resetsAt: "2030-01-01T05:00:00Z", pool: "a" },
+    { name: "7 days", remaining: 0, resetsAt: "2030-01-01T10:00:00+08:00", pool: "b" },
+  ] });
+  assert.equal(mixed.leftResetsAt, "2030-01-01T10:00:00+08:00");
+  // a subscription and a balance row of the same user merge even if only one names an alias
+  const g = o.groupQuotaEntries([
+    { provider: "p", user: "Alice@x.com", alias: "Work", windows: [{ name: "5 hours", remaining: 70 }] },
+    { provider: "p", user: "alice@x.com", balance: "$5.00", kind: "balance" },
+  ]);
+  assert.equal(g.p.accounts.length, 1);
+  assert.equal(g.p.accounts[0].balance, "$5.00");
+});
+
+test("hardening: a shared alias never merges a balance into accounts of different users", () => {
+  const g = o.groupQuotaEntries([
+    { provider: "p", user: "a@x.com", alias: "Shared", windows: [{ name: "5 hours", remaining: 70 }] },
+    { provider: "p", user: "b@x.com", alias: "Shared", windows: [{ name: "5 hours", remaining: 40 }] },
+    { provider: "p", alias: "Shared", balance: "$5.00", kind: "balance" },
+  ]);
+  const users = g.p.accounts.filter((a) => a.user);
+  assert.equal(users.length, 2, "both user accounts stay separate");
+  assert.ok(users.every((a) => !a.balance && !a.balanceError), "alias alone never attaches a balance to a user account");
+  assert.equal(g.p.accounts.filter((a) => a.balance === "$5.00").length, 1, "the userless balance row survives as its own entry");
+});
+
+test("hardening: masked mode hides URL- and host-shaped account aliases", () => {
+  const m = mod.make();
+  m.masked = true;
+  assert.equal(m.safeAcctAlias({ alias: "Work" }), "Work");
+  assert.equal(m.safeAcctAlias({ alias: "https://proxy.corp.internal" }), "");
+  assert.equal(m.safeAcctAlias({ alias: "relay.corp.internal" }), "");
+  assert.equal(m.safeAcctAlias({ alias: "a@b.co" }), "");
+  m.masked = false;
+  assert.equal(m.safeAcctAlias({ alias: "https://proxy.corp.internal" }), "https://proxy.corp.internal");
+});
+
+test("hardening: burn rate measures from the latest upward reset and ignores future samples", () => {
+  const now = 10_000_000_000;
+  const min = 60_000;
+  // 90 -> 40 -> (reset) 100 -> 70 over the last 20 minutes: the burn is 30% in 20 min
+  const afterReset = mod.exports.computeBurnRate([
+    { ts: now - 50 * min, left: 90 }, { ts: now - 40 * min, left: 40 },
+    { ts: now - 20 * min, left: 100 }, { ts: now, left: 70 },
+  ], now);
+  assert.equal(afterReset.pctPerHr, 90);
+  // a sample stamped after now (clock stepped back) is not part of the window
+  const future = mod.exports.computeBurnRate([
+    { ts: now - 30 * min, left: 80 }, { ts: now, left: 50 }, { ts: now + 30 * min, left: 0 },
+  ], now);
+  assert.equal(future.pctPerHr, 60);
+});
+
+test("hardening: an unknown reading keeps the alert tier, and 0.4% is Exhausted like the panel draws it", () => {
+  const m = mod.make();
+  const before = mod.notes.length;
+  m.quotas = { tierp: { name: "Tier P", accounts: [{ left: 0, windows: [] }] } };
+  m.alertsEnabled = true;
+  m.maybeAlertQuota("tierp", "Tier P", 0.4, 5_000_000);
+  assert.equal(mod.notes.length, before + 1);
+  assert.match(mod.notes.at(-1).title, /Quota Exhausted: Tier P/);
+  assert.equal(m.prevQuotaTier.get("tierp"), "exhausted");
+  // one transient unreadable poll must not forget the tier: the next 0% is no fresh escalation
+  m.quotas = { tierp: { name: "Tier P", accounts: [{ left: null, windows: [] }] } };
+  m.recordQuotaTelemetry(5_060_000);
+  assert.equal(m.prevQuotaTier.get("tierp"), "exhausted", "an unknown reading keeps the tier");
+  m.maybeAlertQuota("tierp", "Tier P", 0, 5_120_000);
+  assert.equal(mod.notes.length, before + 1, "the 15 minute cooldown still holds");
+});
+
+test("hardening: a clock stepped back neither pins the usage backoff nor mutes alert cooldowns", () => {
+  const m = mod.make();
+  m.usageUnsupportedUntil = 9_000_000_000_000;
+  assert.equal(m.usageBackoffActive(1_000), true);
+  assert.ok(m.usageUnsupportedUntil < 9_000_000_000_000, "the backoff is clamped to its own maximum");
+  m.usageUnsupportedUntil = 0;
+  assert.equal(m.usageBackoffActive(1_000), false);
+  // an alert stamped in the future (clock rolled back) does not hide the next alert
+  const before = mod.notes.length;
+  m.alertsEnabled = true;
+  m.alertCooldowns.set("q:rollback", 9_000_000_000_000);
+  m.maybeAlertQuota("rollback", "Rollback", 5, 1_000);
+  assert.equal(mod.notes.length, before + 1);
+});
+
+test("hardening: dragging providers and accounts keeps the saved rank of ones this gateway does not list", () => {
+  const m = mod.make();
+  m.providerOrder = ["a", "b", "c", "offscreen"];
+  m.dragProvider = "c";
+  m.overProvider = "a";
+  m.finishProviderDrag(null, ["a", "b", "c"]);
+  assert.deepEqual(m.providerOrder, ["c", "a", "b", "offscreen"]);
+  assert.equal(Object.getPrototypeOf(m.accountOrder), null, "a fresh accountOrder starts prototype-free");
+  m.accountOrder = { p: ["k1", "k2", "k3", "unseen"] };
+  m.dragAcct = { prov: "p", key: "k3" };
+  m.overAcct = "k1";
+  m.finishAcctDrag("p", null, ["k1", "k2", "k3"]);
+  assert.deepEqual(m.accountOrder.p, ["k3", "k1", "k2", "unseen"]);
+  assert.equal(Object.getPrototypeOf(m.accountOrder), null, "a reordered accountOrder keeps a null prototype");
+});
+
+test("hardening: the quota loop error log masks the gateway and remote hosts in Masked mode", async () => {
+  const m = await loadMod();
+  const o = m.make({ loaded: true, offline: "", baseUrl: "https://edge-gw.corp.internal:8443", masked: true });
+  o.remote = "gwbox";
+  o.wantsQuotaPolling = () => true;
+  o.fetchQuotas = async () => {};
+  o.maybeFetchTodayUsage = () => { throw new Error("upstream gwbox refused the refresh"); };
+  o.sleepWithWaiters = async () => {};
+  const logs = [];
+  const origError = console.error;
+  console.error = (...args) => { logs.push(args); o._closed = true; };
+  try {
+    await o.pollQuota(m.cx);
+  } finally {
+    console.error = origError;
+  }
+  assert.equal(logs.length, 1, "the loop error is logged exactly once");
+  assert.equal(logs[0][0], "[routing] quota loop error");
+  const logged = String(logs[0][1]);
+  assert.doesNotMatch(logged, /gwbox|edge-gw\.corp\.internal/, "the remote and gateway hosts are masked");
+  assert.match(logged, /\[redacted-host\]/);
+  o.close();
+});
+
+test("hardening: the quota hover card scales its window rows to a narrow panel and lets the account header shrink", async () => {
+  const rowWidths = async (width) => {
+    const { p, cx } = await panel({ quotaOpen: false, size: { width, height: 600 } });
+    p.hoveredQuotaProv = "agy-cli";
+    const card = find(p.render(cx), "quota-hover-card");
+    assert.ok(card);
+    const found = [];
+    const walk = (el) => {
+      if (Array.isArray(el)) { el.forEach(walk); return; }
+      const n = el?.__node;
+      if (!n) return;
+      if (n.args.text_size === 8.5 && typeof n.args.w === "number") found.push({ kind: "name", w: n.args.w });
+      if (n.args.h === 4 && typeof n.args.w === "number") found.push({ kind: "bar", w: n.args.w });
+      n.kids.forEach(walk);
+    };
+    walk(card);
+    return found;
+  };
+  const names = (rows) => rows.filter((r) => r.kind === "name").map((r) => r.w);
+  const bars = (rows) => rows.filter((r) => r.kind === "bar").map((r) => r.w);
+  const wide = await rowWidths(420);
+  const narrow = await rowWidths(200);
+  assert.ok(names(wide).length > 0 && names(narrow).length > 0, "window name cells render");
+  assert.ok(names(wide).every((w) => w === 68), "a wide panel keeps the 68px name column");
+  assert.ok(names(narrow).every((w) => w < 68), "a narrow panel shrinks the name column");
+  // A 200px panel (hoverInnerW = 150) keeps name + bar inside hoverInnerW - 104.
+  const narrowBar = bars(narrow)[0];
+  assert.ok(narrowBar > 0, "the window bar renders on a narrow panel");
+  assert.ok(names(narrow)[0] + narrowBar <= 46, `a 200px panel row fits in 46px (got ${names(narrow)[0]} + ${narrowBar})`);
+  assert.equal(bars(wide)[0], 64, "a wide panel keeps the 64px bar column");
+});
+
+test("hardening: right-clicking inside the agent and gateway menus does not fall through to the backdrop", async () => {
+  const { p, cx } = await panel({ quotaOpen: false });
+  p.gatewayMenuOpen = true;
+  const gw = find(p.render(cx), "gateway-menu-popover");
+  assert.equal(typeof gw.__node.args.on_mouse_down_right, "function");
+  const stops = cx.stops;
+  gw.__node.args.on_mouse_down_right({}, cx);
+  assert.equal(cx.stops, stops + 1, "the gateway menu stops a right click");
+  p.closeMenus(cx);
+  await p.openAgentMenu("codex", 0, cx);
+  const agent = find(p.render(cx), "agent-menu-popover");
+  assert.ok(agent, "agent menu is open");
+  assert.equal(typeof agent.__node.args.on_mouse_down_right, "function");
+  const stops2 = cx.stops;
+  agent.__node.args.on_mouse_down_right({}, cx);
+  assert.equal(cx.stops, stops2 + 1, "the agent menu stops a right click");
 });
