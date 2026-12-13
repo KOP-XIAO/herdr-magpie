@@ -12590,6 +12590,7 @@ test("hardening: tabs-routing wheel follows the accumulated swipe direction and 
     // then released by an event whose own delta is 0: the gesture's sign
     // decides, so this stays tab.prev (an e.delta.y > 0 reading would
     // misjudge the zero-delta release as tab.next).
+    tabsMod.runs.length = 0;
     now += 10;
     tv.wheel({ delta: { y: 65 } });
     now += 120;

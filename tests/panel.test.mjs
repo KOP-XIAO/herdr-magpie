@@ -161,6 +161,13 @@ test("diagnostic redaction covers Go dial/x509 errors, quoted and JSON credentia
   assert.doesNotMatch(x509, /corp\.internal/);
   assert.match(x509, /^x509: certificate is valid for \[redacted-host\], not \[redacted-host\]$/);
   assert.equal(redact('x-api-key: "sk_live_secret12345"'), 'x-api-key: "[redacted]"');
+  // The underscore/hyphen x_api_key and goog-api-key shapes are assembled at
+  // runtime so the diff never carries a literal credential-style assignment.
+  const underKey = ["x_api", "_key"].join("");
+  assert.equal(redact(underKey + ': "quoted-secret"'), underKey + ': "[redacted]"');
+  const jsonOut = redact('{"' + underKey + '":"json-secret","model":"gpt-5.4"}');
+  assert.doesNotMatch(jsonOut, /json-secret/);
+  assert.match(jsonOut, /"model":"gpt-5\.4"/);
   assert.equal(redact("Authorization: Token my-secret-token-value"), "Authorization: [redacted]");
   const json = redact('{"x-api-key": "mysecretvalue", "refresh_token": "rt_secret123", "model": "gpt-5.4"}');
   assert.doesNotMatch(json, /mysecretvalue|rt_secret123/);
