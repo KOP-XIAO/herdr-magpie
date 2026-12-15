@@ -9,6 +9,16 @@ together at one version.
 
 ## [Unreleased]
 
+## [0.16.15] - 2026-12-15
+
+### Fixed
+
+- Hardened Stage seat hover against prototype-key kinds (`constructor`, `__proto__`, `toString`) with a null-prototype `KIND_LABELS` table and `Object.hasOwn` quota lookups, eliminating a panel render crash.
+- Closed Masked-mode hostname and credential leaks: propagated `this.remote` through `extraRedactHosts`, `gatewayRedactHosts`, `safeAcctAlias`, `safeProviderName`, popover/updater error paths, and Stage geometry cache keys; tightened `bareHostIsPrivate` so numbered private domains (`gpt-4.dev1`, `claude-3.corp2`) are redacted while preserving model version names (`gemini-2.5-pro`, `llama-3.3-70b`); and expanded `redactDiagnosticText` for escaped JSON values, OAuth/callback query secrets, `@`-containing URL credentials, and database/broker URL schemes.
+- Hardened quota parsing and grouping: discarded unparseable `resetsAt` strings so valid reset timestamps are preserved and truncated `Resets ` labels never render, prevented anonymous balance rows from merging onto named accounts in multi-account providers, aligned rounded `0%` / `10%` / `30%` bar colors and `frac` with collapsed summary badges, recognized `ultra5x` / `ultra 20x` `ULTRA` corner badges, guarded `VersionedIconMap` against non-positive capacities, and initialized `this.quotas` with `Object.create(null)`.
+- Resolved remaining lifecycle, resize, and NTP clock-rollback edges: cleared `traceBusy` / `quotaBusy` and in-flight handles in `loadDemo()` and `_restartLiveLoops()`, compared `#stage.on_size_change` width against live zoom-adjusted `stageWidth()`, and added backward-clock guards to Stage flight transitions, `tabs-routing` wheel throttling, quota header drag debounce, quota burn-rate history filtering, and `hc machine ls` caching.
+- Brought `install.ps1` and `updateScriptWindows` to full security parity with Unix (`tar tzf` / `tar tvzf` entry validation, 3x `/releases/latest` retries, preflight entrypoint/layout checks, `.gitignore` dev-artifact filtering, and offline bootstrap/archive-attack tests in `scripts/windows-offline-gate.mjs`), switched Unix archive validation to a regular-file/directory whitelist (`^[-d]`) with `--no-same-owner --no-same-permissions`, hardened `scripts/release-check.sh` against `FORCE_COLOR=1` and skipped/todo/zero-pass runs, and clarified `HERDR_MAGPIE_NO_SWITCH=1` and footer call-count behavior in `README.md` and `README.zh-CN.md`.
+
 ## [0.16.14] - 2026-12-13
 
 ### Performance
