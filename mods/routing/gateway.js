@@ -427,6 +427,7 @@ export const gatewayMethods = {
 
   async loadDemo(cx) {
     if (this._closed) return;
+    this.resetStageTransitions();
     // Entering demo retires everything a live target still has in flight: late
     // trace/quota replies and agent writes must not repaint the fixture.
     this.targetEpoch = (this.targetEpoch || 0) + 1;
@@ -649,8 +650,7 @@ export const gatewayMethods = {
     this.dragSeq = (this.dragSeq || 0) + 1;
     this._quotaDragTag = false;
     this.statusFilter = null;
-    this._wirePhase?.clear?.();
-    this._wirePhaseCursor = 0;
+    this.resetStageTransitions();
     this.resetBrandZone();
     this.routes.clear();
     this.flights.clear();
@@ -774,6 +774,7 @@ export const gatewayMethods = {
     const newProcess = d.pid != null && this.pid != null && d.pid !== this.pid;
     if (!newProcess && sentAfter !== this.seq && d.seq <= this.seq) return false;
     if (d.seq < this.seq || newProcess) {
+      this.resetStageTransitions();
       this.routes.clear();
       this.flights.clear();
       this.notifiedErrors.clear();
@@ -875,6 +876,7 @@ export const gatewayMethods = {
           }
           if (this.configError || !parseDirectGatewayUrl(this.baseUrl).ok) {
             this._offlineFault = null;
+            this.resetStageTransitions();
             this.offline = "Invalid gateway configuration";
             this._stageRenderError = null;
             this._requestsRenderError = null;
@@ -945,6 +947,7 @@ export const gatewayMethods = {
               extraHost: nonLoopbackGatewayHost(this.effectiveGatewayBaseUrl?.() || this.baseUrl),
               remote: this.remote,
             };
+            this.resetStageTransitions();
             this.offline = this._formatTraceOffline(this._offlineFault);
             this._stageRenderError = null;
             this._requestsRenderError = null;
@@ -1040,6 +1043,7 @@ export const gatewayMethods = {
     this._stageStyleTouched = true;
     const i = STAGE_STYLES.indexOf(this.stageStyle);
     this.stageStyle = STAGE_STYLES[(i + 1) % STAGE_STYLES.length];
+    this.resetStageTransitions();
     this.saveStagePrefs();
     if (this.stageStyle !== "minimal" && this.isPanelVisible()) {
       this.ensureFrameTimer();
@@ -1104,6 +1108,7 @@ export const gatewayMethods = {
   applyOfflineMask() {
     // A stale fault must never overwrite a newer demo or non-fault state.
     if (!this._offlineFault || this.demo || !this.offline) return;
+    this.resetStageTransitions();
     this.offline = this._formatTraceOffline(this._offlineFault);
   },
 
@@ -1910,6 +1915,7 @@ export const gatewayMethods = {
     this.startGatewayError = null;
     this.failCount = 0;
     this._offlineFault = null;
+    this.resetStageTransitions();
     this.offline = "Connecting to Magpie…";
     this._stageRenderError = null;
     this._requestsRenderError = null;
@@ -2018,6 +2024,7 @@ export const gatewayMethods = {
       this._restartLiveLoops(cx);
     }
     if (!this.loaded && this.offline === "Connecting to Magpie…" && this.traceOkSeq === activeOkSeq) {
+      this.resetStageTransitions();
       this.failCount = moved ? 1 : Math.max(prevFails, 1);
       const restorePrev = !moved && Boolean(prevOffline) && prevOffline !== "Connecting to Magpie…";
       if (restorePrev && prevFault) {
@@ -2145,6 +2152,7 @@ export const gatewayMethods = {
         return true;
       }
       if (!this.loaded && this.offline === "Connecting to Magpie…") {
+        this.resetStageTransitions();
         this.failCount = Math.max(this.failCount || 0, 1);
         this._offlineFault = { kind: "unreachable", invalid: false, baseUrl: this.baseUrl };
         this.offline = this._formatTraceOffline(this._offlineFault);

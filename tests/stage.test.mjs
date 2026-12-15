@@ -5213,6 +5213,495 @@ function streamStage() {
   };
 }
 
+test("regression: completed held/waitDone flights never blink off before their final transition", async () => {
+  const m = await loadMod();
+  const realNow = Date.now;
+  let now = 100000;
+  Date.now = () => now;
+  try {
+    for (const style of ["stream", "minimal", "magpie"]) {
+      for (const state of ["held", "waitDone"]) {
+        const o = m.make({ loaded: true, offline: "", stageStyle: style });
+        const s = streamStage();
+        o.agents = s.agents; o.accounts = s.accounts;
+        const r = { id: 1, agent: "claude", done: false, tries: [{ id: "anthropic", done: true, status: 200 }] };
+        o.routes.set(r.id, r);
+        o.start(r);
+        const f = o.flights.get(r.id);
+        Object.assign(f, { state, phase: "out", seat: "anthropic", held: state === "held" });
+        assert.equal(o.stageRenderState().hasLive, true);
+        r.done = true;
+        const completed = o.stageRenderState();
+        assert.ok(completed.liveAgents.has("claude"), "completion keeps the agent ON");
+        assert.ok(completed.liveSeats.has("anthropic"));
+        assert.equal(completed.hasLive, true);
+        o.advance(f, now);
+        assert.equal(f.state, style === "stream" ? "gone" : "fly", "completion changes state in the same frame");
+        if (style !== "stream") {
+          assert.equal(f.phase, "back");
+          now += 66;
+          assert.equal(o.stageRenderState().hasLive, true, "the return frame stays ON, with no OFF -> ON bounce");
+        } else {
+          assert.equal(o.ticks.size, 0, "stream has no invisible return or delayed text tick");
+        }
+      }
+    }
+  } finally { Date.now = realNow; }
+});
+
+test("stream transitions: start fades a wire in and launches its primary spark from the agent", async () => {
+  const m = await loadMod();
+  const o = m.make({ loaded: true, offline: "", stageStyle: "stream", size: { width: 500, height: 600 } });
+  const s = streamStage(); o.agents = s.agents; o.accounts = s.accounts;
+  const realNow = Date.now;
+  let now = 100000;
+  Date.now = () => now;
+  try {
+    const r = { id: 1, agent: "claude", done: false, tries: [{ id: "anthropic", done: false }] };
+    o.routes.set(r.id, r);
+    o.start(r);
+    const alphaAt = (dt) => {
+      now = 100000 + dt;
+      const tree = o.render(m.cx);
+      const core = wireDrawing(paintedWires(tree), tree, "claude", "anthropic").core;
+      assert.ok(core, "even the first transparent frame owns the wire");
+      assert.equal(ringItems(tree).length, 0, "a fresh primary spark cannot arrive at the account yet");
+      return { tree, alpha: paintAlpha(core.color) };
+    };
+    const first = alphaAt(0), middle = alphaAt(190), full = alphaAt(380);
+    assert.equal(first.alpha, 0, "start, not cold route construction, seeds a transparent birth");
+    assert.ok(middle.alpha > first.alpha && middle.alpha < full.alpha);
+    assert.ok(Math.abs(middle.alpha - 0.24 * 0.875) <= 1 / 255);
+    assert.ok(Math.abs(full.alpha - 0.24) <= 1 / 255);
+    const heads = headCores(wireFrame(full.tree, "claude", "anthropic"));
+    assert.equal(heads.length, 1, "waiting route draws its primary particle only");
+    const c = wireCurve(o, "claude", "anthropic");
+    const x = heads[0].node.args.left + heads[0].node.args.size / 2;
+    const u = (380 / 3200) / 0.84;
+    const p = 4 * u * u * u;
+    assert.ok(Math.abs(x - (c.x0 + p * (c.x3 - c.x0))) < 0.5, "primary head advances from u=0, not the wall-clock phase");
+    assert.ok(x > c.x0 && x < c.x0 + (c.x3 - c.x0) * 0.05);
+    assert.equal(o._pendingBirthAgents.size, 0, "birth marker is consumed once");
+  } finally { Date.now = realNow; }
+});
+
+test("stream transitions: completed wires keep moving while fading for 520ms then stop the frame loop", async () => {
+  const m = await loadMod();
+  const o = m.make({ loaded: true, offline: "", stageStyle: "stream", size: { width: 500, height: 600 } });
+  const s = streamStage(); o.agents = s.agents; o.accounts = s.accounts;
+  const realNow = Date.now;
+  let now = 100000;
+  Date.now = () => now;
+  try {
+    const r = { id: 1, agent: "claude", done: false, tries: [{ id: "anthropic", done: false }] };
+    o.routes.set(r.id, r); o.start(r);
+    o.render(m.cx);
+    now += 600;
+    o.render(m.cx);
+    Object.assign(o.flights.get(r.id), { state: "held", phase: "out", seat: "anthropic" });
+    r.done = true; Object.assign(r.tries[0], { done: true, status: 200 });
+    o._stepFrame(m.cx);
+    assert.equal(o.flights.size, 0, "no 1680ms invisible back flight remains");
+    const exitAt = now;
+    let prev = Infinity, prevX = -Infinity;
+    for (const dt of [0, 130, 260, 390, 519]) {
+      now = exitAt + dt;
+      const tree = o.render(m.cx);
+      const core = wireDrawing(paintedWires(tree), tree, "claude", "anthropic").core;
+      assert.ok(core, "exit track remains until its deadline");
+      const alpha = paintAlpha(core.color);
+      assert.ok(alpha <= prev, "track opacity decreases monotonically"); prev = alpha;
+      assert.ok(Math.abs(alpha - 0.24 * Math.pow(1 - dt / 520, 2)) <= 1 / 255);
+      const heads = headCores(wireFrame(tree, "claude", "anthropic"));
+      assert.equal(heads.length, 1, "the exiting particle is not hard-cut");
+      const x = heads[0].node.args.left + heads[0].node.args.size / 2;
+      assert.ok(x > prevX, "the particle keeps sliding during fade"); prevX = x;
+      assert.equal(o.needsFrameLoop(), true);
+    }
+    now = exitAt + 520;
+    const redraws = m.cx.redraws;
+    o._stepFrame(m.cx);
+    assert.ok(m.cx.redraws > redraws, "expiry repaints the final invisible frame");
+    assert.equal(find(o.render(m.cx), "wire-core-claude-anthropic"), null);
+    assert.equal(o._wireAnim.size, 0);
+    assert.equal(o.needsFrameLoop(), false);
+    assert.equal(o._frameTimerActive, false);
+    assert.equal(o.ticks.size, 0);
+    o.hoveredAgent = "claude";
+    o.render(m.cx);
+    assert.equal(o.needsFrameLoop(), false, "T8: finished historical hover stays static");
+  } finally { Date.now = realNow; }
+});
+
+test("stage transitions: idle pills interpolate both directions, retarget smoothly and settle on clock rollback", async () => {
+  const m = await loadMod();
+  const o = m.make({ loaded: true, offline: "", stageStyle: "stream", size: { width: 500, height: 600 } });
+  const s = streamStage(); o.agents = s.agents; o.accounts = s.accounts;
+  const realNow = Date.now;
+  let now = 100000;
+  Date.now = () => now;
+  try {
+    const opacity = () => {
+      const tree = o.render(m.cx);
+      const agent = find(tree, "agent-pill-codex").__node.args.opacity ?? 1;
+      assert.equal(find(tree, "acct-pill-openai").__node.args.opacity ?? 1, agent, "both columns share the same interpolated dim");
+      return agent;
+    };
+    assert.equal(opacity(), 1, "cold idle is seeded immediately");
+    const r = { id: 1, agent: "claude", done: false, tries: [{ id: "anthropic", done: false }] };
+    o.routes.set(1, r);
+    assert.equal(opacity(), 1, "target switch does not snap opacity");
+    now += 140;
+    const dimming = opacity();
+    assert.ok(Math.abs(dimming - (1 + (0.48 - 1) * 0.875)) < 1e-9);
+    r.done = true;
+    assert.equal(opacity(), dimming, "mid-transition retarget starts from the currently drawn opacity");
+    assert.equal(o.needsFrameLoop(), true, "dim alone earns frames after traffic ends");
+    now += 140;
+    assert.ok(opacity() > dimming && opacity() < 1);
+    now += 140;
+    assert.equal(opacity(), 1);
+    assert.equal(o._stageDim.at, 0, "Pill dim itself finishes at 280ms");
+    // This stream fixture also owns a 520ms wire exit. Finish that clock
+    // before asserting total quiescence; do not confuse it with Pill dim.
+    now += 240;
+    o._stepFrame(m.cx);
+    assert.equal(o.needsFrameLoop(), false);
+    r.done = false;
+    opacity(); now += 280;
+    assert.equal(opacity(), 0.48);
+    r.done = true; opacity(); now -= 1;
+    o._stepFrame(m.cx);
+    assert.equal(opacity(), 1, "clock rollback converges straight to the target");
+    assert.equal(o.needsFrameLoop(), false);
+    assert.equal(o._stageDim.at, 0);
+  } finally { Date.now = realNow; }
+});
+
+test("regression C1: last-live pills stay bright while previously idle pills recover", async () => {
+  const m = await loadMod();
+  const o = m.make({ loaded: true, offline: "", stageStyle: "stream", masked: false, size: { width: 500, height: 600 } });
+  const s = streamStage(); o.agents = s.agents; o.accounts = s.accounts;
+  o.accounts[0].plan = "max20x";
+  const realNow = Date.now;
+  let now = 100000;
+  Date.now = () => now;
+  try {
+    const r = { id: 1, agent: "claude", done: false, tries: [{ id: "anthropic", done: false }] };
+    o.routes.set(r.id, r);
+    let tree = o.render(m.cx);
+    assert.equal(find(tree, "agent-pill-codex").__node.args.opacity, 0.48);
+    r.done = true;
+    const exitAt = now;
+    for (const dt of [0, 140, 280]) {
+      now = exitAt + dt;
+      tree = o.render(m.cx);
+      for (const id of ["agent-pill-claude", "acct-pill-anthropic", "acct-plan-anthropic"]) {
+        assert.ok(find(tree, id), id + " is visible");
+        assert.equal(find(tree, id).__node.args.opacity, undefined, id + " never dips below its default opacity");
+      }
+      const idle = 0.48 + 0.52 * (1 - Math.pow(1 - dt / 280, 3));
+      assert.ok(Math.abs((find(tree, "agent-pill-codex").__node.args.opacity ?? 1) - idle) < 1e-9);
+      assert.ok(Math.abs((find(tree, "acct-pill-openai").__node.args.opacity ?? 1) - idle) < 1e-9);
+    }
+    assert.equal(o._stageDim.exemptAgents.size, 0, "settled rise retires exemptions");
+    assert.equal(o._stageDim.exemptSeats.size, 0);
+    r.done = false; o.render(m.cx); now += 280; o.render(m.cx);
+    r.done = true; o.render(m.cx);
+    assert.ok(o._stageDim.exemptAgents.has("claude"));
+    r.done = false; o.render(m.cx);
+    assert.equal(o._stageDim.exemptAgents.size, 0, "a new dim target clears the prior rise");
+    assert.equal(o._stageDim.exemptSeats.size, 0);
+  } finally { Date.now = realNow; }
+});
+
+test("regression C2: expired or rolled-back exits restart before frame cleanup", async (t) => {
+  for (const dt of [520, -1]) await t.test("reactivate at exitAt " + (dt >= 0 ? "+" : "") + dt, async () => {
+    const m = await loadMod();
+    const o = m.make({ loaded: true, offline: "", stageStyle: "stream", size: { width: 500, height: 600 } });
+    const s = streamStage(); o.agents = s.agents; o.accounts = s.accounts;
+    const realNow = Date.now;
+    let now = 100000;
+    Date.now = () => now;
+    try {
+      const r = { id: 1, agent: "claude", done: false, tries: [{ id: "anthropic", done: false }] };
+      o.routes.set(r.id, r); o.start(r); o.render(m.cx);
+      now += 600; o.render(m.cx);
+      r.done = true; o.flights.clear(); o.render(m.cx);
+      const e = o._wireAnim.get("claude\u0000anthropic"), exitAt = e.exitAt;
+      assert.equal(exitAt, now);
+      now = exitAt + dt;
+      const next = { id: 2, agent: "claude", done: false, tries: [{ id: "anthropic", done: false }] };
+      o.routes.set(next.id, next); o.start(next);
+      let tree = o.render(m.cx); // Deliberately no _stepFrame() between exit and reactivation.
+      assert.equal(paintAlpha(wireDrawing(paintedWires(tree), tree, "claude", "anthropic").core.color), 0);
+      assert.equal(e.birthAt, now); assert.equal(e.originAt, now); assert.equal(e.exitAt, 0);
+      now += 380; tree = o.render(m.cx);
+      assert.ok(Math.abs(paintAlpha(wireDrawing(paintedWires(tree), tree, "claude", "anthropic").core.color) - 0.24) <= 1 / 255);
+      const heads = headCores(wireFrame(tree, "claude", "anthropic"));
+      assert.equal(heads.length, 1);
+      const c = wireCurve(o, "claude", "anthropic");
+      const p = 4 * Math.pow(380 / 3200 / 0.84, 3);
+      assert.ok(Math.abs(heads[0].node.args.left + heads[0].node.args.size / 2 - (c.x0 + p * (c.x3 - c.x0))) < 0.5);
+    } finally { Date.now = realNow; }
+  });
+});
+
+test("regression C3: hover preserves moving exits and a static history track never blinks on start", async (t) => {
+  for (const scenario of ["exiting", "static"]) await t.test(scenario, async () => {
+    const m = await loadMod();
+    const o = m.make({ loaded: true, offline: "", stageStyle: "stream", size: { width: 500, height: 600 } });
+    const s = streamStage(); o.agents = s.agents; o.accounts = s.accounts;
+    const realNow = Date.now;
+    let now = 100000;
+    Date.now = () => now;
+    try {
+      const r = { id: 1, agent: "claude", done: scenario === "static", tries: [{ id: "anthropic", done: scenario === "static" }] };
+      o.routes.set(r.id, r);
+      if (scenario === "exiting") {
+        o.start(r); o.render(m.cx); now += 600; o.render(m.cx);
+        r.done = true; o.flights.clear(); o.render(m.cx);
+        const e = o._wireAnim.get("claude\u0000anthropic"), exitAt = e.exitAt, birthAt = e.birthAt, originAt = e.originAt;
+        now = exitAt + 200;
+        o.hoveredAgent = "claude";
+        let tree = o.render(m.cx);
+        assert.equal(e.exitAt, exitAt, "hover cannot erase the exit clock");
+        assert.equal(e.birthAt, birthAt); assert.equal(e.originAt, originAt);
+        const alpha = paintAlpha(wireDrawing(paintedWires(tree), tree, "claude", "anthropic").core.color);
+        assert.ok(Math.abs(alpha - 0.24 * Math.pow(1 - 200 / 520, 2)) <= 1 / 255);
+        const heads = headCores(wireFrame(tree, "claude", "anthropic"));
+        assert.equal(heads.length, 1, "hover keeps the sliding particle");
+        const x = heads[0].node.args.left + heads[0].node.args.size / 2;
+        o.hoveredAgent = null; now = exitAt + 300; tree = o.render(m.cx);
+        const later = wireDrawing(paintedWires(tree), tree, "claude", "anthropic");
+        assert.ok(later.core, "moving exit survives mouse leave");
+        assert.ok(Math.abs(paintAlpha(later.core.color) - 0.24 * Math.pow(1 - 300 / 520, 2)) <= 1 / 255);
+        const laterHeads = headCores(wireFrame(tree, "claude", "anthropic"));
+        assert.equal(laterHeads.length, 1);
+        assert.ok(laterHeads[0].node.args.left + laterHeads[0].node.args.size / 2 > x);
+        now = exitAt + 520; tree = o.render(m.cx);
+        assertNoWirePainted(paintedWires(tree), o, "claude", "anthropic", "exit naturally finishes after hover");
+      } else {
+        o.hoveredAcct = "anthropic";
+        let tree = o.render(m.cx);
+        assert.ok(Math.abs(paintAlpha(wireDrawing(paintedWires(tree), tree, "claude", "anthropic").core.color) - 0.55) <= 1 / 255);
+        assert.equal(headCores(wireFrame(tree, "claude", "anthropic")).length, 0);
+        const next = { id: 2, agent: "claude", done: false, tries: [{ id: "anthropic", done: false }] };
+        o.routes.set(next.id, next); o.start(next); tree = o.render(m.cx);
+        assert.ok(paintAlpha(wireDrawing(paintedWires(tree), tree, "claude", "anthropic").core.color) >= 0.24 - 1 / 255,
+          "an already-visible history track cannot drop to transparent on start");
+        assert.equal(o._wireAnim.get("claude\u0000anthropic").originAt, now);
+        now += 380; tree = o.render(m.cx);
+        assert.equal(headCores(wireFrame(tree, "claude", "anthropic")).length, 1, "new primary particle slides out from the agent");
+      }
+    } finally { Date.now = realNow; }
+  });
+});
+
+test("regression C4: same-snapshot starts for one agent fade both seat wires in", async () => {
+  const m = await loadMod();
+  const o = m.make({ loaded: true, offline: "", stageStyle: "stream", size: { width: 500, height: 600 } });
+  const s = streamStage(); o.agents = s.agents; o.accounts = s.accounts;
+  const realNow = Date.now;
+  let now = 100000;
+  Date.now = () => now;
+  try {
+    o.applyTraceSnapshot({ object: "trace", seq: 1, routes: [
+      { id: 1, agent: "claude", done: false, tries: [{ id: "anthropic", done: false }] },
+      { id: 2, agent: "claude", done: false, tries: [{ id: "openai", done: false }] },
+    ] }, m.cx);
+    assert.equal(o.flights.size, 2, "snapshot really starts both routes");
+    let tree = o.render(m.cx);
+    for (const key of ["anthropic", "openai"]) {
+      assert.equal(paintAlpha(wireDrawing(paintedWires(tree), tree, "claude", key).core.color), 0, key + " has its own transparent entrance");
+      assert.equal(o._wireAnim.get("claude\u0000" + key).originAt, now);
+    }
+    assert.equal(o._pendingBirthAgents.size, 0, "agent marker is consumed after both pairs");
+    now += 190; tree = o.render(m.cx);
+    for (const key of ["anthropic", "openai"]) {
+      assert.ok(Math.abs(paintAlpha(wireDrawing(paintedWires(tree), tree, "claude", key).core.color) - 0.24 * 0.875) <= 1 / 255);
+    }
+  } finally { Date.now = realNow; }
+});
+
+test("regression C5: style cycling retires exits and dim state without ghost wires or idle frames", async () => {
+  const m = await loadMod();
+  const o = m.make({ loaded: true, offline: "", stageStyle: "stream", size: { width: 500, height: 600 } });
+  const s = streamStage(); o.agents = s.agents; o.accounts = s.accounts;
+  const realNow = Date.now;
+  let now = 100000;
+  Date.now = () => now;
+  try {
+    const r = { id: 1, agent: "claude", done: false, tries: [{ id: "anthropic", done: false }] };
+    o.routes.set(r.id, r); o.render(m.cx);
+    r.done = true; o.render(m.cx);
+    assert.equal(o._wireAnim.size, 1, "fixture owns an ongoing exit");
+    assert.equal(o._stageDim.to, 1); assert.equal(o._stageDim.at, now);
+    for (const style of ["magpie", "minimal", "stream"]) {
+      o.cycleStageStyle(m.cx);
+      assert.equal(o.stageStyle, style);
+      assert.equal(o._wireAnim.size, 0, "cycle immediately clears exits");
+      assert.equal(o._pendingBirthAgents.size, 0); assert.equal(o._wirePhase.size, 0);
+      assert.equal(o._stageDim.at, 0); assert.equal(o._stageDim.seeded, false);
+      for (const key of ["prevLiveAgents", "prevLiveSeats", "exemptAgents", "exemptSeats"]) assert.equal(o._stageDim[key].size, 0);
+      assert.equal(o.needsFrameLoop(), false, "style cycle has no idle animation work");
+    }
+    const tree = o.render(m.cx);
+    assertNoWirePainted(paintedWires(tree), o, "claude", "anthropic", "stream does not revive an old exit");
+    assert.equal(find(tree, "agent-pill-codex").__node.args.opacity, undefined);
+    assert.equal(o.needsFrameLoop(), false);
+    o.onFrameTick(m.cx); // The recorder never fires repeating timers on its own.
+    assert.equal(o._frameTimerActive, false, "the existing timer stops on its next callback");
+  } finally { Date.now = realNow; }
+});
+
+test("regression C6: held focus crosses exit expiry without reviving history or idle frames", async (t) => {
+  for (const frameFirst of [true, false]) for (const focus of ["hoveredAgent", "hoveredAcct"]) {
+    await t.test((frameFirst ? "frame then render" : "direct render") + " / " + focus, async () => {
+      const m = await loadMod();
+      const o = m.make({ loaded: true, offline: "", stageStyle: "stream", size: { width: 500, height: 600 } });
+      const s = streamStage(); o.agents = s.agents; o.accounts = s.accounts;
+      const realNow = Date.now;
+      let now = 100000;
+      Date.now = () => now;
+      try {
+        const pair = "claude\u0000anthropic", focused = focus === "hoveredAgent" ? "claude" : "anthropic";
+        const alpha = (tree) => paintAlpha(wireDrawing(paintedWires(tree), tree, "claude", "anthropic").core.color);
+        const r = { id: 1, agent: "claude", done: false, tries: [{ id: "anthropic", done: false }] };
+        o.routes.set(r.id, r); o.start(r); o.render(m.cx);
+        now += 600; o.render(m.cx);
+        o[focus] = focused; r.done = true; o.flights.clear(); o.render(m.cx);
+        const exitAt = o._wireAnim.get(pair).exitAt;
+        now = exitAt + 519;
+        const before = alpha(o.render(m.cx));
+        assert.ok(before <= 1 / 255, "the held-focus wire has faded to near zero");
+        assert.equal(o.needsFrameLoop(), true, "the last exit millisecond still owns frames");
+        now = exitAt + 520;
+        if (frameFirst) o._stepFrame(m.cx);
+        let tree = o.render(m.cx);
+        assert.ok(!find(tree, "wire-core-claude-anthropic"), "expiry must not revive a 0.55 history track under held focus");
+        assert.ok(!find(tree, "wire-glow-claude-anthropic"), "settled history has no glow");
+        assert.ok(!find(tree, "port-live-s:anthropic"), "settled history has no historical port");
+        assert.equal(o._wireAnim.get(pair).exitSettled, true);
+        assert.equal(o._wireAnim.get(pair).exitAt, 0); assert.equal(o._wireAnim.get(pair).birthAt, 0);
+        assert.equal(o.needsFrameLoop(), false, "settled held focus never spins at 30 FPS");
+        assert.ok(!find(o.render(m.cx), "wire-core-claude-anthropic"), "a second held-focus render stays invisible");
+        assert.equal(o.needsFrameLoop(), false);
+
+        const next = { id: 2, agent: "claude", done: false, tries: [{ id: "anthropic", done: false }] };
+        o.routes.set(next.id, next); o.start(next); tree = o.render(m.cx);
+        assert.equal(alpha(tree), 0, "a request on the settled pair starts at transparent zero");
+        assert.equal(o._wireAnim.get(pair).exitSettled, false);
+        assert.equal(o._wireAnim.get(pair).birthAt, now); assert.equal(o._wireAnim.get(pair).originAt, now);
+        now += 190; assert.ok(Math.abs(alpha(o.render(m.cx)) - 0.24 * 0.875) <= 1 / 255);
+        now += 190; assert.ok(Math.abs(alpha(o.render(m.cx)) - 0.24) <= 1 / 255);
+        next.done = true; o.flights.clear(); o.render(m.cx);
+        now += 520; if (frameFirst) o._stepFrame(m.cx); o.render(m.cx);
+        assert.equal(o._wireAnim.get(pair).exitSettled, true);
+        o[focus] = null; o.render(m.cx);
+        assert.equal(o._wireAnim.has(pair), false, "leaving focus retires the settled marker immediately");
+        o[focus] = focused; tree = o.render(m.cx);
+        assert.ok(Math.abs(alpha(tree) - 0.55) <= 1 / 255, "a later deliberate hover can lift static history normally");
+        assert.equal(headCores(wireFrame(tree, "claude", "anthropic")).length, 0);
+        assert.equal(o.needsFrameLoop(), false, "deliberate historical hover stays static");
+      } finally { o.close(); Date.now = realNow; }
+    });
+  }
+});
+
+test("regression C7: new traffic interrupts pill recovery from each pill's actual opacity", async () => {
+  const m = await loadMod();
+  const o = m.make({ loaded: true, offline: "", stageStyle: "stream", masked: false, size: { width: 500, height: 600 } });
+  const s = streamStage(); o.agents = s.agents; o.accounts = s.accounts;
+  o.accounts[0].plan = "max20x";
+  const realNow = Date.now;
+  let now = 100000;
+  Date.now = () => now;
+  try {
+    const r = { id: 1, agent: "claude", done: false, tries: [{ id: "anthropic", done: false }] };
+    o.routes.set(r.id, r); o.render(m.cx);
+    r.done = true; o.render(m.cx);
+    now += 16;
+    let tree = o.render(m.cx);
+    const opacity = (tree, id) => { const el = find(tree, id); assert.ok(el, id + " exists"); return el.__node.args.opacity ?? 1; };
+    const exemptIds = ["agent-pill-claude", "acct-pill-anthropic", "acct-plan-anthropic"];
+    const idleIds = ["agent-pill-pi", "acct-pill-anyrouter"];
+    for (const id of exemptIds) assert.equal(opacity(tree, id), 1);
+    const current = opacity(tree, idleIds[0]);
+    assert.ok(current > 0.48 && current < 0.6, "other idle pills have only recovered to about 0.56");
+    const next = { id: 2, agent: "codex", done: false, tries: [{ id: "openai", done: false }] };
+    o.routes.set(next.id, next); o.start(next); tree = o.render(m.cx);
+    for (const id of exemptIds) assert.equal(opacity(tree, id), 1, id + " must not jump to the global recovery opacity");
+    for (const id of idleIds) assert.equal(opacity(tree, id), current);
+    const dimAt = now;
+    for (const dt of [16, 140, 279, 280]) {
+      now = dimAt + dt; tree = o.render(m.cx);
+      const k = 1 - Math.pow(1 - dt / 280, 3);
+      for (const id of exemptIds) assert.ok(Math.abs(opacity(tree, id) - (1 - 0.52 * k)) < 1e-9, id + " dims smoothly from 1");
+      for (const id of idleIds) assert.ok(Math.abs(opacity(tree, id) - (current + (0.48 - current) * k)) < 1e-9, id + " keeps its own global start");
+    }
+    assert.equal(o._stageDim.exemptAgents.size, 0); assert.equal(o._stageDim.exemptSeats.size, 0);
+    assert.equal(o._stageDim.exemptFrom, null, "expiry clears the dedicated start");
+
+    // Re-interrupt a dedicated dim: old exemptions resume their actual alpha,
+    // while the newly finished codex/openai pills start their rise at 1.
+    next.done = true; o.flights.clear(); o.render(m.cx); now += 16; o.render(m.cx);
+    r.done = false; o.start(r); o.render(m.cx); now += 140; tree = o.render(m.cx);
+    const codexIds = ["agent-pill-codex", "acct-pill-openai"];
+    const dedicated = opacity(tree, codexIds[0]);
+    assert.ok(Math.abs(dedicated - (1 - 0.52 * 0.875)) < 1e-9);
+    r.done = true; o.flights.clear(); tree = o.render(m.cx);
+    for (const id of codexIds) assert.equal(opacity(tree, id), dedicated, id + " reverses without snapping back to 1");
+    for (const id of exemptIds) assert.equal(opacity(tree, id), 1, id + " has just gone offline and stays bright");
+    now += 140; tree = o.render(m.cx);
+    for (const id of codexIds) assert.ok(Math.abs(opacity(tree, id) - (dedicated + (1 - dedicated) * 0.875)) < 1e-9);
+    for (const id of exemptIds) assert.equal(opacity(tree, id), 1);
+    now += 140; o._stepFrame(m.cx); o.render(m.cx);
+    assert.equal(o._stageDim.exemptFrom, null); assert.equal(o._stageDim.exemptAgents.size, 0); assert.equal(o._stageDim.exemptSeats.size, 0);
+    r.done = false; o.render(m.cx); now += 280; o.render(m.cx);
+    r.done = true; o.render(m.cx); now -= 1; o._stepFrame(m.cx);
+    assert.equal(o._stageDim.exemptFrom, null); assert.equal(o._stageDim.exemptAgents.size, 0); assert.equal(o._stageDim.exemptSeats.size, 0);
+    r.done = false; o.render(m.cx); now += 280; o.render(m.cx); r.done = true; o.render(m.cx);
+    o.resetStageTransitions();
+    assert.equal(o._stageDim.exemptFrom, null); assert.equal(o._stageDim.exemptAgents.size, 0); assert.equal(o._stageDim.exemptSeats.size, 0);
+  } finally { o.close(); Date.now = realNow; }
+});
+
+test("regression C8: pills going offline during hover recovery stay at their live opacity", async () => {
+  const m = await loadMod();
+  const o = m.make({ loaded: true, offline: "", stageStyle: "stream", masked: false, size: { width: 500, height: 600 } });
+  const s = streamStage(); o.agents = s.agents; o.accounts = s.accounts;
+  o.accounts[0].plan = "max20x";
+  const realNow = Date.now;
+  let now = 100000;
+  Date.now = () => now;
+  try {
+    const r = { id: 1, agent: "claude", done: false, tries: [{ id: "anthropic", done: false }] };
+    o.routes.set(r.id, r); o.start(r); o.render(m.cx);
+    now += 280;
+    let tree = o.render(m.cx);
+    assert.equal(find(tree, "agent-pill-codex").__node.args.opacity, 0.48, "idle pills have settled dim");
+    o.hoveredAgent = "pi"; tree = o.render(m.cx);
+    const riseAt = now, d = o._stageDim;
+    assert.equal(d.to, 1); assert.equal(d.at, riseAt, "hover starts recovery while claude is live");
+    assert.equal(find(tree, "agent-pill-claude").__node.args.opacity, undefined);
+    assert.equal(find(tree, "agent-pill-codex").__node.args.opacity, 0.48);
+    now += 16; r.done = true; o.flights.clear(); tree = o.render(m.cx);
+    for (const id of ["agent-pill-claude", "acct-pill-anthropic", "acct-plan-anthropic"]) {
+      assert.ok(find(tree, id), id + " exists");
+      assert.equal(find(tree, id).__node.args.opacity, undefined, id + " stays at default opacity instead of global recovery");
+    }
+    const idle = 0.48 + 0.52 * (1 - Math.pow(1 - 16 / 280, 3));
+    assert.ok(Math.abs(find(tree, "agent-pill-codex").__node.args.opacity - idle) < 1e-9, "originally idle pills still interpolate");
+    assert.deepEqual([...d.exemptAgentFrom], [["claude", 1]], "late exemptions retain their actual start");
+    assert.deepEqual([...d.exemptSeatFrom], [["anthropic", 1]]);
+    now = riseAt + 280; tree = o.render(m.cx);
+    assert.equal(find(tree, "agent-pill-codex").__node.args.opacity, undefined, "recovery settles at full opacity");
+    for (const key of ["exemptAgents", "exemptSeats", "exemptAgentFrom", "exemptSeatFrom"]) assert.equal(d[key].size, 0, key + " expires");
+    assert.equal(d.exemptFrom, null); assert.equal(d.at, 0);
+  } finally { o.close(); Date.now = realNow; }
+});
+
 test("stream draws every visible live wire with sparks, and a focus only dims the rest", async () => {
   const m = await loadMod();
   const o = m.make({ loaded: true, offline: "", size: { width: 500, height: 600 } });

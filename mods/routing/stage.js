@@ -12,6 +12,9 @@ import { extraRedactHosts } from "./requests.js";
 // The key a missing agent hashes under, shared with the request list so both
 // never land in two different colour slots.
 export { FALLBACK_AGENT_KEY };
+export const WIRE_ENTER_MS = 380;
+export const WIRE_EXIT_MS = 520;
+export const PILL_DIM_MS = 280;
 
 /**
  * Stage layout, flight animation physics, wire geometry, and stage element builder.
@@ -684,6 +687,7 @@ export const stageMethods = {
       this.agents.push({ id, color: hueOf(id) });
       this._agentIdxCache = null;
     }
+    if (!this.demo && !r.done && this.stageStyle === "stream") this._pendingBirthAgents.set(id, Date.now());
     this.flights.set(r.id, {
       id: r.id, agent: id, color: hueOf(id),
       state: "wait", phase: null, tryIndex: 0, seat: null,
@@ -718,6 +722,9 @@ export const stageMethods = {
   advance(f, now) {
     const r = this.routes.get(f.id);
     if (!r) { f.state = "gone"; return; }
+    // No outbound bird needs to land in stream: retire short completed
+    // requests on their next frame, not after an invisible flight.
+    if (this.stageStyle === "stream" && r.done && f.state === "fly" && f.phase === "out") f.state = "held";
     switch (f.state) {
       case "wait": {
         if (f.tryIndex < (r.tries?.length || 0)) this.beginTry(f, r);
@@ -755,7 +762,14 @@ export const stageMethods = {
         if (!tr.done) return;
         f.held = false;
         const ok = tr.status >= 200 && tr.status < 400;
-        if (ok) { f.state = "waitDone"; return; }
+        if (ok) {
+          if (!r.done) { f.state = "waitDone"; return; }
+          if (this.stageStyle === "stream") { f.state = "gone"; return; }
+          if (!this.backSegs(f)) { f.state = "gone"; return; }
+          this.flyTo(f, () => this.backSegs(f) || [], "back",
+            (/** @type {number} */ L) => Math.max(1680, Math.min(7200, 5600 * L / 900)), { back: true, err: false, bird: "res" });
+          return;
+        }
         this.shakes.set(f.seat, now);
         const last = f.tryIndex >= (r.tries?.length || 0) - 1;
         const over = r.done || (!tr.rest && !tr.credits && (!tr.again || tr.gone)) || last;
@@ -765,6 +779,7 @@ export const stageMethods = {
           this.flyTo(f, () => this.retrySegs(f, f.prevSeat) || [], "retry",
             (/** @type {number} */ L) => Math.max(1600, Math.min(6400, 4400 * L / 400)), { back: true, err: true, bird: "res" });
         } else {
+          if (this.stageStyle === "stream") { f.state = "gone"; return; }
           if (!this.backSegs(f)) { f.state = "gone"; return; }
           this.flyTo(f, () => this.backSegs(f) || [], "back",
             (/** @type {number} */ L) => Math.max(1680, Math.min(7200, 5600 * L / 900)), { back: true, err: true, bird: "res" });
@@ -773,6 +788,7 @@ export const stageMethods = {
       }
       case "waitDone": {
         if (!r.done) return;
+        if (this.stageStyle === "stream") { f.state = "gone"; return; }
         if (!this.backSegs(f)) { f.state = "gone"; return; }
         this.flyTo(f, () => this.backSegs(f) || [], "back",
           (/** @type {number} */ L) => Math.max(1680, Math.min(7200, 5600 * L / 900)), { back: true, err: false, bird: "res" });
@@ -888,6 +904,141 @@ export const stageMethods = {
     return wires.sort((a, b) => Number(a.live) - Number(b.live));
   },
 
+  resetStageTransitions() {
+    this._wireAnim?.clear?.();
+    this._pendingBirthAgents?.clear?.();
+    this._stageDim = {
+      from: 1, to: 1, at: 0, seeded: false,
+      prevLiveAgents: new Set(), prevLiveSeats: new Set(),
+      exemptAgents: new Set(), exemptSeats: new Set(), exemptFrom: null,
+      exemptAgentFrom: new Map(), exemptSeatFrom: new Map(),
+    };
+    this._wirePhase?.clear?.();
+    this._wirePhaseCursor = 0;
+  },
+
+  clearStageDimExemptions() {
+    const d = this._stageDim;
+    d.exemptAgents.clear(); d.exemptSeats.clear(); d.exemptFrom = null;
+    d.exemptAgentFrom.clear(); d.exemptSeatFrom.clear();
+  },
+
+  stageExemptOpacity(from, now) {
+    const d = this._stageDim;
+    if (!(d.at > 0 && now >= d.at && now - d.at < PILL_DIM_MS)) return d.to;
+    const k = 1 - Math.pow(1 - (now - d.at) / PILL_DIM_MS, 3);
+    return from + (d.to - from) * k;
+  },
+
+  idlePillOpacity(hasLive, now, liveAgents, liveSeats) {
+    const target = hasLive ? 0.48 : 1;
+    if (this.demo || this.stageStyle === "minimal") return target;
+    const d = this._stageDim;
+    if (!d.seeded) Object.assign(d, { from: target, to: target, at: 0, seeded: true });
+    if (d.at > 0 && (now < d.at || now - d.at >= PILL_DIM_MS)) {
+      d.from = d.to; d.at = 0;
+      this.clearStageDimExemptions();
+    }
+    const current = d.at > 0 && now >= d.at && now - d.at < PILL_DIM_MS
+      ? d.from + (d.to - d.from) * (1 - Math.pow(1 - (now - d.at) / PILL_DIM_MS, 3)) : d.to;
+    if (target !== d.to) {
+      // Retarget each still-idle exemption from its actual drawn opacity.
+      // Separate starts also preserve old dimming pills when another cohort
+      // has just finished at full brightness and the target reverses again.
+      const retarget = (exempt, starts, prevLive, live) => {
+        const next = new Map();
+        for (const id of exempt) {
+          if (!live.has(id)) next.set(id, this.stageExemptOpacity(starts.get(id) ?? d.exemptFrom ?? 1, now));
+        }
+        if (target === 1) for (const id of prevLive) {
+          if (!live.has(id)) next.set(id, 1);
+        }
+        return next;
+      };
+      const agentFrom = retarget(d.exemptAgents, d.exemptAgentFrom, d.prevLiveAgents, liveAgents);
+      const seatFrom = retarget(d.exemptSeats, d.exemptSeatFrom, d.prevLiveSeats, liveSeats);
+      d.exemptAgents = new Set(agentFrom.keys()); d.exemptSeats = new Set(seatFrom.keys());
+      d.exemptAgentFrom = agentFrom; d.exemptSeatFrom = seatFrom;
+      d.exemptFrom = agentFrom.size > 0 || seatFrom.size > 0 ? 1 : null;
+      Object.assign(d, { from: current, to: target, at: now });
+      return current;
+    }
+    if (d.at > 0 && now >= d.at && now - d.at < PILL_DIM_MS) {
+      for (const id of liveAgents) { d.exemptAgents.delete(id); d.exemptAgentFrom.delete(id); }
+      for (const id of liveSeats.keys()) { d.exemptSeats.delete(id); d.exemptSeatFrom.delete(id); }
+      if (d.to === 1) {
+        for (const id of d.prevLiveAgents) if (!liveAgents.has(id) && !d.exemptAgents.has(id)) { d.exemptAgents.add(id); d.exemptAgentFrom.set(id, 1); }
+        for (const key of d.prevLiveSeats) if (!liveSeats.has(key) && !d.exemptSeats.has(key)) { d.exemptSeats.add(key); d.exemptSeatFrom.set(key, 1); }
+      }
+      if (d.exemptAgents.size === 0 && d.exemptSeats.size === 0) d.exemptFrom = null;
+      return current;
+    }
+    d.from = d.to; d.at = 0;
+    this.clearStageDimExemptions();
+    return d.to;
+  },
+
+  syncStageWireAnimations(wires, now, focusAgent, focusAcct) {
+    const matched = (w) => (focusAgent && w.agent === focusAgent) || (focusAcct && w.key === focusAcct);
+    const pairs = new Map();
+    const pendingAgents = new Set(this._pendingBirthAgents.keys());
+    const consumedAgents = new Set();
+    for (const w of wires) {
+      const pk = `${w.agent}\u0000${w.key}`;
+      const active = w.live || this.shakes.has(w.key);
+      let e = this._wireAnim.get(pk);
+      const pending = pendingAgents.has(w.agent);
+      if (!e) {
+        // Only a real start() seeds an entrance. Cold/static routes keep their
+        // original full brightness and global phase, including offline tests.
+        const birthAt = active && pending ? now : 0;
+        e = { ...w, birthAt, originAt: birthAt, exitAt: 0, exitSettled: false, active };
+        this._wireAnim.set(pk, e);
+      } else if (active && !e.active) {
+        const exitingNow = e.exitAt > 0 && now >= e.exitAt && now - e.exitAt < WIRE_EXIT_MS;
+        if (exitingNow) {
+          // Only a still-visible exit resumes its brightness and particle phase.
+          const enter = e.birthAt > 0 && now >= e.birthAt && now - e.birthAt < WIRE_ENTER_MS
+            ? 1 - Math.pow(1 - (now - e.birthAt) / WIRE_ENTER_MS, 3) : 1;
+          const exit = Math.pow(1 - (now - e.exitAt) / WIRE_EXIT_MS, 2);
+          const fade = enter * exit;
+          e.birthAt = now - WIRE_ENTER_MS * (1 - Math.cbrt(1 - fade));
+        } else {
+          // Expired/rolled-back exits are new wires. A static focused history
+          // already owns a visible track, so only its new particle starts at u=0.
+          e.birthAt = !e.exitSettled && e.exitAt === 0 && matched(w) ? 0 : pending ? now : 0;
+          e.originAt = e.exitSettled ? e.birthAt : pending ? now : 0;
+          e.exitAt = 0;
+        }
+      }
+      if (active) {
+        Object.assign(e, w, { err: Boolean(w.err || this.shakes.has(w.key)), exitAt: 0, exitSettled: false, active: true });
+        consumedAgents.add(w.agent);
+      }
+      pairs.set(pk, w);
+    }
+    for (const agent of consumedAgents) this._pendingBirthAgents.delete(agent);
+    for (const [pk, e] of this._wireAnim) {
+      const w = pairs.get(pk);
+      if (w && (w.live || this.shakes.has(w.key))) continue;
+      if (e.active) { e.active = false; e.exitAt = now; }
+      const exitingNow = e.exitAt > 0 && now >= e.exitAt && now - e.exitAt < WIRE_EXIT_MS;
+      if (exitingNow) {
+        pairs.set(pk, { agent: e.agent, key: e.key, live: false, err: e.err, stage: e.stage, exiting: true });
+      } else if (matched(e) && (e.exitAt > 0 || e.exitSettled)) {
+        // Held focus cannot resurrect a just-faded history track. Zero clocks
+        // retain only suppression state, never an idle animation frame loop.
+        Object.assign(e, { active: false, exitAt: 0, birthAt: 0, exitSettled: true });
+      } else if (w && matched(w)) {
+        Object.assign(e, { active: false, exitAt: 0, birthAt: 0 });
+      } else {
+        this._wireAnim.delete(pk);
+        if (e.exitAt > 0) pairs.delete(pk);
+      }
+    }
+    return [...pairs.values()].sort((a, b) => Number(a.live) - Number(b.live));
+  },
+
   renderStageChildren({ t, pal, sf, g, liveAgents, liveSeats, hasLive, hovering, focusAgent, focusAcct, animNow, now }) {
     /** @type {import("gpui-kit").Element[]} */
     const children = [];
@@ -896,7 +1047,14 @@ export const stageMethods = {
         .text_size(10.5).text_color(t.dim).opacity(0.7)
         .child("Waiting for routed requests\u2026"));
     }
-    const orderedWires = this.offline ? [] : this.stageWires();
+    let orderedWires = this.offline ? [] : this.stageWires();
+    if (this.stageStyle === "stream" && !this.offline && !this.demo) {
+      orderedWires = this.syncStageWireAnimations(orderedWires, now, focusAgent, focusAcct);
+    }
+    const idlePillOp = this.idlePillOpacity(hasLive, now, liveAgents, liveSeats);
+    const d = this._stageDim;
+    const pillOpacity = (id, exempt, starts) => !this.demo && this.stageStyle !== "minimal" && exempt.has(id)
+      ? this.stageExemptOpacity(starts.get(id) ?? d.exemptFrom ?? 1, now) : idlePillOp;
     if (this.stageStyle === "stream") {
       const livePhaseKeys = new Set();
       for (const w of orderedWires) livePhaseKeys.add(`${w.agent}\u0000${w.key}`);
@@ -915,7 +1073,7 @@ export const stageMethods = {
     // particles at once, the fewer sparks each one gets. Only wires that
     // actually move (live or shaking) count — a lifted history wire is static.
     const activeStreamCount = orderedWires.filter(
-      (/** @type {any} */ w) => w.live || this.shakes.has(w.key)).length;
+      (/** @type {any} */ w) => w.live || w.exiting || this.shakes.has(w.key)).length;
     const sparkCap = activeStreamCount > 8 ? 1 : activeStreamCount > 4 ? 2 : 3;
     const portDots = new Map();
     /** @type {import("gpui-kit").Element[]} */
@@ -995,13 +1153,20 @@ export const stageMethods = {
     };
 
     for (const w of orderedWires) {
+      const shaking = this.shakes.has(w.key);
+      const entry = !this.demo && this.stageStyle === "stream" ? this._wireAnim.get(`${w.agent}\u0000${w.key}`) : null;
+      if (!w.live && !shaking && !w.exiting && entry?.exitSettled) continue;
       const c = this.curveBetween(this.agentIndex(w.agent), this.acctIndex(w.key), g);
       if (!c) continue;
-      const shaking = this.shakes.has(w.key);
       const color = shaking ? pal.err : hueOf(w.agent, pal.light);
       const matched = (focusAgent && w.agent === focusAgent) ||
         (focusAcct && w.key === focusAcct);
-      const dimFactor = hovering ? (matched ? 1 : 0.16) : (hasLive && !w.live && !shaking ? 0.35 : 1);
+      const dimFactor = hovering ? (matched ? 1 : 0.16) : (hasLive && !w.live && !shaking && !w.exiting ? 0.35 : 1);
+      if (entry?.birthAt > 0 && now < entry.birthAt) { entry.birthAt = 0; entry.originAt = 0; }
+      const enterK = entry?.birthAt > 0 && now >= entry.birthAt && now - entry.birthAt < WIRE_ENTER_MS
+        ? 1 - Math.pow(1 - (now - entry.birthAt) / WIRE_ENTER_MS, 3) : 1;
+      const exitK = w.exiting && entry?.exitAt > 0 ? Math.pow(1 - (now - entry.exitAt) / WIRE_EXIT_MS, 2) : 1;
+      const wireFade = enterK * exitK;
       const strokeW = matched ? 2 : (w.live ? 1.5 : 1.25);
       const wireActive = this.stageStyle === "stream"
         || (w.live || shaking) && (!hovering || matched);
@@ -1009,7 +1174,7 @@ export const stageMethods = {
       if (wireActive) {
         if (this.stageStyle === "stream") {
           /** @param {number} a */
-          const dim = (a) => a * dimFactor;
+          const dim = (a) => a * dimFactor * wireFade;
           // Static underglow: a restrained base halo painted once. The old
           // GPUI .loop("opacity") breathing is gone — with the JS frame loop
           // driving sparks, a second animated layer would double-animate.
@@ -1019,7 +1184,7 @@ export const stageMethods = {
 
           // The hairline track: active and plain lines sit at dim(0.24); a
           // historical wire the focus lifts brightens to dim(0.55).
-          const coreAlpha = !w.live && !shaking && matched ? 0.55 : 0.24;
+          const coreAlpha = !w.live && !shaking && !w.exiting && matched ? 0.55 : 0.24;
           const corePath = makeCurve(c, 1.0);
           children.push(div().id(`wire-core-${w.agent}-${w.key}`).absolute().left(0).top(0).size_full()
             .child(window.paint_path(corePath, rgba(color, dim(coreAlpha))).absolute().left(0).top(0).size_full()));
@@ -1028,7 +1193,7 @@ export const stageMethods = {
           // shaking): one tapered filament per spark, a soft head glow and a
           // high-contrast head core. A static historical line keeps its lit
           // track and endpoints alone — no dynamic particles for it.
-          if (w.live || shaking) {
+          if (w.live || shaking || w.exiting) {
             const poly = getFlat(c);
             if (poly && poly.L > 12) {
               const idx = phaseOf(w);
@@ -1036,7 +1201,9 @@ export const stageMethods = {
               const baseSparks = shaking ? 2 : w.stage === "streaming" ? 3 : w.stage === "thinking" ? 2 : 1;
               const nSparks = Math.min(baseSparks, sparkCap);
               for (let s_i = 0; s_i < nSparks; s_i++) {
-                const phase = animNow + idx * 820 + s_i * (period / nSparks);
+                const phase = entry?.originAt > 0
+                  ? (animNow - entry.originAt) + s_i * (period / nSparks)
+                  : animNow + idx * 820 + s_i * (period / nSparks);
                 const u = (((phase % period) + period) % period) / period;
                 if (u < 0.84) {
                   const p = easeIO3(u / 0.84);
@@ -1083,7 +1250,7 @@ export const stageMethods = {
                 if (s_i === 0 && u >= 0.76) {
                   const rt = (u - 0.76) / 0.24;
                   const re = 1 - Math.pow(1 - rt, 3);
-                  const rAlpha = Math.pow(1 - rt, 2) * 0.45 * dimFactor;
+                  const rAlpha = dim(Math.pow(1 - rt, 2) * 0.45);
                   const rSize = 4.4 + re * 10.0;
                   children.push(div().absolute().left(c.x3 - rSize / 2).top(c.y3 - rSize / 2)
                     .size(rSize).rounded(rSize / 2).border(1)
@@ -1141,18 +1308,18 @@ export const stageMethods = {
       }
 
       const portActive = this.stageStyle === "stream"
-        ? (w.live || shaking) && (!hovering || matched)
+        ? (w.live || shaking || w.exiting) && (!hovering || matched)
         : wireActive;
-      const portOp = w.live ? 0.95 * dimFactor : (matched ? 0.75 : 0.45 * dimFactor);
+      const portOp = (w.live || w.exiting ? 0.95 * dimFactor : (matched ? 0.75 : 0.45 * dimFactor)) * wireFade;
       const p0Key = `a:${w.agent}`;
       const p1Key = `s:${w.key}`;
       const cur0 = portDots.get(p0Key);
-      if (!cur0 || portOp > cur0.op || portActive) {
-        portDots.set(p0Key, { key: p0Key, x: c.x0, y: c.y0, color, op: portOp, live: Boolean(cur0?.live || portActive) });
+      if (!cur0 || portOp > cur0.op || (portActive && (this.stageStyle !== "stream" || !cur0.live))) {
+        portDots.set(p0Key, { key: p0Key, x: c.x0, y: c.y0, color, op: portOp, fade: wireFade, live: Boolean(cur0?.live || portActive) });
       }
       const cur1 = portDots.get(p1Key);
-      if (!cur1 || portOp > cur1.op || portActive) {
-        portDots.set(p1Key, { key: p1Key, x: c.x3, y: c.y3, color, op: portOp, live: Boolean(cur1?.live || portActive) });
+      if (!cur1 || portOp > cur1.op || (portActive && (this.stageStyle !== "stream" || !cur1.live))) {
+        portDots.set(p1Key, { key: p1Key, x: c.x3, y: c.y3, color, op: portOp, fade: wireFade, live: Boolean(cur1?.live || portActive) });
       }
     }
 
@@ -1163,7 +1330,7 @@ export const stageMethods = {
         children.push(div().absolute().left(p.x - 3.5).top(p.y - 3.5).size(7).rounded(3.5)
           .bg(rgba(p.color, 0.14 * p.op)));
         children.push(div().id(`port-live-${p.key}`).absolute().left(p.x - 2).top(p.y - 2).size(4).rounded(2)
-          .bg(p.color));
+          .bg(p.fade < 0.999 ? rgba(p.color, p.fade) : p.color));
       } else if (p.live) {
         children.push(div().id(`port-live-${p.key}`).absolute().left(p.x - 2).top(p.y - 2).size(4).rounded(2)
           .bg(p.color).loop("opacity", { from: 0.55, to: 1.0, period: 1100 }));
@@ -1186,6 +1353,7 @@ export const stageMethods = {
     for (let i = 0; i < this.agents.length; i++) {
       const a = this.agents[i], b = g.agent(i);
       const on = liveAgents.has(a.id), ticked = this.ticks.has(a.id);
+      const pillOp = pillOpacity(a.id, d.exemptAgents, d.exemptAgentFrom);
       const hovered = this.hoveredAgent === a.id;
       const selected = this.selectedAgent === a.id;
       const cliAgent = resolveCliAgent(a.id);
@@ -1209,7 +1377,7 @@ export const stageMethods = {
         .items_center().gap(4).px(5).rounded(7).overflow_hidden().cursor_pointer()
         .bg(selected ? t.selected : on ? rgba(aCol, 0.08) : hovered ? t.raised : sf.stagePillBg)
         .border(1).border_color(selected ? t.accent : on ? rgba(aCol, 0.85) : hovered ? t.selected : t.border)
-        .when(!on && hasLive && !hovered && !selected, el => el.opacity(0.48))
+        .when(!on && pillOp < 0.999 && !hovered && !selected, el => el.opacity(pillOp))
         .on_hover((isOn, cx2) => {
           const prev = this.hoveredAgent;
           if (isOn) {
@@ -1269,6 +1437,7 @@ export const stageMethods = {
       const a = spec.a;
       const b = g.acct(j);
       const hot = liveSeats.get(a.key);
+      const pillOp = pillOpacity(a.key, d.exemptSeats, d.exemptSeatFrom);
       const hovered = this.hoveredAcct === a.key;
       const selected = this.selectedAcct === a.key;
       const errShake = this.shakes.has(a.key);
@@ -1282,7 +1451,7 @@ export const stageMethods = {
         .bg(selected ? t.selected : hot ? rgba(hotColor, 0.07) : hovered ? t.raised : sf.stagePillBg)
         .border(1)
         .border_color(errShake ? pal.err : selected ? t.accent : hot ? rgba(hot, 0.75) : hovered ? t.selected : t.border)
-        .when(!hot && hasLive && !hovered && !selected, el => el.opacity(0.48))
+        .when(!hot && pillOp < 0.999 && !hovered && !selected, el => el.opacity(pillOp))
         .on_hover((isOn, cx2) => {
           const prev = this.hoveredAcct;
           if (isOn) this.hoveredAcct = a.key;
@@ -1330,12 +1499,17 @@ export const stageMethods = {
           .text_color(/** @type {import("gpui-kit").Color} */ (cornerSpec.color))
           .whitespace_nowrap()
           // The pip floats beside its pill, so it dims with the pill it belongs to.
-          .when(!hot && hasLive && !hovered && !selected, el => el.opacity(0.48))
+          .when(!hot && pillOp < 0.999 && !hovered && !selected, el => el.opacity(pillOp))
           .child(cornerSpec.corner));
       }
     }
 
     for (const b of birds) children.push(b);
+    this._stageDim.prevLiveAgents = new Set(liveAgents);
+    this._stageDim.prevLiveSeats = new Set(liveSeats.keys());
+    // notify() schedules a later render: completion may stop the old timer
+    // before this render registers its exit/dim. Only real transitions re-arm.
+    if (this.hasActiveStageTransitions(now) && this.isPanelVisible()) this.ensureFrameTimer?.();
     return children;
   },
 };

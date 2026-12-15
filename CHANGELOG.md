@@ -7,6 +7,16 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 The `Magpie` layout, the `routing` mod and the `tabs-routing` mod are released
 together at one version.
 
+## [0.16.18] - 2026-12-16
+
+### Fixed
+
+- Eliminated post-completion Stage panel flicker (`ON → OFF → ON → OFF`) caused by `stageRenderState()` dropping `held` / `waitDone` completed flights and `stream` mode spinning invisible 1680ms returning flights; prevented just-finished pills and corner tier pips from dipping to `0.48` during idle-pill recovery (including interrupted and hover-triggered recoveries); prevented expired or clock-rolled-back exiting wires from reviving at full brightness; kept held focus across the 520ms exit boundary from popping back to `0.55` static history; ensured concurrent same-agent seats all fade in cleanly; and cleared stage transitions on `cycleStageStyle()`.
+
+### Changed
+
+- Added smooth Stage `stream` enter/exit transitions — new requests fade in over `380ms` (cubic ease-out) with primary sparks launching cleanly from the Agent port (`u = 0`), completed wires keep gliding sparks while dissolving over `520ms` (quadratic ease-out) instead of hard-cutting, and idle pills/pips smoothly interpolate between `1.0` and `0.48` over `280ms`, then stop the 30 FPS frame timer completely once transitions settle.
+
 ## [0.16.17] - 2026-12-16
 
 ### Changed
