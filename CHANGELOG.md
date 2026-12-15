@@ -7,6 +7,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 The `Magpie` layout, the `routing` mod and the `tabs-routing` mod are released
 together at one version.
 
+## [0.16.17] - 2026-12-16
+
+### Changed
+
+- Unified the Stage `stream` animation pulse period across all phases to a slower `3200ms` (previously tiered at 1200 / 1600 / 2400ms per phase; now a single 3200ms cycle with the inter-wire phase-offset step scaled proportionally to 820ms), so concurrent wires no longer fight for rhythm; state remains distinguishable via particle density (3 / 2 / 1 sparks) and the red tint / shake treatment on errors.
+
 ## [0.16.16] - 2026-12-15
 
 ### Changed

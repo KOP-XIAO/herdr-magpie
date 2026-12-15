@@ -1032,11 +1032,11 @@ export const stageMethods = {
             const poly = getFlat(c);
             if (poly && poly.L > 12) {
               const idx = phaseOf(w);
-              const period = shaking ? 1200 : w.stage === "streaming" ? 1600 : 2400;
+              const period = 3200;
               const baseSparks = shaking ? 2 : w.stage === "streaming" ? 3 : w.stage === "thinking" ? 2 : 1;
               const nSparks = Math.min(baseSparks, sparkCap);
               for (let s_i = 0; s_i < nSparks; s_i++) {
-                const phase = animNow + idx * 410 + s_i * (period / nSparks);
+                const phase = animNow + idx * 820 + s_i * (period / nSparks);
                 const u = (((phase % period) + period) % period) / period;
                 if (u < 0.84) {
                   const p = easeIO3(u / 0.84);
