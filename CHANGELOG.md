@@ -9,6 +9,10 @@ together at one version.
 
 ## [Unreleased]
 
+### Fixed
+
+- Updated the backslash archive-traversal test fixture in `tests/update.test.mjs` so Win32 `bsdtar` path normalization on `windows-latest` exercises traversal rejection cleanly.
+
 ## [0.16.15] - 2026-12-15
 
 ### Fixed
