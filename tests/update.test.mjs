@@ -7,8 +7,10 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import zlib from "node:zlib";
 import { spawnSync } from "node:child_process";
 import { pathToFileURL } from "node:url";
 import {
@@ -1569,4 +1571,106 @@ test("pack 4 hardening: installers and updaters lock HTTPS curl with --, quote W
       `install.sh cleanup_install trap removes ${staged}`);
     assert.ok(shUpd.includes(staged), `Unix updater trap removes ${staged}`);
   }
+});
+
+function syntheticRelease(version, extraEntries = [], rawTgz = null) {
+  const dir = tmpdir("synrel");
+  const name = `herdr-magpie-${version}`;
+  let buf = rawTgz;
+  if (!buf) {
+    const entries = [
+      { name: `${name}/`, type: "5" },
+      ...Object.entries(good).map(([rel, body]) => ({ name: `${name}/${rel}`, type: "0", body })),
+      ...extraEntries,
+    ];
+    const blocks = [];
+    for (const { name: entryName, type = "0", body = "", linkname = "" } of entries) {
+      const data = Buffer.from(body, "utf8");
+      const hdr = Buffer.alloc(512);
+      hdr.write(entryName, 0, 100, "utf8");
+      hdr.write((type === "5" ? "0000755" : "0000644") + "\0", 100, 8, "ascii");
+      hdr.write("0000000\0", 108, 8, "ascii");
+      hdr.write("0000000\0", 116, 8, "ascii");
+      const sz = type === "0" ? data.length : 0;
+      hdr.write(sz.toString(8).padStart(11, "0") + "\0", 124, 12, "ascii");
+      hdr.write("14700000000\0", 136, 12, "ascii");
+      hdr.fill(0x20, 148, 156);
+      hdr.write(type, 156, 1, "ascii");
+      if (linkname) hdr.write(linkname, 157, 100, "utf8");
+      hdr.write("ustar\0", 257, 6, "ascii");
+      hdr.write("00", 263, 2, "ascii");
+      let sum = 0;
+      for (let i = 0; i < 512; i++) sum += hdr[i];
+      hdr.write(sum.toString(8).padStart(6, "0") + "\0 ", 148, 8, "ascii");
+      blocks.push(hdr);
+      if (sz > 0) {
+        const padded = Buffer.alloc(Math.ceil(sz / 512) * 512);
+        data.copy(padded);
+        blocks.push(padded);
+      }
+    }
+    blocks.push(Buffer.alloc(1024));
+    buf = zlib.gzipSync(Buffer.concat(blocks));
+  }
+  const tgz = path.join(dir, `${name}.tar.gz`);
+  fs.writeFileSync(tgz, buf);
+  const digest = crypto.createHash("sha256").update(buf).digest("hex");
+  fs.writeFileSync(`${tgz}.sha256`, `${digest}  ${name}.tar.gz\n`);
+  return dir;
+}
+
+test("cross-platform archive whitelist, layouts dev-artifact exclusion, Windows pre-checks, and updateMod extraHost redaction", async () => {
+  // 1. Unix install.sh and updater.js reject FIFO, backslash, drive-letter, and corrupt archives before touching home.
+  for (const [label, dir, rx] of [
+    ["FIFO", syntheticRelease("9.9.9", [{ name: "herdr-magpie-9.9.9/evil.fifo", type: "6" }]), /unsafe entry/],
+    ["backslash", syntheticRelease("9.9.9", [{ name: "herdr-magpie-9.9.9\\evil.js", type: "0", body: "x" }]), /unsafe entry/],
+    ["drive-letter", syntheticRelease("9.9.9", [{ name: "C:/evil.js", type: "0", body: "x" }]), /unsafe entry/],
+    ["corrupt-tar", syntheticRelease("9.9.9", [], Buffer.from("not-a-gzip-archive")), /./],
+  ]) {
+    const home = tmpdir("home");
+    const r = pipedInstall(dir, { home, version: "9.9.9" });
+    assert.notEqual(r.status, 0, `install.sh rejects ${label}`);
+    assert.deepEqual(fs.readdirSync(home), [], `install.sh writes nothing for ${label}`);
+    await assertRefused(dir, "9.9.9", rx);
+  }
+
+  // 2. install.sh filters dev artifacts from layouts/ (including .bak / .error) and uses --no-same-owner --no-same-permissions.
+  const src = unpack(packTree(), V);
+  fs.writeFileSync(path.join(src, "layouts/Magpie.json.bak"), "{}\n");
+  fs.writeFileSync(path.join(src, "layouts/broken.error"), "err\n");
+  const homeLay = tmpdir("home");
+  const rLay = spawnSync(POSIX_BASH, [path.join(src, "install.sh")],
+    { encoding: "utf8", env: { ...process.env, PATH: stubHerdrApp().PATH, HERDR_APP_HOME: homeLay } });
+  assert.equal(rLay.status, 0, rLay.stderr);
+  assert.ok(fs.existsSync(path.join(homeLay, "layouts/Magpie.json")));
+  assert.ok(!fs.existsSync(path.join(homeLay, "layouts/Magpie.json.bak")) && !fs.existsSync(path.join(homeLay, "layouts/broken.error")));
+
+  // 3. Static cross-platform guards across install.sh, install.ps1, updateScript, and updateScriptWindows.
+  const shSrc = fs.readFileSync(path.join(ROOT, "install.sh"), "utf8").replace(/\r\n/g, "\n");
+  const ps1 = fs.readFileSync(path.join(ROOT, "install.ps1"), "utf8").replace(/\r\n/g, "\n");
+  const o = fresh();
+  const shUpd = o.updateScript("9.9.9");
+  const psUpd = o.updateScriptWindows("9.9.9");
+  assert.ok(shSrc.includes("--no-same-owner --no-same-permissions") && shUpd.includes("--no-same-owner --no-same-permissions"));
+  assert.ok(shSrc.includes('chmod -R u+w "$TMP_DIR"'), "cleanup_install makes $TMP_DIR writable before rm -rf");
+  for (const ps of [ps1, psUpd]) {
+    const tzfIdx = ps.indexOf("& $Tar tzf");
+    const tvzfIdx = ps.indexOf("& $Tar tvzf");
+    const xzfIdx = ps.indexOf("& $Tar xzf");
+    assert.ok(tzfIdx > 0 && tvzfIdx > tzfIdx && xzfIdx > tvzfIdx, "Windows tar tzf and tvzf pre-checks run strictly before tar xzf");
+    assert.ok(ps.includes("^[-d]"), "Windows tar tvzf enforces [-d] entry-type whitelist");
+    assert.ok(!/\s(&&|\|\||\?\?)\s/.test(ps), "PowerShell 5.1 compatible: no PS7-only operators");
+  }
+  assert.ok(psUpd.includes("^[lh]") && psUpd.includes("the release archive has a link entry") && psUpd.includes("the release archive has an unsafe entry"));
+  assert.ok(ps1.includes("function Test-DevArtifact") && ps1.includes("-PathType Leaf") && ps1.includes("-PathType Container"));
+
+  // 4. updateMod passes non-loopback gateway host and remote name to redactDiagnosticText in Masked mode.
+  const mRed = await loadMod({
+    home: tmpdir("home"),
+    exec: async () => ({ code: 6, stdout: "", stderr: "relay via gw-priv-node and box-priv-host failed" }),
+  });
+  const oRed = mRed.make({ configReady: true, masked: true, modVersion: "0.0.1", remote: "box-priv-host", baseUrl: "https://gw-priv-node.internal:8443" });
+  await oRed.updateMod(mRed.cx);
+  assert.ok(!oRed.updateError.includes("box-priv-host") && !oRed.updateError.includes("gw-priv-node.internal"));
+  assert.match(oRed.updateError, /\[redacted-host\]/);
 });

@@ -19,6 +19,11 @@ export { FALLBACK_AGENT_KEY };
  */
 const AGENT_CHROME = 29;
 const AGENT_MENU_BTN_RESERVE = 22;
+/** @type {Record<string, string>} */
+const KIND_LABELS = Object.assign(Object.create(null), {
+  oauth: "OAuth", api: "API key", api_key: "API key", apikey: "API key",
+  subscription: "Subscription", local: "Local CLI", cli: "Local CLI",
+});
 
 /**
  * Calibrated CoreText width estimate for stage seat pills. Keeps `estTextW()`
@@ -226,7 +231,7 @@ export const stageMethods = {
     const normalized = label.trim().toLowerCase();
     const who = provLabel(seat?.who).trim().toLowerCase();
     const fallback = seat?.nameIsIdentity ? String(seat.name || "").trim().toLowerCase() : "";
-    if (safeProviderName(provider, label, true) !== label || normalized === who || normalized === fallback) return "";
+    if (safeProviderName(provider, label, true, extraRedactHosts(this, seat || { provider })) !== label || normalized === who || normalized === fallback) return "";
     return label;
   },
 
@@ -235,7 +240,7 @@ export const stageMethods = {
     if (!this.masked) return name;
     const who = provLabel(seat?.who).trim().toLowerCase();
     const identity = seat?.nameIsIdentity || (!seat?.name && Boolean(seat?.key)) || (who && name.trim().toLowerCase() === who);
-    return identity || safeProviderName(provider, name, true) !== name
+    return identity || safeProviderName(provider, name, true, extraRedactHosts(this, seat || { provider })) !== name
       ? (this.seatProviderLabel(provider, seat) || "Provider") : name;
   },
 
@@ -243,7 +248,7 @@ export const stageMethods = {
     if (!a) return null;
     const provKey = String(a.provider || "").trim().toLowerCase();
     const quotasMap = /** @type {Record<string, any>} */ (this.quotas);
-    let qGroup = provKey ? quotasMap?.[provKey] : null;
+    let qGroup = (provKey && quotasMap && Object.hasOwn(quotasMap, provKey)) ? quotasMap[provKey] : null;
     if (!qGroup && provKey && quotasMap) {
       qGroup = Object.values(quotasMap).find((g) =>
         String(g?.provider || "").toLowerCase() === provKey ||
@@ -301,14 +306,13 @@ export const stageMethods = {
 
     const rawKind = String(a.kind || "").trim();
     const kindKey = rawKind.toLowerCase();
-    /** @type {Record<string, string>} */
-    const KIND_LABELS = { oauth: "OAuth", api: "API key", api_key: "API key", apikey: "API key", subscription: "Subscription", local: "Local CLI", cli: "Local CLI" };
+    const knownKind = KIND_LABELS[kindKey];
     let kindTxt = "";
     if (rawKind && !(this.masked && rawKind.includes("@"))) {
-      kindTxt = KIND_LABELS[kindKey] || titleWords(rawKind);
+      kindTxt = knownKind || titleWords(rawKind);
       // A custom kind is display text: under Masked mode it may carry a
       // private hostname, so it goes through the display redaction.
-      if (this.masked && !KIND_LABELS[kindKey]) {
+      if (this.masked && !knownKind) {
         kindTxt = redactDisplayText(rawKind, extraRedactHosts(this, a));
       }
       if (
@@ -360,10 +364,10 @@ export const stageMethods = {
     if (qAcct?.balance) {
       quotaBadge = { text: String(qAcct.balance), color: pal?.ok || "#16a34a" };
     } else if (typeof qAcct?.left === "number" && Number.isFinite(qAcct.left)) {
-      const pct = Math.round(qAcct.left);
+      const pct = Math.max(0, Math.round(qAcct.left));
       quotaBadge = {
         text: pct <= 0 ? "Exhausted" : `${pct}% left`,
-        color: qAcct.left < 10 ? (pal?.err || "#dc2626") : qAcct.left < 30 ? (pal?.warn || "#d97706") : (pal?.ok || "#16a34a"),
+        color: pct < 10 ? (pal?.err || "#dc2626") : pct < 30 ? (pal?.warn || "#d97706") : (pal?.ok || "#16a34a"),
       };
     }
 
@@ -433,13 +437,15 @@ export const stageMethods = {
     const agents = /** @type {any[]} */ (this.agents || []);
     const accounts = /** @type {any[]} */ (this.accounts || []);
     const cliWritable = Boolean(this.cliControlState?.().writable);
-    // Pill model text is redacted against the gateway host while masked, so a
-    // gateway switch that keeps the same accounts array must not reuse it.
+    // Pill model text is redacted against the gateway/remote host while masked,
+    // so a target switch that keeps the same accounts array must not reuse it.
     const gwHost = this.masked ? String(nonLoopbackGatewayHost(this.effectiveGatewayBaseUrl?.() || this.baseUrl) || "") : "";
+    const remoteHost = this.masked ? String(this.remote || "") : "";
     const memo = this._geoCache;
     if (memo && memo.W === W && memo.agents === agents && memo.accounts === accounts
       && memo.agentsN === agents.length && memo.accountsN === accounts.length
-      && memo.masked === this.masked && memo.cliWritable === cliWritable && memo.gwHost === gwHost) {
+      && memo.masked === this.masked && memo.cliWritable === cliWritable
+      && memo.gwHost === gwHost && memo.remoteHost === remoteHost) {
       return memo.g;
     }
     const n = Math.max(1, agents.length, accounts.length);
@@ -468,7 +474,7 @@ export const stageMethods = {
     };
     this._geoCache = {
       W, agents, accounts, agentsN: agents.length, accountsN: accounts.length,
-      masked: this.masked, cliWritable, gwHost, g,
+      masked: this.masked, cliWritable, gwHost, remoteHost, g,
     };
     return g;
   },
@@ -716,8 +722,9 @@ export const stageMethods = {
         return;
       }
       case "fly": {
+        if (now < f.t0) f.t0 = now;
         if (f.phase === "retry" && !f.swapped) {
-          const e = easeIO(Math.min(1, (now - f.t0) / f.ms));
+          const e = easeIO(Math.max(0, Math.min(1, (now - f.t0) / f.ms)));
           this.pose(f, e);
           if (f.vel && f.vel.x > 0) {
             f.swapped = true; f.back = false; f.err = false;
@@ -736,7 +743,7 @@ export const stageMethods = {
         return;
       }
       case "away": {
-        if (now - f.awayT0 > 450) f.state = "gone";
+        if (now < f.awayT0 || now - f.awayT0 > 450) f.state = "gone";
         return;
       }
       case "held": {

@@ -214,7 +214,7 @@ export default class Routing extends View {
     this._maskSaveGen = 0;
     this.loadMaskedPrefs();
     /** @type {Record<string, any>} */
-    this.quotas = {};
+    this.quotas = Object.create(null);
     this.quotasAt = 0;
     /** @type {import("./utils.js").UsagePeriod} */
     this.usagePeriod = "today";
@@ -581,9 +581,13 @@ export default class Routing extends View {
     this.drainWaiters(this._quotaPauseWaiters);
     this.wakeBackoff();
     this.wakeQuotaSleep();
-    // A retired round's in-flight quota fetch can never settle its finally
-    // block for this epoch: reset the flags here so a restarted loop is not
-    // blocked by a stale quotaInFlight/quotaBusy (mirrors switchTarget).
+    // A retired round's in-flight trace/quota fetch can never settle its finally
+    // block for this epoch: bump sequences and reset the flags here so a
+    // restarted loop is not blocked by stale in-flight state (mirrors switchTarget).
+    this.traceRefreshSeq = (this.traceRefreshSeq || 0) + 1;
+    this.traceInFlight = null;
+    this.traceBusy = false;
+    this.quotaFetchSeq = (this.quotaFetchSeq || 0) + 1;
     this.quotaInFlight = null;
     this.quotaBusy = false;
     // Retire the old usage probe without dropping the cache or backoff.
@@ -2044,7 +2048,8 @@ export default class Routing extends View {
                   const z = Number(typeof sObj === "function" ? sObj()?.zoom : sObj?.zoom);
                   const zoom = Number.isFinite(z) && z > 0 ? z : 1;
                   const w = rawW / zoom, h = rawH / zoom;
-                  const widthChanged = Math.abs(w - this.size.width) >= 0.5;
+                  const prevW = this.stageWidth();
+                  const widthChanged = Math.abs(w - prevW) >= 0.5;
                   this._rawStageWidth = rawW;
                   this._rawStageZoom = zoom;
                   this.size = { width: w, height: h };

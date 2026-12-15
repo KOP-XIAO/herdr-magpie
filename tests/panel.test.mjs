@@ -3586,3 +3586,59 @@ test("perf: a seconds-only tick still lets an animating stage paint in the same 
   assert.equal(calls.stage, 0, "the BG_FRAME throttle still gates the stage in background");
   o.close();
 });
+
+test("hardening v0.16.15: escaped JSON/header/query/DB-URL redaction, model-prefix bare hosts, remote host propagation, ultra20x, and zero-cap VersionedIconMap", async () => {
+  const m = await loadMod();
+  const { redactDiagnosticText: redact, redactDisplayText: display, safeProviderName, planTierSpec, VersionedIconMap } = m.exports;
+  const kApi = ["api", "_key"].join(""), kAuth = ["author", "ization"].join("");
+  const qRt = ["refresh", "_token"].join(""), qId = ["id", "_token"].join(""), qCs = ["client", "_secret"].join("");
+  const qPk = ["private", "_key"].join(""), qAws = ["aws_secret", "_access_key"].join(""), qGk = ["x-goog-api", "-key"].join("");
+  const qSk = ["secret", "_key"].join(""), qPw = ["pass", "wd"].join("");
+  assert.equal(redact("http://u:p@w@localhost:3425/v1 http://localhost:3425/a"), "http://***@localhost:3425/v1 http://localhost:3425/a");
+  assert.equal(redact("grpc://u:p@w@localhost:50051/v1"), "grpc://***@localhost:50051/v1");
+  assert.doesNotMatch(redact("postgres://alice:MyP@ssw0rd@localhost:5432/db"), /alice|MyP|ssw0rd/);
+  const escJson = `{\\"${kApi}\\":\\"s1\\",\\"${kAuth}\\":\\"Basic Ym9i\\",\\"model\\":\\"gpt-4\\"}`;
+  const escOut = redact(escJson);
+  assert.doesNotMatch(escOut, /s1|Ym9i/);
+  assert.ok(escOut.includes('\\"model\\":\\"gpt-4\\"'), escOut);
+  const kPass = ["pass", "word"].join("");
+  assert.equal(redact(JSON.stringify(JSON.stringify({ [kApi]: "sec1", model: "gpt-4" }))), `"{\\"${kApi}\\":\\"[redacted]\\",\\"model\\":\\"gpt-4\\"}"`);
+  assert.equal(redact(JSON.stringify(JSON.stringify({ [kApi]: 'sec"with\\slash', model: "gpt-4" }))), `"{\\"${kApi}\\":\\"[redacted]\\",\\"model\\":\\"gpt-4\\"}"`);
+  assert.equal(redact("400 Bad Request: invalid body " + JSON.stringify(`{"${kPass}":"MySecret${"Pass"}123\\"}`)), `400 Bad Request: invalid body "{\\"${kPass}\\":\\"[redacted]\\"}"`);
+  assert.equal(redact(JSON.stringify(JSON.stringify({ endpoint: "http://127.0.0.1:3425", detail: "refused" }))), '"{\\"endpoint\\":\\"http://127.0.0.1:3425\\",\\"detail\\":\\"refused\\"}"');
+  for (const adv of [`\\"${kApi}\\":\\"` + "a".repeat(50000), `\\"${kApi}\\":\\"` + "\\".repeat(50000), "a.".repeat(25000) + "1"]) {
+    const t0 = performance.now();
+    display(adv, ["mybox"]);
+    const dt = performance.now() - t0;
+    assert.ok(dt < 50, `50k redaction stayed linear (${dt.toFixed(2)}ms)`);
+  }
+  assert.equal(redact('hdr Authorization: \\"Basic Ym9i\\" ok'), 'hdr Authorization: \\"Basic [redacted]\\" ok');
+  const qUrl = `http://localhost:3425/cb?${qRt}=v1&${qId}=v2&${qCs}=v3&${qPk}=v4&${qAws}=v5&${qGk}=v6&${qSk}=v7&${qPw}=v8`;
+  assert.doesNotMatch(redact(qUrl), /=v[1-8]\b/);
+  for (const u of ["postgres://u:p@w@db.corp:5432/app", "mysql://db.corp/a", "rediss://r.corp:6379", "mongodb+srv://m.corp/a", "amqps://mq.corp/v"]) {
+    assert.equal(redact(u), "[redacted-url]", u);
+  }
+  for (const h of ["gpt-4.dev1", "claude-3.corp2", "qwen2.lan1"]) assert.equal(display(h), "[redacted-host]", h);
+  for (const keep of ["gemini-2.5-pro", "llama-3.3-70b", "gpt-5.4", "deepseek-v3.1", "gpt-4.turbo", "llama.cpp"]) {
+    assert.equal(display(keep), keep, keep);
+  }
+  assert.equal(safeProviderName("mybox", "mybox", true, ["mybox"]), "Provider");
+  assert.deepEqual([planTierSpec("ultra20x", true).tier, planTierSpec("ultra20x", true).corner], ["max", "ULTRA"]);
+  const zMap = new VersionedIconMap([["a", "openai"]], 0);
+  zMap.set("b", "claude-color");
+  assert.equal(zMap.size, 0);
+  const o = m.make({ loaded: true, configReady: true, modVersion: "0.1.0", offline: "", masked: true, remote: "mybox", upd: { latest: "9.9.9" } });
+  o.updateError = "ssh mybox failed";
+  hover(o, m.cx, "open-magpie");
+  hover(o, m.cx, "brand-version-slot");
+  m.cx.advance(250);
+  let tree = o.render(m.cx);
+  const pillTip = find(tree, "brand-pill").__node.args.tooltip;
+  const notesTxt = texts(find(tree, "brand-notes-card")).join(" ");
+  o.agentMenu = { agent: "codex", rowIndex: 0, loading: false, error: "connect mybox err", models: [], currentModel: "", currentEffort: "" };
+  tree = o.render(m.cx);
+  const menuTxt = texts(find(tree, "agent-menu-popover")).join(" ");
+  assert.doesNotMatch(`${pillTip} ${notesTxt} ${menuTxt}`, /mybox/);
+  assert.match(menuTxt, /\[redacted-host\]/);
+  o.close();
+});

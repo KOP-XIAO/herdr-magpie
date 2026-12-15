@@ -20,7 +20,10 @@ fi
 
 TMP_DIR=""
 cleanup_install() {
-  [ -z "$TMP_DIR" ] || rm -rf "$TMP_DIR"
+  if [ -n "$TMP_DIR" ]; then
+    chmod -R u+w "$TMP_DIR" 2>/dev/null || true
+    rm -rf "$TMP_DIR" 2>/dev/null || true
+  fi
   rm -f "$HERDR_HOME/mods/tabs-routing/.main.js.new" "$HERDR_HOME/mods/routing/.main.js.new" "$HERDR_HOME/mods/routing/.VERSION.new"
 }
 # INT and TERM must end the script: a bare cleanup trap would delete the staged
@@ -129,16 +132,18 @@ if [ -z "$SRC_DIR" ]; then
   fi
 
   # a verified archive is still only unpacked if every entry stays inside the
-  # target folder and none is a link
-  BAD_ENTRY="$(tar tzf "$TMP_DIR/pkg.tgz" | awk '/^\// || /(^|\/)\.\.(\/|$)/ { print; exit }' || true)"
-  BAD_LINK="$(tar tvzf "$TMP_DIR/pkg.tgz" | awk '/^[lh]/ { print; exit }' || true)"
-  if [ -n "$BAD_ENTRY" ] || [ -n "$BAD_LINK" ]; then
-    echo "install.sh: the release archive has an unsafe entry (${BAD_ENTRY:-$BAD_LINK}); nothing was installed." >&2
+  # target folder and every entry is a plain file or folder
+  tar tzf "$TMP_DIR/pkg.tgz" > "$TMP_DIR/entries"
+  tar tvzf "$TMP_DIR/pkg.tgz" > "$TMP_DIR/ventries"
+  BAD_ENTRY="$(awk '/^\// || /\\/ || /^[A-Za-z]:/ || /(^|\/)\.\.(\/|$)/ { print; exit }' "$TMP_DIR/entries")"
+  BAD_TYPE="$(awk '!/^[-d]/ { print; exit }' "$TMP_DIR/ventries")"
+  if [ -n "$BAD_ENTRY" ] || [ -n "$BAD_TYPE" ]; then
+    echo "install.sh: the release archive has an unsafe entry (${BAD_ENTRY:-$BAD_TYPE}); nothing was installed." >&2
     exit 1
   fi
 
   mkdir -p "$TMP_DIR/x"
-  tar xzf "$TMP_DIR/pkg.tgz" -C "$TMP_DIR/x"
+  tar xzf "$TMP_DIR/pkg.tgz" -C "$TMP_DIR/x" --no-same-owner --no-same-permissions
   SRC_DIR="$TMP_DIR/x/herdr-magpie-${V}"
   if [ ! -d "$SRC_DIR/mods/routing" ] || [ ! -d "$SRC_DIR/mods/tabs-routing" ]; then
     echo "install.sh: the release is missing its mods; nothing was installed." >&2
@@ -204,11 +209,16 @@ mkdir -p "$HERDR_HOME/layouts" "$HERDR_HOME/mods/routing" "$HERDR_HOME/mods/tabs
 # .gitignore): editor typings, backups, error dumps. They stay out of the install.
 dev_artifact() {
   case "$1" in
-    gpui-kit.d.ts|herdr.d.ts|.DS_Store|*.bak*|*.error|*.reset-*|*.old-*) return 0 ;;
+    gpui-kit.d.ts|herdr.d.ts|.DS_Store|.state|*.bak*|*.error|*.reset-*|*.old-*) return 0 ;;
   esac
   return 1
 }
-cp -r "$SRC_DIR/layouts/"* "$HERDR_HOME/layouts/"
+for src in "$SRC_DIR/layouts/"*; do
+  [ -e "$src" ] || continue
+  base="$(basename "$src")"
+  dev_artifact "$base" && continue
+  cp -r "$src" "$HERDR_HOME/layouts/"
+done
 for src in "$SRC_DIR/mods/tabs-routing/"*; do
   base="$(basename "$src")"
   [ "$base" = "main.js" ] && continue

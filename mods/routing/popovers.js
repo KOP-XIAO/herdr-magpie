@@ -7,7 +7,8 @@ import {
   redactDiagnosticText, redactDisplayText, nonLoopbackGatewayHost, safeProviderName, iconNamed, iconEl, hueOf, rgba,
   isLightTheme, statusPalette, surfaceTokens, effortTone, resolveEffectivePlan, planTierSpec, renderPlanBadge,
 } from "./utils.js";
-import { computeBurnRate } from "./quota.js";
+import { computeBurnRate, validResetsAt } from "./quota.js";
+import { gatewayRedactHosts } from "./requests.js";
 
 /**
  * Clamp overlay `top` and vertical budget (`maxH`) against live panel height `panelH`.
@@ -266,7 +267,7 @@ export const popoverMethods = {
     const { label, tooltip, interactive, opacity } = this.brandCapsuleState(hasUpdate);
     const intent = hasUpdate ? "install" : "check";
     const safeErr = this.updateError
-      ? (this.masked ? redactDiagnosticText(this.updateError) : this.updateError).slice(0, 160)
+      ? (this.masked ? redactDiagnosticText(this.updateError, gatewayRedactHosts(this)) : this.updateError).slice(0, 160)
       : "";
     return this.brandVersionNode("brand-pill", opacity).px(6).rounded_full()
       .text_size(10.5).font_semibold()
@@ -288,7 +289,7 @@ export const popoverMethods = {
   renderBrandNotesCard(t, g, hasUpdate, bare, sf) {
     const headerTop = bare ? 6 : HEADER_TOP;
     const safeErr = this.updateError
-      ? (this.masked ? redactDiagnosticText(this.updateError) : this.updateError).slice(0, 160)
+      ? (this.masked ? redactDiagnosticText(this.updateError, gatewayRedactHosts(this)) : this.updateError).slice(0, 160)
       : "";
     const items = (this.relNotes.items || []).slice(0, RELEASE_NOTES_BULLETS);
     const notesRows = items.map((it) => {
@@ -483,7 +484,7 @@ export const popoverMethods = {
       const cliAgent = m.cliAgent || resolveCliAgent(m.agent);
       const isBusy = Boolean(m.busy || (cliAgent && this.agentWrites.has(cliAgent)));
       const models = m.models || [];
-      const gwHosts = [nonLoopbackGatewayHost(this.effectiveGatewayBaseUrl?.() || this.baseUrl), this.remote];
+      const gwHosts = gatewayRedactHosts(this);
       const activeModel = models.find((/** @type {any} */ x) =>
         m.currentModel && (x.id === m.currentModel || x.id.endsWith(`/${m.currentModel}`)));
       const efforts = activeModel?.efforts?.length
@@ -521,7 +522,8 @@ export const popoverMethods = {
             .on_click((_, cx2) => { cx2.stop_propagation(); this.closeMenus(cx2); })
             .child("×")))
         .when(m.loading, el => el.child(div().text_size(9.5).text_color(t.dim).py(4).child("Loading agent config…")))
-        .when(Boolean(m.error), el => el.child(div().text_size(9.5).text_color(pal.err).child(m.error)))
+        .when(Boolean(m.error), el => el.child(div().text_size(9.5).text_color(pal.err)
+          .child(this.masked ? redactDiagnosticText(m.error, gwHosts) : m.error)))
         .when(!m.loading && efforts.length > 0, el => el
           .child(v_flex().gap(3)
             .child(div().text_size(9).text_color(t.dim).child("Effort"))
@@ -774,7 +776,7 @@ export const popoverMethods = {
             .child("Demo mode · read-only preview"))));
     }
     const quotasMap = /** @type {Record<string, any>} */ (this.quotas);
-    const showQuotaHover = !this.offline && !this.quotaOpen && Boolean(this.hoveredQuotaProv && quotasMap?.[this.hoveredQuotaProv]) && !this.agentMenu && !showGatewayMenu;
+    const showQuotaHover = !this.offline && !this.quotaOpen && Boolean(this.hoveredQuotaProv && quotasMap && Object.hasOwn(quotasMap, this.hoveredQuotaProv) && quotasMap[this.hoveredQuotaProv]) && !this.agentMenu && !showGatewayMenu;
     if (showQuotaHover) {
       const provId = /** @type {string} */ (this.hoveredQuotaProv);
       const group = quotasMap[provId];
@@ -796,13 +798,15 @@ export const popoverMethods = {
         const planTxt = effPlan ? (/^api$/i.test(effPlan) ? "API" : String(effPlan).replace(/\b([a-z])([a-z]*)\b/g, (_, a, b) => a.toUpperCase() + b)) : "";
         const showPlan = planTxt && planTxt.toLowerCase() !== lbl.toLowerCase();
         const qPlanSpec = showPlan ? planTierSpec(planTxt, pal.light) : null;
-        const dotCol = q.left != null
-          ? (q.left < 10 ? pal.err : q.left < 30 ? pal.warn : pal.okDot)
+        const qPct = typeof q.left === "number" && Number.isFinite(q.left) ? Math.max(0, Math.round(q.left)) : null;
+        const dotCol = qPct != null
+          ? (qPct < 10 ? pal.err : qPct < 30 ? pal.warn : pal.okDot)
           : (q.error && !q.balance ? pal.err : pal.okDot);
         const wins = (q.windows || []).filter((/** @type {any} */ w) => !w.text).slice(0, 4);
         const winRows = wins.map((/** @type {any} */ w) => {
           const { frac, color: col, barColor: barCol, valText: valTxt } = quotaWindowBarSpec(w, pal);
-          const resetTxt = w.resetsAt ? this.fmtUntil(w.resetsAt) : "";
+          const resetIso = validResetsAt(w.resetsAt);
+          const resetTxt = resetIso ? this.fmtUntil(resetIso) : "";
           return h_flex().items_center().gap(5)
             .child(div().w(winNameW).text_size(8.5).text_color(t.muted).flex_none().truncate().child(w.name || "Window"))
             .child(div().w(winBarW).h(4).rounded(2).bg(t.border).flex_none()
@@ -822,10 +826,10 @@ export const popoverMethods = {
             .when(Boolean(q.balance), (el) => el.child(div().text_size(8.5).text_color(pal.ok).flex_none().child(String(q.balance)))))
           .children(winRows)
           .when(!wins.length && Boolean(q.error) && !q.balance, (el) => el.child(div().text_size(8.5).text_color(pal.err).truncate().child(shortQuotaError(q.error, this.masked))))
-          .when(!wins.length && !q.error && !q.balance && typeof q.left === "number" && Number.isFinite(q.left), (el) => {
-            const pct = Math.round(q.left);
+          .when(!wins.length && !q.error && !q.balance && qPct != null, (el) => {
+            const pct = /** @type {number} */ (qPct);
             const exhausted = pct <= 0;
-            const col = exhausted ? pal.err : q.left < 10 ? pal.err : q.left < 30 ? pal.warn : pal.ok;
+            const col = pct < 10 ? pal.err : pct < 30 ? pal.warn : pal.ok;
             return el.child(div().text_size(8.5).font_semibold().text_color(col).child(exhausted ? "Exhausted" : `${pct}% left`));
           })
           .when(!wins.length && !q.error && !q.balance && !(typeof q.left === "number" && Number.isFinite(q.left)), (el) => el.child(div().text_size(8.5).text_color(pal.ok).child("Ready")));
@@ -840,7 +844,7 @@ export const popoverMethods = {
           .p(8).gap(6).rounded(8).bg(sf.popBg).border(1).border_color(t.border)
           .child(h_flex().items_center().gap(6)
             .child(iconEl(provId, 13, t.muted, this.providerIcons))
-            .child(div().text_size(11).font_semibold().truncate().flex_1().min_w(0).child(safeProviderName(provId, group.name, this.masked)))
+            .child(div().text_size(11).font_semibold().truncate().flex_1().min_w(0).child(safeProviderName(provId, group.name, this.masked, this.masked ? gatewayRedactHosts(this) : "")))
             .when(accts.length > 1, (el) => el.child(h_flex().items_center().justify_center().flex_none()
               .px(4).py(0.5).rounded(4).bg(sf.popWellBg).border(1).border_color(t.border)
               .text_size(8.5).text_color(t.dim).whitespace_nowrap().child(`x${accts.length}`)))

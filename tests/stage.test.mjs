@@ -4015,7 +4015,7 @@ test("switching gateways isolates in-flight single-flight slots, routes, icons, 
   assert.equal(o.baseUrl, "http://127.0.0.1:4525");
   assert.equal(o.routes.size, 0, "routes cleared on target switch");
   assert.equal(o.pid, null, "pid cleared on target switch");
-  assert.deepEqual(o.quotas, {}, "quotas cleared on target switch");
+  assert.deepEqual(o.quotas, Object.create(null), "quotas cleared on target switch");
   assert.equal(o.quotaHistory.size, 0, "quotaHistory cleared on target switch");
   assert.equal(o.prevQuotaLeft.size, 0, "prevQuotaLeft cleared on target switch");
   assert.equal(o.providerIcons.get("localprov"), "anthropic", "installed providers.json icon survives switch");
@@ -12635,4 +12635,78 @@ test("hardening: loadDemo retires the live target's in-flight work and clears it
   assert.equal(o.selectedAcct, null);
   assert.equal(o.statusFilter, null);
   o.close();
+});
+
+test("hardening v0.16.15: null-proto KIND_LABELS, remote _geoCache key, loadDemo/_restartLiveLoops busy reset, zoomed stage resize, and NTP rollback", async () => {
+  let zoom = 1;
+  let hcCalls = 0;
+  const m = await loadMod({
+    home: ROOT,
+    settings: () => ({ zoom }),
+    hc: async () => { hcCalls++; return { code: 0, stdout: '[{"name":"box1"}]' }; },
+  });
+  const o = m.make({ loaded: true, configReady: true, offline: "", masked: true });
+  o.agents = [{ id: "codex" }];
+  o.accounts = [{ key: "s1", name: "OpenAI", provider: "OpenAI", model: "mybox.local" }];
+  for (const kind of ["constructor", "__proto__", "toString"]) {
+    assert.doesNotThrow(() => o.seatHoverInfo({ ...o.accounts[0], kind }), `kind=${kind} never throws`);
+  }
+
+  o.accounts = [{ key: "s1", name: "OpenAI", provider: "OpenAI", model: "mybox" }];
+  const g1 = o.geometry();
+  assert.equal(g1.acctLayout.rows[0].model, "mybox");
+  o.remote = "mybox";
+  const g2 = o.geometry();
+  assert.equal(g2.acctLayout.rows[0].model, "[redacted-host]", "changing remote invalidates _geoCache");
+
+  o.traceInFlight = Promise.resolve(); o.traceBusy = true;
+  o.quotaInFlight = Promise.resolve(); o.quotaBusy = true;
+  o._restartLiveLoops(m.cx);
+  assert.deepEqual([o.traceInFlight, o.traceBusy, o.quotaInFlight, o.quotaBusy], [null, false, null, false]);
+
+  o.traceInFlight = Promise.resolve(); o.traceBusy = true;
+  o.quotaInFlight = Promise.resolve(); o.quotaBusy = true;
+  await o.loadDemo(m.cx);
+  assert.deepEqual([o.traceInFlight, o.traceBusy, o.quotaInFlight, o.quotaBusy], [null, false, null, false]);
+
+  o.demo = false; o.offline = "";
+  const stageEl = find(o.render(m.cx), "stage");
+  stageEl.__node.args.on_size_change({ width: 400, height: 120 }, m.cx);
+  zoom = 1.25; // logical stageWidth() is now 320 while size.width is still 400
+  let notified = 0;
+  const origNotifyAll = o.notifyAll.bind(o);
+  o.notifyAll = (cx2) => { notified++; return origNotifyAll(cx2); };
+  stageEl.__node.args.on_size_change({ width: 500, height: 120 }, m.cx); // logical w = 400 != prevW 320
+  assert.equal(notified, 1, "zoom-then-drag resize triggers notifyAll against stageWidth()");
+
+  o.routes.set(77, { id: 77, agent: "codex", done: true, status: 200, tries: [{ id: "s1", done: true, status: 200 }] });
+  const fFly = { id: 77, agent: "codex", seat: "s1", state: "fly", phase: "out", tryIndex: 0, t0: 50_000, ms: 1000, segs: [] };
+  o.advance(fFly, 10_000);
+  assert.equal(fFly.t0, 10_000, "clock step-back clamps fly t0");
+  const fAway = { id: 77, agent: "codex", seat: "s1", state: "away", awayT0: 50_000 };
+  o.advance(fAway, 10_000);
+  assert.equal(fAway.state, "gone", "clock step-back retires away flight");
+
+  o._hcMachinesAt = Date.now() + 60_000;
+  await o.loadHcMachines(m.cx);
+  assert.equal(hcCalls, 1, "future _hcMachinesAt refreshes on clock step-back");
+  o.close();
+
+  const tabsMod = await loadTabsMod({
+    spaces: () => [{ id: "s1", active: true, tabs: [{ id: "t1", name: "one", active: true }, { id: "t2", name: "two", active: false }] }],
+  });
+  const tv = new tabsMod.Tabs();
+  tv.init({}, tabsMod.cx);
+  const realNow = Date.now;
+  let now = 500_000;
+  Date.now = () => now;
+  try {
+    tv.wheel({ delta: { y: 25 } });
+    tabsMod.runs.length = 0;
+    now = 400_000; // NTP stepped back 100s
+    tv.wheel({ delta: { y: -25 } });
+    assert.deepEqual(tabsMod.runs.at(-1), ["tab.next", undefined], "wheel works immediately after NTP step-back");
+  } finally {
+    Date.now = realNow;
+  }
 });
