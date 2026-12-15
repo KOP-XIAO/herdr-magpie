@@ -5231,7 +5231,7 @@ test("stream draws every visible live wire with sparks, and a focus only dims th
   // is pinned to an instant mid-travel: what is compared below is which layers
   // exist and how bright they are, not where a spark happens to be.
   const realNow = Date.now;
-  const FIXED = 1_700_000_000_000 + 300;
+  const FIXED = 1_700_000_000_000 + 600;
   Date.now = () => FIXED;
   try {
     // No focus: both live wires are full-brightness spark carriers, and the
@@ -5327,16 +5327,16 @@ test("stream's static glow carries no loop, and the arrival ripple grows and fad
   const s = streamStage();
   o.agents = s.agents;
   o.accounts = s.accounts;
-  // Two streaming wires: estTok gives each three sparks on a 1600ms period.
+  // Two streaming wires: estTok gives each three sparks on a 3200ms period.
   o.routes.set(1, { id: 1, agent: "claude", model: "m", done: false, estTok: 100, tries: [{ id: "anthropic", name: "a", done: false }] });
   o.routes.set(2, { id: 2, agent: "pi", model: "m", done: false, estTok: 100, tries: [{ id: "anyrouter", name: "b", done: false }] });
 
   const realNow = Date.now;
   // One instant inside the primary spark's arrival ripple, pinned so the
   // ripple's phase — and so its size and alpha — is not left to chance.
-  // claude -> anthropic holds wire phase 0, so at 1440ms into the 1600ms
+  // claude -> anthropic holds wire phase 0, so at 2880ms into the 3200ms
   // period its primary particle sits at u = 0.9: rt = (0.9 - 0.76) / 0.24.
-  const FIXED = 1_700_000_000_000 + 1440;
+  const FIXED = 1_700_000_000_000 + 2880;
   Date.now = () => FIXED;
   try {
     const tree = o.render(m.cx);
@@ -5413,8 +5413,8 @@ test("stream's static glow carries no loop, and the arrival ripple grows and fad
       Date.now = () => FIXED;
       return found;
     };
-    const earlier = sizeAt(FIXED - 160); // u = 0.8, early in the fade
-    const later = sizeAt(FIXED + 128);   // u = 0.98, near the end
+    const earlier = sizeAt(FIXED - 320); // u = 0.8, early in the fade
+    const later = sizeAt(FIXED + 256);   // u = 0.98, near the end
     assert.ok(earlier && later, "the ripple exists across the fade, not at one instant only");
     assert.ok(earlier.size < ring.size && ring.size < later.size,
       `the ripple grows through the fade (${earlier.size.toFixed(2)} < ${ring.size.toFixed(2)} < ${later.size.toFixed(2)})`);
@@ -5424,7 +5424,7 @@ test("stream's static glow carries no loop, and the arrival ripple grows and fad
       `the ripple fades as it grows (${ringAlpha(earlier).toFixed(4)} > ${a.toFixed(4)} > ${ringAlpha(later).toFixed(4)})`);
     // And it fades to exactly zero before the cycle wraps: at u = 0.995 the
     // border channel quantises to nothing, so nothing snaps at the wrap.
-    const nearEnd = sizeAt(1_700_000_000_000 + 1592);
+    const nearEnd = sizeAt(1_700_000_000_000 + 3184);
     assert.ok(nearEnd && ringAlpha(nearEnd) === 0,
       `the ripple reaches zero alpha as u -> 1 (got ${nearEnd ? ringAlpha(nearEnd).toFixed(4) : "missing"})`);
 
@@ -5642,7 +5642,7 @@ test("stream spark phase is a stable per-wire identity, so a focus never re-phas
   const s = streamStage();
   o.agents = s.agents;
   o.accounts = s.accounts;
-  // Both live wires stream: three sparks each on a 1600ms period.
+  // Both live wires stream: three sparks each on a 3200ms period.
   o.routes.set(1, { id: 1, agent: "claude", model: "m", done: false, estTok: 100, tries: [{ id: "anthropic", name: "a", done: false }] });
   o.routes.set(2, { id: 2, agent: "pi", model: "m", done: false, estTok: 100, tries: [{ id: "anyrouter", name: "b", done: false }] });
 
@@ -5789,10 +5789,11 @@ test("an offline stage with a live unfinished route paints nothing for three fra
 
   // The clock is pinned so the three frames below are three real frame ticks at
   // the same instant, not three different animation phases that could each
-  // decide something new. The pin sits 600ms into the wire's 2400ms waiting
-  // period, so its one spark is mid-travel and the online frame really draws.
+  // decide something new. The pin lands a quarter into the wire's 3200ms
+  // waiting period, so its one spark is mid-travel and the online frame really
+  // draws.
   const realNow = Date.now;
-  const FIXED = 1_700_000_000_000 + 600;
+  const FIXED = 1_700_000_000_000 + 800;
   Date.now = () => FIXED;
   o.lastSecTick = FIXED;
   try {
@@ -5900,15 +5901,15 @@ test("stream spark counts follow the wire stage and downgrade under high concurr
 
   const realNow = Date.now;
   try {
-    // Sample a full 2.4s window at 10ms steps — both periods (1600ms
-    // streaming, 2400ms thinking/waiting) come back around — and keep the
-    // busiest instant per wire: streaming carries three sparks, thinking two,
-    // waiting one. A spark past its travel window draws no filament, so only
-    // the busiest instant proves the stage's spark budget.
+    // Sample a full 3.2s window at 10ms steps — the single 3200ms period
+    // comes back around — and keep the busiest instant per wire: streaming
+    // carries three sparks, thinking two, waiting one. A spark past its
+    // travel window draws no filament, so only the busiest instant proves the
+    // stage's spark budget.
     const maxFil = new Map([
       ["claude|anthropic", 0], ["codex|openai", 0], ["pi|anyrouter", 0],
     ]);
-    for (let k = 0; k < 240; k++) {
+    for (let k = 0; k < 320; k++) {
       Date.now = () => 1_700_000_000_000 + k * 10;
       const tree = o.render(m.cx);
       const paint = paintedWires(tree);
@@ -5931,8 +5932,8 @@ test("stream spark counts follow the wire stage and downgrade under high concurr
     ]);
     let nanPainted = false;
     let coordsChecked = 0;
-    for (let k = 0; k < 250; k++) {
-      Date.now = () => -2500 + k * 10;
+    for (let k = 0; k < 330; k++) {
+      Date.now = () => -3300 + k * 10;
       const tree = o.render(m.cx);
       const paint = paintedWires(tree);
       for (const [a, key] of [["claude", "anthropic"], ["codex", "openai"], ["pi", "anyrouter"]]) {
@@ -6005,7 +6006,7 @@ test("stream keeps a bright white kernel in the spark head under the light theme
   const realNow = Date.now;
   // u = 0.3 puts the primary spark mid-travel with its envelope saturated
   // (env = 1), so the head's alphas are the product's own constants.
-  const FIXED = 1_700_000_000_000 + 480;
+  const FIXED = 1_700_000_000_000 + 960;
   Date.now = () => FIXED;
   try {
     const tree = o.render(m.cx);
