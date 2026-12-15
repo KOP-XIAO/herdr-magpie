@@ -78,9 +78,19 @@
       $Curl = Join-Path $env:SystemRoot 'System32\curl.exe'
       $Tar = Join-Path $env:SystemRoot 'System32\tar.exe'
       if ([string]::IsNullOrEmpty($V)) {
-        $Url = & $Curl -fsSLI @CurlProtoArgs -o NUL -w '%{url_effective}' --max-time 30 '--' "$ReleaseBase/latest"
-        if ($LASTEXITCODE -ne 0) { throw "install.ps1: could not resolve the latest release (curl exit $LASTEXITCODE)" }
-        if (([string]$Url) -match '/tag/v([0-9]+\.[0-9]+\.[0-9]+)$') { $V = $Matches[1] }
+        $LastExit = 0
+        for ($try = 0; $try -lt 3; $try++) {
+          $Url = & $Curl -fsSLI @CurlProtoArgs -o NUL -w '%{url_effective}' --max-time 30 '--' "$ReleaseBase/latest"
+          $LastExit = $LASTEXITCODE
+          if (($LastExit -eq 0) -and (([string]$Url).Trim() -match '/tag/v([0-9]+\.[0-9]+\.[0-9]+)$')) {
+            $V = $Matches[1]
+            break
+          }
+          if ($try -lt 2) { Start-Sleep -Seconds 2 }
+        }
+        if ([string]::IsNullOrEmpty($V) -and ($LastExit -ne 0)) {
+          throw "install.ps1: could not resolve the latest release (curl exit $LastExit)"
+        }
       }
       if ([string]::IsNullOrEmpty($V) -or $V -notmatch '^[0-9]+\.[0-9]+\.[0-9]+$') {
         throw 'install.ps1: could not resolve a valid release version. Set HERDR_MAGPIE_VERSION=X.Y.Z and run again.'
@@ -116,14 +126,44 @@
         throw "install.ps1: checksum mismatch for herdr-magpie-$V.tar.gz (published: $Want, actual: $Got). Nothing was installed."
       }
 
+      $Pkg = Join-Path $Tmp 'pkg.tgz'
+      $Entries = @(& $Tar tzf $Pkg)
+      if ($LASTEXITCODE -ne 0) { throw "install.ps1: could not list the release archive (tar exit $LASTEXITCODE)" }
+      foreach ($e in $Entries) {
+        $line = ([string]$e).TrimEnd("`r")
+        if ($line -match '^[/\\]|^[A-Za-z]:|\\|(^|/)\.\.(/|$)') {
+          throw "install.ps1: the release archive has an unsafe entry ($line); nothing was installed."
+        }
+      }
+      $VEntries = @(& $Tar tvzf $Pkg)
+      if ($LASTEXITCODE -ne 0) { throw "install.ps1: could not inspect the release archive (tar exit $LASTEXITCODE)" }
+      foreach ($ve in $VEntries) {
+        $vline = ([string]$ve).TrimEnd("`r")
+        if ([string]::IsNullOrEmpty($vline)) { continue }
+        if ($vline -notmatch '^[-d]') {
+          throw "install.ps1: the release archive has an unsafe entry ($vline); nothing was installed."
+        }
+      }
+
       $X = Join-Path $Tmp 'x'
       New-Item -ItemType Directory -Force -Path $X | Out-Null
-      & $Tar xzf (Join-Path $Tmp 'pkg.tgz') -C $X
+      & $Tar xzf $Pkg -C $X
       if ($LASTEXITCODE -ne 0) { throw "install.ps1: could not unpack the release (tar exit $LASTEXITCODE)" }
       $SrcDir = Join-Path $X "herdr-magpie-$V"
       if (-not ((Test-Path -LiteralPath (Join-Path $SrcDir 'mods\routing')) -and (Test-Path -LiteralPath (Join-Path $SrcDir 'mods\tabs-routing')))) {
         throw 'install.ps1: the release is missing its mods; nothing was installed.'
       }
+    }
+
+    # Both entry points and the layout folder must exist before checking or
+    # touching $HerdrHome so an incomplete tree never leaves a half install.
+    foreach ($need in @('mods\routing\main.js', 'mods\tabs-routing\main.js')) {
+      if (-not (Test-Path -LiteralPath (Join-Path $SrcDir $need) -PathType Leaf)) {
+        throw "install.ps1: $need is missing from the files to install; nothing was installed."
+      }
+    }
+    if (-not (Test-Path -LiteralPath (Join-Path $SrcDir 'layouts') -PathType Container)) {
+      throw 'install.ps1: layouts is missing from the files to install; nothing was installed.'
     }
 
     # The herdr-app binary: on PATH first, then the folder the Windows
@@ -158,19 +198,37 @@
     # first, stale *.js files removed from both mods, both main.js files swapped
     # in atomically, and VERSION flipped last, keeping any mods\routing\config.json
     # or personal files untouched. Everything uses -LiteralPath (no \* wildcards).
+    function Test-DevArtifact([string]$Name) {
+      if (($Name -ieq 'gpui-kit.d.ts') -or
+          ($Name -ieq 'herdr.d.ts') -or
+          ($Name -ieq '.DS_Store') -or
+          ($Name -ieq '.state') -or
+          ($Name -ilike '*.bak*') -or
+          ($Name -ilike '*.error') -or
+          ($Name -ilike '*.reset-*') -or
+          ($Name -ilike '*.old-*')) {
+        return $true
+      }
+      return $false
+    }
+
     foreach ($d in @('layouts', 'mods\routing', 'mods\tabs-routing')) {
       New-Item -ItemType Directory -Force -Path (Join-Path $HerdrHome $d) | Out-Null
     }
     Get-ChildItem -LiteralPath (Join-Path $SrcDir 'layouts') -Force | ForEach-Object {
-      Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $HerdrHome 'layouts') -Recurse -Force
+      if (-not (Test-DevArtifact $_.Name)) {
+        Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $HerdrHome 'layouts') -Recurse -Force
+      }
     }
     Get-ChildItem -LiteralPath (Join-Path $SrcDir 'mods\routing') -Force | Where-Object { $_.Name -ne 'config.json' } | ForEach-Object {
-      if ($_.Name -ne 'main.js' -and $_.Name -ne 'VERSION') {
+      if ($_.Name -ne 'main.js' -and $_.Name -ne 'VERSION' -and -not (Test-DevArtifact $_.Name)) {
         Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $HerdrHome 'mods\routing') -Recurse -Force
       }
     }
     Get-ChildItem -LiteralPath (Join-Path $SrcDir 'mods\tabs-routing') -Force | Where-Object { $_.Name -ne 'main.js' } | ForEach-Object {
-      Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $HerdrHome 'mods\tabs-routing') -Recurse -Force
+      if (-not (Test-DevArtifact $_.Name)) {
+        Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $HerdrHome 'mods\tabs-routing') -Recurse -Force
+      }
     }
     foreach ($mod in @('mods\routing', 'mods\tabs-routing')) {
       Get-ChildItem -LiteralPath (Join-Path $HerdrHome $mod) -Filter '*.js' -Force -ErrorAction SilentlyContinue | Where-Object {

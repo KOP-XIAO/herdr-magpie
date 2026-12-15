@@ -4,6 +4,7 @@ import {
   RELEASE_NOTES_STORAGE, RELEASE_NOTES_TTL, RELEASE_NOTES_RETRY,
   RELEASE_NOTES_MAX, RELEASE_NOTES_BULLETS, SEMVER,
   utf8ToBase64, cleanReleaseLine, parseReleaseNotes, fmtCheckAgo, redactDiagnosticText,
+  nonLoopbackGatewayHost,
 } from "./utils.js";
 
 /**
@@ -351,11 +352,14 @@ export const updaterMethods = {
         + ' else GOT=$(shasum -a 256 "$T/pkg.tgz" | cut -d" " -f1 | tr \'A-F\' \'a-f\'); fi',
       '[ -n "$WANT" ] && [ "$WANT" = "$GOT" ] || { echo "checksum mismatch" >&2; exit 1; }',
       // a verified archive is still only unpacked if every entry stays inside the
-      // target folder and none is a link
-      'if tar tzf "$T/pkg.tgz" | awk \'/^\\// || /(^|\\/)\\.\\.(\\/|$)/ { f = 1 } END { exit !f }\'; then echo "the release archive has an unsafe entry" >&2; exit 1; fi',
-      'if tar tvzf "$T/pkg.tgz" | awk \'/^[lh]/ { f = 1 } END { exit !f }\'; then echo "the release archive has a link entry" >&2; exit 1; fi',
+      // target folder and every entry is a plain file or folder
+      'tar tzf "$T/pkg.tgz" > "$T/entries"',
+      'tar tvzf "$T/pkg.tgz" > "$T/ventries"',
+      'if awk \'/^\\// || /\\\\/ || /^[A-Za-z]:/ || /(^|\\/)\\.\\.(\\/|$)/ { f = 1 } END { exit !f }\' "$T/entries"; then echo "the release archive has an unsafe entry" >&2; exit 1; fi',
+      'if awk \'/^[lh]/ { f = 1 } END { exit !f }\' "$T/ventries"; then echo "the release archive has a link entry" >&2; exit 1; fi',
+      'if awk \'!/^[-d]/ { f = 1 } END { exit !f }\' "$T/ventries"; then echo "the release archive has an unsafe entry" >&2; exit 1; fi',
       'X="$T/x"; mkdir -p "$X"',
-      'tar xzf "$T/pkg.tgz" -C "$X" --strip-components=1',
+      'tar xzf "$T/pkg.tgz" -C "$X" --strip-components=1 --no-same-owner --no-same-permissions',
       '[ -f "$X/mods/routing/main.js" ] && [ -f "$X/mods/tabs-routing/main.js" ]'
         + ' || { echo "the release is missing its mods" >&2; exit 1; }',
       '[ -f "$X/mods/routing/VERSION" ] || printf "%s\\n" "$V" > "$X/mods/routing/VERSION"',
@@ -416,6 +420,21 @@ export const updaterMethods = {
       "  $Want = (([string](Get-Content -Raw -LiteralPath (Join-Path $T 'pkg.sha256'))).Trim() -split '\\s+')[0].ToLowerInvariant()",
       "  $Got = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $T 'pkg.tgz')).Hash.ToLowerInvariant()",
       "  if (-not $Want -or $Want -ne $Got) { [Console]::Error.WriteLine('checksum mismatch'); exit 1 }",
+      "  $Pkg = Join-Path $T 'pkg.tgz'",
+      "  $Entries = @(& $Tar tzf \"$Pkg\")",
+      "  if ($LASTEXITCODE -ne 0) { [Console]::Error.WriteLine('could not list the release'); exit 1 }",
+      "  foreach ($e in $Entries) {",
+      "    $line = ([string]$e).TrimEnd(\"`r\")",
+      "    if ($line -match '^[/\\\\]|^[A-Za-z]:|\\\\|(^|/)\\.\\.(/|$)') { [Console]::Error.WriteLine('the release archive has an unsafe entry'); exit 1 }",
+      "  }",
+      "  $VEntries = @(& $Tar tvzf \"$Pkg\")",
+      "  if ($LASTEXITCODE -ne 0) { [Console]::Error.WriteLine('could not inspect the release'); exit 1 }",
+      "  foreach ($ve in $VEntries) {",
+      "    $vline = ([string]$ve).TrimEnd(\"`r\")",
+      "    if (-not $vline) { continue }",
+      "    if ($vline -match '^[lh]') { [Console]::Error.WriteLine('the release archive has a link entry'); exit 1 }",
+      "    if ($vline -notmatch '^[-d]') { [Console]::Error.WriteLine('the release archive has an unsafe entry'); exit 1 }",
+      "  }",
       "  $X = Join-Path $T 'x'",
       "  New-Item -ItemType Directory -Force -Path $X | Out-Null",
       "  & $Tar xzf \"$(Join-Path $T 'pkg.tgz')\" -C \"$X\" --strip-components=1",
@@ -496,7 +515,8 @@ export const updaterMethods = {
     } catch (e) {
       if (this._closed) return;
       const rawErr = String(/** @type {any} */ (e)?.message ?? e);
-      const errText = this.masked ? redactDiagnosticText(rawErr) : rawErr;
+      const extraHost = [nonLoopbackGatewayHost(this.effectiveGatewayBaseUrl?.() || this.baseUrl), this.remote];
+      const errText = this.masked ? redactDiagnosticText(rawErr, extraHost) : rawErr;
       // Keep more than is shown: a later Masked toggle redacts the stored text
       // before it is cut for display, so a secret straddling the visible edge
       // is matched whole instead of leaking a truncated fragment.

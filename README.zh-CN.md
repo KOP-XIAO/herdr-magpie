@@ -49,7 +49,7 @@ irm https://dorokuma.github.io/hm.ps1 | iex
 
 ### 2. 切换 `Magpie` 布局
 
-首次安装且 Herdr 正在运行时，安装脚本会自动切换到 `Magpie` 布局（传入 `--no-switch` 或设置 `HERDR_MAGPIE_NO_SWITCH=1` 可保留当前布局）。你也可以随时在 Herdr 中按下 `Ctrl+Shift+L`（或打开 **Settings -> Look -> Layout** 选择 **Magpie**），再点击右上角标签栏的 **Routing** 展开面板。
+首次安装且 Herdr 正在运行时，安装脚本会自动切换到 `Magpie` 布局（执行单行远程安装命令前可先设置 `HERDR_MAGPIE_NO_SWITCH=1` 保留当前布局，本地运行 `install.sh` 或 `install.ps1` 时也可传入 `--no-switch`）。你也可以随时在 Herdr 中按下 `Ctrl+Shift+L`（或打开 **Settings -> Look -> Layout** 选择 **Magpie**），再点击右上角标签栏的 **Routing** 展开面板。
 
 > [!TIP]
 > **离线演示模式**：在 `~/.config/herdr-app/mods/routing/config.json`（Windows 为 `%USERPROFILE%\.config\herdr-app\mods\routing\config.json`，需保存为无 BOM UTF-8 编码）中写入 `{"demo": true}`，无需启动网关或配置凭据，即可离线预览路由拓扑界面、配额卡片与请求列表。
@@ -60,7 +60,7 @@ irm https://dorokuma.github.io/hm.ps1 | iex
 - **快捷切换模型与推理强度**：右键支持 CLI 配置的左侧客户端胶囊（或点击 `⋯`），即可在面板内直接切换该客户端的模型与推理强度。仅适用于 **Localhost** 与 **Herdr Host**（经 `herdr-core` 连接远端主机）下使用默认 `3425` 端口或由 `gateway.json` 自动发现端口、且目标机装有 `magpie` CLI 的实例，不支持 `Direct URL` 或手动指定自定义端口的实例。
 - **多账号配额监控**：内置 236 个客户端与供应商图标，通过绿、金、红三色进度条展示剩余配额。折叠时显示双周期百分比摘要（如 `71% · 96%`），展开可查看单账号明细，并支持拖拽排序。
 - **请求追踪与隐私脱敏**：请求列表表头统计 `active`、`recent` 与 `err` 请求数（点击 `active` 或 `err` 可按状态筛选），单条请求行展示耗时、提示词缓存命中率与扣除首字延迟后的 `tok/s` 速度。展开任意请求行可查看每次重试的 HTTP 状态码，点击节点胶囊、行内标签或会话色条即可过滤列表；切换 `Masked` / `Shown` 模式可自动隐藏账号名、自定义标签与非本机地址，方便截图分享。该选择会在刷新与更新后保留，全新安装默认为 `Masked`。
-- **用量页脚与套餐标记**：页脚展示 Magpie 的调用数、Token 数与花费，可在 `1d` / `7d` / `30d` / `All` 间切换（数据来自网关的 `/v1/magpie/usage`，`Masked` 模式下隐藏）。在 `Shown` 模式下，Pro、Team 等付费套餐与 API Key 账号（`API`）会在节点胶囊、配额行与请求详情中显示小徽标。
+- **用量页脚与套餐标记**：页脚常驻展示当前会话调用数，并在 `Shown` 模式下展示 `1d` / `7d` / `30d` / `All` 的 Token 数与花费（数据来自网关的 `/v1/magpie/usage`，悬停可查看该周期调用数与缓存明细；`Masked` 模式下隐藏用量与花费）。在 `Shown` 模式下，Pro、Team 等付费套餐与 API Key 账号（`API`）会在节点胶囊、配额行与请求详情中显示小徽标。
 - **按 Space 记忆的 Sheet 布局**：配套 `Magpie` 布局按 Space 独立记住侧栏开关与宽度，支持折叠为窄轨并自动适配窄窗口。插件基于纯 QuickJS ESM 运行，无需安装 `node_modules`。
 
 ### 连线动效主题

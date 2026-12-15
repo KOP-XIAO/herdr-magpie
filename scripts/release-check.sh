@@ -64,6 +64,38 @@ newer() {
   done
   return 1
 }
+# Reads a spec-reporter log of a passing node --test run: checks that at least
+# one test passed and zero failed, were skipped, cancelled or left todo.
+summarize_tests() {
+  local LOG="${1:-$WORK/tests}" LABEL="${2:-tests/*.test.mjs}" KIND="${3:-unit}"
+  local N F S C T
+  N=$(awk '$1 == "ℹ" && $2 == "pass" {print $3}' "$LOG")
+  F=$(awk '$1 == "ℹ" && $2 == "fail" {print $3}' "$LOG")
+  S=$(awk '$1 == "ℹ" && $2 == "skipped" {print $3}' "$LOG")
+  C=$(awk '$1 == "ℹ" && $2 == "cancelled" {print $3}' "$LOG")
+  T=$(awk '$1 == "ℹ" && $2 == "todo" {print $3}' "$LOG")
+  if [[ "${N:-}" =~ ^[0-9]+$ ]] && [[ "${F:-}" =~ ^[0-9]+$ ]] && [[ "${S:-}" =~ ^[0-9]+$ ]] && [[ "${C:-}" =~ ^[0-9]+$ ]] && [[ "${T:-}" =~ ^[0-9]+$ ]]; then
+    if [ "$KIND" != live ]; then
+      grep -E '^ +✔ v[0-9]' "$LOG" | sed -E 's/^ *✔ (v[0-9.]+) → ([0-9.]+).*/  ok    the updater shipped in \1 installs \2/' || true
+    fi
+    if [ "$F" -gt 0 ]; then
+      cat "$LOG"
+      bad "node --test $LABEL" "$F failed (see the output above)"
+    elif [ "$S" -gt 0 ] || [ "$C" -gt 0 ] || [ "$T" -gt 0 ]; then
+      bad "no test is skipped, cancelled or left todo under the gate" "$S skipped, $C cancelled, $T todo:" "$( { grep -E '^ *﹣|# TODO|\([0-9.]+ms\) # ' "$LOG" || true; } | head -5)"
+    elif [ "$N" -eq 0 ]; then
+      bad "node --test $LABEL ran at least one test" "0 tests passed"
+    elif [ "$KIND" = live ]; then
+      grep -E '^✔' "$LOG" | sed 's/^✔ /  ok    /; s/ ([0-9.]*ms)$//' || true
+      pass=$((pass + N))
+    else
+      ok "node --test $LABEL: $N passed"
+    fi
+  else
+    bad "node --test summary was parsed" "expected numeric pass/fail/skipped/cancelled/todo counts, got pass='${N:-}' fail='${F:-}' skipped='${S:-}' cancelled='${C:-}' todo='${T:-}'"
+  fi
+}
+
 verdict() {
   printf '\n%d passed, %d failed, %d skipped\n' "$pass" "$fail" "$skip"
   if [ "$fail" -gt 0 ]; then echo "NOT READY: $1"; exit 1; fi
@@ -157,9 +189,8 @@ if [ "$MODE" = published ]; then
     # check above: an untrusted tarball or installer must not be run, not
     # even by the gate itself
     skipped "tests/live/published.test.mjs: assets failed verification above; the remote install lines are not executed against untrusted assets"
-  elif HM_PUBLISHED="$V" node --test --test-reporter=spec tests/live/published.test.mjs >"$WORK/live" 2>&1; then
-    grep -E '^✔' "$WORK/live" | sed 's/^✔ /  ok    /; s/ ([0-9.]*ms)$//'
-    pass=$((pass + $(grep -cE '^✔' "$WORK/live")))
+  elif env -u FORCE_COLOR NO_COLOR=1 HM_PUBLISHED="$V" node --test --test-reporter=spec tests/live/published.test.mjs >"$WORK/live" 2>&1; then
+    summarize_tests "$WORK/live" "tests/live/published.test.mjs" live
   else
     cat "$WORK/live"; bad "tests/live/published.test.mjs" "see the output above"
   fi
@@ -372,37 +403,20 @@ fi
 
 # ------------------------------------------------------------------------------
 section "Tests"
-# Reads $WORK/tests (spec reporter output of a passing run): the updater lines,
-# then one verdict. A skipped, cancelled or todo test is a failure under the
-# gate: it means something was not actually run.
-summarize_tests() {
-  local N S C T
-  N=$(awk '$1 == "ℹ" && $2 == "pass" {print $3}' "$WORK/tests")
-  S=$(awk '$1 == "ℹ" && $2 == "skipped" {print $3}' "$WORK/tests")
-  C=$(awk '$1 == "ℹ" && $2 == "cancelled" {print $3}' "$WORK/tests")
-  T=$(awk '$1 == "ℹ" && $2 == "todo" {print $3}' "$WORK/tests")
-  if [[ "${N:-}" =~ ^[0-9]+$ ]] && [[ "${S:-}" =~ ^[0-9]+$ ]] && [[ "${C:-}" =~ ^[0-9]+$ ]] && [[ "${T:-}" =~ ^[0-9]+$ ]]; then
-    grep -E '^ +✔ v[0-9]' "$WORK/tests" | sed -E 's/^ *✔ (v[0-9.]+) → ([0-9.]+).*/  ok    the updater shipped in \1 installs \2/'
-    if [ "$S" -eq 0 ] && [ "$C" -eq 0 ] && [ "$T" -eq 0 ]; then ok "node --test tests/*.test.mjs: $N passed"
-    else bad "no test is skipped, cancelled or left todo under the gate" "$S skipped, $C cancelled, $T todo:" "$(grep -E '^﹣' "$WORK/tests" | head -5)"; fi
-  else
-    bad "node --test summary was parsed" "expected numeric pass/skipped/cancelled/todo counts, got pass='${N:-}' skipped='${S:-}' cancelled='${C:-}' todo='${T:-}'"
-  fi
-}
 # HM_RELEASE_DIR: the update tests install the archive packed above rather than
 # packing the working tree again. --ci packs no archive: the tests run against
 # the working tree. HM_REQUIRE_UPDATERS: finding no released updater in git
 # history fails instead of being skipped.
 if [ "$MODE" = ci ]; then
   if env -u HM_RELEASE_DIR -u FORCE_COLOR NO_COLOR=1 HM_REQUIRE_UPDATERS=1 node --test --test-reporter=spec tests/*.test.mjs >"$WORK/tests" 2>&1; then
-    summarize_tests
+    summarize_tests "$WORK/tests"
   else
     cat "$WORK/tests"
     bad "node --test tests/*.test.mjs" "see the output above"
   fi
 else
   if env -u FORCE_COLOR NO_COLOR=1 HM_RELEASE_DIR="$WORK" HM_REQUIRE_UPDATERS=1 node --test --test-reporter=spec tests/*.test.mjs >"$WORK/tests" 2>&1; then
-    summarize_tests
+    summarize_tests "$WORK/tests"
   else
     cat "$WORK/tests"
     bad "node --test tests/*.test.mjs" "see the output above"
