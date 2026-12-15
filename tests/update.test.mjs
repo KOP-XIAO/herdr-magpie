@@ -14,7 +14,7 @@ import zlib from "node:zlib";
 import { spawnSync } from "node:child_process";
 import { pathToFileURL } from "node:url";
 import {
-  loadMod, storage, offlineExec, fakeRelease, packTree, treeVersion, oldInstall,
+  loadMod, storage, offlineExec, realExec, fakeRelease, packTree, treeVersion, oldInstall,
   releasedMods, stubHerdrApp, sha256, tmpdir, find, texts, hover, MAIN, REPO, ROOT,
   TAR, POSIX_BASH, withPosixPath,
 } from "./harness.mjs";
@@ -562,6 +562,9 @@ function pipedInstall(dir, { home, version, env = {}, before = "" } = {}) {
   const hostEnv = { ...process.env };
   delete hostEnv.HERDR_MAGPIE_RELEASE_BASE;
   delete hostEnv.HERDR_MAGPIE_VERSION;
+  for (const k of Object.keys(hostEnv)) {
+    if (k !== "PATH" && k.toLowerCase() === "path") delete hostEnv[k];
+  }
   const r = spawnSync(POSIX_BASH, [], {
     input: fs.readFileSync(path.join(ROOT, "install.sh"), "utf8"),
     encoding: "utf8",
@@ -1623,7 +1626,8 @@ test("cross-platform archive whitelist, layouts dev-artifact exclusion, Windows 
   // 1. Unix install.sh and updater.js reject FIFO, backslash, drive-letter, and corrupt archives before touching home.
   for (const [label, dir, rx] of [
     ["FIFO", syntheticRelease("9.9.9", [{ name: "herdr-magpie-9.9.9/evil.fifo", type: "6" }]), /unsafe entry/],
-    ["backslash", syntheticRelease("9.9.9", [{ name: "herdr-magpie-9.9.9\\..\\..\\evil.js", type: "0", body: "x" }]), /unsafe entry/],
+    ["backslash", syntheticRelease("9.9.9", [{ name: "herdr-magpie-9.9.9\\evil.js", type: "0", body: "x" }]), /unsafe entry/],
+    ["backslash-traversal", syntheticRelease("9.9.9", [{ name: "herdr-magpie-9.9.9\\..\\..\\evil.js", type: "0", body: "x" }]), /unsafe entry/],
     ["drive-letter", syntheticRelease("9.9.9", [{ name: "C:/evil.js", type: "0", body: "x" }]), /unsafe entry/],
     ["corrupt-tar", syntheticRelease("9.9.9", [], Buffer.from("not-a-gzip-archive")), /./],
   ]) {
@@ -1673,4 +1677,12 @@ test("cross-platform archive whitelist, layouts dev-artifact exclusion, Windows 
   await oRed.updateMod(mRed.cx);
   assert.ok(!oRed.updateError.includes("box-priv-host") && !oRed.updateError.includes("gw-priv-node.internal"));
   assert.match(oRed.updateError, /\[redacted-host\]/);
+
+  // 5. realExec("sh", ["-c", ...]) preserves \\ inside awk regexes across Win32/MSYS2 argv quoting and deduplicates Path/PATH.
+  const awkRes = await realExec("sh", [
+    "-c",
+    "printf '%s\\n' 'a\\b' | awk '/^\\// || /\\\\/ || /^[A-Za-z]:/ { print \"HIT\"; exit 0 } { exit 1 }'",
+  ], { env: { ...process.env, Path: process.env.PATH || process.env.Path || "" } });
+  assert.equal(awkRes.code, 0, awkRes.stderr);
+  assert.equal(awkRes.stdout.trim(), "HIT");
 });

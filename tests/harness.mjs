@@ -374,20 +374,46 @@ export const TAR = process.platform === "win32"
   ? path.join(process.env.SystemRoot || "C:\\Windows", "System32", "tar.exe")
   : "tar";
 
-export function withPosixPath(pathVal = process.env.PATH || "") {
+export function withPosixPath(pathVal = process.env.PATH ?? process.env.Path ?? "") {
   if (!GIT_USR_BIN) return pathVal;
   const parts = String(pathVal).split(path.delimiter).filter(Boolean);
   if (parts.some((p) => p.toLowerCase() === GIT_USR_BIN.toLowerCase())) return pathVal;
   return `${pathVal}${path.delimiter}${GIT_USR_BIN}`;
 }
 
+function normalizeSpawnEnv(baseEnv, addPosix) {
+  const rawPath = baseEnv.PATH ?? baseEnv.Path ?? process.env.PATH ?? process.env.Path ?? "";
+  const env = { ...baseEnv };
+  for (const k of Object.keys(env)) {
+    if (k !== "PATH" && k.toLowerCase() === "path") delete env[k];
+  }
+  env.PATH = addPosix ? withPosixPath(rawPath) : rawPath;
+  return env;
+}
+
 // Runs a command for real, in the shape the mod's exec() resolves to.
 export function realExec(cmd, args = [], opts = {}) {
+  const isPosixShell = cmd === "sh" || cmd === "bash";
   const actualCmd = cmd === "sh" ? POSIX_SH : cmd === "bash" ? POSIX_BASH : cmd;
   const baseEnv = opts.env || process.env;
-  const env = (cmd === "sh" || cmd === "bash") && GIT_USR_BIN
-    ? { ...baseEnv, PATH: withPosixPath(baseEnv.PATH || process.env.PATH || "") }
-    : baseEnv;
+  const addPosix = isPosixShell && Boolean(GIT_USR_BIN);
+  const env = (opts.env || addPosix) ? normalizeSpawnEnv(baseEnv, addPosix) : baseEnv;
+  // On Win32, passing `-c <script>` through CreateProcessW into MSYS2 sh/bash
+  // runs Cygwin CRT argument quoting (`dcrt0.cc`), which collapses `\\` inside
+  // double-quoted argv strings before `sh` parses the script. Feeding the raw
+  // UTF-8 script via a temporary file preserves POSIX execve(["-c", script])
+  // byte-for-byte semantics.
+  if (process.platform === "win32" && isPosixShell && args.length === 2 && args[0] === "-c" && typeof args[1] === "string") {
+    const scriptDir = tmpdir("sh");
+    try {
+      const scriptFile = path.join(scriptDir, "cmd.sh");
+      fs.writeFileSync(scriptFile, args[1], "utf8");
+      const r = spawnSync(actualCmd, [scriptFile.replace(/\\/g, "/")], { encoding: "utf8", timeout: opts.timeout, env });
+      return Promise.resolve({ code: r.status ?? 1, stdout: r.stdout || "", stderr: r.stderr || String(r.error || "") });
+    } finally {
+      removeTmpdir(scriptDir);
+    }
+  }
   const r = spawnSync(actualCmd, args, { encoding: "utf8", timeout: opts.timeout, env });
   return Promise.resolve({ code: r.status ?? 1, stdout: r.stdout || "", stderr: r.stderr || String(r.error || "") });
 }

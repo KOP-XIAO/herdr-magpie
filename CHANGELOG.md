@@ -11,7 +11,7 @@ together at one version.
 
 ### Fixed
 
-- Updated the backslash archive-traversal test fixture in `tests/update.test.mjs` so Win32 `bsdtar` path normalization on `windows-latest` exercises traversal rejection cleanly.
+- Hardened Windows CI test execution: bypassed Win32-to-MSYS2 `sh -c` backslash collapsing in `tests/harness.mjs` (`realExec`) via temporary script files with `Path`/`PATH` environment deduplication, covered both bare-backslash and backslash-traversal archive entries in `tests/update.test.mjs`, and propagated `$LASTEXITCODE` and unwrapped exception messages in `scripts/windows-offline-gate.mjs` (`powershellFail`).
 
 ## [0.16.15] - 2026-12-15
 

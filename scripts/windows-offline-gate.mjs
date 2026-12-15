@@ -33,7 +33,10 @@ function powershell(command, extraEnv = {}) {
   assert.equal(r.status, 0, "PowerShell command succeeds");
 }
 function powershellFail(command, pattern, extraEnv = {}) {
-  const r = runPowershell(command, extraEnv);
+  const r = runPowershell(
+    `try { $global:LASTEXITCODE = 0; ${command}; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE } } catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }`,
+    extraEnv,
+  );
   assert.notEqual(r.status, 0, `expected PowerShell command to fail, got 0 (stdout: ${r.stdout})`);
   const flat = `${r.stdout || ""} ${r.stderr || ""}`.replace(/\s+/g, " ");
   if (pattern) assert.match(flat, pattern);
