@@ -996,7 +996,7 @@ test("estTextW memoizes while matching the pre-optimization widths exactly, fitT
   }
 });
 
-test("stream renders active wires through cached curves, tighter secondary pulses on crowded stages", async () => {
+test("stream renders active wires through cached curves and spends one filament fill per spark", async () => {
   const m = await loadMod();
   const o = m.make({ loaded: true, offline: "", size: { width: 500, height: 600 } });
   o.stageStyle = "stream";
@@ -1017,29 +1017,32 @@ test("stream renders active wires through cached curves, tighter secondary pulse
   // exercises the cubic-bezier branch of makeCurve, which is what the cold /
   // hot frame geometry assertions below need.
   const pairs = [["claude", "anthropic"], ["codex", "openai"], ["pi", "anyrouter"], ["pig", "anthropic"]];
+  // estTok puts every wire in the streaming stage: three sparks each, so the
+  // per-frame build counts below are the full-spark ones.
   pairs.forEach(([a, k], i) => o.routes.set(i + 1, {
     id: i + 1,
     agent: a,
     model: "m",
     done: false,
+    estTok: 100,
     tries: [{ id: k, name: k, done: false }],
   }));
 
-  // These wires are long enough that the secondary half-phase pulse applies:
-  // poly.L is 254px, far past the tightened 115px floor.
+  // These wires are long enough for a full filament travel: poly.L is 254px,
+  // far past the 12px floor a spark needs.
   for (const [a, k] of pairs) {
     const c = o.curveBetween(o.agentIndex(a), o.acctIndex(k));
-    assert.ok(o.flat([c.seg]).L > 115, "fixture wires cross the tightened secondary-pulse floor");
+    assert.ok(o.flat([c.seg]).L > 12, "fixture wires are long enough to carry spark filaments");
   }
 
   const realNow = Date.now;
-  // the cross-line wire's two static pieces: the glow at width 3.5 and the
-  // core at width 1.25, both full curves from the agent port (x0, y0) to the
+  // the cross-line wire's two static pieces: the glow at width 3.0 and the
+  // core at width 1.0, both full curves from the agent port (x0, y0) to the
   // account dot (x3, y3) with y0 !== y3 — the cubic-bezier branch.
   const crossC = o.curveBetween(o.agentIndex("pig"), o.acctIndex("anthropic"));
   assert.notEqual(crossC, null, "the crossed pair has a curve");
   assert.notEqual(crossC.y0, crossC.y3, "the crossed pair's endpoints are on different rows");
-  const staticWidths = [3.5, 1.25];
+  const staticWidths = [3.0, 1.0];
   // static pieces of the crossed wire in a window of the PathBuilder log:
   // same start, same end, one of the static widths, and more than a bare
   // move+line (the cubic carries two control points)
@@ -1074,8 +1077,8 @@ test("stream renders active wires through cached curves, tighter secondary pulse
     // Cold frame: the crossed wire's glow and core were built exactly once
     // each, as real cubics ending at the account dot.
     const coldStatics = crossStatics(mark1, coldMark);
-    assert.equal(coldStatics.filter((p) => p.width === 3.5).length, 1, "cold frame builds the crossed glow once");
-    assert.equal(coldStatics.filter((p) => p.width === 1.25).length, 1, "cold frame builds the crossed core once");
+    assert.equal(coldStatics.filter((p) => p.width === 3.0).length, 1, "cold frame builds the crossed glow once");
+    assert.equal(coldStatics.filter((p) => p.width === 1.0).length, 1, "cold frame builds the crossed core once");
     for (const p of coldStatics) {
       assert.ok(p.ops.some(([op]) => op === "cubic_bezier_to"), "a cross-line wire is drawn as a cubic, not a line");
     }
@@ -1087,7 +1090,7 @@ test("stream renders active wires through cached curves, tighter secondary pulse
     // And what paint_path actually received, in both frames, is the same
     // geometry: identical endpoints and widths for both static pieces. The
     // pieces are taken out by their own node ids -- wire-glow-pig-anthropic
-    // and wire-core-pig-anthropic -- so the glow's 3.5 and the core's 1.25
+    // and wire-core-pig-anthropic -- so the glow's 3.0 and the core's 1.0
     // can never be mixed up or swapped, the way a width-only filter could
     // silently trade one for the other.
     const paintPathOf = (tree, id) => {
@@ -1112,10 +1115,10 @@ test("stream renders active wires through cached curves, tighter secondary pulse
     const staticPieces = (tree) => {
       const glow = paintPathOf(tree, "wire-glow-pig-anthropic");
       assert.equal(glow.length, 1, "the glow node carries exactly one paint_path");
-      assert.equal(glow[0].width, 3.5, "the glow of the crossed wire is stroked 3.5 wide");
+      assert.equal(glow[0].width, 3.0, "the glow of the crossed wire is stroked 3.0 wide");
       const core = paintPathOf(tree, "wire-core-pig-anthropic");
       assert.equal(core.length, 1, "the core node carries exactly one paint_path");
-      assert.equal(core[0].width, 1.25, "the core of the crossed wire is stroked 1.25 wide");
+      assert.equal(core[0].width, 1.0, "the core of the crossed wire is stroked 1.0 wide");
       return { glow: glow[0], core: core[0] };
     };
     const coldPieces = staticPieces(tree1);
@@ -1136,28 +1139,26 @@ test("stream renders active wires through cached curves, tighter secondary pulse
       assert.notEqual(find(tree1, `wire-core-${a}-${k}`), null, `${a} -> ${k} stream wire is drawn`);
     }
 
-    // Secondary pulses are suppressed once four wires are active: counting
-    // pointAt() samples (the per-frame tessellation cost) shows 4 active wires
-    // cost strictly less per instant than 3, because the half-phase pulse
-    // disappears for every wire instead of adding a fourth workload.
-    let pointCalls = 0;
-    const origPointAt = o.pointAt.bind(o);
-    o.pointAt = (...a) => { pointCalls++; return origPointAt(...a); };
-    const costOf = (wires, t) => {
-      pairs.forEach(([,], i) => { o.routes.get(i + 1).done = i + 1 > wires; });
-      pointCalls = 0;
+    // Per-frame path builds are what a frame spends on curves. With the
+    // stroked slice fan gone, a hot frame builds nothing but the sparks'
+    // single-fill filaments — one per spark in motion, never a stroked piece.
+    // The old implementation spent up to seven stroked builds per pulse per
+    // wire (a two-segment bloom plus a five-slice taper, doubled for the
+    // half-phase pulse on uncrowded stages).
+    const hotBuilds = (t) => {
       Date.now = () => t;
+      const from = m.paths.length;
       o.render(m.cx);
-      return pointCalls;
+      return m.paths.slice(from);
     };
     for (const t of [200, 400, 600, 900, 1200]) {
-      const three = costOf(3, t);
-      const four = costOf(4, t);
-      assert.ok(four < three,
-        `at t=${t} four active wires (${four} samples) cost less than three (${three}) ` +
-        "because the secondary pulse is suppressed");
+      const builds = hotBuilds(t);
+      assert.ok(builds.length > 0, `at t=${t} the live wires draw spark filaments`);
+      assert.ok(builds.every((p) => p.fill && p.width === null),
+        `at t=${t} every hot build is a filament fill: no stroked piece is rebuilt`);
+      assert.ok(builds.length <= 12,
+        `at t=${t} at most one filament per spark: ${builds.length} builds for four live wires`);
     }
-    pairs.forEach(([,], i) => { o.routes.get(i + 1).done = false; });
   } finally {
     Date.now = realNow;
   }
@@ -5080,23 +5081,24 @@ function paintOpsOf(el) {
   return out;
 }
 
-// What one wire drew. The glow and core nodes carry the wire's id, and a beam's
-// slices are pushed into the stage's children right after them, so a wire's
-// own drawing is everything painted from its glow node up to the next wire's
-// glow node. A plain line paints exactly one core path and no slices at all.
+// What one wire drew. The glow and core nodes carry the wire's id, and a
+// spark's filaments are pushed into the stage's children right after them, so
+// a wire's own drawing is everything painted from its glow node up to the next
+// wire's glow node. A static historical line paints exactly its glow and core
+// and no filaments at all.
 function wireDrawing(paint, tree, agent, key) {
   const core = find(tree, `wire-core-${agent}-${key}`);
   const glow = find(tree, `wire-glow-${agent}-${key}`);
   if (!core) return { drawn: false, glow: false, slices: [], core: null, all: [] };
   const own = new Set([...paintOpsOf(glow), ...paintOpsOf(core)]);
   const start = paint.findIndex((p) => own.has(p.ops));
-  const nextGlow = paint.findIndex((p, i) => i > start && p.width === 3.5);
+  const nextGlow = paint.findIndex((p, i) => i > start && p.width === 3.0);
   const scope = nextGlow < 0 ? paint.slice(start) : paint.slice(start, nextGlow);
   return {
     drawn: true,
     glow: glow !== null,
-    slices: scope.filter((p) => p.width !== 3.5 && p.width !== 1.25),
-    core: scope.find((p) => p.width === 1.25),
+    slices: scope.filter((p) => p.width !== 3.0 && p.width !== 1.0),
+    core: scope.find((p) => p.width === 1.0),
     all: scope,
   };
 }
@@ -5107,7 +5109,7 @@ function wireFrame(tree, agent, key) {
   const items = frameItems(tree);
   const own = new Set(paintOpsOf(find(tree, `wire-glow-${agent}-${key}`)));
   const start = items.findIndex((p) => p.kind === "path" && own.has(p.ops));
-  const nextGlow = items.findIndex((p, i) => i > start && p.kind === "path" && p.width === 3.5);
+  const nextGlow = items.findIndex((p, i) => i > start && p.kind === "path" && p.width === 3.0);
   return nextGlow < 0 ? items.slice(start) : items.slice(start, nextGlow);
 }
 
@@ -5115,15 +5117,15 @@ function wireFrame(tree, agent, key) {
 // left it. A rounded div under a dimmed parent is dimmer than its colour says.
 const dotAlpha = (it) => paintAlpha(it.bg) * it.opacity;
 
-// A wire's specular head: the 2.2px rounded div the frame paints at the pulse's
-// position. It is identified by the shape and size the product draws — a rounded,
-// absolutely-placed div of exactly that size — never by an id the test would have
-// to add to the product. At the pinned instant one primary pulse is in flight, so
-// a wire draws exactly one such dot.
-const headDots = (items) => items.filter((it) => it.kind === "dot"
+// A wire's specular head core: the white kernel dot the frame paints at a
+// spark's head. It is identified by the shape and colour the product draws —
+// a rounded, absolutely-placed dot with a numeric size and a pure white bg —
+// never by an id the test would have to add to the product.
+const headCores = (items) => items.filter((it) => it.kind === "dot"
   && it.methods.includes("rounded")
   && it.methods.includes("absolute")
-  && Number(it.node.args?.size) === 2.2);
+  && typeof it.node.args?.size === "number"
+  && /^#ffffff/i.test(String(it.bg)));
 
 // A wire's arrival ring, the moment its pulse lands. The product draws it as an
 // absolutely-placed rounded div with a 1px border and a border colour, sized and
@@ -5211,7 +5213,7 @@ function streamStage() {
   };
 }
 
-test("stream draws every visible live wire as a beam, and a focus only dims the rest", async () => {
+test("stream draws every visible live wire with sparks, and a focus only dims the rest", async () => {
   const m = await loadMod();
   const o = m.make({ loaded: true, offline: "", size: { width: 500, height: 600 } });
   o.stageStyle = "stream";
@@ -5220,26 +5222,28 @@ test("stream draws every visible live wire as a beam, and a focus only dims the 
   o.accounts = s.accounts;
   // Two distinct live wires, plus a third agent whose only route is finished:
   // that wire reaches the stage only while its own agent or seat is focused.
-  o.routes.set(1, { id: 1, agent: "claude", model: "m", done: false, tries: [{ id: "anthropic", name: "a", done: false }] });
-  o.routes.set(2, { id: 2, agent: "pi", model: "m", done: false, tries: [{ id: "anyrouter", name: "b", done: false }] });
+  // estTok puts both live wires in the streaming stage (three sparks each).
+  o.routes.set(1, { id: 1, agent: "claude", model: "m", done: false, estTok: 100, tries: [{ id: "anthropic", name: "a", done: false }] });
+  o.routes.set(2, { id: 2, agent: "pi", model: "m", done: false, estTok: 100, tries: [{ id: "anyrouter", name: "b", done: false }] });
   o.routes.set(3, { id: 3, agent: "codex", model: "m", done: true, status: 200, tries: [{ id: "openai", name: "c", done: true, status: 200 }] });
 
-  // A beam's slice set depends on where along the wire its pulse sits, so the
-  // clock is pinned to an instant mid-pulse: what is compared below is which
-  // layers exist and how bright they are, not where the pulse happens to be.
+  // A spark's filaments depend on where along the wire they sit, so the clock
+  // is pinned to an instant mid-travel: what is compared below is which layers
+  // exist and how bright they are, not where a spark happens to be.
   const realNow = Date.now;
-  const FIXED = 1_700_000_000_000 + 200;
+  const FIXED = 1_700_000_000_000 + 300;
   Date.now = () => FIXED;
   try {
-    // No focus: both live wires are full-brightness beams, and the finished one
-    // is not on the stage at all — a focus must never invent a visible wire.
+    // No focus: both live wires are full-brightness spark carriers, and the
+    // finished one is not on the stage at all — a focus must never invent a
+    // visible wire.
     const noFocus = o.render(m.cx);
     const noFocusPaint = paintedWires(noFocus);
     for (const [a, k] of [["claude", "anthropic"], ["pi", "anyrouter"]]) {
       const w = wireDrawing(noFocusPaint, noFocus, a, k);
       assert.ok(w.drawn, `${a} -> ${k} is drawn with no focus`);
       assert.ok(w.glow, `${a} -> ${k} has a glow node with no focus`);
-      assert.ok(w.slices.length > 0, `${a} -> ${k} draws beam slices with no focus`);
+      assert.ok(w.slices.length > 0, `${a} -> ${k} draws spark filaments with no focus`);
     }
     // Not on the stage means no geometry of its own at all: not the id-carrying
     // core, not an id-less plain line, not a glow. An absent node id says
@@ -5248,34 +5252,32 @@ test("stream draws every visible live wire as a beam, and a focus only dims the 
       "unfocused history draws no path");
 
     // Focus claude: the matched wire keeps its brightness while the other live
-    // wire is dimmed but still a beam — the defect that hid it entirely.
+    // wire is dimmed but still carries sparks — the defect that hid it entirely.
     o.hoveredAgent = "claude";
     const focused = o.render(m.cx);
     const focusedPaint = paintedWires(focused);
     const matched = wireDrawing(focusedPaint, focused, "claude", "anthropic");
     const other = wireDrawing(focusedPaint, focused, "pi", "anyrouter");
     assert.ok(matched.glow, "the focused wire keeps its glow node");
-    assert.ok(matched.slices.length > 0, "the focused wire keeps its beam");
+    assert.ok(matched.slices.length > 0, "the focused wire keeps its sparks");
     assert.ok(other.glow, "the other live wire still has a glow node under stream");
-    assert.ok(other.slices.length > 0, "the other live wire still draws a beam while another agent is focused");
+    assert.ok(other.slices.length > 0, "the other live wire still draws sparks while another agent is focused");
 
-    // dimFactor is a fixed colour factor: every layer of the unfocused beam is
-    // dimmer than the focused one, its core line and specular head included.
+    // dimFactor is a fixed colour factor: every layer of the unfocused wire is
+    // dimmer than the focused one, its core line and head core included. Both
+    // wires sit at the same instant, so the same layer type differs only by
+    // that factor — the unfocused core sits below the focused one.
     assert.ok(paintAlpha(other.core.color) < paintAlpha(matched.core.color),
       `unfocused core alpha ${paintAlpha(other.core.color)} is below focused ${paintAlpha(matched.core.color)}`);
-    // The specular head is the 2.2px rounded div, not the 1.2-wide slice a
-    // taper draws. A wire on a stage of three draws a primary pulse and its
-    // half-phase second one, so the primary head is the first of them; both are
-    // real heads, and the unfocused wire's is dimmer.
-    const headA = headDots(wireFrame(focused, "claude", "anthropic"));
-    const headB = headDots(wireFrame(focused, "pi", "anyrouter"));
-    assert.ok(headA.length > 0, "the focused wire drew its specular head");
-    assert.ok(headB.length > 0, "the unfocused wire drew its specular head");
-    assert.equal(headA[0].node.args.size, 2.2, "the head is the frame's 2.2px rounded dot");
-    assert.equal(headB[0].node.args.size, 2.2, "the head is the frame's 2.2px rounded dot");
-    // The head sits on the wire's own curve: its centre lies on the line between
+    // The specular head is the white kernel dot, not a stroke. Both live wires
+    // drew a head at this instant; the unfocused wire's is dimmer, and its head
+    // still sits on the wire's own curve: its centre lies on the line between
     // the agent's port and the account's dot, which is what ties it to this wire
     // rather than to the one drawn beside it.
+    const headA = headCores(wireFrame(focused, "claude", "anthropic"));
+    const headB = headCores(wireFrame(focused, "pi", "anyrouter"));
+    assert.ok(headA.length > 0, "the focused wire drew its head core");
+    assert.ok(headB.length > 0, "the unfocused wire drew its head core");
     const centre = (it) => [it.node.args.left + it.node.args.size / 2, it.node.args.top + it.node.args.size / 2];
     const curve = wireCurve(o, "claude", "anthropic");
     const [hx, hy] = centre(headA[0]);
@@ -5283,120 +5285,122 @@ test("stream draws every visible live wire as a beam, and a focus only dims the 
       `the focused head sits on its own wire at (${hx.toFixed(1)}, ${hy.toFixed(1)})`);
     assert.ok(dotAlpha(headB[0]) < dotAlpha(headA[0]),
       `unfocused head alpha ${dotAlpha(headB[0]).toFixed(4)} is below focused ${dotAlpha(headA[0]).toFixed(4)}`);
-    // The beam's tapered core is the layer a dimmed wire keeps most visible, so
-    // it is the one that proves the dimming rides on every slice. The last
-    // taper of the primary pulse is drawn for both wires at this instant.
-    const coreA = matched.slices.find((p) => p.width === 1.8);
-    const coreB = other.slices.find((p) => p.width === 1.8);
-    assert.ok(coreA && coreB, "both wires drew a tapered beam core");
-    assert.ok(paintAlpha(coreB.color) < paintAlpha(coreA.color),
-      `unfocused beam core alpha ${paintAlpha(coreB.color)} is below focused ${paintAlpha(coreA.color)}`);
 
     // Move the focus off (select the third agent): the finished wire it lifts is
-    // a beam of its own, distinguishable from the live ones by its emphasis.
+    // a static lit track of its own — no sparks for history — distinguishable
+    // from the live ones by its brightened core.
     o.hoveredAgent = null;
     o.selectedAgent = "codex";
     const selected = o.render(m.cx);
     const selectedPaint = paintedWires(selected);
     const lifted = wireDrawing(selectedPaint, selected, "codex", "openai");
     assert.ok(lifted.glow, "the selected agent's finished wire is lifted onto the stage with a glow node");
-    assert.ok(lifted.slices.length > 0, "the selected agent's finished wire is drawn as a beam, not a plain line");
+    assert.equal(lifted.slices.length, 0, "the lifted historical wire carries no sparks: history is static");
     // Its emphasis is its own: the historical wire is matched by the selection,
-    // so it is at full brightness, not the dimmed unfocused one.
+    // so its track brightens to 0.55, well above the dimmed unfocused live one.
     const dimmedLive = wireDrawing(selectedPaint, selected, "claude", "anthropic");
+    assert.ok(Math.abs(paintAlpha(lifted.core.color) - 0.55) < 1.5 / 255,
+      `the matched historical track brightens to 0.55 (got ${paintAlpha(lifted.core.color).toFixed(4)})`);
     assert.ok(paintAlpha(lifted.core.color) > paintAlpha(dimmedLive.core.color),
       "the selected historical wire outshines the live wire the selection did not match");
 
-    // Ports keep their original predicate: a port breathes for a live wire that
-    // reaches it, and a live wire the focus did not match stops breathing — the
-    // same rule v0.8.0 applied, which the beam change must not touch.
-    assert.notEqual(find(focused, "port-live-a:claude"), null, "the focused live wire's port still breathes");
+    // Ports keep their original predicate: a live port that reaches a matched
+    // wire keeps its id and its static dot, and a live wire the focus did not
+    // match loses it — the same rule the spark change applied.
+    assert.notEqual(find(focused, "port-live-a:claude"), null, "the focused live wire's port keeps its live dot");
     assert.equal(find(focused, "port-live-a:pi"), null,
-      "the unfocused live wire's port does not start breathing just because stream dims a beam onto it");
+      "the unfocused live wire's port does not claim a live dot just because stream dims a wire onto it");
   } finally {
     Date.now = realNow;
   }
 });
 
-test("stream's breathing glow is the frame's own loop bounds, and a landing ring is painted once and read at its own alpha", async () => {
+test("stream's static glow carries no loop, and the arrival ripple grows and fades to zero", async () => {
   // The two layers this pins are drawn without an id and without a colour a test
-  // could reuse: the glow breathes through a loop spec on its node, and the
-  // arrival ring is a bordered div sized and centred on the wire's end. Both are
-  // read back from the node the frame built, so what is asserted is what was
-  // asked for rather than what a later change left behind.
+  // could reuse: the glow is a static halo node that must carry no breathing
+  // spec, and the arrival ripple is a bordered div sized and centred on the
+  // wire's end. Both are read back from the node the frame built, so what is
+  // asserted is what was asked for rather than what a later change left behind.
   const m = await loadMod();
   const o = m.make({ loaded: true, offline: "", size: { width: 500, height: 600 } });
   o.stageStyle = "stream";
   const s = streamStage();
   o.agents = s.agents;
   o.accounts = s.accounts;
-  o.routes.set(1, { id: 1, agent: "claude", model: "m", done: false, tries: [{ id: "anthropic", name: "a", done: false }] });
-  o.routes.set(2, { id: 2, agent: "pi", model: "m", done: false, tries: [{ id: "anyrouter", name: "b", done: false }] });
+  // Two streaming wires: estTok gives each three sparks on a 1600ms period.
+  o.routes.set(1, { id: 1, agent: "claude", model: "m", done: false, estTok: 100, tries: [{ id: "anthropic", name: "a", done: false }] });
+  o.routes.set(2, { id: 2, agent: "pi", model: "m", done: false, estTok: 100, tries: [{ id: "anyrouter", name: "b", done: false }] });
 
   const realNow = Date.now;
-  // One instant inside a pulse's landing bloom, pinned so the pulse's position —
-  // and so whether the arrival ring is in bloom at all — is not left to chance.
-  // 600ms into the 1600ms period, with ±140 either side, lands three
-  // samples inside the bloom's window rather than on its edges.
-  const FIXED = 1_700_000_000_000 + 600;
-  const STEP = 140;
+  // One instant inside the primary spark's arrival ripple, pinned so the
+  // ripple's phase — and so its size and alpha — is not left to chance.
+  // claude -> anthropic holds wire phase 0, so at 1440ms into the 1600ms
+  // period its primary particle sits at u = 0.9: rt = (0.9 - 0.76) / 0.24.
+  const FIXED = 1_700_000_000_000 + 1440;
   Date.now = () => FIXED;
   try {
     const tree = o.render(m.cx);
 
-    // --- the glow's breathing bounds, read off the node that asked for them ---
-    // stream dims the whole beam by one colour factor, so the bounds the frame
-    // writes are the raw ones scaled by it. With no focus held the factor is 1
-    // and the bounds are exactly the product's own.
+    // --- the glow is static: no breathing loop on any wire node ---
+    // The old implementation breathed the glow through a GPUI .loop("opacity")
+    // on top of the JS frame animation; the spark refactor removed that second
+    // animated layer, and a glow node that grows a loop back would fail here.
+    const glowPaint = (el) => {
+      const out = [];
+      const seen = new Set();
+      const walk = (v) => {
+        if (v == null || typeof v !== "object" && typeof v !== "function") return;
+        if (Array.isArray(v)) { v.forEach(walk); return; }
+        const n = v.__node;
+        if (!n || seen.has(n)) return;
+        seen.add(n);
+        if (n.paintPath) out.push({ width: n.paintPath.__path.width, color: n.paintColor });
+        n.kids.forEach(walk);
+      };
+      walk(el);
+      return out;
+    };
     for (const [a, k] of [["claude", "anthropic"], ["pi", "anyrouter"]]) {
       const glow = find(tree, `wire-glow-${a}-${k}`);
       assert.notEqual(glow, null, `${a} -> ${k} has a glow node`);
-      const spec = glow.__node.args?.loop;
-      assert.ok(spec && typeof spec === "object", `${a} -> ${k} asks the frame to breathe its opacity`);
-      assert.ok(Number.isFinite(spec.from) && spec.from > 0,
-        `${a} -> ${k}'s glow has a non-zero lower bound (${spec.from})`);
-      assert.ok(Number.isFinite(spec.to) && spec.to > spec.from,
-        `${a} -> ${k}'s glow rises above its lower bound (${spec.from} -> ${spec.to})`);
-      assert.ok(Math.abs(spec.from - 0.04) < 1e-9 && Math.abs(spec.to - 0.10) < 1e-9,
-        `${a} -> ${k}'s glow breathes 0.04 -> 0.10, the stream bounds (got ${spec.from} -> ${spec.to})`);
+      assert.equal(glow.__node.args?.loop ?? null, null,
+        `${a} -> ${k}'s glow is a static halo: no .loop("opacity") on top of the spark animation`);
+      const painted = glowPaint(glow);
+      assert.equal(painted.length, 1, `${a} -> ${k}'s glow paints exactly one path`);
+      assert.equal(painted[0].width, 3.0, `${a} -> ${k}'s glow is the 3.0-wide base halo`);
+      assert.ok(Math.abs(paintAlpha(painted[0].color) - 0.055) < 1.5 / 255,
+        `${a} -> ${k}'s glow sits at its restrained 0.055 alpha (got ${paintAlpha(painted[0].color).toFixed(4)})`);
     }
-    // The bounds are a breathing range, not a single value: a test that only saw
-    // "the glow has a loop" could not tell a range from a constant.
 
-    // --- the arrival ring, at the instant this wire's pulse is landing ---
+    // --- the arrival ripple, at the instant this wire's primary spark lands ---
     const rings = ringItems(tree);
-    assert.ok(rings.length > 0, "a landing pulse paints an arrival ring");
-    // Which wire it belongs to: the ring is centred on the wire's own end point,
-    // so it is matched by position rather than by an id the product has no
-    // reason to carry.
+    assert.ok(rings.length > 0, "an arriving spark paints a ripple");
+    // Which wire it belongs to: the ripple is centred on the wire's own end
+    // point, so it is matched by position rather than by an id the product has
+    // no reason to carry.
     const curve = wireCurve(o, "claude", "anthropic");
     const [cx3, cy3] = [curve.x3, curve.y3];
     const ring = rings.find((it) => {
       const [rx, ry] = ringCentre(it);
       return Math.abs(rx - cx3) < 0.75 && Math.abs(ry - cy3) < 0.75;
     });
-    assert.ok(ring, `a ring is centred on claude -> anthropic's end point (${cx3.toFixed(1)}, ${cy3.toFixed(1)});`
+    assert.ok(ring, `a ripple is centred on claude -> anthropic's end point (${cx3.toFixed(1)}, ${cy3.toFixed(1)});`
       + ` got ${rings.map((it) => ringCentre(it).map((v) => v.toFixed(1)).join(",")).join(" | ")}`);
     // It is really drawn: a 1px border, the width the product asks for.
-    assert.ok(ring.size > 0, `the ring is the bordered div the frame built (size ${ring.size.toFixed(2)})`);
-    // Its alpha is not just "something": it is the border colour's channel
-    // times the inherited opacity, and the border colour is the product's own
-    // 0.55 base scaled by the bloom's fade. Recomputing that from the frame's
-    // own numbers is what catches a double multiply or a dropped one — a range
-    // check would pass both.
+    assert.ok(ring.size > 0, `the ripple is the bordered div the frame built (size ${ring.size.toFixed(2)})`);
+    // Its numbers are recomputed from the pinned instant: at u = 0.9 the
+    // ripple has grown to 4.4 + re * 10 and faded to (1 - rt)^2 * 0.45 — the
+    // product's own fade, not a range check. A dropped or doubled multiply is
+    // orders of magnitude outside the hex quantum (1/255).
+    const rt = (0.9 - 0.76) / 0.24;
+    const re = 1 - Math.pow(1 - rt, 3);
+    const expectedSize = 4.4 + re * 10.0;
+    const expectedAlpha = Math.pow(1 - rt, 2) * 0.45;
+    assert.ok(Math.abs(ring.size - expectedSize) < 0.05,
+      `the ripple has grown to its u = 0.9 size (${ring.size.toFixed(2)} vs ${expectedSize.toFixed(2)})`);
     const a = ringAlpha(ring);
-    const BORDER_BASE = 0.55;
-    // The ring's own size is how the frame reports the bloom it is drawing:
-    // rSize = 5 + arrivalBloom * 7, so the bloom is read back off the geometry
-    // rather than re-derived by the test from the clock.
-    const bloom = (ring.size - 5) / 7;
-    const expected = BORDER_BASE * (1 - bloom * 0.72);
-    // The colour is written as a two-digit hex channel, so the comparison
-    // allows that one quantum (1/255) plus the size's own rounding; a dropped
-    // or doubled multiply is orders of magnitude outside it.
-    assert.ok(Math.abs(a - expected) < 1.5 / 255,
-      `the ring's alpha is 0.55 * (1 - 0.72*bloom) * dimFactor, the product's own fade`
-      + ` (got ${a.toFixed(6)}, expected ${expected.toFixed(6)})`);
+    assert.ok(Math.abs(a - expectedAlpha) < 1.5 / 255,
+      `the ripple's alpha is (1 - rt)^2 * 0.45 at u = 0.9 (got ${a.toFixed(6)}, expected ${expectedAlpha.toFixed(6)})`);
     // The clock is restored after each sample: the samples below are taken
     // at FIXED, and a helper that left the clock moved would silently compare
     // three different instants.
@@ -5409,59 +5413,47 @@ test("stream's breathing glow is the frame's own loop bounds, and a landing ring
       Date.now = () => FIXED;
       return found;
     };
-    const earlier = sizeAt(FIXED - STEP);
-    const later = sizeAt(FIXED + STEP);
-    assert.ok(earlier && later, "the ring exists across the bloom, not at one instant only");
+    const earlier = sizeAt(FIXED - 160); // u = 0.8, early in the fade
+    const later = sizeAt(FIXED + 128);   // u = 0.98, near the end
+    assert.ok(earlier && later, "the ripple exists across the fade, not at one instant only");
     assert.ok(earlier.size < ring.size && ring.size < later.size,
-      `the ring grows through the bloom (${earlier.size.toFixed(2)} < ${ring.size.toFixed(2)} < ${later.size.toFixed(2)})`);
-    // The same bloom fades the ring out: alpha falls as the size grows, so the
-    // two are the one animation rather than two independent ones.
+      `the ripple grows through the fade (${earlier.size.toFixed(2)} < ${ring.size.toFixed(2)} < ${later.size.toFixed(2)})`);
+    // The same fade dims it: alpha falls as the size grows, so the two are
+    // the one animation rather than two independent ones.
     assert.ok(ringAlpha(earlier) > a && a > ringAlpha(later),
-      `the ring fades as it grows (${ringAlpha(earlier).toFixed(4)} > ${a.toFixed(4)} > ${ringAlpha(later).toFixed(4)})`);
+      `the ripple fades as it grows (${ringAlpha(earlier).toFixed(4)} > ${a.toFixed(4)} > ${ringAlpha(later).toFixed(4)})`);
+    // And it fades to exactly zero before the cycle wraps: at u = 0.995 the
+    // border channel quantises to nothing, so nothing snaps at the wrap.
+    const nearEnd = sizeAt(1_700_000_000_000 + 1592);
+    assert.ok(nearEnd && ringAlpha(nearEnd) === 0,
+      `the ripple reaches zero alpha as u -> 1 (got ${nearEnd ? ringAlpha(nearEnd).toFixed(4) : "missing"})`);
 
-    // A focus dims the ring with the rest of the beam, by the same colour factor:
-    // the ring's alpha is the unfocused one scaled down.
+    // A focus dims the ripple with the rest of the wire, by the same colour
+    // factor: the ripple's alpha is the unfocused one scaled down, and its
+    // geometry is untouched.
     o.hoveredAgent = "pi";
     const dimmedTree = o.render(m.cx);
-    const dimmedRings = ringItems(dimmedTree);
-    const dimmedRing = dimmedRings.find((it) => {
+    const dimmedRing = ringItems(dimmedTree).find((it) => {
       const [rx, ry] = ringCentre(it);
       return Math.abs(rx - cx3) < 0.75 && Math.abs(ry - cy3) < 0.75;
     });
-    assert.ok(dimmedRing, "the unfocused wire's ring is still drawn");
+    assert.ok(dimmedRing, "the unfocused wire's ripple is still drawn");
     assert.ok(Math.abs(dimmedRing.size - ring.size) < 1e-9,
-      "dimming changes the ring's colour, never its geometry");
-    // The dim is the same colour factor the rest of the beam uses — 0.16 for a
-    // wire the focus did not match — so the ring's alpha is the unfocused one
-    // times exactly that, not merely "smaller".
+      "dimming changes the ripple's colour, never its geometry");
+    // The dim is the same colour factor the rest of the wire uses — 0.16 for
+    // a wire the focus did not match — so the ripple's alpha is the unfocused
+    // one times exactly that, not merely "smaller".
     assert.ok(Math.abs(ringAlpha(dimmedRing) - a * 0.16) < 1.5 / 255,
-      `the unfocused ring is the focused one scaled by the beam's own dim factor`
+      `the unfocused ripple is the focused one scaled by the wire's own dim factor`
       + ` (${ringAlpha(dimmedRing).toFixed(6)} vs ${(a * 0.16).toFixed(6)})`);
 
-    // --- the same dim, read off the glow's own breathing bounds ---
-    // The ring's alpha is one product of that factor, and it would still be
-    // right if the glow's bounds were left undimmed, or dimmed twice. The
-    // bounds of the wire the focus did not match — claude -> anthropic, while
-    // pi is focused — are compared against the unfocused frame's own values,
-    // so what is asserted is the ratio the product applies, and a glow left
-    // bright while the rest of the beam dims fails here.
-    const normalGlow = find(tree, "wire-glow-claude-anthropic").__node.args.loop;
-    const quietGlow = find(dimmedTree, "wire-glow-claude-anthropic").__node.args.loop;
-    assert.ok(normalGlow && typeof normalGlow === "object"
-      && quietGlow && typeof quietGlow === "object",
-      "claude -> anthropic asks the frame to breathe its opacity on both frames");
-    const normalBounds = {}, quietBounds = {};
-    for (const bound of ["from", "to"]) {
-      normalBounds[bound] = normalGlow[bound];
-      quietBounds[bound] = quietGlow[bound];
-      assert.ok(Number.isFinite(normalBounds[bound]) && normalBounds[bound] > 0,
-        `claude -> anthropic's unfocused ${bound} bound is a real one (${normalBounds[bound]})`);
-      assert.ok(Number.isFinite(quietBounds[bound]) && quietBounds[bound] > 0,
-        `claude -> anthropic's dimmed ${bound} bound is a real one (${quietBounds[bound]})`);
-      assert.ok(Math.abs(quietBounds[bound] - normalBounds[bound] * 0.16) < 1e-9,
-        `claude -> anthropic's dimmed ${bound} bound is the unfocused one times the beam's own`
-        + ` dim factor (${quietBounds[bound]} vs ${normalBounds[bound]} * 0.16 = ${normalBounds[bound] * 0.16})`);
-    }
+    // The static glow dims with the wire the same way: the unfocused frame
+    // keeps the halo node but paints it at 0.055 * 0.16, never at a doubled
+    // factor and never left bright while the rest of the wire dims.
+    const quietGlowPaint = glowPaint(find(dimmedTree, "wire-glow-claude-anthropic"));
+    assert.equal(quietGlowPaint.length, 1, "the dimmed wire's glow still paints once");
+    assert.ok(Math.abs(paintAlpha(quietGlowPaint[0].color) - 0.055 * 0.16) < 1.5 / 255,
+      `the unfocused glow dims once: ${paintAlpha(quietGlowPaint[0].color).toFixed(4)} vs ${0.055 * 0.16}`);
   } finally {
     Date.now = realNow;
   }
@@ -5492,26 +5484,28 @@ test("stream hues a legal-but-special agent id from the palette's own keys, not 
     const w = wireDrawing(paintedWires(tree), tree, "constructor", "anthropic");
     assert.ok(w.glow, "the special-named agent's wire has a glow node");
     // The wire's own colour is a palette entry — not the undefined one HUES[<inherited key>]
-    // would yield (the glow node paints the bare hex, so it is checked by hue).
+    // would yield. Every painted layer is a full rgba colour in that hue; the
+    // bare hue itself survives on the live port dot.
     for (const p of w.all) {
-      if (p.width === 3.5) continue; // the glow paints the hue itself
       assert.ok(/^#[0-9a-f]{8}$/i.test(String(p.color)),
         `layer width ${p.width} painted a full rgba colour, got ${p.color}`);
     }
-    const hue = w.all[0].color;
-    assert.ok(/^#[0-9a-f]{6}$/i.test(hue), `the wire's hue is a palette hex, got ${hue}`);
-    assert.notEqual(hue, "#ffffee", "the hue is not the all-channel fallback");
-    // The port dot for that wire is painted in the same colour.
+    // The port dot for that wire is painted in the wire's own palette hue.
     const port = find(tree, "port-live-a:constructor");
     assert.notEqual(port, null, "the special-named agent's port is painted");
-    assert.equal(port.__node.args.bg, hue,
-      "the port dot carries the wire's own palette colour");
+    const hue = port.__node.args.bg;
+    assert.ok(/^#[0-9a-f]{6}$/i.test(hue), `the wire's hue is a palette hex, got ${hue}`);
+    assert.notEqual(hue, "#ffffee", "the hue is not the all-channel fallback");
+    for (const p of w.all) {
+      assert.ok(String(p.color).toLowerCase().startsWith(hue.toLowerCase()),
+        `layer paints the wire's own palette hue, got ${p.color}`);
+    }
   } finally {
     Date.now = realNow;
   }
 });
 
-test("stream lifts a focused historical wire into the beam and leaves the other history alone", async () => {
+test("stream lifts a focused historical wire as a static lit track and leaves the other history alone", async () => {
   const m = await loadMod();
   const o = m.make({ loaded: true, offline: "", size: { width: 500, height: 600 } });
   o.stageStyle = "stream";
@@ -5527,7 +5521,11 @@ test("stream lifts a focused historical wire into the beam and leaves the other 
   const byAgent = o.render(m.cx);
   const matched = wireDrawing(paintedWires(byAgent), byAgent, "claude", "anthropic");
   assert.ok(matched.glow, "the focused historical wire has a glow node");
-  assert.ok(matched.slices.length > 0, "the focused historical wire is drawn as a beam, not a plain line");
+  assert.equal(matched.slices.length, 0, "the focused historical wire carries no sparks: history is static");
+  // Its track is the one layer the focus brightens: a matched historical line
+  // sits at 0.55 instead of the plain 0.24.
+  assert.ok(Math.abs(paintAlpha(matched.core.color) - 0.55) < 1.5 / 255,
+    `the matched historical track brightens to 0.55 (got ${paintAlpha(matched.core.color).toFixed(4)})`);
   // The other pair is not on the stage at all: nothing spans its curve, not the
   // id-carrying core and not an id-less plain line either.
   const byAgentPaint = paintedWires(byAgent);
@@ -5542,7 +5540,7 @@ test("stream lifts a focused historical wire into the beam and leaves the other 
   const byAcct = o.render(m.cx);
   const acctMatched = wireDrawing(paintedWires(byAcct), byAcct, "pi", "anyrouter");
   assert.ok(acctMatched.glow, "focusing the account seat gives its historical wire a glow node");
-  assert.ok(acctMatched.slices.length > 0, "focusing the account seat lifts its historical wire into the beam");
+  assert.equal(acctMatched.slices.length, 0, "the account-focused historical wire carries no sparks either");
   const byAcctPaint = paintedWires(byAcct);
   assertNoWirePainted(byAcctPaint, o, "claude", "anthropic",
     "the other agent's historical wire is not lifted by an account focus");
@@ -5550,7 +5548,7 @@ test("stream lifts a focused historical wire into the beam and leaves the other 
     "the other agent's historical wire has no id-carrying core either");
 });
 
-test("stream dims a returning wire's beam exactly once, and invents no history", async () => {
+test("stream dims a returning wire's track exactly once, and invents no history", async () => {
   const m = await loadMod();
   const o = m.make({ loaded: true, offline: "", size: { width: 500, height: 600 } });
   o.stageStyle = "stream";
@@ -5559,7 +5557,8 @@ test("stream dims a returning wire's beam exactly once, and invents no history",
   o.accounts = s.accounts;
   // claude -> anthropic is a packet flying home: the route is finished, so the
   // wire reaches the stage as live:false — the only reason it is drawn at all
-  // is that Stream draws every wire it can see.
+  // is that Stream draws every wire it can see. It carries no sparks: history
+  // is a static lit track.
   o.routes.set(1, { id: 1, agent: "claude", model: "m", done: true, status: 200, tries: [{ id: "anthropic", name: "a", done: true, status: 200 }] });
   const home = o.curveBetween(o.agentIndex("claude"), o.acctIndex("anthropic"));
   assert.ok(home, "the returning wire has a curve");
@@ -5582,7 +5581,7 @@ test("stream dims a returning wire's beam exactly once, and invents no history",
     const focusedTree = o.render(m.cx);
     const focused = wireDrawing(paintedWires(focusedTree), focusedTree, "claude", "anthropic");
     assert.ok(focused.glow, "the returning wire has a glow node while its own agent is focused");
-    assert.ok(focused.slices.length > 0, "the returning wire is drawn as a beam, not a plain line");
+    assert.equal(focused.slices.length, 0, "the returning wire carries no sparks: it is not live");
     // The history with no packet in the air is not on the stage: nothing spans
     // its curve, neither an id-carrying core nor an id-less plain line.
     const focusedPaint = paintedWires(focusedTree);
@@ -5596,7 +5595,7 @@ test("stream dims a returning wire's beam exactly once, and invents no history",
     const dimmedTree = o.render(m.cx);
     const dimmed = wireDrawing(paintedWires(dimmedTree), dimmedTree, "claude", "anthropic");
     assert.ok(dimmed.glow, "the returning wire keeps its glow while another agent is hovered");
-    assert.ok(dimmed.slices.length > 0, "the returning wire keeps its beam while another agent is hovered");
+    assert.equal(dimmed.slices.length, 0, "the returning wire keeps no sparks while another agent is hovered");
     const dimmedPaint = paintedWires(dimmedTree);
     assertNoWirePainted(dimmedPaint, o, "pi", "anyrouter",
       "hovering another agent does not lift a wire that has no packet in the air");
@@ -5604,69 +5603,56 @@ test("stream dims a returning wire's beam exactly once, and invents no history",
       "it has no id-carrying core either");
 
     // The dim factor rides on every final colour once, so each layer's alpha is
-    // the focused one times that factor — not that factor twice.
+    // the focused one times that factor — not that factor twice. Both frames
+    // are the same wire at the same instant, so the layers sit at the same
+    // places: the only thing that may differ is how bright they are. The glow's
+    // base is match-independent, so it dims by exactly 0.16; the core's base
+    // changes with the match — a lifted historical line brightens to 0.55 while
+    // matched and sits at 0.24 while not — so its dimmed value is the 0.24 base
+    // times 0.16, never the square of the factor.
     const STEP = 1 / 255; // rgba() quantises to one 8-bit channel
     const near = (a, b) => Math.abs(a - b) <= 1.5 * STEP;
-    // The specular head is the one layer that is a dot rather than a path: its
-    // alpha is its own colour channel times the opacity its ancestors left it,
-    // so dotAlpha is the total the frame painted. The head is found by the shape
-    // and size the product draws — the 2.2px rounded div — and [0] is the first
-    // one along the wire, the primary pulse's. Both frames are the same wire at
-    // the same instant, so the primary head sits at the same point in both: the
-    // only thing that may differ is how bright it is.
-    const focusedHeads = headDots(wireFrame(focusedTree, "claude", "anthropic"));
-    const dimmedHeads = headDots(wireFrame(dimmedTree, "claude", "anthropic"));
-    assert.ok(focusedHeads.length > 0, "the focused returning wire drew its specular head");
-    assert.ok(dimmedHeads.length > 0, "the dimmed returning wire drew its specular head");
-    assert.equal(focusedHeads[0].node.args.size, 2.2, "the head is the frame's 2.2px rounded dot");
-    assert.equal(dimmedHeads[0].node.args.size, 2.2, "the head is the frame's 2.2px rounded dot");
-    assert.equal(dimmedHeads[0].node.args.left, focusedHeads[0].node.args.left,
-      "the same primary head sits at the same x in both frames");
-    assert.equal(dimmedHeads[0].node.args.top, focusedHeads[0].node.args.top,
-      "the same primary head sits at the same y in both frames");
-    const normal = dotAlpha(focusedHeads[0]);
-    const quiet = dotAlpha(dimmedHeads[0]);
-    assert.ok(normal > 0.08,
-      `the focused head is bright enough to tell one dim from two: ${normal.toFixed(4)}`);
-    assert.ok(near(quiet, normal * 0.16),
-      `the same primary head dims once including ancestor opacity: ${quiet.toFixed(4)} `
-      + `is about ${(normal * 0.16).toFixed(4)}, not its square`);
     // A path's total alpha is its colour channel times the opacity its
-    // ancestors left it — the same product the head's dotAlpha reads, never a
-    // bare constant standing in for an opacity the frame did record.
+    // ancestors left it — never a bare constant standing in for an opacity the
+    // frame did record. The returning wire draws its glow and core only.
     const effAlpha = (it) => paintAlpha(it.color) * it.opacity;
-    const layers = (w) => w.all.filter((p) => p.width !== 3.5);
-    const focusedLayers = layers(focused), dimmedLayers = layers(dimmed);
-    assert.equal(dimmedLayers.length, focusedLayers.length, "the same layers are drawn, only dimmer");
-    for (const [i, p] of focusedLayers.entries()) {
-      const q = dimmedLayers[i];
-      assert.equal(q.width, p.width, `layer ${i} keeps its stroke width`);
-      assert.ok(near(effAlpha(q), effAlpha(p) * 0.16),
-        `layer ${i} (width ${p.width}) is dimmed once: ${effAlpha(q).toFixed(4)} `
-        + `is about ${(effAlpha(p) * 0.16).toFixed(4)}, not its square`);
-    }
+    assert.equal(focused.all.length, 2, "the focused frame painted the glow and the core only");
+    assert.equal(dimmed.all.length, focused.all.length, "the dimmed frame paints the same layers");
+    const glowF = focused.all.find((p) => p.width === 3.0);
+    const glowD = dimmed.all.find((p) => p.width === 3.0);
+    assert.ok(glowF && glowD, "both frames painted the glow");
+    assert.ok(near(effAlpha(glowD), effAlpha(glowF) * 0.16),
+      `the glow dims once: ${effAlpha(glowD).toFixed(4)} is about ${(effAlpha(glowF) * 0.16).toFixed(4)}, not its square`);
+    const coreF = focused.all.find((p) => p.width === 1.0);
+    const coreD = dimmed.all.find((p) => p.width === 1.0);
+    assert.ok(coreF && coreD, "both frames painted the core");
+    assert.ok(near(effAlpha(coreF), 0.55),
+      `the matched historical track brightens to 0.55 (got ${effAlpha(coreF).toFixed(4)})`);
+    assert.ok(near(effAlpha(coreD), 0.24 * 0.16),
+      `the unmatched core sits at its 0.24 base times the dim factor (got ${effAlpha(coreD).toFixed(4)})`);
   } finally {
     Date.now = realNow;
   }
 });
 
-test("stream pulse phase is a stable per-wire identity, so a focus never re-phases a live beam", async () => {
+test("stream spark phase is a stable per-wire identity, so a focus never re-phases a live spark", async () => {
   const m = await loadMod();
   const o = m.make({ loaded: true, offline: "", size: { width: 500, height: 600 } });
   o.stageStyle = "stream";
   const s = streamStage();
   o.agents = s.agents;
   o.accounts = s.accounts;
-  o.routes.set(1, { id: 1, agent: "claude", model: "m", done: false, tries: [{ id: "anthropic", name: "a", done: false }] });
-  o.routes.set(2, { id: 2, agent: "pi", model: "m", done: false, tries: [{ id: "anyrouter", name: "b", done: false }] });
+  // Both live wires stream: three sparks each on a 1600ms period.
+  o.routes.set(1, { id: 1, agent: "claude", model: "m", done: false, estTok: 100, tries: [{ id: "anthropic", name: "a", done: false }] });
+  o.routes.set(2, { id: 2, agent: "pi", model: "m", done: false, estTok: 100, tries: [{ id: "anyrouter", name: "b", done: false }] });
 
   const realNow = Date.now;
-  const FIXED = 1_700_000_000_000 + 200;
+  const FIXED = 1_700_000_000_000 + 300;
   Date.now = () => FIXED;
   try {
     const beforeTree = o.render(m.cx);
     const beforePaint = paintedWires(beforeTree);
-    assert.ok(beforePaint.length > 0, "the stage drew a beam before the focus");
+    assert.ok(beforePaint.length > 0, "the stage drew sparks before the focus");
     // A focus on another agent lifts its historical wire to the front of
     // orderedWires, which is exactly the reorder that used to re-phase every
     // live pulse on the stage.
@@ -5676,44 +5662,31 @@ test("stream pulse phase is a stable per-wire identity, so a focus never re-phas
     const afterPaint = paintedWires(afterTree);
     assert.ok(find(afterTree, "wire-glow-codex-openai") !== null,
       "the focus lifted one more wire onto the stage");
-    // A wire's main line is its glow, its core line, and the slices of the
-    // pulse the frame drew before the next core line: everything from the wire's
-    // own start to its next pulse's core. The comparison is on this wire's own
-    // main line — never on a stage-level list — so an empty set on either side
-    // is an error rather than a match. The secondary pulse is brightness-gated
-    // (a dimmed wire can drop it under the opacity floor), so only the main line
-    // is compared.
-    const mainSlices = (w) => {
-      const out = [];
-      let cores = 0;
-      for (const p of w.all) {
-        out.push(p);
-        if (p.width === 1.25 && ++cores === 2) break; // the next pulse's core line
-      }
-      return out;
-    };
-    const geometry = (p) => p.map((x) => [x.width, x.ops]);
+    // A wire's filaments are its spark geometry: everything painted between its
+    // glow node and the next wire's glow node. The comparison is on this wire's
+    // own filaments — never on a stage-level list — so an empty set on either
+    // side is an error rather than a match. Sparks past their travel window draw
+    // no filament, so only the sparks in motion are compared; what must not move
+    // is the phase identity that places them.
+    const geometry = (w) => w.slices.map((p) => p.ops);
     for (const [a, k] of [["claude", "anthropic"], ["pi", "anyrouter"]]) {
       const beforeW = wireDrawing(beforePaint, beforeTree, a, k);
       const afterW = wireDrawing(afterPaint, afterTree, a, k);
-      // Both sides must be the same non-empty main line before anything is
+      // Both sides must be the same non-empty filament set before anything is
       // compared: two empty arrays would agree for the wrong reason.
-      const beforeMain = mainSlices(beforeW), afterMain = mainSlices(afterW);
-      assert.ok(beforeMain.length > 0,
-        `${a} -> ${k} drew its main pulse's slices before the focus`);
-      assert.ok(afterMain.length > 0,
-        `${a} -> ${k} still drew its main pulse's slices after the focus`);
-      assert.equal(afterMain.length, beforeMain.length,
-        `${a} -> ${k} drew the same number of main-pulse slices before and after`);
-      // The 1.8-wide taper is where along the wire the pulse sits, so it must be
-      // present on both sides: a re-phased pulse would draw it somewhere else.
-      const taper = (list) => list.filter((p) => p.width === 1.8);
-      assert.ok(taper(beforeMain).length > 0 && taper(afterMain).length > 0,
-        `${a} -> ${k} drew its main pulse's 1.8 taper on both sides`);
-      assert.deepEqual(geometry(afterMain), geometry(beforeMain),
-        `${a} -> ${k} keeps its pulse phase across the focus that reordered the stage`);
+      const beforeFil = geometry(beforeW), afterFil = geometry(afterW);
+      assert.ok(beforeFil.length > 0,
+        `${a} -> ${k} drew its sparks' filaments before the focus`);
+      assert.ok(afterFil.length > 0,
+        `${a} -> ${k} still drew its sparks' filaments after the focus`);
+      assert.equal(afterFil.length, beforeFil.length,
+        `${a} -> ${k} drew the same number of filaments before and after`);
+      // The filament geometry is where along the wire each spark sits, so it must
+      // be identical on both sides: a re-phased spark would draw somewhere else.
+      assert.deepEqual(afterFil, beforeFil,
+        `${a} -> ${k} keeps its spark phase across the focus that reordered the stage`);
       assert.ok(paintAlpha(afterW.core.color) < paintAlpha(beforeW.core.color),
-        `${a} -> ${k} is dimmed while another agent is focused, as the beam rule says`);
+        `${a} -> ${k} is dimmed while another agent is focused, as the wire rule says`);
     }
   } finally {
     Date.now = realNow;
@@ -5735,16 +5708,21 @@ test("stream stops repainting a focus that has nothing to draw; minimal and magp
   o.routes.set(1, { id: 1, agent: "claude", model: "m", done: true, status: 200, tries: [{ id: "anthropic", name: "a", done: true, status: 200 }] });
   o.lastSecTick = Date.now() + 5000;
 
-  // Stream: focusing the seat that owns that history keeps frames coming,
-  // because the wire it lifted is drawn as a beam. The frame runs for real
-  // first — that is what publishes which wires Stream has on stage — and the
-  // tick then reads that answer instead of rebuilding the wire list itself.
+  // Stream: focusing the seat that owns that history brightens its track once —
+  // through the hover notify's immediate repaint — and never feeds the frame
+  // loop. needsFrameLoop() stays false, so a tick repaints nothing: the 30 FPS
+  // idle spin a focused history wire used to cause is gone.
   o.stageStyle = "stream";
   o.hoveredAcct = "anthropic";
-  o.render(m.cx);
+  const litTree = o.render(m.cx);
+  assert.equal(o.needsFrameLoop(), false,
+    "a focus over finished history alone never earns a frame loop");
+  const litCore = wireDrawing(paintedWires(litTree), litTree, "claude", "anthropic").core;
+  assert.ok(litCore && Math.abs(paintAlpha(litCore.color) - 0.55) < 1.5 / 255,
+    "the focused historical track brightens to 0.55 on the immediate repaint");
   const streamBefore = m.cx.redraws;
   o.onFrameTick(m.cx);
-  assert.equal(m.cx.redraws, streamBefore + 1, "stream repaints while a focused historical wire is drawn as a beam");
+  assert.equal(m.cx.redraws, streamBefore, "stream stays still for a focus with nothing in flight");
 
   // Focusing an agent with no route on stage at all: nothing to draw, so the
   // idle stage stays still instead of repainting an empty sky forever.
@@ -5811,9 +5789,10 @@ test("an offline stage with a live unfinished route paints nothing for three fra
 
   // The clock is pinned so the three frames below are three real frame ticks at
   // the same instant, not three different animation phases that could each
-  // decide something new.
+  // decide something new. The pin sits 600ms into the wire's 2400ms waiting
+  // period, so its one spark is mid-travel and the online frame really draws.
   const realNow = Date.now;
-  const FIXED = 1_700_000_000_000;
+  const FIXED = 1_700_000_000_000 + 600;
   Date.now = () => FIXED;
   o.lastSecTick = FIXED;
   try {
@@ -5824,7 +5803,7 @@ test("an offline stage with a live unfinished route paints nothing for three fra
     assert.notEqual(find(onlineTree, "stage-card"), null, "the online stage mounts the stage card");
     const onlineWire = wireDrawing(paintedWires(onlineTree), onlineTree, "claude", "anthropic");
     assert.ok(onlineWire.drawn, "the live unfinished route is drawn while the gateway answers");
-    assert.ok(onlineWire.slices.length > 0, "and it is drawn as a beam, not a plain line");
+    assert.ok(onlineWire.slices.length > 0, "and its spark draws a filament, not just a track");
     assert.ok(wireBuilds > 0, "the connected frame really builds the wire list it draws");
     const buildsOnline = wireBuilds;
 
@@ -5879,7 +5858,7 @@ test("an offline stage with a live unfinished route paints nothing for three fra
     assert.ok(wireBuilds > buildsOffline, "the reconnected frame builds the wire list again");
     const backWire = wireDrawing(paintedWires(backTree), backTree, "claude", "anthropic");
     assert.ok(backWire.drawn, "the live unfinished route is drawn again after the reconnect");
-    assert.ok(backWire.slices.length > 0, "and it is a beam again, not a plain line");
+    assert.ok(backWire.slices.length > 0, "and its spark draws a filament again");
     // The reconnect re-arms the loop through the registered 500ms heartbeat, and
     // the rebuilt (not canceled) 33ms callback must then drive a real repaint.
     const heartbeatEntry = m.cx.timers.find((t) => t.ms === 500);
@@ -5894,6 +5873,162 @@ test("an offline stage with a live unfinished route paints nothing for three fra
     backTimerEntry.fn(m.cx);
     assert.equal(m.cx.redraws, redrawsBack + 1,
       "the reconnected stage's rebuilt frame timer still drives a repaint");
+  } finally {
+    Date.now = realNow;
+  }
+});
+
+test("stream spark counts follow the wire stage and downgrade under high concurrency", async () => {
+  const m = await loadMod();
+  const o = m.make({ loaded: true, offline: "", size: { width: 500, height: 600 } });
+  o.stageStyle = "stream";
+  const s = streamStage();
+  o.agents = s.agents;
+  o.accounts = s.accounts;
+  // One wire per stage semantics, read straight off the route's own fields —
+  // the same phases the request list shows: bytes flowing, mid-reasoning, or
+  // open with nothing yet.
+  o.routes.set(1, { id: 1, agent: "claude", model: "m", done: false, estTok: 100, tries: [{ id: "anthropic", name: "a", done: false }] });
+  o.routes.set(2, { id: 2, agent: "codex", model: "m", done: false, firstReasoning: 900, bytes: 512, estTok: 16, tries: [{ id: "openai", name: "c", done: false }] });
+  o.routes.set(3, { id: 3, agent: "pi", model: "m", done: false, tries: [{ id: "anyrouter", name: "b", done: false }] });
+
+  const stageOf = (agent, key) =>
+    o.stageWires().find((w) => w.agent === agent && w.key === key)?.stage;
+  assert.equal(stageOf("claude", "anthropic"), "streaming");
+  assert.equal(stageOf("codex", "openai"), "thinking");
+  assert.equal(stageOf("pi", "anyrouter"), "waiting");
+
+  const realNow = Date.now;
+  try {
+    // Sample a full 2.4s window at 10ms steps — both periods (1600ms
+    // streaming, 2400ms thinking/waiting) come back around — and keep the
+    // busiest instant per wire: streaming carries three sparks, thinking two,
+    // waiting one. A spark past its travel window draws no filament, so only
+    // the busiest instant proves the stage's spark budget.
+    const maxFil = new Map([
+      ["claude|anthropic", 0], ["codex|openai", 0], ["pi|anyrouter", 0],
+    ]);
+    for (let k = 0; k < 240; k++) {
+      Date.now = () => 1_700_000_000_000 + k * 10;
+      const tree = o.render(m.cx);
+      const paint = paintedWires(tree);
+      for (const [a, key] of [["claude", "anthropic"], ["codex", "openai"], ["pi", "anyrouter"]]) {
+        maxFil.set(`${a}|${key}`, Math.max(maxFil.get(`${a}|${key}`),
+          wireDrawing(paint, tree, a, key).slices.length));
+      }
+    }
+    assert.equal(maxFil.get("claude|anthropic"), 3, "the streaming wire carries three sparks at its busiest");
+    assert.equal(maxFil.get("codex|openai"), 2, "the thinking wire carries two sparks at its busiest");
+    assert.equal(maxFil.get("pi|anyrouter"), 1, "the waiting wire carries one spark");
+
+    // A clock rewind (negative animNow) must wrap the phase back into
+    // [0, period): a raw JS `%` keeps the dividend's sign, so every spark
+    // would sit at u < 0 and vanish. One full negative period at 10ms steps
+    // still reaches each wire's busiest instant, and no particle geometry
+    // goes non-finite along the way.
+    const negFil = new Map([
+      ["claude|anthropic", 0], ["codex|openai", 0], ["pi|anyrouter", 0],
+    ]);
+    let nanPainted = false;
+    let coordsChecked = 0;
+    for (let k = 0; k < 250; k++) {
+      Date.now = () => -2500 + k * 10;
+      const tree = o.render(m.cx);
+      const paint = paintedWires(tree);
+      for (const [a, key] of [["claude", "anthropic"], ["codex", "openai"], ["pi", "anyrouter"]]) {
+        const d = wireDrawing(paint, tree, a, key);
+        negFil.set(`${a}|${key}`, Math.max(negFil.get(`${a}|${key}`), d.slices.length));
+        for (const sl of d.slices) {
+          for (const op of sl.ops) {
+            for (const n of op.slice(1)) {
+              coordsChecked++;
+              if (typeof n === "number" && !Number.isFinite(n)) nanPainted = true;
+            }
+          }
+        }
+      }
+    }
+    assert.ok(coordsChecked > 0, "the rewound-clock sweep inspected a non-zero number of particle coordinates");
+    assert.equal(nanPainted, false, "a rewound clock paints no non-finite particle geometry");
+    assert.equal(negFil.get("claude|anthropic"), 3, "the streaming wire still carries three sparks after the rewind");
+    assert.equal(negFil.get("codex|openai"), 2, "the thinking wire still carries two after the rewind");
+    assert.equal(negFil.get("pi|anyrouter"), 1, "and the waiting wire one after the rewind");
+
+    // High-concurrency downgrade: five live streaming wires already cross the
+    // four-wire line, so each carries at most two sparks; nine cross eight and
+    // carry at most one. The stage caps (4 agents, 6 accounts) still hold.
+    const crowd = (pairs) => {
+      const inst = m.make({ loaded: true, offline: "", size: { width: 500, height: 600 } });
+      inst.stageStyle = "stream";
+      const agentIds = [...new Set(pairs.map(([a]) => a))];
+      const acctKeys = [...new Set(pairs.map(([, k]) => k))];
+      inst.agents = agentIds.map((id) => ({ id, color: "#5e95d7" }));
+      inst.accounts = acctKeys.map((key) => ({ key, name: key, model: "m" }));
+      pairs.forEach(([a, k], i) => inst.routes.set(i + 1, {
+        id: i + 1, agent: a, model: "m", done: false, estTok: 100,
+        tries: [{ id: k, name: k, done: false }],
+      }));
+      let maxPerWire = 0;
+      for (let k = 0; k < 24; k++) {
+        Date.now = () => 1_700_000_000_000 + 600 + k * 100;
+        const tree = inst.render(m.cx);
+        const paint = paintedWires(tree);
+        for (const w of inst.stageWires()) {
+          if (!w.live) continue;
+          maxPerWire = Math.max(maxPerWire, wireDrawing(paint, tree, w.agent, w.key).slices.length);
+        }
+      }
+      return maxPerWire;
+    };
+    const five = crowd([["claude", "anthropic"], ["claude", "openai"],
+      ["codex", "anthropic"], ["codex", "openai"], ["pi", "anthropic"]]);
+    assert.ok(five >= 1 && five <= 2,
+      `five live wires downgrade each wire to at most two sparks (got ${five})`);
+    const nine = crowd([["claude", "anthropic"], ["claude", "openai"], ["claude", "anyrouter"],
+      ["codex", "anthropic"], ["codex", "openai"], ["codex", "anyrouter"],
+      ["pi", "anthropic"], ["pi", "openai"], ["pi", "anyrouter"]]);
+    assert.ok(nine >= 1 && nine <= 1,
+      `nine live wires downgrade each wire to a single spark (got ${nine})`);
+  } finally {
+    Date.now = realNow;
+  }
+});
+
+test("stream keeps a bright white kernel in the spark head under the light theme", async () => {
+  const m = await loadMod({ theme: { surface: "#ffffff", canvas: "#f8fafc", foreground: "#111827" } });
+  const o = m.make({ loaded: true, offline: "", size: { width: 500, height: 600 } });
+  o.stageStyle = "stream";
+  o.agents = [{ id: "claude", color: "#d97757" }];
+  o.accounts = [{ key: "anthropic", name: "Anthropic", model: "claude-sonnet-4" }];
+  o.routes.set(1, { id: 1, agent: "claude", model: "m", done: false, estTok: 100, tries: [{ id: "anthropic", name: "a", done: false }] });
+
+  const realNow = Date.now;
+  // u = 0.3 puts the primary spark mid-travel with its envelope saturated
+  // (env = 1), so the head's alphas are the product's own constants.
+  const FIXED = 1_700_000_000_000 + 480;
+  Date.now = () => FIXED;
+  try {
+    const tree = o.render(m.cx);
+    const frame = wireFrame(tree, "claude", "anthropic");
+    const heads = headCores(frame);
+    assert.ok(heads.length > 0, "the streaming wire drew a spark head");
+    // The light theme's kernel: a 1.8px pure-white dot at 0.92 alpha — the
+    // highest-contrast layer of the head, kept bright where a dark theme
+    // would spend its contrast on a bigger coloured core.
+    const kernel = heads.find((it) => Number(it.node.args?.size) === 1.8);
+    assert.ok(kernel, "the light-theme head carries a 1.8px white kernel");
+    assert.ok(Math.abs(dotAlpha(kernel) - 0.92) < 1.5 / 255,
+      `the white kernel stays bright at 0.92 alpha (got ${dotAlpha(kernel).toFixed(4)})`);
+    // Its contrast against the layers around it: the coloured outer core is
+    // dimmer than the kernel, and the soft head glow dimmer still.
+    const outer = frame.find((it) => it.kind === "dot" && Number(it.node.args?.size) === 3.8);
+    assert.ok(outer && !/^#ffffff/i.test(String(outer.bg)), "the 3.8px outer core is coloured, not white");
+    assert.ok(dotAlpha(kernel) > dotAlpha(outer),
+      `the kernel outshines the coloured outer core (${dotAlpha(kernel).toFixed(4)} > ${dotAlpha(outer).toFixed(4)})`);
+    const glowDot = frame.find((it) => it.kind === "dot" && Number(it.node.args?.size) === 8.4);
+    assert.ok(glowDot, "the primary spark's 8.4px soft glow is drawn");
+    assert.ok(dotAlpha(kernel) > dotAlpha(glowDot),
+      `the kernel outshines the soft head glow (${dotAlpha(kernel).toFixed(4)} > ${dotAlpha(glowDot).toFixed(4)})`);
   } finally {
     Date.now = realNow;
   }
@@ -7318,12 +7453,15 @@ test("StageView retained entity stays synchronized across hover-clear, hidden re
   assert.equal(o.viewportHeight(), 480);
   zoom = 1;
 
-  // Steady 30 FPS stream tick updates retained StageView only.
+  // A focus over finished history alone earns no frames: the tick repaints
+  // nothing and the loop stops instead of spinning at 30 FPS. The retained
+  // StageView keeps the lit track renderRoot already painted.
   const frameTimer = m.cx.timers.find((t) => t.ms === 33);
   const rootBefore = rootRedraws, entBefore = entRedraws;
   frameTimer.fn(m.cx);
-  assert.equal(entRedraws, entBefore + 1);
+  assert.equal(entRedraws, entBefore, "a history-only focus repaints nothing on the tick");
   assert.equal(rootRedraws, rootBefore);
+  assert.equal(o.needsFrameLoop(), false, "and never earns a frame loop");
 
   // 1. openAgentMenu clears hover state in retained StageView tree immediately.
   o.hoveredAgent = "codex";
@@ -9182,6 +9320,10 @@ test("pack 1 perf regressions: rgba quantization, stable recompute/geo/doneRowMo
   let flatCalls = 0;
   const origFlat = o.flat.bind(o);
   o.flat = (...args) => { flatCalls += 1; return origFlat(...args); };
+  // A live wire on codex -> openai: only a moving wire flattens its polyline,
+  // so finished history alone would leave _flatCache untouched and the reuse
+  // below could never be observed.
+  o.routes.set(3, { id: 3, agent: "codex", model: "gpt-5", done: false, tries: [{ id: "openai", name: "OpenAI", done: false }] });
   o.hoveredAgent = "codex";
   o.render(m.cx);
   const flatAfterRender = flatCalls;
@@ -10799,12 +10941,17 @@ test("StageView error boundary and stream frame timer bind to root Routing via _
   o._stageEntity._mounted = true;
   const stageTree = runAs("StageView", () => o._stageEntity.view.render(stageDynamicCx));
 
-  // 1. Hovering agent pill in stream mode restarts frame timer owned by Routing, not StageView
+  // 1. Hovering agent pill in stream mode repaints once through the stage notify
+  //    and never spins a frame loop; a real motion source (a flight starting)
+  //    still binds the frame timer to root Routing, not StageView.
   runAs("StageView", () => {
     find(stageTree, "agent-pill-codex").__node.args.on_hover(true, stageDynamicCx);
   });
+  assert.equal(o._frameTimerActive, false, "a hover alone does not restart the frame timer");
+  o.routes.set(1, { id: 1, agent: "codex", model: "gpt-5", done: false, tries: [{ id: "openai", name: "OpenAI", done: false }] });
+  runAs("StageView", () => o.start(o.routes.get(1)));
   assert.equal(o._frameTimerActive, true);
-  assert.deepEqual(everyOwners, ["Routing"], "ensureFrameTimer from StageView binds to root Routing view");
+  assert.deepEqual(everyOwners, ["Routing"], "ensureFrameTimer from the stage binds to root Routing view");
 
   // 2. StageView render throw schedules 2-arg retry timer via _rootCx and renders Routing error boundary
   afterOwners.length = 0;

@@ -651,7 +651,6 @@ export const gatewayMethods = {
     this.statusFilter = null;
     this._wirePhase?.clear?.();
     this._wirePhaseCursor = 0;
-    this._streamFocusFlow = false;
     this.resetBrandZone();
     this.routes.clear();
     this.flights.clear();

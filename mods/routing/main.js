@@ -370,7 +370,6 @@ export default class Routing extends View {
     this._quotaModelCache = null;
     this._wirePhase = new Map();
     this._wirePhaseCursor = 0;
-    this._streamFocusFlow = false;
     /** @type {any} */
     this._frameTimer = null;
     this._frameTimerActive = false;
@@ -478,7 +477,9 @@ export default class Routing extends View {
     for (const r of this.routes.values()) {
       if (!r.done) return true;
     }
-    if (this.stageStyle === "stream" && this._streamFocusFlow) return true;
+    // A focus alone never feeds the loop: stream draws a lifted history wire
+    // as a static lit track, repainted once by the hover/click notify. Only
+    // real motion (flights, unfinished routes, shakes, ticks) earns frames.
     return false;
   }
 
@@ -938,9 +939,7 @@ export default class Routing extends View {
     let inFlightAny = false;
     for (const r of this.routes.values()) { if (!r.done) { inFlightAny = true; break; } }
     const stageMounted = !this.offline;
-    const needsFlow = this.stageStyle === "stream"
-      ? (inFlightAny || this._streamFocusFlow)
-      : (inFlightAny && this.stageStyle !== "minimal");
+    const needsFlow = inFlightAny && this.stageStyle !== "minimal";
     let needsFly = false;
     if (this.stageStyle !== "minimal") {
       for (const f of this.flights.values()) { if (f.state === "fly") { needsFly = true; break; } }

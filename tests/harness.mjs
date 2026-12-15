@@ -127,28 +127,31 @@ function fresh(label, args, seed) {
 }
 
 // A PathBuilder that writes down what it was asked to draw: the stroke width
-// and every move/line/bezier segment's coordinates, so a test can assert the
-// geometry of what a frame painted — and how many builders a frame spent.
+// (null for a fill), and every move/line/bezier/close segment's coordinates,
+// so a test can assert the geometry of what a frame painted — and how many
+// builders a frame spent.
 function pathBuilderFactory(paths) {
+  const builderFor = (rec) => new Proxy(function () {}, {
+    get(_t2, k2) {
+      if (typeof k2 === "symbol") return undefined;
+      if (["move_to", "line_to", "cubic_bezier_to"].includes(k2)) {
+        return (...coords) => { rec.ops.push([k2, ...coords]); return builderFor(rec); };
+      }
+      if (k2 === "close") return () => { rec.ops.push(["close"]); return builderFor(rec); };
+      if (k2 === "build") return () => ({ __path: rec });
+      return () => builderFor(rec); // style methods draw no geometry
+    },
+  });
   return new Proxy(function () {}, {
     get(_t, k) {
       if (k === Symbol.toPrimitive) return () => "[PathBuilder]";
       if (typeof k === "symbol") return undefined;
-      if (k === "stroke") {
-        return (width) => {
-          const rec = { width, ops: [] };
+      if (k === "stroke" || k === "fill") {
+        return (...args) => {
+          const rec = k === "stroke" ? { width: args[0], fill: false, ops: [] }
+            : { width: null, fill: true, ops: [] };
           paths.push(rec);
-          const builder = new Proxy(function () {}, {
-            get(_t2, k2) {
-              if (typeof k2 === "symbol") return undefined;
-              if (["move_to", "line_to", "cubic_bezier_to"].includes(k2)) {
-                return (...coords) => { rec.ops.push([k2, ...coords]); return builder; };
-              }
-              if (k2 === "build") return () => ({ __path: rec });
-              return () => builder; // style methods draw no geometry
-            },
-          });
-          return builder;
+          return builderFor(rec);
         };
       }
       return () => pathBuilderFactory(paths); // never reached by the mod today
@@ -466,10 +469,10 @@ export async function loadMod({ source, files, home, exec, hc: hcFn, writeTextFi
   const st = store ?? storage();
   const shared = new Map();
   const id = `m${++seq}`;
-  // pathBuilds: one entry per PathBuilder.stroke(width) the mod starts,
-  // recording the width and the move/line/bezier geometry — what a frame
-  // spent on building curves. window.paint_path keeps its own recording on
-  // each rendered node (paintPath/paintColor).
+  // pathBuilds: one entry per PathBuilder.stroke(width)/fill() the mod starts,
+  // recording the width (null for a fill) and the move/line/bezier/close
+  // geometry — what a frame spent on building curves. window.paint_path keeps
+  // its own recording on each rendered node (paintPath/paintColor).
   const pathBuilds = [];
   const windowStandIn = recorder("window");
   const windowProxy = new Proxy(function () {}, {
