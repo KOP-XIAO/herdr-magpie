@@ -1623,7 +1623,7 @@ test("cross-platform archive whitelist, layouts dev-artifact exclusion, Windows 
   // 1. Unix install.sh and updater.js reject FIFO, backslash, drive-letter, and corrupt archives before touching home.
   for (const [label, dir, rx] of [
     ["FIFO", syntheticRelease("9.9.9", [{ name: "herdr-magpie-9.9.9/evil.fifo", type: "6" }]), /unsafe entry/],
-    ["backslash", syntheticRelease("9.9.9", [{ name: "herdr-magpie-9.9.9\\evil.js", type: "0", body: "x" }]), /unsafe entry/],
+    ["backslash", syntheticRelease("9.9.9", [{ name: "herdr-magpie-9.9.9\\..\\..\\evil.js", type: "0", body: "x" }]), /unsafe entry/],
     ["drive-letter", syntheticRelease("9.9.9", [{ name: "C:/evil.js", type: "0", body: "x" }]), /unsafe entry/],
     ["corrupt-tar", syntheticRelease("9.9.9", [], Buffer.from("not-a-gzip-archive")), /./],
   ]) {
