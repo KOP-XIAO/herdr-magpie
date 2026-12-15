@@ -526,6 +526,25 @@ export function createLocalGateway() {
   return { id: "local", kind: "local", name: "Localhost", remote: /** @type {string | null} */ (null), baseUrl: DEFAULT_BASE_URL, explicitBaseUrl: false };
 }
 
+/**
+ * Validate and normalize an optional Gateway API key (Bearer token).
+ * Empty/blank strings clear the key cleanly; strips an optional leading `Bearer `.
+ * @param {unknown} raw
+ * @returns {{ ok: boolean, key: string, error: string }}
+ */
+export function normalizeGatewayApiKey(raw) {
+  if (raw === undefined || raw === null) return { ok: true, key: "", error: "" };
+  if (typeof raw !== "string") return { ok: false, key: "", error: "Gateway key must be text." };
+  let s = raw.trim();
+  if (/^bearer\s+/i.test(s)) s = s.replace(/^bearer\s+/i, "").trim();
+  if (!s) return { ok: true, key: "", error: "" };
+  if (s.length > 512) return { ok: false, key: "", error: "Gateway key is too long." };
+  if (/[\x00-\x20\x7f]/.test(s)) {
+    return { ok: false, key: "", error: "Gateway key cannot contain spaces or control characters." };
+  }
+  return { ok: true, key: s, error: "" };
+}
+
 /** @param {unknown} baseUrl */
 export function nonLoopbackGatewayHost(baseUrl) {
   const p = parseDirectGatewayUrl(baseUrl);
@@ -631,6 +650,8 @@ function normalizeGatewayArrayEntry(item, seenIds, allocId) {
     }
     return { skip: true, invalid: false, gw: null };
   }
+  const kv = normalizeGatewayApiKey(item.apiKey);
+  if (!kv.ok) return { skip: true, invalid: true, gw: null };
   const rawName = typeof item.name === "string" ? item.name.trim().slice(0, 64) : "";
   if (item.kind === "remote" || (!item.kind && hasItemRemote)) {
     const hv = validateHerdrHost(item.remote);
@@ -650,13 +671,13 @@ function normalizeGatewayArrayEntry(item, seenIds, allocId) {
         const uv = parseDirectGatewayUrl(baseUrl);
         const id = isSafeGatewayId(item.id) && !seenIds.has(item.id) ? item.id : allocId("url", `${uv.host}-${uv.port || uv.scheme}`);
         seenIds.add(id);
-        return { skip: false, invalid: false, gw: { id, kind: "url", name: customName, remote: null, baseUrl: uv.baseUrl, explicitBaseUrl: true } };
+        return { skip: false, invalid: false, gw: { id, kind: "url", name: customName, remote: null, baseUrl: uv.baseUrl, explicitBaseUrl: true, ...(kv.key ? { apiKey: kv.key } : {}) } };
       }
       return { skip: true, invalid: false, gw: null };
     }
     const id = isSafeGatewayId(item.id) && !seenIds.has(item.id) ? item.id : allocId("remote", hv.host);
     seenIds.add(id);
-    return { skip: false, invalid: false, gw: { id, kind: "remote", name: customName, remote: hv.host, baseUrl, explicitBaseUrl } };
+    return { skip: false, invalid: false, gw: { id, kind: "remote", name: customName, remote: hv.host, baseUrl, explicitBaseUrl, ...(kv.key ? { apiKey: kv.key } : {}) } };
   }
   if (item.kind === "url" || (!item.kind && item.baseUrl !== undefined && item.baseUrl !== null)) {
     if (hasItemRemote) return { skip: true, invalid: true, gw: null };
@@ -665,7 +686,7 @@ function normalizeGatewayArrayEntry(item, seenIds, allocId) {
     if (uv.isDefaultLocal) return { skip: true, invalid: false, gw: null };
     const id = isSafeGatewayId(item.id) && !seenIds.has(item.id) ? item.id : allocId("url", `${uv.host}-${uv.port || uv.scheme}`);
     seenIds.add(id);
-    return { skip: false, invalid: false, gw: { id, kind: "url", name: rawName, remote: null, baseUrl: uv.baseUrl, explicitBaseUrl: true } };
+    return { skip: false, invalid: false, gw: { id, kind: "url", name: rawName, remote: null, baseUrl: uv.baseUrl, explicitBaseUrl: true, ...(kv.key ? { apiKey: kv.key } : {}) } };
   }
   return { skip: true, invalid: true, gw: null };
 }
@@ -930,8 +951,9 @@ function redactEscapedJsonValues(str) {
 /**
  * @param {unknown} raw
  * @param {unknown} [extraHost]
+ * @param {unknown} [extraSecret]
  */
-export function redactDiagnosticText(raw, extraHost = "") {
+export function redactDiagnosticText(raw, extraHost = "", extraSecret = null) {
   let out = String(raw ?? "");
   if (out.includes("://")) {
     out = out.replace(/(:\/\/)[^/\s?#"'<>),;]+@/g, "$1***@");
@@ -1044,6 +1066,12 @@ export function redactDiagnosticText(raw, extraHost = "") {
         out = out.replace(hostRedactRe(pattern), (full, hit) => (hit ? "[redacted-host]" : full));
       }
     }
+  }
+  const secrets = Array.isArray(extraSecret) ? extraSecret : (extraSecret ? [extraSecret] : []);
+  for (const sec of secrets) {
+    const rawSec = String(sec ?? "").trim();
+    if (rawSec.length < 4) continue;
+    out = out.split(rawSec).join("[redacted]");
   }
   return out;
 }
@@ -1649,6 +1677,31 @@ export const parseAgentModels = (stdout) => {
 };
 
 /**
+ * Parse `magpie profiles` CLI output into `[{ name, active, summary }]`.
+ * @param {any} stdout
+ */
+export const parseMagpieProfiles = (stdout) => {
+  const out = [];
+  const seen = new Set();
+  for (const raw of stripAnsi(stdout).split(/\r?\n/)) {
+    if (!raw || /^\s*$/.test(raw)) continue;
+    const trimmed = raw.trim();
+    if (/^(?:magpie:|no\s+profiles?\b|profiles?\s*:)/i.test(trimmed)) continue;
+    const m = /^\s*(\*\s+)?([^\s:]+)(?:\s{2,}(.+))?$/.exec(raw);
+    if (!m) continue;
+    const name = m[2];
+    if (!name || seen.has(name)) continue;
+    seen.add(name);
+    out.push({
+      name,
+      active: Boolean(m[1]),
+      summary: (m[3] || "").trim(),
+    });
+  }
+  return out;
+};
+
+/**
  * @param {any} r
  * @param {boolean} [isLight]
  */
@@ -1660,9 +1713,10 @@ export const computeTimingPhases = (r, isLight = false) => {
   const netObj = tr?.net;
   const tlsAndConn = netObj ? ((netObj.pool || ((netObj.dns || 0) + (netObj.connect || 0) + (netObj.tls || 0))) + (netObj.send || 0) + (netObj.wait || 0)) : 0;
   let net = Math.max(0, Math.round(tlsAndConn));
+  // Only derive Think duration from real reasoning-to-text timestamps: `r.reasoning` is a token count, never ms.
   let think = (r.firstReasoning != null && r.firstText != null && r.firstText > r.firstReasoning)
     ? Math.round(r.firstText - r.firstReasoning)
-    : Math.max(0, Math.round(r.reasoning || 0));
+    : 0;
   let stream = r.flow > 0 ? Math.round(r.flow) : 0;
   if (!net && !think && !stream && r.ttft != null) {
     net = Math.max(0, Math.round(r.ttft - mask));
@@ -2079,7 +2133,28 @@ export function matchesRouteTag(r, tag) {
   if (ns === "masked") {
     return Number(r?.masked?.n || 0) > 0;
   }
+  if (ns === "folder") {
+    const f = String(r?.folder || "").trim().toLowerCase();
+    return Boolean(f) && f === val;
+  }
+  if (ns === "routing") {
+    const rt = String(r?.group?.routing || "").trim().toLowerCase();
+    return Boolean(rt) && rt === val;
+  }
   return true;
+}
+
+/**
+ * Compact workspace folder badge label (keeps at most the trailing 2 path segments).
+ * @param {any} folder
+ * @returns {string}
+ */
+export function routeFolderLabel(folder) {
+  const norm = String(folder || "").trim().replace(/\\+/g, "/").replace(/\/+$/, "");
+  if (!norm) return "";
+  const segs = norm.split("/").filter(Boolean);
+  if (!segs.length) return norm;
+  return segs.length >= 2 ? `${segs[segs.length - 2]}/${segs[segs.length - 1]}` : segs[0];
 }
 
 /**
@@ -2120,6 +2195,8 @@ export function formatRouteTagLabel(tag) {
   if (ns === "effort") return `effort ${val}`;
   if (ns === "tier") return val === "fast" ? "Fast" : val;
   if (ns === "masked") return "masked";
+  if (ns === "folder") return routeFolderLabel(raw.slice(idx + 1).trim()) || val;
+  if (ns === "routing") return `route ${val}`;
   return "";
 }
 
@@ -2157,6 +2234,23 @@ export function toksPerSValue(r) {
   const tail = ms - ttft;
   const gen = tail >= 500 && tail >= ms * 0.25 ? tail : ms;
   return `${Math.max(1, Math.round(out / (gen / 1000)))} tok/s`;
+}
+
+/** @param {any} r */
+export function routeUsageTotals(r) {
+  let input = 0, output = 0, reasoning = 0, cacheRead = 0, cacheWrite = 0;
+  for (const u of r?.usage || []) {
+    if (!u || typeof u !== "object") continue;
+    if (Number.isFinite(u.in) && u.in > 0) input += u.in;
+    if (Number.isFinite(u.out) && u.out > 0) output += u.out;
+    if (Number.isFinite(u.reasoning) && u.reasoning > 0) reasoning += u.reasoning;
+    if (Number.isFinite(u.cache_read) && u.cache_read > 0) cacheRead += u.cache_read;
+    if (Number.isFinite(u.cache_write) && u.cache_write > 0) cacheWrite += u.cache_write;
+  }
+  if (!input && Number.isFinite(r?.in) && r.in > 0) input = r.in;
+  if (!output && Number.isFinite(r?.out) && r.out > 0) output = r.out;
+  if (!reasoning && Number.isFinite(r?.reasoning) && r.reasoning > 0) reasoning = r.reasoning;
+  return { input, output, reasoning, cacheRead, cacheWrite };
 }
 
 /** @param {any} r */
@@ -2301,11 +2395,22 @@ export function planTierSpec(plan, light = false) {
   if (/^api(\b|\s)/.test(lc)) {
     return { label, corner: "API", tier: "api", isBasic: false, bold: false, color: light ? "#475569" : "#cbd5e1", ...box };
   }
+  // Basic/non-premium tiers stay visually quiet (neutral muted ink + softer box)
+  // while still providing a compact uppercase corner tag for known or short plans
+  // (e.g. "Free plan" -> "FREE", "Go" -> "GO", "Student" -> "EDU", "Trial" -> "TRIAL").
+  // Longer/unrecognized custom plans leave `corner` empty so narrow pills never overflow.
+  const core = lc.replace(/\s+(?:plan|tier)$/, "").trim();
+  const corner = /\btrial\b/.test(lc) ? "TRIAL"
+    : /\bfree\b/.test(lc) ? "FREE"
+    : /\b(student|edu|education)\b/.test(lc) ? "EDU"
+    : /\bgo\b/.test(lc) ? "GO"
+    : /^(?=.*[a-z])[a-z0-9+]{2,5}$/.test(core) ? core.toUpperCase()
+    : "";
   // Basic tier ink is darkened/lightened for > 6:1 contrast on its own box
   // (#525866 on #f8f9fb light, #9ca3af on #1b1e25 dark).
   return light
-    ? { label, corner: "", tier: "basic", isBasic: true, bold: false, color: "#525866", bg: "#f8f9fb", border: "#e5e7ec", cornerBg: "#f8f9fb", cornerBorder: "#e5e7ec" }
-    : { label, corner: "", tier: "basic", isBasic: true, bold: false, color: "#9ca3af", bg: "#1b1e25", border: "#282c35", cornerBg: "#1b1e25", cornerBorder: "#282c35" };
+    ? { label, corner, tier: "basic", isBasic: true, bold: false, color: "#525866", bg: "#f8f9fb", border: "#e5e7ec", cornerBg: "#f8f9fb", cornerBorder: "#e5e7ec" }
+    : { label, corner, tier: "basic", isBasic: true, bold: false, color: "#9ca3af", bg: "#1b1e25", border: "#282c35", cornerBg: "#1b1e25", cornerBorder: "#282c35" };
 }
 
 /**
@@ -2384,6 +2489,20 @@ export function fmtIntCommas(n) {
 export function usageDayKey(dt = new Date()) {
   const d = dt instanceof Date ? dt : new Date();
   return `${d.getFullYear()}-${d.getMonth() + 1}-${d.getDate()}`;
+}
+
+const SHORT_MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+/**
+ * Pure QuickJS short month/day date formatter (`"Jan 2"`), or `""` for invalid dates.
+ * @param {any} iso
+ */
+export function fmtShortDate(iso) {
+  if (!iso) return "";
+  const ts = Date.parse(String(iso));
+  if (!Number.isFinite(ts)) return "";
+  const d = new Date(ts);
+  return `${SHORT_MONTHS[d.getMonth()]} ${d.getDate()}`;
 }
 
 /**

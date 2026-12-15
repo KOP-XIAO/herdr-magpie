@@ -9476,6 +9476,9 @@ test("pack 2 UX polish: agent ⋯ left-click opens menu, Add Gateway Tab/Shift+T
   o.setAddGatewayMode("url", m.cx);
   assert.equal(o._gwFocusedField, "url");
   sendKey("gw-url-input-wrap", { keystroke: "tab" });
+  assert.equal(o._gwFocusedField, "apiKey");
+  assert.equal(o._gwApiKeyInput.is_focused(), true);
+  sendKey("gw-apikey-input-wrap", { keystroke: "tab" });
   assert.equal(o._gwFocusedField, "name");
   sendKey("gw-name-input-wrap", { keystroke: "tab" });
   assert.equal(o._gwFocusedField, "url");

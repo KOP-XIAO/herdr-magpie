@@ -220,6 +220,10 @@ export default class Routing extends View {
     this.usagePeriod = "today";
     /** @type {Partial<Record<import("./utils.js").UsagePeriod, import("./utils.js").UsageSnapshot>>} */
     this.usageByPeriod = Object.create(null);
+    /** @type {Partial<Record<import("./utils.js").UsagePeriod, any>>} */
+    this.usageDetailByPeriod = Object.create(null);
+    this.usagePopoverOpen = false;
+    this.usagePopoverTab = "models";
     this.usageSupported = false;
     /** @type {Promise<import("./utils.js").UsageSnapshot | null> | null} */
     this.usageInFlight = null;
@@ -232,6 +236,16 @@ export default class Routing extends View {
     this.usageUnsupportedUntil = 0;
     this.quotaOpen = false;
     this.quotaBusy = false;
+    this._quotaActionBusy = "";
+    this._quotaRefreshUnsupported = false;
+    this._quotaHistoryUnsupported = false;
+    this._quotaHistoryInFlight = null;
+    this._quotaHistoryAt = 0;
+    this.quotaTrendByProv = null;
+    this._concurrency = null;
+    this._concurrencyAt = 0;
+    this._concurrencyInFlight = null;
+    this._concurrencyUnsupported = false;
     this.brandStage = "";
     this.brandHovered = new Set();
     this.brandFadeVisible = false;
@@ -275,11 +289,22 @@ export default class Routing extends View {
     this.statusFilter = null;
     /** @type {any} */
     this.agentMenu = null;
+    /** @type {import("gpui-base").InputState | null} */
+    this._agentSearchInput = null;
+    this._agentSearchQuery = "";
     /** @type {any[]} */
     this.gateways = [createLocalGateway()];
     this.activeGatewayId = "local";
+    this.gatewayApiKey = "";
+    this.gatewayServes = "";
     /** @type {boolean} */
     this.gatewayMenuOpen = false;
+    /** @type {any[]} */
+    this.profiles = [];
+    this.profileMenuOpen = false;
+    this.profileMenuLoading = false;
+    this.profileMenuBusy = "";
+    this.profileMenuError = "";
     /** @type {string | null} */
     this._pendingDeleteGatewayId = null;
     /** @type {boolean} */
@@ -301,6 +326,8 @@ export default class Routing extends View {
     this._gwUrlInput = null;
     /** @type {import("gpui-base").InputState | null} */
     this._gwNameInput = null;
+    /** @type {import("gpui-base").InputState | null} */
+    this._gwApiKeyInput = null;
     this._gwFocusedField = "";
     this._diskConfigCorrupt = false;
     this._diskConfigWriteSeq = 0;
@@ -620,6 +647,11 @@ export default class Routing extends View {
     this._agentMenuInflight?.clear();
     this.pollEpoch = (this.pollEpoch || 0) + 1;
     this.quotaPollEpoch = (this.quotaPollEpoch || 0) + 1;
+    this.usagePopoverOpen = false;
+    this.profileMenuOpen = false;
+    this._agentSearchQuery = "";
+    this._concurrencyInFlight = null;
+    this._quotaHistoryInFlight = null;
     this.resetUsage();
     this.stopFrameTimer();
     if (typeof this._idleTimer?.cancel === "function") {
@@ -644,6 +676,10 @@ export default class Routing extends View {
     this._gwUrlInput = null;
     try { (/** @type {any} */ (this._gwNameInput))?.release?.(); } catch (_) {}
     this._gwNameInput = null;
+    try { (/** @type {any} */ (this._gwApiKeyInput))?.release?.(); } catch (_) {}
+    this._gwApiKeyInput = null;
+    try { (/** @type {any} */ (this._agentSearchInput))?.release?.(); } catch (_) {}
+    this._agentSearchInput = null;
     this._gwFocusedField = "";
     try { (/** @type {any} */ (this.requestsScroll))?.release?.(); } catch (_) {}
     this.requestsScroll = null;
@@ -1351,10 +1387,16 @@ export default class Routing extends View {
 
   /** @param {any} cx */
   closeMenus(cx) {
-    const wasOpen = Boolean(this.agentMenu || this.gatewayMenuOpen || this.addGatewayOpen || this.brandStage);
+    const wasOpen = Boolean(this.agentMenu || this.gatewayMenuOpen || this.addGatewayOpen || this.profileMenuOpen || this.usagePopoverOpen || this.brandStage);
     this.agentMenuGen += 1;
     this.agentMenu = null;
+    this._agentSearchQuery = "";
+    try { this._agentSearchInput?.blur?.(); } catch (_) {}
+    try { this._agentSearchInput?.set_value?.("", cx); } catch (_) {}
     this.gatewayMenuOpen = false;
+    this.profileMenuOpen = false;
+    this.profileMenuError = "";
+    this.usagePopoverOpen = false;
     this._pendingDeleteGatewayId = null;
     this.addGatewayOpen = false;
     this.addGatewayError = "";
@@ -1698,7 +1740,7 @@ export default class Routing extends View {
       }
     }
     const filterLabelShown = (this.masked && filterLabel && !this.selectedAgent && !this.selectedAcct)
-      ? redactDisplayText(filterLabel, filterRedactHosts)
+      ? (String(this.selectedTag || "").startsWith("folder:") ? "folder" : redactDisplayText(filterLabel, filterRedactHosts))
       : filterLabel;
     const sourceOnlyFilter = !this.selectedAgent && !this.selectedAcct && !this.selectedTag && Boolean(this.selectedSource);
     const hasFilter = Boolean(filterLabel) || sourceOnlyFilter;
@@ -1809,6 +1851,17 @@ export default class Routing extends View {
     const retryNote = (this.totals.rerouted > 0 && panelW < 390) ? ` (${this.totals.rerouted} retried in session)` : "";
     const title = USAGE_PERIOD_DISPLAY[period].title;
     const tokens = u ? fmtUsageTok(u.totalTokens) : "…";
+    const toggleUsage = (_, cx2) => {
+      if (this.offline || this.masked) return;
+      cx2.stop_propagation?.();
+      const next = !this.usagePopoverOpen;
+      this.closeMenus(cx2);
+      this.usagePopoverOpen = next;
+      if (next && !this.usageDetailByPeriod?.[this.usagePeriod]) {
+        this.fetchUsage?.(cx2, this.usagePeriod, { force: true });
+      }
+      cx2.notify();
+    };
     const tip = u
       ? `${title}: ${fmtIntCommas(u.calls)} calls · ${tokens} tokens (In ${fmtUsageTok(u.input)} · Out ${fmtUsageTok(u.output)} · Cache ${fmtUsageTok(u.cacheRead + u.cacheWrite)}) · ${fmtUsageCost(u.cost)}${retryNote}`
       : `${title}: …${retryNote}`;
@@ -1819,10 +1872,11 @@ export default class Routing extends View {
       .child(dot())
       .child(this.renderUsagePeriods(t, sf, narrow))
       .child(dot())
-      .child(div().id("footer-usage-tokens").text_size(10).text_color(t.muted).flex_none().whitespace_nowrap().child(tokens))
+      .child(div().id("footer-usage-tokens").text_size(10).text_color(t.muted).flex_none().whitespace_nowrap()
+        .cursor_pointer().on_click(toggleUsage).child(tokens))
       .child(dot())
       .child(div().id("footer-usage-cost").text_size(10).text_color(pal.ok).flex_none().whitespace_nowrap()
-        .child(u ? fmtUsageCost(u.cost, panelW < 275) : "…"));
+        .cursor_pointer().on_click(toggleUsage).child(u ? fmtUsageCost(u.cost, panelW < 275) : "…"));
   }
 
   /** @param {any} t @param {any} pal @param {any} sf @param {number} panelW */
@@ -1891,11 +1945,13 @@ export default class Routing extends View {
     const cliCtrl = this.cliControlState();
     const rawRemote = this.safeHeaderTargetLabel();
     const showGatewayMenu = Boolean(this.gatewayMenuOpen);
+    const showProfileMenu = !this.demo && !this.offline && Boolean(this.profileMenuOpen) && cliCtrl.writable;
+    const showUsagePopover = !this.masked && !this.offline && Boolean(this.usagePopoverOpen);
     const showAgentMenu = !this.offline && Boolean(this.agentMenu && cliCtrl.writable);
-    const showQuotaHover = !this.offline && !this.quotaOpen && Boolean(this.hoveredQuotaProv && this.quotas?.[this.hoveredQuotaProv]) && !this.agentMenu && !showGatewayMenu;
-    const hoveredSeat = (!this.offline && !this.agentMenu && !showGatewayMenu && !showQuotaHover && this.hoveredAcct) ? this.acctOf(this.hoveredAcct) : null;
-    const hoveredAgentObj = (!this.offline && !this.agentMenu && !showGatewayMenu && !showQuotaHover && !hoveredSeat && this.hoveredAgent) ? (this.agents.find((a) => a.id === this.hoveredAgent) || null) : null;
-    const popoverChildren = (showGatewayMenu || showAgentMenu || showQuotaHover || Boolean(hoveredSeat) || Boolean(hoveredAgentObj)) ? this.renderPopovers(t, g, bare, sf) : [];
+    const showQuotaHover = !this.offline && !this.quotaOpen && Boolean(this.hoveredQuotaProv && this.quotas?.[this.hoveredQuotaProv]) && !this.agentMenu && !showGatewayMenu && !showProfileMenu && !showUsagePopover;
+    const hoveredSeat = (!this.offline && !this.agentMenu && !showGatewayMenu && !showProfileMenu && !showUsagePopover && !showQuotaHover && this.hoveredAcct) ? this.acctOf(this.hoveredAcct) : null;
+    const hoveredAgentObj = (!this.offline && !this.agentMenu && !showGatewayMenu && !showProfileMenu && !showUsagePopover && !showQuotaHover && !hoveredSeat && this.hoveredAgent) ? (this.agents.find((a) => a.id === this.hoveredAgent) || null) : null;
+    const popoverChildren = (showGatewayMenu || showProfileMenu || showUsagePopover || showAgentMenu || showQuotaHover || Boolean(hoveredSeat) || Boolean(hoveredAgentObj)) ? this.renderPopovers(t, g, bare, sf) : [];
     const brandZone = this.renderBrandZone(t, cliCtrl, rawRemote, bare, sf);
     const showBrandNotes = this.brandStage === "card" && !this.demo && Boolean(this.modVersion);
     const refreshBusy = Boolean(this.traceBusy || this.quotaBusy);
@@ -2108,7 +2164,19 @@ export default class Routing extends View {
                     .border(1).border_color(t.border).text_color(pal.err)
                     .hover(s => s.bg(t.hover).text_color(t.foreground))
                     .on_click((_, cx2) => { this.statusFilter = activeFilter === "error" ? null : "error"; cx2.notify(); if (this._requestsEntity && !this.notifyRequests(cx2)) this.releaseRequestsEntity(); })
-                    .child(`${errorRoutes.length} err`))))
+                    .child(`${errorRoutes.length} err`)))
+                .when(!this.masked && ((this._concurrency?.waiting || 0) > 0 || (this._concurrency?.tools || 0) > 0), el => {
+                  const cc = this._concurrency || {};
+                  const cw = cc.waiting || 0;
+                  const ct = cc.tools || 0;
+                  const label = [cw > 0 ? `${cw} queue` : "", ct > 0 ? `${ct} tools` : ""].filter(Boolean).join(" · ");
+                  const chipColor = cw > 0 ? (pal.warn || t.accent) : t.accent;
+                  return el.child(h_flex().id("req-concurrency-chip").h(20).px(narrowHeader ? 3.5 : 4).rounded(5).items_center().text_size(9.5).flex_none()
+                    .bg(rgba(chipColor, 0.1))
+                    .border(1).border_color(t.border).text_color(cw > 0 ? chipColor : t.muted)
+                    .tooltip(`Concurrency: ${cc.active || 0} active · ${cw} queued · ${ct} tool calls`)
+                    .child(label));
+                }))
               .child(this.renderMaskedToggle(t, sf));
           })())
           .child(list)
@@ -2131,7 +2199,13 @@ export default class Routing extends View {
     this.overAcct = null;
     this.agentMenuGen += 1;
     this.agentMenu = null;
+    this._agentSearchQuery = "";
+    try { this._agentSearchInput?.blur?.(); } catch (_) {}
+    try { this._agentSearchInput?.set_value?.(""); } catch (_) {}
     this.gatewayMenuOpen = false;
+    this.profileMenuOpen = false;
+    this.profileMenuError = "";
+    this.usagePopoverOpen = false;
     this._pendingDeleteGatewayId = null;
     this.addGatewayOpen = false;
     this.addGatewayError = "";
@@ -2161,7 +2235,7 @@ export default class Routing extends View {
     const extraHost = this.masked
       ? [nonLoopbackGatewayHost(this.effectiveGatewayBaseUrl?.() || this.baseUrl), this.remote]
       : "";
-    const msg = redactDiagnosticText(err?.message || err || "Unknown render error", extraHost) || "Unknown render error";
+    const msg = redactDiagnosticText(err?.message || err || "Unknown render error", extraHost, this.gatewayApiKey || null) || "Unknown render error";
     return div().id("routing-error-boundary").relative().size_full().min_h(0).overflow_hidden()
       .text_color(t.foreground)
       .when(!bare, el => el.bg(t.surface))

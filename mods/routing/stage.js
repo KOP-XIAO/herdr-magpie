@@ -1243,11 +1243,11 @@ export const stageMethods = {
             .truncate()
             .child(modelTxt))));
 
-      // Clutter-free top-right corner tier pip: unmasked mode only, paid/API non-basic tiers,
+      // Clutter-free top-right corner tier pip: unmasked mode only, known/short tiers,
       // floating over the top-right pill border with 0px internal width impact.
       const rawSeatPlan = !this.masked ? this.resolveSeatPlan(a) : "";
       const cornerSpec = rawSeatPlan ? planTierSpec(rawSeatPlan, pal.light) : null;
-      if (cornerSpec && !cornerSpec.isBasic && cornerSpec.corner && pillW >= 84) {
+      if (cornerSpec && cornerSpec.corner && pillW >= 84) {
         const pipW = Math.ceil(cornerSpec.corner.length * 4.3) + 6;
         const pipLeft = Math.round(b.x1 + shake(a.key) + pillW - pipW - 4);
         const pipTop = j === 0 ? (b.cy - 15.5) : (b.cy - 14.6);
@@ -1255,7 +1255,8 @@ export const stageMethods = {
           .h(8.5).px(2.5).rounded(2.5).items_center().justify_center()
           .bg(/** @type {import("gpui-kit").Color} */ (cornerSpec.cornerBg))
           .border(1).border_color(/** @type {import("gpui-kit").Color} */ (cornerSpec.cornerBorder))
-          .text_size(6).font_medium()
+          .text_size(6)
+          .when(!cornerSpec.isBasic, el => el.font_medium())
           .text_color(/** @type {import("gpui-kit").Color} */ (cornerSpec.color))
           .whitespace_nowrap()
           // The pip floats beside its pill, so it dims with the pill it belongs to.

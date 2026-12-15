@@ -206,6 +206,27 @@ test("diagnostic redaction covers Go dial/x509 errors, quoted and JSON credentia
     assert.equal(planTierSpec(plan, true).tier, tier, plan);
   }
   assert.equal(planTierSpec("claude_max", true).label, "Claude Max");
+  const freeSpec = planTierSpec("Free plan", true);
+  assert.deepEqual(
+    { tier: freeSpec.tier, isBasic: freeSpec.isBasic, corner: freeSpec.corner, label: freeSpec.label },
+    { tier: "basic", isBasic: true, corner: "FREE", label: "Free Plan" },
+  );
+  for (const [plan, corner] of [
+    ["Free", "FREE"],
+    ["Free trial", "TRIAL"],
+    ["Go", "GO"],
+    ["Go plan", "GO"],
+    ["Student", "EDU"],
+    ["Hobby", "HOBBY"],
+    ["maximum", ""],
+    ["Custom Long Plan Name", ""],
+    ["1234", ""],
+  ]) {
+    const spec = planTierSpec(plan, true);
+    assert.equal(spec.tier, "basic", plan);
+    assert.equal(spec.isBasic, true, plan);
+    assert.equal(spec.corner, corner, plan);
+  }
 });
 
 test("the demo stage draws, top to bottom", async () => {
@@ -497,7 +518,7 @@ test("the three refresh semantics stay isolated: sync, quota and version never c
   assert.deepEqual(texts(quotaBtn), ["mods/routing/icons/refresh.svg"]);
   assert.equal(quotaBtn.__node.args.tooltip, "Refresh quotas");
   await clickAndRun(quotaBtn);
-  assert.deepEqual(requests, ["/v1/magpie/quotas"]);
+  assert.deepEqual(requests, ["/v1/magpie/quotas/refresh"]);
   assert.ok(o.quotasAt > 1, "quota refresh updates its timestamp");
   assert.equal(checked, 0, "clicking quota-refresh never triggers a version check");
   const icon = (name) => readFileSync(new URL(`../mods/routing/icons/${name}.svg`, import.meta.url), "utf8");
@@ -2618,6 +2639,7 @@ test("Plan tier & API badges use colored text in neutral boxes and bind to unmas
     tries: [
       { id: "codex-team", name: "ChatGPT", done: true, status: 429, ms: 300 },
       { id: "codex-pro", name: "ChatGPT", done: true, status: 200, ms: 900 },
+      { id: "free-acct", name: "WorkBuddy", done: true, status: 200, ms: 400 },
     ],
   });
   o.expandedRouteId = 901;
@@ -2629,10 +2651,12 @@ test("Plan tier & API badges use colored text in neutral boxes and bind to unmas
   const maskedTree = o.render(m.cx);
   assert.equal(find(maskedTree, "acct-plan-codex-pro"), null);
   assert.equal(find(maskedTree, "acct-plan-kimi"), null);
+  assert.equal(find(maskedTree, "acct-plan-free-acct"), null);
   assert.equal(find(maskedTree, "quota-plan-badge-prov-claude"), null);
   assert.equal(find(maskedTree, "quota-plan-badge-prov-kimi"), null);
   assert.equal(find(maskedTree, "quota-plan-badge-acct-codex-u:a@pro.example"), null);
   assert.equal(find(maskedTree, "detail-try-plan-901-0"), null);
+  assert.equal(find(maskedTree, "detail-try-plan-901-2"), null);
   o.hoveredAcct = "codex-pro";
   o.notifyAll(m.cx);
   assert.equal(find(o.render(m.cx), "acct-hover-plan"), null);
@@ -2643,12 +2667,13 @@ test("Plan tier & API badges use colored text in neutral boxes and bind to unmas
   o.notifyAll(m.cx);
   const tree = o.render(m.cx);
 
-  // Stage corner pips appear on paid/API seats, never on Free plan, keeping neutral gray box + colored ink
+  // Stage corner pips appear on paid/API seats and compact basic tiers (neutral muted box + regular weight)
   const proPip = find(tree, "acct-plan-codex-pro");
   assert.deepEqual(texts(proPip), ["PRO"]);
   assert.equal(proPip.__node.args.text_color, "#434e9e");
   assert.equal(proPip.__node.args.bg, "#f5f6f8");
   assert.equal(proPip.__node.args.border_color, "#d2d6de");
+  assert.ok(proPip.__node.methods.has("font_medium"), "paid corner pip keeps medium weight");
   assert.deepEqual(texts(find(tree, "acct-plan-claude-max")), ["MAX"]);
   assert.equal(find(tree, "acct-plan-claude-max").__node.args.text_color, "#9a5812");
   assert.deepEqual(texts(find(tree, "acct-plan-codex-team")), ["TEAM"]);
@@ -2657,7 +2682,13 @@ test("Plan tier & API badges use colored text in neutral boxes and bind to unmas
   assert.equal(find(tree, "acct-plan-plus-acct").__node.args.text_color, "#1e5f8a");
   assert.deepEqual(texts(find(tree, "acct-plan-kimi")), ["API"]);
   assert.equal(find(tree, "acct-plan-kimi").__node.args.text_color, "#475569");
-  assert.equal(find(tree, "acct-plan-free-acct"), null, "Free plan does not add stage corner pip clutter");
+  const freePip = find(tree, "acct-plan-free-acct");
+  assert.ok(freePip, "Free plan shows a restrained corner pip");
+  assert.deepEqual(texts(freePip), ["FREE"]);
+  assert.equal(freePip.__node.args.text_color, "#525866");
+  assert.equal(freePip.__node.args.bg, "#f8f9fb");
+  assert.equal(freePip.__node.args.border_color, "#e5e7ec");
+  assert.ok(!freePip.__node.methods.has("font_medium"), "basic corner pip stays regular weight");
   assert.deepEqual(texts(find(tree, "acct-pill-codex-pro")), ["ChatGPT", "gpt-6.2-astra"]);
 
   // Quota badges render neutral gray boxes with distinct semantic text ink + API for Kimi
@@ -2673,11 +2704,14 @@ test("Plan tier & API badges use colored text in neutral boxes and bind to unmas
   // Request detail upstream try rows render mini plan badges
   const try0Badge = find(tree, "detail-try-plan-901-0");
   const try1Badge = find(tree, "detail-try-plan-901-1");
-  assert.ok(try0Badge && try1Badge, "detail try rows render plan badges");
+  const try2Badge = find(tree, "detail-try-plan-901-2");
+  assert.ok(try0Badge && try1Badge && try2Badge, "detail try rows render plan badges");
   assert.deepEqual(texts(try0Badge), ["Team"]);
   assert.equal(try0Badge.__node.args.text_color, "#1b6b63");
   assert.deepEqual(texts(try1Badge), ["Pro"]);
   assert.equal(try1Badge.__node.args.text_color, "#434e9e");
+  assert.deepEqual(texts(try2Badge), ["Free Plan"]);
+  assert.equal(try2Badge.__node.args.text_color, "#525866");
 
   // Stage hover card shows styled #acct-hover-plan when unmasked
   o.hoveredAcct = "codex-pro";
@@ -2698,12 +2732,25 @@ test("Plan tier & API badges use colored text in neutral boxes and bind to unmas
     { key: "codex-pro", name: "ChatGPT", provider: "codex", plan: "pro", model: "gpt-6.2" },
     { key: "claude-max", name: "Claude", provider: "claude", plan: "Max 20x", model: "opus" },
     { key: "kimi", name: "Kimi Code", provider: "kimi", kind: "provider", plan: "", model: "k3.1-pro" },
+    { key: "free-acct", name: "WorkBuddy", provider: "workbuddy", plan: "Free plan", model: "wb-1" },
+    { key: "go-acct", name: "CommandCode", provider: "commandcode", plan: "Go", model: "cc-1" },
+    { key: "long-basic", name: "Custom", provider: "custom", plan: "Custom Long Plan Name", model: "c-1" },
   ];
   oDark.notifyAll(mDark.cx);
   const darkTree = oDark.render(mDark.cx);
   assert.equal(find(darkTree, "acct-plan-codex-pro").__node.args.text_color, "#9da8f2");
   assert.equal(find(darkTree, "acct-plan-claude-max").__node.args.text_color, "#e2a84b");
   assert.equal(find(darkTree, "acct-plan-kimi").__node.args.text_color, "#cbd5e1");
+  const darkFreePip = find(darkTree, "acct-plan-free-acct");
+  assert.ok(darkFreePip, "dark theme renders restrained FREE corner pip");
+  assert.deepEqual(texts(darkFreePip), ["FREE"]);
+  assert.equal(darkFreePip.__node.args.text_color, "#9ca3af");
+  assert.equal(darkFreePip.__node.args.bg, "#1b1e25");
+  assert.equal(darkFreePip.__node.args.border_color, "#282c35");
+  assert.ok(!darkFreePip.__node.methods.has("font_medium"), "dark basic corner pip stays regular weight");
+  assert.deepEqual(texts(find(darkTree, "acct-plan-go-acct")), ["GO"]);
+  assert.equal(find(darkTree, "acct-plan-go-acct").__node.args.text_color, "#9ca3af");
+  assert.equal(find(darkTree, "acct-plan-long-basic"), null, "verbose unknown basic plan omits corner pip");
 
 });
 
@@ -3640,5 +3687,284 @@ test("hardening v0.16.15: escaped JSON/header/query/DB-URL redaction, model-pref
   const menuTxt = texts(find(tree, "agent-menu-popover")).join(" ");
   assert.doesNotMatch(`${pillTip} ${notesTxt} ${menuTxt}`, /mybox/);
   assert.match(menuTxt, /\[redacted-host\]/);
+});
+
+test("P0 requests: computeTimingPhases ignores reasoning token counts, usage[] populates in/reason, and failed routes show error/routing/folder/candidates with Masked redaction", async () => {
+  const m = await loadMod({ home: ROOT });
+  const phases = m.exports.computeTimingPhases({ done: true, ms: 1200, ttft: 300, reasoning: 450 });
+  assert.equal(phases.some((p) => p.label === "Think"), false, "r.reasoning token count never fakes Think duration without firstReasoning");
+  const phasesWithTs = m.exports.computeTimingPhases({ done: true, ms: 1200, ttft: 300, firstReasoning: 500, firstText: 900 });
+  const thinkPhase = phasesWithTs.find((p) => p.label === "Think");
+  assert.equal(thinkPhase?.ms, 400, "firstReasoning..firstText measures real Think time");
+
+  const totals = m.exports.routeUsageTotals({
+    usage: [
+      { in: 1200, out: 150, reasoning: 80, cache_read: 400 },
+      { in: 300, out: 50, reasoning: 20, cache_write: 100 },
+    ],
+  });
+  assert.deepEqual(totals, { input: 1500, output: 200, reasoning: 100, cacheRead: 400, cacheWrite: 100 });
+
+  const o = m.make({ loaded: true, offline: "", masked: false, baseUrl: "http://127.0.0.1:3425" });
+  o.gatewayApiKey = "sk-secret-token-999";
+  const r = {
+    id: 901,
+    agent: "codex",
+    model: "openai/gpt-5",
+    provider: "openai",
+    done: true,
+    status: 502,
+    error: "upstream Bearer sk-secret-token-999 rejected at /Users/alice/secret",
+    folder: "/Users/alice/projects/my-app",
+    group: { ref: "prod", routing: "round-robin" },
+    order: [
+      { provider: "openai", alias: "Primary", plan: "pro" },
+      { provider: "openai", user: "backup@example.com", plan: "team" },
+    ],
+    usage: [{ in: 2400, out: 120, reasoning: 320 }],
+    tries: [{ id: "openai", model: "openai/gpt-5", status: 502, fail: "bad_gateway", error: "502 bad gateway" }],
+  };
+  o.routes.set(r.id, r);
+  o.expandedRouteId = r.id;
+  o.recompute();
+
+  const tree = o.render(m.cx);
+  const allTxt = texts(tree).join(" | ");
+  assert.match(allTxt, /in 2k/, "usage[] in tokens render");
+  assert.match(allTxt, /reason 320/, "usage[] reasoning tokens render");
+  assert.ok(find(tree, `detail-error-${r.id}`), "error box renders for failed route");
+  assert.ok(find(tree, `detail-routing-${r.id}`), "routing strategy tag renders");
+  assert.ok(find(tree, `detail-folder-${r.id}`), "unmasked detail shows folder tag");
+  assert.ok(find(tree, `detail-order-${r.id}`), "routing candidates render");
+
+  // Copy line contains Error text in unmasked mode
+  const detailTree = find(tree, `req-detail-${r.id}`);
+  const copyBtn = find(detailTree, `detail-copy-${r.id}`);
+  assert.ok(copyBtn, "copy button exists");
+  copyBtn.__node.args.on_click({ stop_propagation() {} }, m.cx);
+  assert.match(String(m.cx.clipboard || ""), /Error:/, "copied detail includes Error line");
+
+  // Filter by folder tag then switch to Masked mode
+  find(tree, `detail-folder-${r.id}`).__node.args.on_click({ stop_propagation() {} }, m.cx);
+  assert.equal(o.selectedTag, "folder:/users/alice/projects/my-app");
+  o.masked = true;
+  const folderChipTxt = texts(find(o.render(m.cx), "requests-filters")).join(" ");
+  assert.doesNotMatch(folderChipTxt, /my-app/, "Masked folder filter chip does not leak project name");
+  assert.match(folderChipTxt, /\bfolder\b/, "Masked folder filter chip degrades to generic label");
+  o.selectedTag = null;
+  const maskedTree = o.render(m.cx);
+  assert.equal(find(maskedTree, `detail-folder-${r.id}`), null, "folder tag hides under Masked");
+  const maskedErrText = texts(find(maskedTree, `detail-error-${r.id}`)).join(" ");
+  assert.doesNotMatch(maskedErrText, /sk-secret-token-999|\/Users\/alice/, "Masked redacts API key and home path in detail error");
+  o.close();
+});
+
+test("P1/P3 usage popover: footer toggle, period/tab switch, rate stripping, Masked close, and 5m historical cooldown", async () => {
+  const requested = [];
+  let fakeNow = 1700000000000;
+  const RealNow = Date.now;
+  Date.now = () => fakeNow;
+  const m = await loadMod({
+    exec: async (_bin, args = []) => {
+      const url = args.at(-1) || "";
+      requested.push(url);
+      const u = new URL(url);
+      const period = u.searchParams.get("period") || "today";
+      return {
+        code: 0,
+        stdout: JSON.stringify({
+          period,
+          calls: period === "7d" ? 420 : 12,
+          input: 10000,
+          output: 2000,
+          cache_read: 3000,
+          cache_write: 500,
+          cost: period === "7d" ? 12.5 : 0.45,
+          reasoning: 600,
+          errors: 2,
+          retried: 1,
+          canceled: 0,
+          timed: 10,
+          ttft_ms: 4200,
+          decode_ms: 8000,
+          decode_out: 400,
+          rates: [1, 2, 3, 4],
+          series: [
+            { label: "09:00", calls: 4, tokens: 5000, cost: 0.15, errors: 0 },
+            { label: "10:00", calls: 8, tokens: 10500, cost: 0.30, errors: 1 },
+          ],
+          models: [{ id: "gpt-5", model: "openai/gpt-5", provider: "openai", calls: 12, input: 10000, output: 2000, cost: 0.45 }],
+          agents: [{ id: "codex", calls: 12, input: 10000, output: 2000, cost: 0.45 }],
+          accounts: [{ id: "work", account: "work@example.com", provider: "codex", calls: 12, input: 10000, output: 2000, cost: 0.45 }],
+        }) + "\n__HM_HTTP_STATUS__:200",
+      };
+    },
+  });
+  try {
+    const o = m.make({ loaded: true, offline: "", masked: false, configReady: true });
+    const usageRes = await o.fetchTodayUsage(m.cx);
+    assert.ok(usageRes);
+    assert.deepEqual(
+      Object.keys(o.todayUsage).sort(),
+      ["cacheRead", "cacheWrite", "calls", "cost", "dayKey", "fetchedAt", "input", "output", "totalTokens"],
+      "todayUsage keeps exact 9-key shape",
+    );
+    assert.equal(o.usageDetailByPeriod.today.rates, undefined, "bulky rates histogram is dropped");
+
+    // Click #footer-usage-tokens -> opens #usage-popover
+    const tree1 = o.render(m.cx);
+    find(tree1, "footer-usage-tokens").__node.args.on_click({}, { ...m.cx, stop_propagation() {} });
+    assert.equal(o.usagePopoverOpen, true, "clicking footer-usage-tokens opens usage popover");
+
+    const pop1 = find(o.render(m.cx), "usage-popover");
+    assert.ok(pop1, "usage-popover renders when open and unmasked");
+    assert.ok(find(pop1, "usage-popover-summary"), "summary card renders");
+    assert.ok(find(pop1, "usage-popover-series"), "mini series chart renders");
+
+    // Switch tab to Agents then Accounts
+    find(pop1, "usage-tab-agents").__node.args.on_click({}, { ...m.cx, stop_propagation() {} });
+    assert.equal(o.usagePopoverTab, "agents");
+    assert.ok(find(o.render(m.cx), "usage-row-agents-0"), "agent breakdown row renders");
+
+    // Switch period to 7d inside popover
+    find(o.render(m.cx), "usage-pop-period-7d").__node.args.on_click({}, { ...m.cx, stop_propagation() {} });
+    for (const fn of m.cx.spawns.splice(0)) await fn(m.cx);
+    await o.usageInFlight;
+    assert.equal(o.usagePeriod, "7d");
+    assert.ok(requested.some((u) => u.includes("period=7d")));
+
+    // Non-forced 7d refetch within 5m cooldown is skipped (P3)
+    const countBefore = requested.length;
+    fakeNow += 60 * 1000;
+    o.usageLastAttemptAt = 0;
+    assert.equal(o.fetchUsage(m.cx, "7d"), null, "7d skips non-forced refetch inside 5m cooldown");
+    assert.equal(requested.length, countBefore);
+
+    // Toggle Masked -> popover must hide and state closes cleanly
+    await o.toggleMasked(m.cx);
+    assert.equal(o.usagePopoverOpen, false, "toggleMasked closes usage popover");
+    assert.equal(find(o.render(m.cx), "usage-popover"), null, "usage popover never renders when masked");
+    o.close();
+  } finally {
+    Date.now = RealNow;
+  }
+});
+
+test("P1/P2 controls: gateway Bearer auth, serves subtitle, agent search & fast tier, profiles popover, and concurrency chip", async () => {
+  const execCalls = [];
+  const m = await loadMod({
+    exec: async (bin, args = []) => {
+      execCalls.push([bin, ...args]);
+      const joined = args.join(" ");
+      if (joined.includes("/v1/models")) {
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            data: [
+              { id: "openai/gpt-5", reasoning_efforts: ["low", "medium", "high"], service_tiers: [{ id: "priority", description: "Fast" }, { id: "ultrafast", description: "Ultra" }] },
+              { id: "openai/gpt-4.1", service_tiers: ["priority"] },
+            ],
+          }),
+        };
+      }
+      if (joined.includes("/v1/magpie/agent-models")) {
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            agents: { codex: { model: "openai/gpt-5", effort: "high", fast: "off" } },
+          }),
+        };
+      }
+      if (joined.includes("'profiles'") || joined === "profiles") {
+        return { code: 0, stdout: "* work   codex:pro, claude:team\n  personal   codex:free\n" };
+      }
+      if (joined.includes("'use'") || joined.startsWith("use ")) {
+        return { code: 0, stdout: "switched\n" };
+      }
+      if (joined.includes("'fast'") || joined.includes(" fast ")) {
+        return { code: 0, stdout: "fast updated\n" };
+      }
+      if (joined.includes("'models'") || joined.startsWith("models ")) {
+        return {
+          code: 0,
+          stdout: [
+            "  openai/gpt-5  GPT-5  low/medium/high",
+            "  openai/gpt-4.1  GPT-4.1",
+            "  openai/gpt-4.1-mini  GPT-4.1 Mini",
+            "  openai/o3  o3  low/medium/high",
+            "  openai/o4-mini  o4 Mini",
+            "  anthropic/claude-sonnet-4  Claude Sonnet 4",
+            "  anthropic/claude-opus-4  Claude Opus 4",
+          ].join("\n"),
+        };
+      }
+      if (joined.includes("'codex'")) {
+        return { code: 0, stdout: "  Codex  openai/gpt-5  · effort high\n" };
+      }
+      if (joined.includes("/v1/magpie/trace")) {
+        return { code: 0, stdout: JSON.stringify({ object: "trace", serves: "app", seq: 1, totals: { requests: 0 }, routes: [] }) + "\n__HM_HTTP_STATUS__:200" };
+      }
+      return { code: 0, stdout: "{}\n__HM_HTTP_STATUS__:200" };
+    },
+  });
+
+  // normalizeGatewayApiKey & parseMagpieProfiles
+  assert.equal(m.exports.normalizeGatewayApiKey("  Bearer sk-123 ").key, "sk-123");
+  assert.equal(m.exports.normalizeGatewayApiKey("  sk-123 ").key, "sk-123");
+  assert.equal(m.exports.normalizeGatewayApiKey("bad\nkey").ok, false);
+  const parsedProfs = m.exports.parseMagpieProfiles("* work   codex:pro\n  play   claude:free");
+  assert.deepEqual(parsedProfs, [
+    { name: "work", active: true, summary: "codex:pro" },
+    { name: "play", active: false, summary: "claude:free" },
+  ]);
+
+  const o = m.make({ loaded: true, offline: "", masked: false, configReady: true, baseUrl: "http://127.0.0.1:3425" });
+  // Profiles menu (local writable CLI)
+  await o.openProfileMenu(m.cx);
+  const profPop = find(o.render(m.cx), "profile-menu-popover");
+  assert.ok(profPop, "profile-menu-popover renders");
+  await o.applyProfile("personal", m.cx);
+  assert.ok(execCalls.some((c) => { const s = c.join(" "); return s.includes("'use' 'personal'") || s.includes("use personal"); }));
+  o.closeMenus(m.cx);
+
+  // Agent menu search + fast tier (local writable CLI)
+  await o.openAgentMenu("codex", 0, m.cx);
+  await new Promise((r) => setTimeout(r, 0));
+  const agentPop = find(o.render(m.cx), "agent-menu-popover");
+  assert.ok(find(agentPop, "agent-fast-row"), "Fast/Ultra tier row renders when service_tiers present");
+  assert.ok(find(agentPop, "agent-model-search"), "model search renders when > 6 models");
+  o._agentSearchQuery = "claude-opus";
+  const filteredTexts = texts(find(o.render(m.cx), "agent-menu-popover")).join(" ");
+  assert.match(filteredTexts, /claude-opus-4/);
+  assert.doesNotMatch(filteredTexts, /gpt-4\.1-mini/);
+  await o.setAgentFast("codex", "openai/gpt-5", "ultra", m.cx);
+  assert.ok(execCalls.some((c) => { const s = c.join(" "); return s.includes("'codex' 'fast'") || s.includes("codex fast openai/gpt-5 ultra"); }));
+  o.closeMenus(m.cx);
+
+  // Concurrency chip (#req-concurrency-chip) only when !masked and waiting/tools > 0
+  o._concurrency = { active: 2, waiting: 1, tools: 3 };
+  assert.ok(find(o.render(m.cx), "req-concurrency-chip"), "concurrency chip renders when waiting/tools > 0");
+  assert.match(texts(find(o.render(m.cx), "req-concurrency-chip")).join(" "), /1 queue/);
+  o.masked = true;
+  assert.equal(find(o.render(m.cx), "req-concurrency-chip"), null, "concurrency chip hides under Masked");
+  o.masked = false;
+
+  // Gateway Bearer auth + Direct URL form + serves subtitle
+  o.gatewayApiKey = "sk-auth-42";
+  assert.deepEqual(o.curlAuthArgs(), ["-H", "Authorization: Bearer sk-auth-42"]);
+  o.toggleGatewayMenu(m.cx);
+  o.openAddGatewayForm(m.cx);
+  o.setAddGatewayMode("url", m.cx);
+  assert.ok(find(o.render(m.cx), "gw-apikey-input-wrap"), "Direct URL mode shows API key input");
+  o._gwUrlInput.set_value("http://10.0.0.9:3425");
+  o._gwApiKeyInput.set_value("sk-remote-99");
+  o._gwNameInput.set_value("Lab");
+  await o.submitAddGateway(m.cx);
+  assert.equal(o.gatewayApiKey, "sk-remote-99", "active gateway adopts submitted apiKey");
+  o.gatewayServes = "app";
+  o.toggleGatewayMenu(m.cx);
+  const gwListTree = find(o.render(m.cx), "gateway-menu-list");
+  assert.ok(find(gwListTree, "gateway-key-badge-url-10.0.0.9-3425") || texts(gwListTree).some((s) => /key/i.test(s)), "gateway list shows KEY badge");
+  assert.ok(texts(gwListTree).some((s) => s.includes("app")), "active gateway item displays serves mode");
   o.close();
 });

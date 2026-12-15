@@ -8,6 +8,7 @@ import {
   iconNamed, iconEl, provLabel, safeProviderName, titleCase, agentLabel, shortQuotaError,
   statusPalette, surfaceTokens, resolveEffectivePlan, planTierSpec, renderPlanBadge,
   USAGE_PERIODS, usageDayKey, FALLBACK_AGENT_KEY,
+  fmtShortDate, fmtUsageTok, fmtUsageCost, fmtIntCommas, rgba,
 } from "./utils.js";
 import { extraRedactHosts, gatewayRedactHosts } from "./requests.js";
 
@@ -159,6 +160,11 @@ function hashQuotaInputs(quotas, providerOrder, accountOrder) {
         hashVal(st, a?.balanceError);
         hashVal(st, a?.error);
         hashVal(st, a?.leftResetsAt);
+        hashVal(st, a?.until);
+        hashVal(st, a?.renew);
+        hashVal(st, a?.resets?.count);
+        hashVal(st, a?.resets?.until);
+        hashVal(st, a?.maxHoldsCost);
         const wins = a?.windows;
         const wLen = wins ? wins.length : 0;
         hashNum(st, wLen);
@@ -173,6 +179,8 @@ function hashQuotaInputs(quotas, providerOrder, accountOrder) {
           hashVal(st, w?.display);
           hashVal(st, w?.unit);
           hashVal(st, w?.unlimited);
+          hashVal(st, w?.aside);
+          hashVal(st, w?.holds?.cost);
         }
         const allows = a?.allow;
         const alLen = allows ? allows.length : 0;
@@ -348,6 +356,13 @@ export const quotaMethods = {
       const resetsIn = finiteOrNull(w.resetsIn);
       const resetsDate = resetsIn != null ? new Date(now + resetsIn * 1000) : null;
       const resetsFromIn = resetsDate && Number.isFinite(resetsDate.getTime()) ? resetsDate.toISOString() : "";
+      const hObj = (w.holds && typeof w.holds === "object")
+        ? {
+            cost: finiteOrNull(w.holds.cost),
+            tokens: finiteOrNull(w.holds.tokens),
+            calls: finiteOrNull(w.holds.routed?.calls),
+          }
+        : null;
       return {
         name: w.name || "",
         remaining: w.remaining,
@@ -360,6 +375,10 @@ export const quotaMethods = {
         limit: w.limit,
         unit: w.unit || "",
         unlimited: Boolean(w.unlimited),
+        aside: Boolean(w.aside),
+        credits: Boolean(w.credits),
+        holds: hObj,
+        holdsWhy: String(w.holdsWhy || ""),
       };
     });
     const totalExact = windows.find((/** @type {any} */ w) => w.name === "Total" && !w.text);
@@ -392,7 +411,10 @@ export const quotaMethods = {
     }
     const hadText = Boolean(p?.hadText) || windows.some((/** @type {any} */ w) => w.text);
     const nonTotal = shown.filter((w) => !/^total\s+credits$/i.test(w.name));
-    const avgSource = nonTotal.length ? nonTotal : shown;
+    // Secondary `aside` unlimited meters (e.g. Copilot Chat/Completions) must
+    // not mask exhaustion on the account's primary quota windows.
+    const primary = nonTotal.filter((w) => !w.aside);
+    const avgSource = primary.length ? primary : (nonTotal.length ? nonTotal : shown);
     const reported = p?.left !== undefined && p?.left !== null && !(p?.windows || []).length;
     const byTotal = !reported && baseProvider !== "cursor" && Boolean(total);
     /**
@@ -420,6 +442,15 @@ export const quotaMethods = {
     const heldResets = sortIso(resetSrc.map((/** @type {any} */ h) => validResetsAt(h.resetsAt)).filter(Boolean));
     const blockedResets = sortIso(resetSrc.filter((/** @type {any} */ h) => typeof h.left === "number" && Math.round(h.left) <= 0).map((/** @type {any} */ h) => validResetsAt(h.resetsAt)).filter(Boolean));
     const leftResetsAt = resetSrc.length === 1 ? validResetsAt(resetSrc[0].resetsAt) : (blockedResets[0] || heldResets[0] || "");
+    const rawResetCnt = finiteOrNull(p?.resets?.count);
+    const resets = (rawResetCnt != null && rawResetCnt > 0)
+      ? { count: Math.round(rawResetCnt), until: validResetsAt(p?.resets?.until) }
+      : null;
+    let maxHoldsCost = 0;
+    for (const w of shown) {
+      const hc = w?.holds?.cost;
+      if (typeof hc === "number" && Number.isFinite(hc) && hc > maxHoldsCost) maxHoldsCost = hc;
+    }
     return {
       provider,
       baseProvider,
@@ -433,6 +464,10 @@ export const quotaMethods = {
       from: p?.from || "",
       until: p?.until || "",
       renew: p?.renew || "",
+      resets,
+      maxHoldsCost,
+      pin: String(p?.pin || ""),
+      lastServedAt: String(p?.lastServedAt || ""),
       windows: shown,
       hadText,
       kind: p?.kind || ((p?.balance || (p?.error && !(p?.windows || []).length)) ? "balance" : "subscription"),
@@ -571,6 +606,7 @@ export const quotaMethods = {
       const wins = (q.windows || []).filter((/** @type {any} */ w) => !w.text)
         .map((/** @type {any} */ w) => ({ w, pool: poolOf(w), cr: creditRank(w.name) }))
         .sort((/** @type {any} */ a, /** @type {any} */ b) => {
+          if (Boolean(a.w.aside) !== Boolean(b.w.aside)) return a.w.aside ? 1 : -1;
           if (a.cr >= 0 && b.cr >= 0) return a.cr - b.cr;
           if (a.pool !== b.pool) {
             const rank = /gemini/i.test(a.pool) ? 0 : /claude|gpt/.test(a.pool) ? 1 : 2;
@@ -586,7 +622,17 @@ export const quotaMethods = {
       const bars = wins.map((/** @type {any} */ { w }) => {
         const label = titleCase(w.name);
         const { frac, color, barColor, valText } = quotaWindowBarSpec(w, pal);
-        return { label, frac, color, barColor, valText };
+        const tipParts = [];
+        if (w.display && w.display !== valText) tipParts.push(String(w.display));
+        if (!this.masked && typeof w.holds?.cost === "number" && w.holds.cost > 0) {
+          tipParts.push(`~${fmtUsageCost(w.holds.cost)} routed${w.holds.calls ? ` (${fmtIntCommas(w.holds.calls)} calls)` : ""}`);
+        }
+        const validWReset = validResetsAt(w.resetsAt);
+        if (validWReset) {
+          const untilTxt = this.fmtUntil(validWReset);
+          if (untilTxt) tipParts.push(`Resets ${untilTxt}`);
+        }
+        return { label, frac, color, barColor, valText, aside: Boolean(w.aside), tooltip: tipParts.join(" · ") };
       });
       let foot = null;
       if (wins.length && q.balance) foot = { text: `Balance: ${q.balance}`, color: t.muted, size: 8.5 };
@@ -595,7 +641,28 @@ export const quotaMethods = {
       else if (!wins.length && q.error) foot = { text: `Balance: ${shortQuotaError(q.error, this.masked)}`, color: t.dim, size: 8.5 };
       else if (!wins.length && typeof q.left === "number" && Number.isFinite(q.left) && Math.round(q.left) <= 0) foot = { text: "Exhausted", color: pal.err, size: 9, dot: true, bold: true };
       else if (!wins.length) foot = { text: "Plenty Of Juice — Build On.", color: pal.ok, dotColor: pal.okDot, size: 9, dot: true };
-      return { bars, foot, nextReset };
+      let meta = null;
+      if (!this.masked) {
+        const resetsBadge = q.resets?.count > 0
+          ? {
+              count: q.resets.count,
+              text: `${q.resets.count} reset ${q.resets.count === 1 ? "credit" : "credits"}`,
+              tip: q.resets.until ? `Reset credit until ${fmtShortDate(q.resets.until) || q.resets.until}` : "Available rate-limit reset credit",
+            }
+          : null;
+        const metaItems = [];
+        if (q.until) {
+          const dTxt = fmtShortDate(q.until);
+          if (dTxt) metaItems.push(`${q.renew === "auto" ? "Renews" : "Expires"} ${dTxt}`);
+        }
+        if (q.maxHoldsCost >= 1) {
+          metaItems.push(`~${fmtUsageCost(q.maxHoldsCost, true)} routed`);
+        }
+        if (resetsBadge || metaItems.length) {
+          meta = { resets: resetsBadge, items: metaItems };
+        }
+      }
+      return { bars, foot, nextReset, meta };
     };
     const provModels = providers.map((/** @type {any} */ [id, group]) => {
       const rawAccounts = group.accounts || [];
@@ -958,9 +1025,10 @@ export const quotaMethods = {
     return grouped;
   },
 
-  async fetchQuotas(cx) {
+  async fetchQuotas(cx, opts = null) {
     if (this._closed || this.demo || this.configError || !parseDirectGatewayUrl(this.baseUrl).ok) return;
     if (this.quotaInFlight) return this.quotaInFlight;
+    const wantRefresh = Boolean(opts?.refresh) && !this._quotaRefreshUnsupported;
     const mySeq = ++this.quotaFetchSeq;
     this.quotaBusy = true;
     const startedVisible = this.isPanelVisible();
@@ -970,16 +1038,39 @@ export const quotaMethods = {
     const t0 = Date.now();
     this.quotaInFlight = (async () => {
       try {
-        const quotaUrl = `${this.baseUrl}/v1/magpie/quotas`;
-        // Same JS-side fallback as the trace loops: a host exec that never
-        // settles must not pin quotaInFlight/quotaBusy forever.
-        const r = await this.raceWithTimeout(cx, exec(
-          "curl",
-          ["-g", "--proto", "=http,https", "-sS", "--max-time", "20", "-w", `${CURL_STATUS_MARKER}%{http_code}`, "--", quotaUrl],
-          this.execOpts(25000),
-        ), 30000, "quota fetch");
+        const authArgs = this.curlAuthArgs?.() || [];
+        const fetchQuotaUrl = async (url, isRefreshPost) => {
+          const r = await this.raceWithTimeout(cx, exec(
+            "curl",
+            ["-g", "--proto", "=http,https", "-sS", ...authArgs, ...(isRefreshPost ? ["-X", "POST"] : []), "--max-time", "20", "-w", `${CURL_STATUS_MARKER}%{http_code}`, "--", url],
+            this.execOpts(25000),
+          ), 30000, "quota fetch");
+          if (this._closed) return null;
+          return parseCurlJsonResponse(r);
+        };
+        let d = null;
+        if (wantRefresh) {
+          try {
+            d = await fetchQuotaUrl(`${this.baseUrl}/v1/magpie/quotas/refresh`, true);
+            if (!this._closed && !Array.isArray(d?.data)) {
+              this._quotaRefreshUnsupported = true;
+              d = null;
+            }
+          } catch (err) {
+            if (this._closed) return;
+            const st = Number(/** @type {any} */ (err)?.httpStatus);
+            if (USAGE_UNSUPPORTED_STATUSES.includes(st)) {
+              this._quotaRefreshUnsupported = true;
+              d = null;
+            } else {
+              throw err;
+            }
+          }
+        }
+        if (!d && !this._closed) {
+          d = await fetchQuotaUrl(`${this.baseUrl}/v1/magpie/quotas`, false);
+        }
         if (this._closed) return;
-        const d = parseCurlJsonResponse(r);
         if (mySeq !== this.quotaFetchSeq) return;
         if (!Array.isArray(d?.data)) {
           throw new Error(d?.error?.message || "invalid quota payload");
@@ -1037,6 +1128,7 @@ export const quotaMethods = {
 
   clearUsageCache() {
     this.usageByPeriod = Object.create(null);
+    this.usageDetailByPeriod = Object.create(null);
     this.usageSupported = false;
     // Dropping the cache retires every in-flight probe with it: none of them
     // may commit into a cache that no longer exists.
@@ -1080,6 +1172,11 @@ export const quotaMethods = {
     if (this._closed || this.demo || this.configError || !USAGE_PERIODS.includes(period) || !parseDirectGatewayUrl(this.baseUrl).ok) return null;
     const now = Date.now();
     if (this.usageBackoffActive(now) || (!force && now >= this.usageLastAttemptAt && now - this.usageLastAttemptAt < USAGE_ATTEMPT_MIN_MS)) return null;
+    // P3: historical windows (7d/30d/All) can be 80-388KB; avoid re-fetching them on every poll tick when fresh (<5m).
+    const existingCached = this.usageByPeriod?.[period];
+    if (!force && period !== "today" && existingCached && now >= existingCached.fetchedAt && (now - existingCached.fetchedAt) < 300000) {
+      return null;
+    }
     // Deduplicate the real in-flight probes per period: switching away and
     // back (7d -> 30d -> 7d) reuses the still-parked probe instead of firing a
     // second curl for the same period. Only Today is day-keyed; the other
@@ -1126,10 +1223,11 @@ export const quotaMethods = {
     const myProbe = (async () => {
       try {
         const usageUrl = `${this.baseUrl}/v1/magpie/usage?period=${encodeURIComponent(period)}`;
+        const authArgs = this.curlAuthArgs?.() || [];
         // A host exec that never settles must not pin usageInFlight forever.
         const r = await this.raceWithTimeout(cx, exec(
           "curl",
-          ["-g", "--proto", "=http,https", "-sS", "--max-time", "12", "-w", `${CURL_STATUS_MARKER}%{http_code}`, "--", usageUrl],
+          ["-g", "--proto", "=http,https", "-sS", ...authArgs, "--max-time", "12", "-w", `${CURL_STATUS_MARKER}%{http_code}`, "--", usageUrl],
           this.execOpts(15000),
         ), USAGE_FETCH_RACE_MS, "usage fetch");
         if (!canCommit()) return null;
@@ -1155,6 +1253,61 @@ export const quotaMethods = {
         if (!canCommit()) return null;
         const usage = { calls, input, output, cacheRead, cacheWrite, totalTokens, cost, dayKey: reqDayKey, fetchedAt: Date.now() };
         this.usageByPeriod[period] = usage;
+        // Store compact breakdown metadata separately (dropping bulky `rates` histograms) so todayUsage keeps its exact 9-key shape.
+        if (!this.usageDetailByPeriod || typeof this.usageDetailByPeriod !== "object") {
+          this.usageDetailByPeriod = Object.create(null);
+        }
+        const mapRows = (arr, kind) => (Array.isArray(arr) ? arr : [])
+          .filter((x) => x && typeof x === "object")
+          .map((x) => {
+            const rIn = safeNum(x.input), rOut = safeNum(x.output), rCr = safeNum(x.cache_read), rCw = safeNum(x.cache_write);
+            const rTok = rIn + rOut + rCr + rCw;
+            const idStr = String(x.id || x.account || x.model || x.provider || "");
+            const rawName = kind === "models"
+              ? String(x.model || idStr)
+              : kind === "accounts"
+                ? String(x.account || x.provider || idStr)
+                : String(idStr);
+            return {
+              id: idStr,
+              name: rawName,
+              provider: String(x.provider || ""),
+              calls: safeNum(x.calls),
+              errors: safeNum(x.errors),
+              input: rIn,
+              output: rOut,
+              cacheRead: rCr,
+              tokens: Number.isFinite(rTok) ? rTok : 0,
+              cost: safeNum(x.cost),
+            };
+          })
+          .sort((a, b) => (b.cost - a.cost) || (b.tokens - a.tokens) || (b.calls - a.calls))
+          .slice(0, 6);
+        const timed = safeNum(d.timed);
+        const ttftMs = safeNum(d.ttft_ms);
+        const decMs = safeNum(d.decode_ms);
+        const decOut = safeNum(d.decode_out);
+        const rawSeries = Array.isArray(d.series) ? d.series.slice(-31) : [];
+        this.usageDetailByPeriod[period] = {
+          errors: safeNum(d.errors),
+          retried: safeNum(d.retried),
+          canceled: safeNum(d.canceled),
+          reasoning: safeNum(d.reasoning),
+          credits: safeNum(d.credits),
+          sessionCount: safeNum(d.sessionCount),
+          avgTtftMs: timed > 0 && ttftMs > 0 ? Math.round(ttftMs / timed) : null,
+          avgTokPerS: decMs > 0 && decOut > 0 ? Math.round(decOut / (decMs / 1000)) : null,
+          models: mapRows(d.models, "models"),
+          agents: mapRows(d.agents, "agents"),
+          accounts: mapRows(d.accounts, "accounts"),
+          series: rawSeries.map((s) => ({
+            label: String(s?.label || ""),
+            calls: safeNum(s?.calls),
+            tokens: safeNum(s?.input) + safeNum(s?.output) + safeNum(s?.cache_read) + safeNum(s?.cache_write),
+            cost: safeNum(s?.cost),
+            errors: safeNum(s?.errors),
+          })),
+        };
         this.usageSupported = true;
         this.notifyUsageFooter(cx);
         return usage;
@@ -1244,6 +1397,11 @@ export const quotaMethods = {
         try { await this.fetchQuotas(cx); } catch (_) { /* keep the last numbers */ }
         if (this._closed || myQuotaEpoch !== this.quotaPollEpoch) return;
         if (this.targetEpoch !== fetchEpoch) continue;
+        const histNow = Date.now();
+        if (this.isPanelVisible() && this.quotas && Object.keys(this.quotas).length > 0 && !this._quotaHistoryUnsupported && (!this._quotaHistoryAt || histNow < this._quotaHistoryAt || (histNow - this._quotaHistoryAt) >= 15 * 60 * 1000)) {
+          const histP = this.fetchQuotaHistory?.(cx);
+          if (histP && typeof histP.catch === "function") histP.catch(() => {});
+        }
         const usageP = this.maybeFetchTodayUsage?.(cx);
         if (usageP && typeof usageP.catch === "function") usageP.catch(() => {});
         let sleepBase = 0;
@@ -1274,7 +1432,7 @@ export const quotaMethods = {
           // Like poll(): back off and retry instead of leaving the quota loop
           // (and the usage refresh riding on it) dead until the next restart.
           if (this._closed || myQuotaEpoch !== this.quotaPollEpoch) return;
-          try { console?.error?.("[routing] quota loop error", this.masked ? redactDiagnosticText(/** @type {any} */ (e)?.message ?? e, [nonLoopbackGatewayHost(this.effectiveGatewayBaseUrl?.() || this.baseUrl), this.remote]) : e); } catch (_) {}
+          try { console?.error?.("[routing] quota loop error", this.masked ? redactDiagnosticText(/** @type {any} */ (e)?.message ?? e, gatewayRedactHosts(this), this.gatewayApiKey || null) : e); } catch (_) {}
           await this.sleepWithWaiters(cx, 4000, this._quotaSleepWaiters);
           if (this._closed || myQuotaEpoch !== this.quotaPollEpoch) return;
         }
@@ -1326,6 +1484,87 @@ export const quotaMethods = {
       else this.quotaHistory.delete(provId);
     }
     return computeBurnRate(pts, now);
+  },
+
+  async fetchQuotaHistory(cx, { force = false } = {}) {
+    if (this._closed || this.demo || this.configError || this._quotaHistoryUnsupported || !parseDirectGatewayUrl(this.baseUrl).ok) return null;
+    if (this._quotaHistoryInFlight) return this._quotaHistoryInFlight;
+    const now = Date.now();
+    if (!force && this._quotaHistoryAt && now >= this._quotaHistoryAt && (now - this._quotaHistoryAt) < 15 * 60 * 1000) {
+      return null;
+    }
+    const startEpoch = this.targetEpoch;
+    const p = (async () => {
+      try {
+        const url = `${this.baseUrl}/v1/magpie/quotas/history`;
+        const authArgs = this.curlAuthArgs?.() || [];
+        const r = await this.raceWithTimeout(cx, exec(
+          "curl",
+          ["-g", "--proto", "=http,https", "-sS", ...authArgs, "--max-time", "15", "-w", `${CURL_STATUS_MARKER}%{http_code}`, "--", url],
+          this.execOpts(20000),
+        ), 22000, "quota history fetch");
+        if (this._closed || startEpoch !== this.targetEpoch) return null;
+        const d = parseCurlJsonResponse(r);
+        if (!Array.isArray(d?.data)) return null;
+        this._quotaHistoryAt = Date.now();
+        const cutoff = now - 60 * 60 * 1000;
+        const trendMap = new Map();
+        const seededByProv = new Map();
+        for (const item of d.data) {
+          const prov = String(item?.provider || "").replace(/^remote-magpie\//, "").trim();
+          if (!prov || !Array.isArray(item?.lines) || !item.lines.length) continue;
+          const line = item.lines.find((/** @type {any} */ ln) => /7\s*d|week/i.test(String(ln?.name || ""))) || item.lines[0];
+          const pts = Array.isArray(line?.points) ? line.points : [];
+          if (!pts.length) continue;
+          const normPts = [];
+          for (const pt of pts) {
+            const ts = pt?.at ? Date.parse(String(pt.at)) : NaN;
+            const left = finiteOrNull(pt?.left);
+            if (!Number.isFinite(ts) || left == null) continue;
+            normPts.push({ ts, left: Math.max(0, Math.min(100, left)) });
+          }
+          if (!normPts.length) continue;
+          if (!trendMap.has(prov)) trendMap.set(prov, normPts.slice(-12));
+          if (!seededByProv.has(prov)) seededByProv.set(prov, []);
+          const bucket = seededByProv.get(prov);
+          for (const pt of normPts) {
+            if (pt.ts >= cutoff && pt.ts <= now) bucket.push(pt);
+          }
+        }
+        this.quotaTrendByProv = trendMap;
+        let seededAny = false;
+        for (const [prov, histPts] of seededByProv) {
+          if (histPts.length < 2) continue;
+          const existing = (this.quotaHistory.get(prov) || []).filter((/** @type {any} */ pt) => pt.ts >= cutoff && pt.ts <= now);
+          const merged = [...histPts, ...existing].sort((a, b) => a.ts - b.ts);
+          const deduped = [];
+          for (const pt of merged) {
+            const prev = deduped[deduped.length - 1];
+            if (prev && Math.abs(pt.ts - prev.ts) < 5000 && pt.left === prev.left) continue;
+            deduped.push(pt);
+          }
+          if (deduped.length >= 2) {
+            this.quotaHistory.set(prov, deduped.slice(-120));
+            seededAny = true;
+          }
+        }
+        if (seededAny && this.isPanelVisible?.()) {
+          try { cx?.notify?.(); } catch (_) {}
+        }
+        return d.data;
+      } catch (err) {
+        if (this._closed || startEpoch !== this.targetEpoch) return null;
+        const st = Number(/** @type {any} */ (err)?.httpStatus);
+        if (USAGE_UNSUPPORTED_STATUSES.includes(st)) {
+          this._quotaHistoryUnsupported = true;
+        }
+        return null;
+      } finally {
+        if (this._quotaHistoryInFlight === p) this._quotaHistoryInFlight = null;
+      }
+    })();
+    this._quotaHistoryInFlight = p;
+    return p;
   },
 
   recordQuotaTelemetry(now = Date.now()) {
@@ -1537,7 +1776,10 @@ export const quotaMethods = {
         const pm = M.provModels[idx];
         const data = pm.bars[pm.accounts.indexOf(q)];
         const { bars, foot, nextReset } = data;
+        const pId = providers[idx]?.[0] ?? idx;
         const barRows = bars.map((/** @type {any} */ b) => h_flex().items_center().gap(5)
+          .when(Boolean(b.aside), (el) => el.opacity(0.68))
+          .when(Boolean(b.tooltip), (el) => el.tooltip(b.tooltip))
           .child(div().w(wName).text_size(8.5).text_color(t.muted).flex_none().truncate().child(b.label))
           .child(div().w(barW).h(3).rounded(2).bg(t.border).flex_none()
             .when(b.frac > 0, (el) => el.child(div().h_full().rounded(2).w(Math.max(2, Math.round(barW * b.frac))).bg(b.barColor || b.color))))
@@ -1550,6 +1792,18 @@ export const quotaMethods = {
           } else {
             barRows.push(div().text_size(foot.size).text_color(foot.color).child(foot.text));
           }
+        }
+        if (data.meta) {
+          const meta = data.meta;
+          barRows.push(h_flex().id(`quota-acct-meta-${pId}-${q.key}`).items_center().gap(5).flex_wrap()
+            .when(Boolean(meta.resets), (el) => el.child(
+              div().id(`quota-resets-${pId}-${q.key}`).px(4).py(0.5).rounded(4).text_size(8)
+                .bg(rgba(t.accent, pal.light ? 0.10 : 0.16)).border(1).border_color(rgba(t.accent, 0.35))
+                .text_color(t.accent).flex_none()
+                .when(Boolean(meta.resets.tip), (b) => b.tooltip(meta.resets.tip))
+                .child(meta.resets.text)))
+            .when(meta.items.length > 0, (el) => el.child(
+              div().text_size(8).text_color(t.dim).child(meta.items.join(" · ")))));
         }
         return { barRows, nextReset };
       };
@@ -1571,10 +1825,28 @@ export const quotaMethods = {
         const provDropTarget = this.dragProvider !== null && this.overProvider === id && this.dragProvider !== id;
         const provRate = pm.rate;
 
+        const canAct = !this.masked && !this.demo && Boolean(this.cliControlState?.().writable);
+        const showCheckin = canAct && (id === "workbuddy" || id === "workbuddy-ai");
+        const showSwitchNext = canAct && accounts.length > 1 && (id === "codex" || id === "claude");
+
         if (accounts.length === 1) {
           const q = accounts[0];
           const { barRows, nextReset } = buildAccountBars(q, provIdx, nameW);
           const resetUntil = nextReset ? this.fmtUntil(nextReset) : "";
+          if (showCheckin) {
+            const busy = Boolean(this._quotaActionBusy);
+            barRows.push(h_flex().pt(1).child(
+              div().id(`quota-checkin-${id}`).px(5).py(1).rounded(4).text_size(8).font_medium()
+                .bg(sf.innerChipBg).border(1).border_color(t.border).text_color(t.muted)
+                .when(busy, (el) => el.opacity(0.55))
+                .when(!busy, (el) => el.cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground))
+                  .on_click((_, cx2) => {
+                    cx2.stop_propagation();
+                    this.spawnAction(cx2, (/** @type {any} */ cx3) => this.runWorkbuddyCheckin(cx3));
+                  }))
+                .tooltip("Run WorkBuddy daily check-in")
+                .child(this._quotaActionBusy === "checkin" ? "Checking in…" : "Check-in")));
+          }
           const badge = pm.badge;
           const who = pm.who;
           const foldedStatus = provFolded ? acctStatusBadge(q) : null;
@@ -1737,7 +2009,32 @@ export const quotaMethods = {
               .text_size(8).text_color(provRate.estHoursLeft < 4 ? pal.warn : t.accent).flex_none().child(`~${provRate.pctPerHr}%/h`)))
             .when(Boolean(grpEl), (el) => el.child(grpEl))
             .child(div().text_size(8.5).text_color(t.dim).flex_none().child(`${accounts.length} Accounts`)))
-          .when(!provFolded, (el) => el.child(v_flex().pl(14).gap(5).children(subBlocks)))
+          .when(!provFolded, (el) => el.child(v_flex().pl(14).gap(5)
+            .when(showCheckin || showSwitchNext, (box) => box.child(
+              h_flex().gap(5).items_center()
+                .when(showCheckin, (r) => r.child(
+                  div().id(`quota-checkin-${id}`).px(5).py(1).rounded(4).text_size(8).font_medium()
+                    .bg(sf.innerChipBg).border(1).border_color(t.border).text_color(t.muted)
+                    .when(Boolean(this._quotaActionBusy), (b) => b.opacity(0.55))
+                    .when(!this._quotaActionBusy, (b) => b.cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground))
+                      .on_click((_, cx2) => {
+                        cx2.stop_propagation();
+                        this.spawnAction(cx2, (/** @type {any} */ cx3) => this.runWorkbuddyCheckin(cx3));
+                      }))
+                    .tooltip("Run WorkBuddy daily check-in")
+                    .child(this._quotaActionBusy === "checkin" ? "Checking in…" : "Check-in")))
+                .when(showSwitchNext, (r) => r.child(
+                  div().id(`quota-switch-next-${id}`).px(5).py(1).rounded(4).text_size(8).font_medium()
+                    .bg(sf.innerChipBg).border(1).border_color(t.border).text_color(t.muted)
+                    .when(Boolean(this._quotaActionBusy), (b) => b.opacity(0.55))
+                    .when(!this._quotaActionBusy, (b) => b.cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground))
+                      .on_click((_, cx2) => {
+                        cx2.stop_propagation();
+                        this.spawnAction(cx2, (/** @type {any} */ cx3) => this.switchProviderAccount(id, "next", cx3));
+                      }))
+                    .tooltip(`Switch ${pm.name} to next account with room`)
+                    .child(this._quotaActionBusy === `switch:${id}` ? "Switching…" : "Next acct")))))
+            .children(subBlocks)))
           .when(provDropTarget, (el) => el.child(
             div().absolute().left(2).right(2).h(2).rounded(1).bg(t.accent)
               .when(fromProvIdx < provIdx, (line) => line.bottom(0))
@@ -1846,7 +2143,7 @@ export const quotaMethods = {
             .on_mouse_down("left", (_e, cx2) => cx2.stop_propagation())
             .on_click((_, cx2) => {
               cx2.stop_propagation();
-              this.spawnAction(cx2, (/** @type {any} */ cx3) => this.fetchQuotas(cx3).catch(() => {}));
+              this.spawnAction(cx2, (/** @type {any} */ cx3) => this.fetchQuotas(cx3, { refresh: true }).catch(() => {}));
             })
             .child(svg("mods/routing/icons/refresh.svg").size(10.5).flex_none()
               .text_color(this.quotaBusy ? t.accent : t.dim)
