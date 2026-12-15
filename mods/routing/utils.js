@@ -258,7 +258,7 @@ export function fmtCheckAgo(ms) {
 /** @param {string | null | undefined} iso */
 export function fmtUntilText(iso) {
   if (!iso) return "";
-  const ms = Date.parse(iso) - Date.now();
+  const ms = Date.parse(String(iso)) - Date.now();
   if (!Number.isFinite(ms)) return "";
   if (ms <= 0) return "soon";
   const m = Math.round(ms / 60000);
@@ -889,22 +889,28 @@ function hostRedactRe(pattern) {
  */
 export function redactDiagnosticText(raw, extraHost = "") {
   let out = String(raw ?? "")
-    .replace(/(:\/\/)[^/\s@]+@/g, "$1***@")
+    .replace(/(:\/\/)[^/\s?#"'<>),;]+@/g, "$1***@")
     .replace(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g, "[redacted]")
-    .replace(/(\bAuthorization\s*:\s*)Basic\s+[^\s"'<>),;]+/gi, "$1Basic [redacted]")
-    .replace(/(\bAuthorization\s*:\s*)(?:Token|Digest|Negotiate)\s+[^\s"'<>),;]+/gi, "$1[redacted]")
-    .replace(/(^|[\s,;])((?:x[-_])?(?:goog-)?api[-_]?key\s*:\s*)(["'])[^"'\r\n]*\3/gi, "$1$2$3[redacted]$3")
-    .replace(/(^|[\s,;])((?:x[-_])?(?:goog-)?api[-_]?key\s*:\s*)[^\s"'<>),;]+/gi, "$1$2[redacted]")
-    .replace(/("(?:apiKey|api_key|api-key|x-api-key|x_api_key|goog-api-key|access_token|refresh_token|id_token|client_secret|private_key|secret|password|token|authorization|cookie)"\s*:\s*)"(?:\\.|[^"\\])*"/gi, '$1"[redacted]"')
-    .replace(/(^|[^A-Za-z0-9_?&])((?:aws_secret_access_key|access_token|refresh_token|id_token|client_secret|private_key|(?:x[-_])?(?:goog-)?api[-_]?key|secret_key|password|passwd|token|secret)=)[^\s"'<>),;&]+/gi, "$1$2[redacted]")
+    .replace(/((?<!\\)"(?:apiKey|api_key|api-key|x-api-key|x_api_key|goog-api-key|goog_api_key|x-goog-api-key|x_goog_api_key|aws_secret_access_key|access_token|refresh_token|id_token|client_secret|private_key|secret_key|secret|password|passwd|token|authorization|cookie)"\s*:\s*)"(?:\\.|[^"\\])*"/gi, '$1"[redacted]"')
+    .replace(/(\\"(?:apiKey|api_key|api-key|x-api-key|x_api_key|goog-api-key|goog_api_key|x-goog-api-key|x_goog_api_key|aws_secret_access_key|access_token|refresh_token|id_token|client_secret|private_key|secret_key|secret|password|passwd|token|authorization|cookie)\\"\s*:\s*)\\"(?:\\\\\\\\|\\\\\\"|\\\\[^"\\]|\\[^"\\]|[^"\\])*\\"/gi, '$1\\"[redacted]\\"')
+    .replace(/(\bAuthorization\s*:\s*\\")Basic\s+[^"'\\\r\n]*(\\")/gi, "$1Basic [redacted]$2")
+    .replace(/(\bAuthorization\s*:\s*\\")(?:Token|Digest|Negotiate)\s+[^"'\\\r\n]*(\\")/gi, "$1[redacted]$2")
+    .replace(/(\bAuthorization\s*:\s*)(["'])Basic\s+[^"'\r\n]*\2/gi, "$1$2Basic [redacted]$2")
+    .replace(/(\bAuthorization\s*:\s*)(["'])(?:Token|Digest|Negotiate)\s+[^"'\r\n]*\2/gi, "$1$2[redacted]$2")
+    .replace(/(\bAuthorization\s*:\s*)Basic\s+[^\s"'\\<>),;]+/gi, "$1Basic [redacted]")
+    .replace(/(\bAuthorization\s*:\s*)(?:Token|Digest|Negotiate)\s+[^\s"'\\<>),;]+/gi, "$1[redacted]")
+    .replace(/(^|[\s,;])((?:x[-_])?(?:goog[-_])?api[-_]?key\s*:\s*\\")[^"'\\\r\n]*(\\")/gi, "$1$2[redacted]$3")
+    .replace(/(^|[\s,;])((?:x[-_])?(?:goog[-_])?api[-_]?key\s*:\s*)(["'])[^"'\r\n]*\3/gi, "$1$2$3[redacted]$3")
+    .replace(/(^|[\s,;])((?:x[-_])?(?:goog[-_])?api[-_]?key\s*:\s*)[^\s"'\\<>),;]+/gi, "$1$2[redacted]")
+    .replace(/(^|[^A-Za-z0-9_?&])((?:aws_secret_access_key|access_token|refresh_token|id_token|client_secret|private_key|(?:x[-_])?(?:goog[-_])?api[-_]?key|secret_key|password|passwd|token|secret)=)[^\s"'\\<>),;&]+/gi, "$1$2[redacted]")
     .replace(/\bAIza[0-9A-Za-z_-]{16,}/g, "[redacted]")
-    .replace(/\bBearer\s+\S+/gi, "Bearer [redacted]")
-    .replace(/([?&](?:key|token|auth|api[_-]?key|access[_-]?token|x[-_]?api[-_]?key|secret|password)[A-Za-z0-9_-]*=)[^&\s"'<>)]+/gi, "$1[redacted]")
+    .replace(/\bBearer\s+[^\s"'\\<>),;]+/gi, "Bearer [redacted]")
+    .replace(/([?&](?:key|token|auth|api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|client[_-]?secret|private[_-]?key|aws[_-]?secret[_-]?access[_-]?key|(?:x[-_])?goog[-_]?api[-_]?key|x[-_]?api[-_]?key|secret[_-]?key|secret|password|passwd)[A-Za-z0-9_-]*=)[^&\s"'\\<>)]+/gi, "$1[redacted]")
     .replace(/\b(?:s[k]-[A-Za-z0-9._-]{4,}|tok_[A-Za-z0-9._-]{4,}|gh[pousr]_[A-Za-z0-9_]{6,}|github_pat_[A-Za-z0-9_]{6,}|xox[baprs]-[A-Za-z0-9-]+|AKIA[0-9A-Z]{8,}|ya29\.[A-Za-z0-9._-]+|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{4,})\b/g, "[redacted]")
     // Consume whole URL tokens so a loopback /root/ URL path stays intact.
     .replace(/[A-Za-z][A-Za-z0-9+.-]*:\/\/[^\s"'<>)]+|(?<![A-Za-z0-9_/.:-])\/root\/[^\s"'<>);,]+/g,
       (token) => token.startsWith("/root/") ? "/root/[redacted]" : token)
-    .replace(/(?:https?|socks[45][ah]?|wss?|file|ssh|sftp|ftp):\/\/[^\s"'<>)]+/gi, (url) => {
+    .replace(/(?:https?|socks[45][ah]?|wss?|file|ssh|sftp|ftp|postgres(?:ql)?|mysql|redis|rediss|mongodb(?:\+srv)?|amqp|amqps):\/\/[^\s"'<>)]+/gi, (url) => {
       const m = /^(?:https?|wss?):\/\/(?:\*\*\*@)?(127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(?:\/[^\s"'<>)]*)?$/i.exec(url);
       return m ? url : "[redacted-url]";
     })
@@ -980,9 +986,9 @@ function bareHostIsPrivate(token) {
   if (segs.length === 2 && MODEL_HOST_FIRST_RE.test(segs[0]) && /\d/.test(segs[0])) {
     const last = segs[1];
     const word = last.slice(last.lastIndexOf("-") + 1).toLowerCase();
-    // A known model family with a variant word or a version-like tail
+    // A known model family with a variant word or a decimal version split
     // (gemini-2.5-pro, llama-3.3-70b) is a model name, not a host.
-    if (MODEL_VARIANT_WORDS.has(word) || /\d/.test(last)) return false;
+    if (MODEL_VARIANT_WORDS.has(word) || (/^\d/.test(last) && /\d$/.test(segs[0]))) return false;
   }
   return true;
 }
@@ -1168,7 +1174,7 @@ export class VersionedIconMap extends Map {
   constructor(entries, max = 512) {
     super();
     this.max = max;
-    if (entries) {
+    if (entries && this.max > 0) {
       for (const [k, v] of entries) {
         if (this.size >= this.max) break;
         super.set(k, v);
@@ -1197,6 +1203,7 @@ export class VersionedIconMap extends Map {
    * @param {any} val
    */
   set(key, val) {
+    if (!(this.max > 0)) return this;
     if (this.has(key) && super.get(key) === val) return this;
     if (this.has(key)) {
       super.delete(key);
@@ -1346,15 +1353,29 @@ export const iconEl = (id, size, color, customMap) => iconNamed(resolveIconName(
 /** @param {any} name */
 export const provLabel = (name) => String(name ?? "").replace(/\s*\(local\b[^)]*\)\s*$/i, "") || String(name ?? "");
 
+const PUBLIC_PROVIDER_LABELS = new Set([
+  "google ai studio", "ai studio", "lm studio", "cherry studio",
+  "openai", "openai codex", "anthropic", "claude", "google", "gemini", "gemini web",
+  "vertex ai", "google cloud", "openrouter", "github copilot", "copilot",
+  "deepseek", "qwen", "alibaba cloud", "bailian", "stepfun", "kimi", "kimi code",
+  "moonshot", "minimax", "zhipu", "chatglm", "doubao", "volcengine", "arkapi",
+  "siliconflow", "siliconcloud", "cloudflare", "workers ai", "ollama", "mistral",
+  "xai", "grok", "groq", "perplexity", "together", "fireworks", "deepinfra",
+  "cohere", "cerebras", "sambanova", "huggingface", "bedrock", "azure", "nvidia",
+  "antigravity", "workbuddy", "workbuddy ai", "codebuddy", "cursor", "devin", "windsurf",
+]);
+
 /**
  * Return a safe provider display name, hiding identities, URLs and non-local hosts in Masked mode.
  * @param {any} id
  * @param {any} [name]
  * @param {boolean} [masked]
+ * @param {unknown} [extraHost]
  */
-export const safeProviderName = (id, name, masked = false) => {
+export const safeProviderName = (id, name, masked = false, extraHost = "") => {
   const label = provLabel(name || id);
-  return masked && (label.includes("@") || label.includes("://") || redactDisplayText(label) !== label) ? "Provider" : label;
+  if (!masked || PUBLIC_PROVIDER_LABELS.has(label.trim().toLowerCase())) return label;
+  return (label.includes("@") || label.includes("://") || redactDisplayText(label, extraHost) !== label) ? "Provider" : label;
 };
 
 const TITLE_MEMO = new LruMap(512);
@@ -2135,12 +2156,13 @@ export function quotaWindowBarSpec(w, pal) {
     const unknown = pal.muted || pal.dim || pal.text || (pal.light ? "#64748b" : "#94a3b8");
     return { left: null, frac: 0, exhausted: false, valText: "—", color: unknown, barColor: unknown };
   }
-  const frac = w?.unlimited ? 1 : Math.max(0, Math.min(1, left / 100));
-  const exhausted = !w?.unlimited && Math.round(left) <= 0;
-  const color = w?.unlimited ? pal.ok : left < 10 ? pal.err : left < 30 ? pal.warn : pal.ok;
+  const pct = Math.max(0, Math.round(left));
+  const exhausted = !w?.unlimited && pct <= 0;
+  const frac = w?.unlimited ? 1 : exhausted ? 0 : Math.max(0, Math.min(1, left / 100));
+  const color = w?.unlimited ? pal.ok : pct < 10 ? pal.err : pct < 30 ? pal.warn : pal.ok;
   const okFill = pal.okDot || pal.ok;
-  const barColor = w?.unlimited ? okFill : left < 10 ? pal.err : left < 30 ? pal.warn : okFill;
-  const valText = w?.unlimited ? "Unlimited" : exhausted ? "Exhausted" : `${Math.round(left)}%`;
+  const barColor = w?.unlimited ? okFill : pct < 10 ? pal.err : pct < 30 ? pal.warn : okFill;
+  const valText = w?.unlimited ? "Unlimited" : exhausted ? "Exhausted" : `${pct}%`;
   return { left, frac, exhausted, color, barColor, valText };
 }
 
@@ -2182,8 +2204,8 @@ export function planTierSpec(plan, light = false) {
   const box = light
     ? { bg: "#f3f4f6", border: "#d8dce3", cornerBg: "#f5f6f8", cornerBorder: "#d2d6de" }
     : { bg: "#21252e", border: "#323844", cornerBg: "#21252e", cornerBorder: "#343a46" };
-  if (/(?:^|[^a-z])(max(?:\s*\d+x)?|ultra)(?:$|[^a-z])/.test(lc)) {
-    const corner = /\bultra\b/.test(lc) ? "ULTRA" : "MAX";
+  if (/(?:^|[^a-z])(max(?:\s*\d+x)?|ultra(?:\s*\d+x)?)(?:$|[^a-z])/.test(lc)) {
+    const corner = /(?:^|[^a-z])ultra(?:\s*\d+x)?(?:$|[^a-z])/.test(lc) ? "ULTRA" : "MAX";
     return { label, corner, tier: "max", isBasic: false, bold: true, color: light ? "#9a5812" : "#e2a84b", ...box };
   }
   if (/\bpro\b/.test(lc)) {

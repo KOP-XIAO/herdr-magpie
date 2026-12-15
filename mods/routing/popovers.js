@@ -8,6 +8,7 @@ import {
   isLightTheme, statusPalette, surfaceTokens, effortTone, resolveEffectivePlan, planTierSpec, renderPlanBadge,
 } from "./utils.js";
 import { computeBurnRate } from "./quota.js";
+import { gatewayRedactHosts } from "./requests.js";
 
 /**
  * Clamp overlay `top` and vertical budget (`maxH`) against live panel height `panelH`.
@@ -266,7 +267,7 @@ export const popoverMethods = {
     const { label, tooltip, interactive, opacity } = this.brandCapsuleState(hasUpdate);
     const intent = hasUpdate ? "install" : "check";
     const safeErr = this.updateError
-      ? (this.masked ? redactDiagnosticText(this.updateError) : this.updateError).slice(0, 160)
+      ? (this.masked ? redactDiagnosticText(this.updateError, gatewayRedactHosts(this)) : this.updateError).slice(0, 160)
       : "";
     return this.brandVersionNode("brand-pill", opacity).px(6).rounded_full()
       .text_size(10.5).font_semibold()
@@ -288,7 +289,7 @@ export const popoverMethods = {
   renderBrandNotesCard(t, g, hasUpdate, bare, sf) {
     const headerTop = bare ? 6 : HEADER_TOP;
     const safeErr = this.updateError
-      ? (this.masked ? redactDiagnosticText(this.updateError) : this.updateError).slice(0, 160)
+      ? (this.masked ? redactDiagnosticText(this.updateError, gatewayRedactHosts(this)) : this.updateError).slice(0, 160)
       : "";
     const items = (this.relNotes.items || []).slice(0, RELEASE_NOTES_BULLETS);
     const notesRows = items.map((it) => {
@@ -483,7 +484,7 @@ export const popoverMethods = {
       const cliAgent = m.cliAgent || resolveCliAgent(m.agent);
       const isBusy = Boolean(m.busy || (cliAgent && this.agentWrites.has(cliAgent)));
       const models = m.models || [];
-      const gwHosts = [nonLoopbackGatewayHost(this.effectiveGatewayBaseUrl?.() || this.baseUrl), this.remote];
+      const gwHosts = gatewayRedactHosts(this);
       const activeModel = models.find((/** @type {any} */ x) =>
         m.currentModel && (x.id === m.currentModel || x.id.endsWith(`/${m.currentModel}`)));
       const efforts = activeModel?.efforts?.length
@@ -521,7 +522,8 @@ export const popoverMethods = {
             .on_click((_, cx2) => { cx2.stop_propagation(); this.closeMenus(cx2); })
             .child("×")))
         .when(m.loading, el => el.child(div().text_size(9.5).text_color(t.dim).py(4).child("Loading agent config…")))
-        .when(Boolean(m.error), el => el.child(div().text_size(9.5).text_color(pal.err).child(m.error)))
+        .when(Boolean(m.error), el => el.child(div().text_size(9.5).text_color(pal.err)
+          .child(this.masked ? redactDiagnosticText(m.error, gwHosts) : m.error)))
         .when(!m.loading && efforts.length > 0, el => el
           .child(v_flex().gap(3)
             .child(div().text_size(9).text_color(t.dim).child("Effort"))
@@ -774,7 +776,7 @@ export const popoverMethods = {
             .child("Demo mode · read-only preview"))));
     }
     const quotasMap = /** @type {Record<string, any>} */ (this.quotas);
-    const showQuotaHover = !this.offline && !this.quotaOpen && Boolean(this.hoveredQuotaProv && quotasMap?.[this.hoveredQuotaProv]) && !this.agentMenu && !showGatewayMenu;
+    const showQuotaHover = !this.offline && !this.quotaOpen && Boolean(this.hoveredQuotaProv && quotasMap && Object.hasOwn(quotasMap, this.hoveredQuotaProv) && quotasMap[this.hoveredQuotaProv]) && !this.agentMenu && !showGatewayMenu;
     if (showQuotaHover) {
       const provId = /** @type {string} */ (this.hoveredQuotaProv);
       const group = quotasMap[provId];
@@ -840,7 +842,7 @@ export const popoverMethods = {
           .p(8).gap(6).rounded(8).bg(sf.popBg).border(1).border_color(t.border)
           .child(h_flex().items_center().gap(6)
             .child(iconEl(provId, 13, t.muted, this.providerIcons))
-            .child(div().text_size(11).font_semibold().truncate().flex_1().min_w(0).child(safeProviderName(provId, group.name, this.masked)))
+            .child(div().text_size(11).font_semibold().truncate().flex_1().min_w(0).child(safeProviderName(provId, group.name, this.masked, this.masked ? gatewayRedactHosts(this) : "")))
             .when(accts.length > 1, (el) => el.child(h_flex().items_center().justify_center().flex_none()
               .px(4).py(0.5).rounded(4).bg(sf.popWellBg).border(1).border_color(t.border)
               .text_size(8.5).text_color(t.dim).whitespace_nowrap().child(`x${accts.length}`)))

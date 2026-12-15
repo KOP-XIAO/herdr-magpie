@@ -9,6 +9,7 @@ import {
   statusPalette, surfaceTokens, resolveEffectivePlan, planTierSpec, renderPlanBadge,
   USAGE_PERIODS, usageDayKey, FALLBACK_AGENT_KEY,
 } from "./utils.js";
+import { extraRedactHosts, gatewayRedactHosts } from "./requests.js";
 
 /**
  * Collapsed-state multi-account "xN" badge metrics in the folded summary:
@@ -52,6 +53,18 @@ function formatQuotaPanelError(app, e) {
 function tsOrInf(iso) {
   const t = iso ? Date.parse(String(iso)) : NaN;
   return Number.isFinite(t) ? t : Infinity;
+}
+
+/**
+ * Keep only parseable timestamp strings; malformed non-empty strings ("TBD",
+ * "not-a-timestamp") normalize to "".
+ * @param {any} raw
+ * @returns {string}
+ */
+function validResetsAt(raw) {
+  if (!raw) return "";
+  const s = String(raw).trim();
+  return s && Number.isFinite(Date.parse(s)) ? s : "";
 }
 
 /**
@@ -207,7 +220,7 @@ export const quotaMethods = {
     if (!alias) return "";
     if (!this.masked) return alias;
     if (alias.includes("@")) return "";
-    if (alias.includes("://") || redactDisplayText(alias) !== alias) return "";
+    if (alias.includes("://") || redactDisplayText(alias, gatewayRedactHosts(this)) !== alias) return "";
     if (alias.toLowerCase() === String(q?.user || "").trim().toLowerCase()) return "";
     return alias;
   },
@@ -245,7 +258,7 @@ export const quotaMethods = {
       }
       const span = this.winSpan(w.name);
       if (span == null) {
-        out.push({ label: `w:${String(w.name || "").toLowerCase()}`, left, resetsAt: w.resetsAt || "",
+        out.push({ label: `w:${String(w.name || "").toLowerCase()}`, left, resetsAt: validResetsAt(w.resetsAt),
           long: null, pace: null, state: !w.unlimited && Math.round(left) <= 0 ? "spent" : "ok" });
         continue;
       }
@@ -257,11 +270,11 @@ export const quotaMethods = {
       const longest = stack.reduce((/** @type {any} */ a, /** @type {any} */ b) => (b.span > a.span ? b : a));
       const shortest = stack.reduce((/** @type {any} */ a, /** @type {any} */ b) => (b.span < a.span ? b : a));
       /** @param {any} s */
-      const part = (s) => ({ left: this.winLeft(s.w), resetsAt: s.w.resetsAt || "" });
+      const part = (s) => ({ left: this.winLeft(s.w), resetsAt: validResetsAt(s.w.resetsAt) });
       /** @param {any} s */
       const isSpent = (s) => !s.w.unlimited && Math.round(this.winLeft(s.w)) <= 0;
       const spent = stack.filter(isSpent);
-      const resets = sortIso(spent.map((/** @type {any} */ s) => s.w.resetsAt).filter(Boolean));
+      const resets = sortIso(spent.map((/** @type {any} */ s) => validResetsAt(s.w.resetsAt)).filter(Boolean));
       // An unknown window may outlast the longest known one: then a spent
       // known window pauses the pool instead of exhausting it, and the 0 is
       // never handed to maybeAlertQuota as an Exhausted reading.
@@ -269,7 +282,7 @@ export const quotaMethods = {
       out.push({
         label: `s:${key}`,
         left: spent.length ? (hasUnknownLonger ? null : 0) : this.winLeft(longest.w),
-        resetsAt: spent.length ? (resets[resets.length - 1] || "") : (longest.w.resetsAt || ""),
+        resetsAt: spent.length ? (resets[resets.length - 1] || "") : validResetsAt(longest.w.resetsAt),
         long: part(longest),
         pace: shortest === longest ? null : part(shortest),
         state: isSpent(longest) && !hasUnknownLonger ? "spent" : spent.length ? "paused" : "ok",
@@ -334,7 +347,7 @@ export const quotaMethods = {
         name: w.name || "",
         remaining: w.remaining,
         used: w.used,
-        resetsAt: resetsFromIn || (w.resetsAt || ""),
+        resetsAt: resetsFromIn || validResetsAt(w.resetsAt),
         pool: w.pool || "",
         text: Boolean(w.text),
         display: w.display || "",
@@ -381,7 +394,7 @@ export const quotaMethods = {
      * @param {number} left
      * @param {string} [resetsAt]
      */
-    const single = (left, resetsAt) => [/** @type {any} */ ({ label: "s:", left, resetsAt: resetsAt || "", long: null, pace: null,
+    const single = (left, resetsAt) => [/** @type {any} */ ({ label: "s:", left, resetsAt: validResetsAt(resetsAt), long: null, pace: null,
       state: Math.round(left) <= 0 ? "spent" : "ok" })];
     const held = reported || byTotal ? [] : this.allowances(avgSource);
     // A non-finite reading is unknown: no spent/0 entry, the panel shows
@@ -399,9 +412,9 @@ export const quotaMethods = {
     const shownLeft = finiteLefts.length ? Math.min(...finiteLefts) : null;
     // byTotal keeps its single allowance (and reset time) in `allow`, not `held`.
     const resetSrc = byTotal ? allow : held;
-    const heldResets = sortIso(resetSrc.map((/** @type {any} */ h) => h.resetsAt).filter(Boolean));
-    const blockedResets = sortIso(resetSrc.filter((/** @type {any} */ h) => typeof h.left === "number" && Math.round(h.left) <= 0).map((/** @type {any} */ h) => h.resetsAt).filter(Boolean));
-    const leftResetsAt = resetSrc.length === 1 ? resetSrc[0].resetsAt : (blockedResets[0] || heldResets[0] || "");
+    const heldResets = sortIso(resetSrc.map((/** @type {any} */ h) => validResetsAt(h.resetsAt)).filter(Boolean));
+    const blockedResets = sortIso(resetSrc.filter((/** @type {any} */ h) => typeof h.left === "number" && Math.round(h.left) <= 0).map((/** @type {any} */ h) => validResetsAt(h.resetsAt)).filter(Boolean));
+    const leftResetsAt = resetSrc.length === 1 ? validResetsAt(resetSrc[0].resetsAt) : (blockedResets[0] || heldResets[0] || "");
     return {
       provider,
       baseProvider,
@@ -479,6 +492,8 @@ export const quotaMethods = {
     const pal = statusPalette(t);
     const sig = hashQuotaInputs(this.quotas, this.providerOrder, this.accountOrder);
     const quotaHistVer = this.quotaHistory?._ver ?? 0;
+    const redactHosts = this.masked ? gatewayRedactHosts(this) : [];
+    const redactHostsKey = this.masked ? redactHosts.join("\0") : "";
     const memo = this._quotaModelCache;
     if (memo
       && memo.h1 === sig.h1
@@ -487,6 +502,7 @@ export const quotaMethods = {
       && memo.quotaHistory === this.quotaHistory
       && now >= memo.builtAt && now <= memo.nextHistoryExpiry
       && memo.masked === this.masked
+      && memo.redactHostsKey === redactHostsKey
       && memo.light === pal.light
       && memo.muted === t?.muted
       && memo.dim === t?.dim
@@ -538,7 +554,7 @@ export const quotaMethods = {
      * @param {string} [name]
      */
     const shortName = (id, name) => {
-      const base = safeProviderName(id, name, this.masked);
+      const base = safeProviderName(id, name, this.masked, redactHosts);
       const clean = base
         .replace(/\s*·\s*Remote magpie$/i, "")
         .replace(/\s*\((China|International)\)$/i, "")
@@ -561,7 +577,7 @@ export const quotaMethods = {
           return ta === tb ? 0 : ta < tb ? -1 : 1;
         })
         .slice(0, 10);
-      const nextReset = q.leftResetsAt || sortIso(wins.map((/** @type {any} */ x) => x.w.resetsAt).filter(Boolean))[0];
+      const nextReset = validResetsAt(q.leftResetsAt) || sortIso(wins.map((/** @type {any} */ x) => validResetsAt(x.w.resetsAt)).filter(Boolean))[0] || "";
       const bars = wins.map((/** @type {any} */ { w }) => {
         const label = titleCase(w.name);
         const { frac, color, barColor, valText } = quotaWindowBarSpec(w, pal);
@@ -627,7 +643,7 @@ export const quotaMethods = {
       return {
         id, group, rawAccounts, accounts,
         acctKeys: accounts.map((/** @type {any} */ a) => a.key),
-        name: safeProviderName(id, group.name, this.masked),
+        name: safeProviderName(id, group.name, this.masked, redactHosts),
         shortName: shortName(id, group.name),
         count: accounts.length,
         summary,
@@ -691,7 +707,7 @@ export const quotaMethods = {
     if (this.quotaHistory && this.quotaHistory.size) {
       for (const pts of this.quotaHistory.values()) {
         if (!pts || !pts.length) continue;
-        const fresh = pts.filter((/** @type {any} */ p) => p.ts >= cutoff);
+        const fresh = pts.filter((/** @type {any} */ p) => p.ts >= cutoff && p.ts <= now);
         if (fresh.length >= 2) {
           for (let i = 0; i < fresh.length; i++) {
             const ts = fresh[i]?.ts;
@@ -714,6 +730,7 @@ export const quotaMethods = {
       nextHistoryExpiry,
       quotaHistory: this.quotaHistory,
       masked: this.masked,
+      redactHostsKey,
       light: pal.light,
       muted: t?.muted,
       dim: t?.dim,
@@ -814,12 +831,22 @@ export const quotaMethods = {
       if (balEntry.balance && !target.balance) target.balance = balEntry.balance;
       else if (balEntry.error && !target.balance && !target.balanceError) target.balanceError = balEntry.error;
     };
+    const normalized = [];
+    /** @type {Record<string, { nonBal: number, bal: number }>} */
+    const provStats = Object.create(null);
     for (const raw of items || []) {
       if (raw?.provider && raw?.icon && !String(raw.icon).startsWith("file:")) {
         this.providerIcons.set(String(raw.provider).toLowerCase(), String(raw.icon));
       }
       const entry = this.normalizeQuotaItem(raw, now);
+      normalized.push(entry);
+      const st = (provStats[entry.provider] ??= { nonBal: 0, bal: 0 });
+      if (entry.kind === "balance") st.bal += 1;
+      else st.nonBal += 1;
+    }
+    for (const entry of normalized) {
       const prov = entry.provider;
+      const stats = provStats[prov];
       if (!grouped[prov]) {
         grouped[prov] = { provider: prov, baseProvider: entry.baseProvider, name: entry.name, accounts: [] };
       } else if (grouped[prov].name === prov && entry.name && entry.name !== prov) {
@@ -837,12 +864,12 @@ export const quotaMethods = {
         const cu = cur.user.trim().toLowerCase();
         const cal = cur.alias.trim().toLowerCase();
         // Same account when both sides name the same user, or — with no user
-        // on either side — the same alias. An alias must never merge rows of
-        // different users: it only tie-breaks two userless rows.
+        // on either side — the same alias. Anonymous fallback merges only when
+        // neither side carries identity and the provider has one plan + one balance.
         if (u && cu) return u === cu;
         if (!u && !cu && al && cal) return al === cal;
-        if ((u || al) && (cu || cal)) return false;
-        return true;
+        if (u || al || cu || cal) return false;
+        return stats.nonBal === 1 && stats.bal === 1;
       });
       if (matchIdx >= 0) {
         const cur = accounts[matchIdx];
@@ -1287,7 +1314,7 @@ export const quotaMethods = {
     const raw = this.quotaHistory.get(provId);
     if (!raw?.length) return null;
     const cutoff = now - 60 * 60 * 1000;
-    const pts = raw.filter((/** @type {any} */ p) => p.ts >= cutoff);
+    const pts = raw.filter((/** @type {any} */ p) => p.ts >= cutoff && p.ts <= now);
     if (pts.length !== raw.length) {
       if (pts.length) this.quotaHistory.set(provId, pts);
       else this.quotaHistory.delete(provId);
@@ -1307,11 +1334,11 @@ export const quotaMethods = {
         this.quotaHistory.delete(provId);
         continue;
       }
-      let hist = (this.quotaHistory.get(provId) || []).filter((/** @type {any} */ p) => p.ts >= cutoff);
+      let hist = (this.quotaHistory.get(provId) || []).filter((/** @type {any} */ p) => p.ts >= cutoff && p.ts <= now);
       hist.push({ ts: now, left });
       if (hist.length > 120) hist = hist.slice(-120);
       this.quotaHistory.set(provId, hist);
-      const displayName = safeProviderName(provId, group.name, this.masked);
+      const displayName = safeProviderName(provId, group.name, this.masked, this.masked ? gatewayRedactHosts(this) : "");
       this.maybeAlertQuota(provId, displayName, left, now);
     }
     const staleKeys = new Set([
@@ -1394,7 +1421,7 @@ export const quotaMethods = {
       ? provLabel(lastTry?.provider || tryMeta?.provider || "")
       : safeProvider;
     const acct = this.masked
-      ? ((safeProviderName(maskedProvider, maskedProvider, true) === "Provider" && maskedProvider !== "Provider")
+      ? ((safeProviderName(maskedProvider, maskedProvider, true, extraRedactHosts(this, r)) === "Provider" && maskedProvider !== "Provider")
           ? "provider"
           : (maskedProvider || "provider"))
       : (acctRow?.name || seat?.name || safeProvider || "provider");
@@ -1541,6 +1568,7 @@ export const quotaMethods = {
         if (accounts.length === 1) {
           const q = accounts[0];
           const { barRows, nextReset } = buildAccountBars(q, provIdx, nameW);
+          const resetUntil = nextReset ? this.fmtUntil(nextReset) : "";
           const badge = pm.badge;
           const who = pm.who;
           const foldedStatus = provFolded ? acctStatusBadge(q) : null;
@@ -1582,7 +1610,7 @@ export const quotaMethods = {
                 .text_size(8).text_color(provRate.estHoursLeft < 4 ? pal.warn : t.accent).flex_none().child(`~${provRate.pctPerHr}%/h`)))
               .when(Boolean(foldedStatus), (el) => el.child(foldedStatus))
               .child(div().text_size(9).text_color(t.dim).flex_none()
-                .child(nextReset ? `Resets ${this.fmtUntil(nextReset)}` : "")))
+                .child(resetUntil ? `Resets ${resetUntil}` : "")))
             .when(!provFolded, (el) => el.child(v_flex().pl(24).pr(4).gap(2).children(barRows)))
             .when(provDropTarget, (el) => el.child(
               div().absolute().left(2).right(2).h(2).rounded(1).bg(t.accent)
@@ -1599,6 +1627,7 @@ export const quotaMethods = {
           const info = pm.acctPlans[idx];
           const subNameW = info.subNameW;
           const { barRows, nextReset } = buildAccountBars(q, provIdx, subNameW);
+          const resetUntil = nextReset ? this.fmtUntil(nextReset) : "";
           const acctLabel = info.acctLabel;
           const acctPlan = info.acctPlan;
           const dotColor = info.dotColor;
@@ -1641,7 +1670,7 @@ export const quotaMethods = {
                 .child(renderPlanBadge(info.acctPlanSpec, { mini: true, id: `quota-plan-badge-acct-${id}-${q.key}` })))
               .when(Boolean(acctStatus), (el) => el.child(acctStatus))
               .child(div().text_size(8.5).text_color(t.dim).flex_none()
-                .child(nextReset ? `Resets ${this.fmtUntil(nextReset)}` : "")))
+                .child(resetUntil ? `Resets ${resetUntil}` : "")))
             .when(!acctFolded, (el) => el.child(v_flex().pl(16).pr(4).gap(2).children(barRows)))
             .when(acctDropTarget, (el) => el.child(
               div().absolute().left(4).right(2).h(2).rounded(1).bg(t.accent)
@@ -1791,7 +1820,9 @@ export const quotaMethods = {
             if (commitDrag(cx2)) cx2.stop_propagation();
           })
           .on_click((_, cx2) => {
-            if (this.dragProvider || this.dragAcct || (Date.now() - (this.lastDragEndAt || 0) < 300)) return;
+            const clickNow = Date.now();
+            const dragAt = this.lastDragEndAt || 0;
+            if (this.dragProvider || this.dragAcct || (clickNow >= dragAt && clickNow - dragAt < 300)) return;
             this.quotaOpen = !this.quotaOpen;
             this.hoveredQuotaProv = null;
             this.saveQuotaPrefs();

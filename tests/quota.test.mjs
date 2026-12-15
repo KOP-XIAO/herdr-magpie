@@ -1282,3 +1282,59 @@ test("hardening: right-clicking inside the agent and gateway menus does not fall
   agent.__node.args.on_mouse_down_right({}, cx);
   assert.equal(cx.stops, stops2 + 1, "the agent menu stops a right click");
 });
+
+test("hardening v0.16.15: malformed resetsAt filtering, multi-user anonymous balance isolation, bar thresholds, remote alias/provider masking, null-proto quotas, and clock rollback", async () => {
+  const m = await loadMod({ home: ROOT });
+  const p = m.make({ loaded: true, offline: "", masked: true, remote: "mybox", quotaOpen: true });
+  assert.equal(Object.getPrototypeOf(p.quotas), null, "initial quotas map has null prototype");
+  p.switchTarget("http://127.0.0.1:3425", m.cx);
+  assert.equal(Object.getPrototypeOf(p.quotas), null, "switchTarget resets quotas to null prototype");
+  p.offline = "";
+  p.loaded = true;
+  p.remote = "mybox";
+
+  const normBad = p.normalizeQuotaItem({
+    provider: "mybox", name: "mybox", alias: "mybox",
+    windows: [
+      { name: "Pool · 5 hours", remaining: 0, resetsAt: "2030-01-01T05:00:00Z", pool: "a" },
+      { name: "Pool · 7 days", remaining: 0, resetsAt: "TBD", pool: "a" },
+    ],
+  });
+  assert.equal(normBad.windows.find((w) => /7 days/.test(w.name)).resetsAt, "");
+  assert.equal(normBad.leftResetsAt, "2030-01-01T05:00:00Z", "TBD never overwrites a valid reset timestamp");
+  const tbdOnly = p.normalizeQuotaItem({ provider: "mybox", name: "mybox", alias: "mybox", windows: [{ name: "5 hours", remaining: 20, resetsAt: "not-a-timestamp" }] });
+  p.quotas = { mybox: { provider: "mybox", baseProvider: "mybox", name: "mybox", accounts: [tbdOnly] } };
+  const hdrTxt = texts(find(p.render(m.cx), "quota-prov-hdr-mybox")).join(" ");
+  assert.doesNotMatch(hdrTxt, /mybox|Resets\s*$/);
+  assert.match(hdrTxt, /Provider/);
+  p.quotaOpen = false;
+  p.hoveredQuotaProv = "mybox";
+  const hoverTxt = texts(find(p.render(m.cx), "quota-hover-card")).join(" ");
+  assert.doesNotMatch(hoverTxt, /mybox/);
+  assert.match(hoverTxt, /Provider/);
+
+  for (const order of [
+    [{ provider: "p", user: "a@x.com", windows: [W("5 hours", 70)] }, { provider: "p", user: "b@x.com", windows: [W("5 hours", 40)] }, { provider: "p", kind: "balance", balance: "$5.00" }],
+    [{ provider: "p", kind: "balance", balance: "$5.00" }, { provider: "p", user: "a@x.com", windows: [W("5 hours", 70)] }, { provider: "p", user: "b@x.com", windows: [W("5 hours", 40)] }],
+  ]) {
+    const g = p.groupQuotaEntries(order);
+    assert.equal(g.p.accounts.length, 3);
+    assert.ok(g.p.accounts.filter((a) => a.user).every((a) => !a.balance), "anonymous balance never attaches to a named user");
+  }
+
+  const pal = { ok: GREEN, warn: GOLD, err: RED };
+  assert.equal(m.exports.quotaWindowBarSpec({ remaining: 0.4 }, pal).frac, 0);
+  assert.equal(m.exports.quotaWindowBarSpec({ remaining: 9.6 }, pal).color, GOLD);
+  assert.equal(m.exports.quotaWindowBarSpec({ remaining: 29.6 }, pal).color, GREEN);
+
+  const t0 = 5_000_000;
+  p.quotas = p.groupQuotaEntries([{ provider: "q", windows: [W("5 hours", 80)] }], t0);
+  p.quotaHistory.set("q", [{ ts: t0 - 600_000, left: 90 }, { ts: t0 + 900_000, left: 10 }]);
+  p.recordQuotaTelemetry(t0);
+  assert.ok(p.quotaHistory.get("q").every((pt) => pt.ts <= t0), "future samples pruned on clock step-back");
+  p.lastDragEndAt = Date.now() + 60_000;
+  const openBefore = p.quotaOpen;
+  find(p.render(m.cx), "quota-header").__node.args.on_click({}, m.cx);
+  assert.equal(p.quotaOpen, !openBefore, "future lastDragEndAt after clock step-back does not block header click");
+  p.close();
+});

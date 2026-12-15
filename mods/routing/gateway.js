@@ -432,7 +432,11 @@ export const gatewayMethods = {
     this.targetEpoch = (this.targetEpoch || 0) + 1;
     this.traceGen += 1;
     this.traceRefreshSeq = (this.traceRefreshSeq || 0) + 1;
+    this.traceInFlight = null;
+    this.traceBusy = false;
     this.quotaFetchSeq = (this.quotaFetchSeq || 0) + 1;
+    this.quotaInFlight = null;
+    this.quotaBusy = false;
     this.discoverySeq += 1;
     this.agentMenuGen += 1;
     this.agentWrites.clear();
@@ -667,7 +671,7 @@ export const gatewayMethods = {
     this.selectedTagMeta = null;
     this.expandedRouteId = null;
     this.clearCopiedState?.();
-    this.quotas = {};
+    this.quotas = Object.create(null);
     this.quotasAt = 0;
     this.resetUsage();
     this.quotaHistory.clear();
@@ -1399,7 +1403,8 @@ export const gatewayMethods = {
   async loadHcMachines(cx, { force = false } = {}) {
     if (this._closed || this.demo || checking?.()) return;
     if (!force && this._hcMachinesInFlight) return this._hcMachinesInFlight;
-    if (!force && this._hcMachinesAt > 0 && (Date.now() - this._hcMachinesAt) < 15000) return;
+    const now = Date.now();
+    if (!force && this._hcMachinesAt > 0 && now >= this._hcMachinesAt && (now - this._hcMachinesAt) < 15000) return;
     const mySeq = ++this._hcMachinesSeq;
     const timerCx = cx || this._asyncCx;
     const p = (async () => {

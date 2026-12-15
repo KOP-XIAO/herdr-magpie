@@ -274,11 +274,11 @@ export default class Tabs extends View {
     const s = this.swipe, now = Date.now();
     // Phases often arrive only as moves (a macOS touchpad included): a pause
     // or a turn starts a new gesture.
-    if (e.touch_phase === "started" || now - s.at > 250 || e.delta.y * s.acc < 0) Object.assign(s, { acc: 0, steps: 0 });
+    if (e.touch_phase === "started" || now < s.at || now - s.at > 250 || e.delta.y * s.acc < 0) Object.assign(s, { acc: 0, steps: 0 });
     s.at = now;
     s.acc += e.delta.y;
     const need = s.steps ? 60 : 20;
-    if (Math.abs(s.acc) < need || now - s.last < 100) return;
+    if (Math.abs(s.acc) < need || (now >= s.last && now - s.last < 100)) return;
     // The direction is the gesture's (the accumulated sign): a throttled swipe
     // can be released by a later event whose own delta.y is 0 or opposite.
     const prev = s.acc > 0;

@@ -38,25 +38,29 @@ export { FALLBACK_AGENT_KEY };
  */
 export function extraRedactHosts(app, r) {
   const hosts = [];
-  const gw = nonLoopbackGatewayHost(app.effectiveGatewayBaseUrl?.() || app.baseUrl);
+  const gw = nonLoopbackGatewayHost(app?.effectiveGatewayBaseUrl?.() || app?.baseUrl);
   if (gw) hosts.push(gw);
   const prov = nonLoopbackProviderHost(r?.provider);
   if (prov) hosts.push(prov);
+  const rem = String(app?.remote || "").trim();
+  if (rem) hosts.push(rem);
   return hosts;
 }
 
 /**
  * The extra-host list for text that belongs to no single request — the
  * #clear-filter chip label, for instance. Only the gateway's own non-loopback
- * host is known there, so a custom kind that names the gateway is redacted in
- * the filter chip too.
+ * host and active remote host are known there, so a custom kind that names
+ * either is redacted in the filter chip too.
  * @param {import("./main.js").RoutingInstance} app
  * @returns {string[]}
  */
 export function gatewayRedactHosts(app) {
   const hosts = [];
-  const gw = nonLoopbackGatewayHost(app.effectiveGatewayBaseUrl?.() || app.baseUrl);
+  const gw = nonLoopbackGatewayHost(app?.effectiveGatewayBaseUrl?.() || app?.baseUrl);
   if (gw) hosts.push(gw);
+  const rem = String(app?.remote || "").trim();
+  if (rem) hosts.push(rem);
   return hosts;
 }
 
