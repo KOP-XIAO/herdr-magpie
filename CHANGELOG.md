@@ -7,7 +7,15 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 The `Magpie` layout, the `routing` mod and the `tabs-routing` mod are released
 together at one version.
 
-## [Unreleased]
+## [0.16.16] - 2026-12-15
+
+### Changed
+
+- Reworked the Stage `stream` animation into minimalist particle light trails (Luminous Filament + Micro Sparks): each tapered filament uses a single closed `PathBuilder.fill()` instead of multiple 4.5px stroked polyline slices. Particle counts and cycle periods vary by request phase (Streaming / Thinking / Waiting / Error), arrival ripples fade smoothly to zero, and both light and dark themes retain a high-contrast white light core. Non-negative phase modulo handles clock rollback, and busy stages automatically cap each active wire at two sparks above four active wires and one spark above eight.
+
+### Performance
+
+- Removed the `stream` underglow and port-breathing GPUI `.loop("opacity")` animations that overlapped the 30 FPS frame loop; hot frames rebuild zero stroked paths. Removed `_streamFocusFlow`: hovering completed historical wires now brightens the static track with a single repaint instead of spinning an idle 30 FPS frame loop.
 
 ### Fixed
 
