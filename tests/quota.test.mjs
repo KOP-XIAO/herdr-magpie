@@ -1370,3 +1370,75 @@ test("hardening v0.16.15: malformed resetsAt filtering, multi-user anonymous bal
   assert.equal(p.quotaOpen, !openBefore, "future lastDragEndAt after clock step-back does not block header click");
   p.close();
 });
+
+test("P0/P1 quota: aside window exclusion, POST /quotas/refresh with 404 fallback, resets/meta badges, and quota history", async () => {
+  const urls = [];
+  const m = await loadMod({
+    exec: async (_bin, args = []) => {
+      const url = args.at(-1) || "";
+      urls.push(url);
+      if (url.includes("/v1/magpie/quotas/refresh")) {
+        return { code: 0, stdout: '{"error":"not found"}\n__HM_HTTP_STATUS__:404' };
+      }
+      if (url.includes("/v1/magpie/quotas/history")) {
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            data: [{
+              provider: "copilot",
+              user: "octo",
+              lines: [{ name: "Premium requests", points: [{ at: Date.now() - 3600000, left: 60 }, { at: Date.now(), left: 40 }] }],
+            }],
+          }) + "\n__HM_HTTP_STATUS__:200",
+        };
+      }
+      if (url.includes("/v1/magpie/quotas")) {
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            data: [{
+              provider: "copilot",
+              user: "octo",
+              plan: "pro",
+              resets: { count: 2, until: "2026-12-31T00:00:00Z" },
+              until: "2027-01-15T00:00:00Z",
+              renew: "auto",
+              windows: [
+                { name: "Premium requests", used: 100, left: 0, display: "300 / 300 req", holds: { cost: 4.5, tokens: 12000, routed: { calls: 9 } } },
+                { name: "Chat requests", used: 0, left: 100, aside: true, display: "Unlimited" },
+              ],
+            }],
+          }) + "\n__HM_HTTP_STATUS__:200",
+        };
+      }
+      return { code: 0, stdout: "{}\n__HM_HTTP_STATUS__:200" };
+    },
+  });
+
+  const o = m.make({ loaded: true, offline: "", masked: false, quotaOpen: true, configReady: true });
+  await o.fetchQuotas(m.cx, { refresh: true });
+  assert.ok(urls[0].includes("/v1/magpie/quotas/refresh"), "refresh tries POST /v1/magpie/quotas/refresh first");
+  assert.ok(urls[1].includes("/v1/magpie/quotas"), "falls back to GET /v1/magpie/quotas on 404");
+  assert.equal(o._quotaRefreshUnsupported, true, "remembers unsupported refresh endpoint");
+
+  const acct = o.quotas.copilot.accounts[0];
+  assert.equal(acct.left, 0, "aside Chat window at 100% never masks primary Premium exhaustion (0% left)");
+
+  o.expandedProviders.add("copilot");
+  const tree = o.render(m.cx);
+  assert.ok(find(tree, "quota-acct-meta-copilot-u:octo"), "account metadata line renders when unmasked");
+  assert.ok(find(tree, "quota-resets-copilot-u:octo"), "resets micro-badge renders when unmasked");
+
+  o.quotaOpen = false;
+  o.hoveredQuotaProv = "copilot";
+  const hoverTxt = texts(find(o.render(m.cx), "quota-hover-card")).join(" ");
+  assert.match(hoverTxt, /2 reset|Renews|routed/, "hover card shows resets/renew/holds metadata");
+
+  o.masked = true;
+  assert.equal(find(o.render(m.cx), "quota-resets-copilot-u:octo"), null, "resets badge hides in Masked mode");
+
+  await o.fetchQuotaHistory(m.cx);
+  assert.ok(urls.some((u) => u.includes("/v1/magpie/quotas/history")), "fetchQuotaHistory queries /v1/magpie/quotas/history");
+  assert.ok(o.quotaTrendByProv?.get?.("copilot")?.length > 0 || o.quotaHistory.get("copilot")?.length > 0, "quotaHistory seeded from history endpoint");
+  o.close();
+});

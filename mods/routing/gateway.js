@@ -4,9 +4,9 @@ import {
   DEFAULT_BASE_URL, STAGE_STYLES, BACKGROUND_POLL_MODES, CURL_STATUS_MARKER, HTTP_REASONS,
   VersionedIconMap, parseGatewayInfo, loopbackBaseAliases, isDefaultLocalLoopback, isLoopbackOrigin,
   validateHerdrHost, parseDirectGatewayUrl, parseRemoteGatewayEndpoint, createLocalGateway, nonLoopbackGatewayHost,
-  parseHcMachines, normalizeGatewaysConfig, parseCurlJsonResponse,
+  parseHcMachines, normalizeGatewaysConfig, parseCurlJsonResponse, normalizeGatewayApiKey, parseMagpieProfiles,
   redactDiagnosticText, redactDisplayText, resolveCliAgent, agentLabel, shortModelName, stripAnsi, shellQuote,
-  isSafeCliToken, parseAgentStatus, parseAgentModels, hueOf,
+  isSafeCliToken, parseAgentStatus, parseAgentModels, hueOf, titleCase,
 } from "./utils.js";
 
 const GATEWAYS_STORAGE_KEY = "routing.gateways";
@@ -19,6 +19,10 @@ const AGENT_MENU_FRESH_MS = 15000;
 export const gatewayMethods = {
   execOpts(timeout = 30000) {
     return this.remote ? { on: this.remote, timeout } : { timeout };
+  },
+
+  curlAuthArgs() {
+    return this.gatewayApiKey ? ["-H", `Authorization: Bearer ${this.gatewayApiKey}`] : [];
   },
 
   markPollActivity() {
@@ -148,8 +152,8 @@ export const gatewayMethods = {
       if (typeof localStorage === "undefined") return;
       const custom = (this.gateways || []).filter((g) => g && g.id !== "local" && g.kind !== "local").map((g) => (
         g.kind === "remote"
-          ? { id: g.id, kind: "remote", ...(g.name ? { name: g.name } : {}), remote: g.remote, ...(g.explicitBaseUrl && g.baseUrl ? { baseUrl: g.baseUrl, explicitBaseUrl: true } : {}) }
-          : { id: g.id, kind: "url", ...(g.name ? { name: g.name } : {}), baseUrl: g.baseUrl || DEFAULT_BASE_URL }
+          ? { id: g.id, kind: "remote", ...(g.name ? { name: g.name } : {}), remote: g.remote, ...(g.explicitBaseUrl && g.baseUrl ? { baseUrl: g.baseUrl, explicitBaseUrl: true } : {}), ...(g.apiKey ? { apiKey: g.apiKey } : {}) }
+          : { id: g.id, kind: "url", ...(g.name ? { name: g.name } : {}), baseUrl: g.baseUrl || DEFAULT_BASE_URL, ...(g.apiKey ? { apiKey: g.apiKey } : {}) }
       ));
       const activeId = custom.some((g) => g.id === this.activeGatewayId) ? this.activeGatewayId : "local";
       localStorage.setItem(GATEWAYS_STORAGE_KEY, JSON.stringify({ activeGateway: activeId, gateways: custom }));
@@ -163,6 +167,7 @@ export const gatewayMethods = {
     this.remote = act.remote || null;
     this.baseUrl = act.explicitBaseUrl ? String(act.baseUrl ?? "") : (act.baseUrl || DEFAULT_BASE_URL);
     this.explicitBaseUrl = Boolean(act.explicitBaseUrl);
+    this.gatewayApiKey = String(act.apiKey || "");
     if (norm.invalidTarget) {
       this.configError = true;
       this._diskConfigCorrupt = true;
@@ -672,6 +677,16 @@ export const gatewayMethods = {
     this.clearCopiedState?.();
     this.quotas = Object.create(null);
     this.quotasAt = 0;
+    this._quotaRefreshUnsupported = false;
+    this._quotaHistoryUnsupported = false;
+    this._quotaHistoryInFlight = null;
+    this._quotaHistoryAt = 0;
+    this.quotaTrendByProv = null;
+    this.gatewayServes = "";
+    this._concurrency = null;
+    this._concurrencyAt = 0;
+    this._concurrencyInFlight = null;
+    this._concurrencyUnsupported = false;
     this.resetUsage();
     this.quotaHistory.clear();
     this.prevQuotaLeft.clear();
@@ -783,6 +798,7 @@ export const gatewayMethods = {
     this.seq = d.seq;
     this.totals = d.totals || this.totals;
     this.pid = d.pid ?? this.pid;
+    this.gatewayServes = typeof d.serves === "string" ? d.serves.trim() : this.gatewayServes;
     const first = !this.loaded;
     const toStart = [];
     for (const r of Array.isArray(d.routes) ? d.routes : []) {
@@ -846,6 +862,16 @@ export const gatewayMethods = {
       const usageP = this.maybeFetchTodayUsage?.(cx);
       if (usageP && typeof usageP.catch === "function") usageP.catch(() => {});
     }
+    if (opts?.fromPoll && panelVisible && !this.demo && !this._concurrencyUnsupported) {
+      let hasActive = this.flights.size > 0;
+      if (!hasActive) {
+        for (const r of this.routes.values()) { if (!r.done) { hasActive = true; break; } }
+      }
+      if (hasActive || (this._concurrency?.waiting > 0) || (this._concurrency?.tools > 0)) {
+        const concP = this.fetchConcurrency?.(cx);
+        if (concP && typeof concP.catch === "function") concP.catch(() => {});
+      }
+    }
     return true;
   },
 
@@ -900,7 +926,7 @@ export const gatewayMethods = {
           const url = `${this.baseUrl}/v1/magpie/trace?after=${sentAfter}${this.loaded ? "&wait=1" : ""}`;
           const r = await this.raceWithTimeout(cx, exec(
             "curl",
-            ["-g", "--proto", "=http,https", "-sS", "--max-time", "35", "-w", `${CURL_STATUS_MARKER}%{http_code}`, "--", url],
+            ["-g", "--proto", "=http,https", "-sS", ...this.curlAuthArgs(), "--max-time", "35", "-w", `${CURL_STATUS_MARKER}%{http_code}`, "--", url],
             this.execOpts(40000),
           ), 45000, "trace poll");
           if (this._closed || myPollEpoch !== this.pollEpoch) return;
@@ -970,7 +996,7 @@ export const gatewayMethods = {
         try {
           // Masked mode keeps raw URLs/hosts/tokens out of the host log too.
           const logErr = this.masked
-            ? redactDiagnosticText(/** @type {any} */ (e)?.message ?? e, [nonLoopbackGatewayHost(this.effectiveGatewayBaseUrl?.() || this.baseUrl), this.remote])
+            ? redactDiagnosticText(/** @type {any} */ (e)?.message ?? e, [nonLoopbackGatewayHost(this.effectiveGatewayBaseUrl?.() || this.baseUrl), this.remote], this.gatewayApiKey || null)
             : e;
           console?.error?.("[routing] poll loop error", logErr);
         } catch (_) {}
@@ -1002,7 +1028,7 @@ export const gatewayMethods = {
         const url = `${this.baseUrl}/v1/magpie/trace?after=${sentAfter}`;
         const r = await this.raceWithTimeout(cx, exec(
           "curl",
-          ["-g", "--proto", "=http,https", "-sS", "--max-time", "15", "-w", `${CURL_STATUS_MARKER}%{http_code}`, "--", url],
+          ["-g", "--proto", "=http,https", "-sS", ...this.curlAuthArgs(), "--max-time", "15", "-w", `${CURL_STATUS_MARKER}%{http_code}`, "--", url],
           this.execOpts(20000),
         ), 25000, "refreshAll trace"); // race 25s > execOpts 20s > curl --max-time 15s
         if (this._closed) return;
@@ -1097,7 +1123,7 @@ export const gatewayMethods = {
       if (Number.isInteger(f.httpStatus)) {
         detail = `HTTP ${f.httpStatus}${HTTP_REASONS[f.httpStatus] ? ` ${HTTP_REASONS[f.httpStatus]}` : ""}`;
       } else {
-        detail = redactDiagnosticText(f.message, f.remote ? [f.extraHost, f.remote] : f.extraHost);
+        detail = redactDiagnosticText(f.message, f.remote ? [f.extraHost, f.remote] : f.extraHost, this.gatewayApiKey || null);
       }
     } else {
       detail = f.message;
@@ -1148,6 +1174,12 @@ export const gatewayMethods = {
 
   toggleMasked(cx) {
     this.masked = !this.masked;
+    if (this.masked) {
+      this.usagePopoverOpen = false;
+    } else if (!this.demo && !this.offline && !this.usageByPeriod?.[this.usagePeriod]) {
+      const p = this.fetchUsage?.(cx, this.usagePeriod, { force: true });
+      if (p && typeof p.catch === "function") p.catch(() => {});
+    }
     // Re-render an already-shown trace fault under the new mask in this frame.
     this.applyOfflineMask();
     this.saveMaskedPrefs();
@@ -1220,7 +1252,7 @@ export const gatewayMethods = {
   },
 
   blurAndClearGatewayInputs() {
-    for (const st of [this._gwHostInput, this._gwRemotePortInput, this._gwUrlInput, this._gwNameInput]) {
+    for (const st of [this._gwHostInput, this._gwRemotePortInput, this._gwUrlInput, this._gwApiKeyInput, this._gwNameInput]) {
       if (!st) continue;
       try { st.blur?.(); } catch (_) {}
       try { st.set_value?.(""); } catch (_) {}
@@ -1264,6 +1296,7 @@ export const gatewayMethods = {
     if (!this._gwHostInput) this._gwHostInput = createState("host", "e.g. columbus");
     if (!this._gwRemotePortInput) this._gwRemotePortInput = createState("remotePort", "Port or URL (auto)");
     if (!this._gwUrlInput) this._gwUrlInput = createState("url", "http://10.0.0.5:3425");
+    if (!this._gwApiKeyInput) this._gwApiKeyInput = createState("apiKey", "Optional Bearer key");
     if (!this._gwNameInput) this._gwNameInput = createState("name", "Display label");
     return true;
   },
@@ -1287,6 +1320,8 @@ export const gatewayMethods = {
     const stageHoverCleared = this.hoveredAcct !== null || this.hoveredAgent !== null;
     this.agentMenuGen += 1;
     this.agentMenu = null;
+    this.usagePopoverOpen = false;
+    this.profileMenuOpen = false;
     this.hoveredQuotaProv = null;
     this.hoveredAcct = null;
     this.hoveredAgent = null;
@@ -1331,6 +1366,7 @@ export const gatewayMethods = {
     const fields = this.addGatewayMode === "url"
       ? [
           { key: "url", input: this._gwUrlInput },
+          { key: "apiKey", input: this._gwApiKeyInput },
           { key: "name", input: this._gwNameInput },
         ]
       : [
@@ -1368,6 +1404,7 @@ export const gatewayMethods = {
       try { this._gwRemotePortInput?.blur?.(); } catch (_) {}
     } else {
       try { this._gwUrlInput?.blur?.(); } catch (_) {}
+      try { this._gwApiKeyInput?.blur?.(); } catch (_) {}
     }
     this.focusActiveGatewayInput(cx);
     try { cx?.notify?.(); } catch (_) {}
@@ -1488,12 +1525,14 @@ export const gatewayMethods = {
             ...(g.name ? { name: g.name } : {}),
             remote: g.remote,
             ...(g.explicitBaseUrl && g.baseUrl ? { baseUrl: g.baseUrl, explicitBaseUrl: true } : {}),
+            ...(g.apiKey ? { apiKey: g.apiKey } : {}),
           }
           : {
             id: g.id,
             kind: "url",
             ...(g.name ? { name: g.name } : {}),
             baseUrl: g.baseUrl || DEFAULT_BASE_URL,
+            ...(g.apiKey ? { apiKey: g.apiKey } : {}),
           }
       )),
     ];
@@ -1626,6 +1665,7 @@ export const gatewayMethods = {
     const nextBaseUrl = target.baseUrl || DEFAULT_BASE_URL;
     this.explicitBaseUrl = target.kind === "url" ? true : Boolean(target.explicitBaseUrl);
     this.explicitLabel = Boolean(target.name);
+    this.gatewayApiKey = String(target.apiKey || "");
     this.remoteLabel = target.kind === "local"
       ? "localhost · 127.0.0.1:3425"
       : target.kind === "remote"
@@ -1707,6 +1747,7 @@ export const gatewayMethods = {
       this.baseUrl = nextBaseUrl;
       this.explicitBaseUrl = gw.kind === "url" ? true : Boolean(gw.explicitBaseUrl);
       this.explicitLabel = gw.kind !== "local" && Boolean(gw.name);
+      this.gatewayApiKey = String(gw.apiKey || "");
       this.remoteLabel = gw.kind === "local"
         ? "localhost · 127.0.0.1:3425"
         : gw.kind === "remote"
@@ -1750,12 +1791,21 @@ export const gatewayMethods = {
     this._pendingDeleteGatewayId = null;
     if (!this.gateways?.length) this.gateways = [createLocalGateway()];
     const customName = String(this._gwNameInput?.value?.() || "").trim().slice(0, 64);
+    const kv = this.addGatewayMode === "url"
+      ? normalizeGatewayApiKey(this._gwApiKeyInput?.value?.() ?? "")
+      : { ok: true, key: "", error: "" };
+    if (!kv.ok) {
+      this.addGatewayError = kv.error;
+      try { cx?.notify?.(); } catch (_) {}
+      return false;
+    }
     /** @param {ReturnType<typeof parseDirectGatewayUrl>} parsed */
     const upsertUrlGateway = (parsed) => {
       if (parsed.isDefaultLocal) return this.gateways[0];
       let hit = this.gateways.find((g) => g.kind === "url" && g.baseUrl === parsed.baseUrl) || null;
       if (hit) {
         if (customName) hit.name = customName;
+        if (kv.key) hit.apiKey = kv.key;
         return hit;
       }
       hit = {
@@ -1765,6 +1815,7 @@ export const gatewayMethods = {
         remote: null,
         baseUrl: parsed.baseUrl,
         explicitBaseUrl: true,
+        ...(kv.key ? { apiKey: kv.key } : {}),
       };
       this.gateways.push(hit);
       return hit;
@@ -2197,7 +2248,7 @@ export const gatewayMethods = {
     try {
       const r = await exec(
         "curl",
-        ["-g", "--proto", "=http,https", "--proto-redir", "=http,https", "-sS", "--max-time", String(maxTime), "--", url],
+        ["-g", "--proto", "=http,https", "--proto-redir", "=http,https", "-sS", ...this.curlAuthArgs(), "--max-time", String(maxTime), "--", url],
         this.execOpts(timeout),
       );
       if (r?.code !== 0 || !r?.stdout) return null;
@@ -2221,6 +2272,11 @@ export const gatewayMethods = {
     const currentModel = typeof rawModel === "string" ? rawModel.trim().replace(/^magpie\//, "") : "";
     const rawEffort = agentModelsJson?.agents?.[cliAgent]?.effort;
     const currentEffort = typeof rawEffort === "string" ? rawEffort.trim().toLowerCase() : "";
+    const rawFast = agentModelsJson?.agents?.[cliAgent]?.fast;
+    const rawFastLc = typeof rawFast === "string" ? rawFast.trim().toLowerCase() : (rawFast === true ? "on" : "");
+    const currentFast = (rawFastLc === "ultra" || rawFastLc === "ultrafast")
+      ? "ultra"
+      : ((rawFastLc === "on" || rawFastLc === "priority" || rawFastLc === "fast") ? "on" : "");
     const rawData = Array.isArray(modelsJson?.data) ? modelsJson.data : [];
     const normEfforts = (arr) => {
       if (!Array.isArray(arr)) return [];
@@ -2235,6 +2291,20 @@ export const gatewayMethods = {
       }
       return out;
     };
+    const normTiers = (arr) => {
+      if (!Array.isArray(arr)) return [];
+      const out = [];
+      const seen = new Set();
+      for (const item of arr) {
+        const stId = String(typeof item === "string" ? item : (item?.id || "")).trim().toLowerCase();
+        const mode = (stId === "ultrafast" || stId === "ultra") ? "ultra"
+          : ((stId === "priority" || stId === "fast") ? "on" : "");
+        if (!mode || seen.has(mode)) continue;
+        seen.add(mode);
+        out.push({ id: mode, label: mode === "ultra" ? "Ultra" : "Fast", desc: String(typeof item === "object" && item ? (item.description || "") : "") });
+      }
+      return out;
+    };
     const models = [];
     const seen = new Set();
     for (const m of rawData) {
@@ -2243,16 +2313,18 @@ export const gatewayMethods = {
       seen.add(id);
       const supportedEfforts = normEfforts(m.supported_reasoning_levels);
       const efforts = supportedEfforts.length ? supportedEfforts : normEfforts(m.reasoning_levels);
+      const serviceTiers = normTiers(m.service_tiers);
       const slash = id.indexOf("/");
       const fallbackLabel = slash > 0 ? shortModelName(id, id.slice(0, slash)) : id;
       models.push({
         id,
         label: m.magpie_label || m.display_name || fallbackLabel,
         efforts,
+        ...(serviceTiers.length ? { serviceTiers } : {}),
       });
     }
-    if (!currentModel && !currentEffort && !models.length) return null;
-    return { currentModel, currentEffort, models };
+    if (!currentModel && !currentEffort && !currentFast && !models.length) return null;
+    return { currentModel, currentEffort, currentFast, models };
   },
 
   fetchAgentMenuData(cliAgent) {
@@ -2371,6 +2443,24 @@ export const gatewayMethods = {
     }
   },
 
+  ensureAgentSearchInput() {
+    if (this._closed || checking?.()) return false;
+    if (!this._agentSearchInput && typeof InputState?.new === "function") {
+      try {
+        const st = InputState.new({ placeholder: "Filter models…", value: "" });
+        st.on("change", (_ev, cx2) => {
+          if (this._closed) return;
+          this._agentSearchQuery = String(st.value?.() || "");
+          this.notifyRootAndStage(cx2);
+        });
+        this._agentSearchInput = st;
+      } catch (_) {
+        this._agentSearchInput = null;
+      }
+    }
+    return Boolean(this._agentSearchInput);
+  },
+
   async openAgentMenu(agentId, rowIndex, cx) {
     if (this._closed || !this.cliControlState().writable) return;
     const cliAgent = resolveCliAgent(agentId);
@@ -2385,6 +2475,11 @@ export const gatewayMethods = {
     this.gatewayMenuOpen = false;
     this.addGatewayOpen = false;
     this.addGatewayError = "";
+    this.usagePopoverOpen = false;
+    this.profileMenuOpen = false;
+    this._agentSearchQuery = "";
+    try { this._agentSearchInput?.blur?.(); } catch (_) {}
+    try { this._agentSearchInput?.set_value?.(""); } catch (_) {}
     this.blurAndClearGatewayInputs();
     this.hoveredQuotaProv = null;
     this.hoveredAcct = null;
@@ -2399,6 +2494,7 @@ export const gatewayMethods = {
       error: "",
       currentModel: cached ? cached.currentModel : "",
       currentEffort: cached ? cached.currentEffort : "",
+      currentFast: cached ? (cached.currentFast || "") : "",
       models: cached ? cached.models : [],
     };
     const notifyMenu = () => {
@@ -2423,24 +2519,55 @@ export const gatewayMethods = {
     }
     if (isFresh) return;
     let fastApplied = false;
+    let fastSnapshot = null;
     const cliPromise = this.fetchAgentMenuData(cliAgent);
     if (!cached) {
       void this.fetchAgentMenuFast(cliAgent).then((fast) => {
-        if (!fast || (!fast.currentModel && !fast.currentEffort && !fast.models.length)) return;
+        if (!fast || (!fast.currentModel && !fast.currentEffort && !fast.currentFast && !fast.models.length)) return;
+        fastSnapshot = fast;
         if (this._closed || !this.agentMenu || this.agentMenu.gen !== gen) return;
-        if (!this.agentMenu.loading || !this.cliControlState().writable) return;
         const wroteDuringLoad = (this.agentWriteDoneSeq.get(cliAgent) || 0) !== startWriteSeq;
-        if (wroteDuringLoad) return;
-        fastApplied = true;
-        this.agentMenu = {
-          ...this.agentMenu,
-          loading: false,
-          busy: this.agentWrites.get(cliAgent)?.op || "",
-          currentModel: fast.currentModel || this.agentMenu.currentModel,
-          currentEffort: fast.currentEffort || this.agentMenu.currentEffort,
-          models: fast.models,
-        };
-        notifyMenu();
+        if (this.agentMenu.loading) {
+          if (!this.cliControlState().writable || wroteDuringLoad) return;
+          fastApplied = true;
+          if (fast.models.length > 6) this.ensureAgentSearchInput();
+          this.agentMenu = {
+            ...this.agentMenu,
+            loading: false,
+            busy: this.agentWrites.get(cliAgent)?.op || "",
+            currentModel: fast.currentModel || this.agentMenu.currentModel,
+            currentEffort: fast.currentEffort || this.agentMenu.currentEffort,
+            currentFast: fast.currentFast || this.agentMenu.currentFast || "",
+            models: fast.models,
+          };
+          notifyMenu();
+        } else {
+          const tierMap = new Map();
+          for (const tm of fast.models || []) {
+            if (tm?.serviceTiers?.length) tierMap.set(tm.id, tm.serviceTiers);
+          }
+          let merged = false;
+          const nextModels = (this.agentMenu.models || []).map((mod) => {
+            const st = tierMap.get(mod.id);
+            if (!st?.length || mod.serviceTiers?.length) return mod;
+            merged = true;
+            return { ...mod, serviceTiers: st };
+          });
+          const nextFast = (!wroteDuringLoad && !this.agentMenu.currentFast && fast.currentFast) ? fast.currentFast : this.agentMenu.currentFast;
+          if (merged || nextFast !== this.agentMenu.currentFast) {
+            this.agentMenu = {
+              ...this.agentMenu,
+              ...(nextFast !== this.agentMenu.currentFast ? { currentFast: nextFast } : {}),
+              ...(merged ? { models: nextModels } : {}),
+            };
+            const cachedEntry = this._agentMenuCache.get(key);
+            if (cachedEntry && `${this.targetEpoch}:${cliAgent}` === key) {
+              if (merged) cachedEntry.models = nextModels;
+              if (nextFast) cachedEntry.currentFast = nextFast;
+            }
+            notifyMenu();
+          }
+        }
       }).catch(() => {});
     }
     try {
@@ -2464,13 +2591,25 @@ export const gatewayMethods = {
       }
       const partialFailure = fresh.statusOk === false || fresh.modelsOk === false;
       const keepExistingModels = !fresh.models.length && (fastApplied || Boolean(cached)) && (partialFailure || wroteDuringLoad);
-      const models = keepExistingModels ? this.agentMenu.models : fresh.models;
+      let models = keepExistingModels ? this.agentMenu.models : fresh.models;
+      const tierSrc = fastSnapshot?.models || this.agentMenu?.models || [];
+      if (models.length && tierSrc.length && !keepExistingModels) {
+        const tierMap = new Map();
+        for (const tm of tierSrc) {
+          if (tm?.serviceTiers?.length) tierMap.set(tm.id, tm.serviceTiers);
+        }
+        if (tierMap.size) {
+          models = models.map((m) => (tierMap.has(m.id) ? { ...m, serviceTiers: tierMap.get(m.id) } : m));
+        }
+      }
       const curModel = wroteDuringLoad
         ? (this.agentMenu.currentModel || fresh.currentModel)
         : (fresh.currentModel || (fastApplied && fresh.statusOk === false ? this.agentMenu.currentModel : ""));
       const curEffort = wroteDuringLoad
         ? (this.agentMenu.currentEffort || fresh.currentEffort)
         : (fresh.currentEffort || (fastApplied && fresh.statusOk === false ? this.agentMenu.currentEffort : ""));
+      const curFast = fastSnapshot?.currentFast || this.agentMenu.currentFast || "";
+      if (models.length > 6) this.ensureAgentSearchInput();
       const errMsg = cached
         ? this.agentMenu.error
         : (this.agentMenu.error || ((partialFailure && fastApplied)
@@ -2482,6 +2621,7 @@ export const gatewayMethods = {
         busy: this.agentWrites.get(cliAgent)?.op || "",
         currentModel: curModel,
         currentEffort: curEffort,
+        currentFast: curFast,
         models,
         error: errMsg,
       };
@@ -2637,6 +2777,236 @@ export const gatewayMethods = {
         }
         try { cx?.notify?.(); } catch (_) {}
       }
+    }
+  },
+
+  async setAgentFast(agentId, modelId, mode, cx) {
+    if (this._closed || !isSafeCliToken(modelId) || !["off", "on", "ultra"].includes(mode)) return;
+    if (!this.cliControlState().writable) return;
+    const cliAgent = resolveCliAgent(agentId);
+    if (!cliAgent || this.agentWrites.has(cliAgent)) return;
+    const startEpoch = this.targetEpoch;
+    const op = `fast:${mode}`;
+    const seq = ++this.agentWriteSeq;
+    this.agentWrites.set(cliAgent, { op, seq });
+    try {
+      if (this.agentMenu?.cliAgent === cliAgent) {
+        this.agentMenu = { ...this.agentMenu, busy: op, error: "" };
+      }
+      if (!this._closed) {
+        try { cx?.notify?.(); } catch (_) {}
+      }
+      const r = await this.runMagpieCli([cliAgent, "fast", modelId, mode], 12000);
+      if (this._closed || this.targetEpoch !== startEpoch) return;
+      if (r?.code === 0) {
+        this.agentWriteDoneSeq.set(cliAgent, seq);
+        const nextFast = mode === "off" ? "" : mode;
+        const cacheKey = `${startEpoch}:${cliAgent}`;
+        const cached = this._agentMenuCache.get(cacheKey);
+        if (cached) {
+          this._agentMenuCache.set(cacheKey, { ...cached, currentFast: nextFast });
+        }
+        if (this.agentMenu?.cliAgent === cliAgent) {
+          this.agentMenu = { ...this.agentMenu, currentFast: nextFast };
+        }
+        notify({ title: agentLabel(agentId), level: "success", timeout: 3000, body: `Speed → ${mode}` });
+      } else {
+        const msg = this.masked
+          ? `Failed to set fast mode${r?.code != null ? ` (exit ${r.code})` : ""}`
+          : stripAnsi(r?.stderr || r?.stdout || "failed").trim().split(/\r?\n/).pop() || "Failed to set fast mode";
+        if (this.agentMenu?.cliAgent === cliAgent) {
+          this.agentMenu = { ...this.agentMenu, error: msg };
+        }
+      }
+    } catch (e) {
+      if (!this._closed && this.targetEpoch === startEpoch && this.agentMenu?.cliAgent === cliAgent) {
+        this.agentMenu = { ...this.agentMenu, error: this.masked ? "Failed to set fast mode" : String(/** @type {any} */ (e)?.message || e) };
+      }
+    } finally {
+      if (this.agentWrites.get(cliAgent)?.seq === seq) this.agentWrites.delete(cliAgent);
+      if (!this._closed && this.targetEpoch === startEpoch) {
+        if (this.agentMenu?.cliAgent === cliAgent) {
+          this.agentMenu = { ...this.agentMenu, busy: this.agentWrites.get(cliAgent)?.op || "" };
+        }
+        try { cx?.notify?.(); } catch (_) {}
+      }
+    }
+  },
+
+  async runWorkbuddyCheckin(cx) {
+    if (this._closed || this.demo || this._quotaActionBusy || !this.cliControlState().writable) return false;
+    const startEpoch = this.targetEpoch;
+    this._quotaActionBusy = "checkin";
+    try { cx?.notify?.(); } catch (_) {}
+    try {
+      const r = await this.runMagpieCli(["accounts", "checkin"], 15000);
+      if (this._closed || this.targetEpoch !== startEpoch) return false;
+      if (r?.code === 0) {
+        const line = stripAnsi(r?.stdout || "").trim().split(/\r?\n/).filter(Boolean).pop() || "WorkBuddy check-in complete";
+        notify({ title: "WorkBuddy", level: "success", timeout: 4000, body: line.slice(0, 140) });
+        await this.fetchQuotas?.(cx, { refresh: true }).catch(() => {});
+        return true;
+      }
+      const err = this.masked
+        ? `Check-in failed${r?.code != null ? ` (exit ${r.code})` : ""}`
+        : (stripAnsi(r?.stderr || r?.stdout || "Check-in failed").trim().split(/\r?\n/).pop() || "Check-in failed");
+      notify({ title: "WorkBuddy", level: "error", timeout: 5000, body: err.slice(0, 140) });
+      return false;
+    } catch (e) {
+      if (!this._closed) {
+        notify({ title: "WorkBuddy", level: "error", timeout: 5000, body: this.masked ? "Check-in failed" : String(/** @type {any} */ (e)?.message || e).slice(0, 140) });
+      }
+      return false;
+    } finally {
+      if (this._quotaActionBusy === "checkin") this._quotaActionBusy = "";
+      if (!this._closed) { try { cx?.notify?.(); } catch (_) {} }
+    }
+  },
+
+  async switchProviderAccount(provider, target = "next", cx = null) {
+    if (this._closed || this.demo || this._quotaActionBusy || !this.cliControlState().writable) return false;
+    const prov = String(provider || "").trim().toLowerCase();
+    if (!isSafeCliToken(prov) || !isSafeCliToken(target)) return false;
+    const startEpoch = this.targetEpoch;
+    this._quotaActionBusy = `switch:${prov}`;
+    try { cx?.notify?.(); } catch (_) {}
+    try {
+      const r = await this.runMagpieCli(["accounts", "switch", prov, target], 15000);
+      if (this._closed || this.targetEpoch !== startEpoch) return false;
+      if (r?.code === 0) {
+        this._agentMenuCache?.clear();
+        const line = stripAnsi(r?.stdout || "").trim().split(/\r?\n/).filter(Boolean).pop() || `Switched ${prov} account`;
+        notify({
+          title: titleCase(prov),
+          level: "success",
+          timeout: 4000,
+          body: this.masked ? `Switched ${prov} account` : line.slice(0, 140),
+        });
+        await this.fetchQuotas?.(cx, { refresh: true }).catch(() => {});
+        return true;
+      }
+      const err = this.masked
+        ? `Switch failed${r?.code != null ? ` (exit ${r.code})` : ""}`
+        : (stripAnsi(r?.stderr || r?.stdout || "Switch failed").trim().split(/\r?\n/).pop() || "Switch failed");
+      notify({ title: titleCase(prov), level: "error", timeout: 5000, body: err.slice(0, 140) });
+      return false;
+    } finally {
+      if (this._quotaActionBusy === `switch:${prov}`) this._quotaActionBusy = "";
+      if (!this._closed) { try { cx?.notify?.(); } catch (_) {} }
+    }
+  },
+
+  async fetchConcurrency(cx) {
+    if (this._closed || this.demo || this.configError || this._concurrencyUnsupported || !parseDirectGatewayUrl(this.baseUrl).ok) return null;
+    if (this._concurrencyInFlight) return this._concurrencyInFlight;
+    const now = Date.now();
+    if (this._concurrencyAt && now >= this._concurrencyAt && (now - this._concurrencyAt) < 10000) return null;
+    const startEpoch = this.targetEpoch;
+    const p = (async () => {
+      try {
+        const url = `${this.baseUrl}/v1/magpie/concurrency`;
+        const r = await this.raceWithTimeout(cx, exec(
+          "curl",
+          ["-g", "--proto", "=http,https", "-sS", ...this.curlAuthArgs(), "--max-time", "5", "-w", `${CURL_STATUS_MARKER}%{http_code}`, "--", url],
+          this.execOpts(8000),
+        ), 10000, "concurrency fetch");
+        if (this._closed || startEpoch !== this.targetEpoch) return null;
+        const d = parseCurlJsonResponse(r);
+        this._concurrencyAt = Date.now();
+        const prevW = this._concurrency?.waiting || 0;
+        const prevT = this._concurrency?.tools || 0;
+        const active = Number.isFinite(d?.active) ? Math.max(0, Math.round(d.active)) : 0;
+        const waiting = Number.isFinite(d?.waiting) ? Math.max(0, Math.round(d.waiting)) : 0;
+        const tools = Number.isFinite(d?.tools) ? Math.max(0, Math.round(d.tools)) : 0;
+        const requests = Number.isFinite(d?.requests) ? Math.max(0, Math.round(d.requests)) : 0;
+        this._concurrency = { active, waiting, tools, requests };
+        if ((waiting !== prevW || tools !== prevT) && this.isPanelVisible?.()) {
+          this.notifyRoot?.(cx);
+        }
+        return this._concurrency;
+      } catch (err) {
+        const st = Number(/** @type {any} */ (err)?.httpStatus);
+        if ([404, 405, 501].includes(st)) this._concurrencyUnsupported = true;
+        return null;
+      } finally {
+        if (this._concurrencyInFlight === p) this._concurrencyInFlight = null;
+      }
+    })();
+    this._concurrencyInFlight = p;
+    return p;
+  },
+
+  async fetchProfiles(cx) {
+    if (this._closed || this.demo || !this.cliControlState().writable) return [];
+    const startEpoch = this.targetEpoch;
+    this.profileMenuLoading = true;
+    this.profileMenuError = "";
+    try { cx?.notify?.(); } catch (_) {}
+    try {
+      const r = await this.runMagpieCli(["profiles"], 10000);
+      if (this._closed || this.targetEpoch !== startEpoch) return [];
+      if (r?.code !== 0) {
+        this.profileMenuError = this.masked
+          ? `Failed to list profiles${r?.code != null ? ` (exit ${r.code})` : ""}`
+          : (stripAnsi(r?.stderr || r?.stdout || "Failed to list profiles").trim().split(/\r?\n/).pop() || "Failed to list profiles");
+        return [];
+      }
+      this.profiles = parseMagpieProfiles(r?.stdout || "");
+      return this.profiles;
+    } catch (e) {
+      if (!this._closed && this.targetEpoch === startEpoch) {
+        this.profileMenuError = this.masked ? "Failed to list profiles" : String(/** @type {any} */ (e)?.message || e).slice(0, 140);
+      }
+      return [];
+    } finally {
+      if (this.targetEpoch === startEpoch) {
+        this.profileMenuLoading = false;
+        if (!this._closed) { try { cx?.notify?.(); } catch (_) {} }
+      }
+    }
+  },
+
+  openProfileMenu(cx) {
+    if (this._closed || this.demo || !this.cliControlState().writable) return;
+    this.gatewayMenuOpen = false;
+    this.addGatewayOpen = false;
+    this.addGatewayError = "";
+    this.blurAndClearGatewayInputs();
+    this.agentMenuGen += 1;
+    this.agentMenu = null;
+    this.usagePopoverOpen = false;
+    this.hoveredQuotaProv = null;
+    this.hoveredAcct = null;
+    this.hoveredAgent = null;
+    this.profileMenuOpen = true;
+    this.profileMenuError = "";
+    this.spawnAction(cx, (/** @type {any} */ cx3) => this.fetchProfiles(cx3));
+    try { cx?.notify?.(); } catch (_) {}
+  },
+
+  async applyProfile(name, cx) {
+    if (this._closed || this.demo || this.profileMenuBusy || !isSafeCliToken(name) || !this.cliControlState().writable) return false;
+    const startEpoch = this.targetEpoch;
+    this.profileMenuBusy = name;
+    this.profileMenuError = "";
+    try { cx?.notify?.(); } catch (_) {}
+    try {
+      const r = await this.runMagpieCli(["use", name], 15000);
+      if (this._closed || this.targetEpoch !== startEpoch) return false;
+      if (r?.code === 0) {
+        this._agentMenuCache?.clear();
+        this.profileMenuOpen = false;
+        notify({ title: "Magpie Profile", level: "success", timeout: 3500, body: this.masked ? "Profile switched" : `Switched → ${name}` });
+        await this.refreshAll?.(cx).catch(() => {});
+        return true;
+      }
+      this.profileMenuError = this.masked
+        ? `Failed to apply profile${r?.code != null ? ` (exit ${r.code})` : ""}`
+        : (stripAnsi(r?.stderr || r?.stdout || "Failed to apply profile").trim().split(/\r?\n/).pop() || "Failed to apply profile");
+      return false;
+    } finally {
+      if (this.profileMenuBusy === name) this.profileMenuBusy = "";
+      if (!this._closed) { try { cx?.notify?.(); } catch (_) {} }
     }
   },
 };
