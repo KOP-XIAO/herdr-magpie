@@ -63,6 +63,9 @@ function pillTextW(s, px, bold = false) {
   return total > 0 ? Math.ceil(total) + 1 : 0;
 }
 
+/** Cubic ease-in-out for a filament's travel: the sparks accelerate and settle softer than easeIO. */
+const easeIO3 = (k) => (k < 0.5 ? 4 * k * k * k : 1 - Math.pow(-2 * k + 2, 3) / 2);
+
 export const stageMethods = {
   recompute() {
     const all = [...this.routes.values()].sort((a, b) => b.id - a.id);
@@ -851,7 +854,38 @@ export const stageMethods = {
         }
       }
     }
-    return [...wirePairs.values()].sort((a, b) => Number(a.live) - Number(b.live));
+    // Per-wire stage semantics, the request list's own phases read per pair:
+    // streaming when the pair has an unfinished request with bytes flowing,
+    // thinking when it is mid-reasoning with no text yet, waiting while a
+    // request or flight is still open, idle otherwise.
+    /** @type {Map<string, { streaming: boolean, thinking: boolean }>} */
+    const routeStage = new Map();
+    for (const r of this.routes.values()) {
+      if (r.done) continue;
+      const agent = r.agent || FALLBACK_AGENT_KEY;
+      const key = this.seatEntry(r, r.tries?.[r.tries.length - 1])?.key;
+      if (!key) continue;
+      const pk = `${agent}\u0000${key}`;
+      let e = routeStage.get(pk);
+      if (!e) { e = { streaming: false, thinking: false }; routeStage.set(pk, e); }
+      if (r.firstReasoning && !r.firstText) e.thinking = true;
+      else if (r.estTok > 0 || r.firstText || r.bytes > 0) e.streaming = true;
+    }
+    /** @type {Set<string>} */
+    const flightPairs = new Set();
+    for (const f of this.flights.values()) {
+      if (!f.seat || f.state === "gone" || f.state === "away") continue;
+      flightPairs.add(`${f.agent}\u0000${f.seat}`);
+    }
+    const wires = [...wirePairs.values()].map((/** @type {any} */ w) => {
+      const pk = `${w.agent}\u0000${w.key}`;
+      const st = routeStage.get(pk);
+      const stage = st
+        ? (st.streaming ? "streaming" : st.thinking ? "thinking" : "waiting")
+        : (flightPairs.has(pk) ? "waiting" : "idle");
+      return { ...w, stage };
+    });
+    return wires.sort((a, b) => Number(a.live) - Number(b.live));
   },
 
   renderStageChildren({ t, pal, sf, g, liveAgents, liveSeats, hasLive, hovering, focusAgent, focusAcct, animNow, now }) {
@@ -863,9 +897,6 @@ export const stageMethods = {
         .child("Waiting for routed requests\u2026"));
     }
     const orderedWires = this.offline ? [] : this.stageWires();
-    this._streamFocusFlow = this.stageStyle === "stream" && !this.offline && hovering
-      && orderedWires.some((/** @type {any} */ w) =>
-        (focusAgent && w.agent === focusAgent) || (focusAcct && w.key === focusAcct));
     if (this.stageStyle === "stream") {
       const livePhaseKeys = new Set();
       for (const w of orderedWires) livePhaseKeys.add(`${w.agent}\u0000${w.key}`);
@@ -880,7 +911,12 @@ export const stageMethods = {
     /** @param {any} w */
     const phaseOf = (w) => this._wirePhase.get(`${w.agent}\u0000${w.key}`) ?? 0;
     let magpieIdx = 0;
-    const activeWireCount = orderedWires.length;
+    // High-concurrency downgrade for Micro Sparks: the more wires carry
+    // particles at once, the fewer sparks each one gets. Only wires that
+    // actually move (live or shaking) count — a lifted history wire is static.
+    const activeStreamCount = orderedWires.filter(
+      (/** @type {any} */ w) => w.live || this.shakes.has(w.key)).length;
+    const sparkCap = activeStreamCount > 8 ? 1 : activeStreamCount > 4 ? 2 : 3;
     const portDots = new Map();
     /** @type {import("gpui-kit").Element[]} */
     const birds = [];
@@ -909,27 +945,53 @@ export const stageMethods = {
     const getFlat = (c) => this.flatSegCached(c.seg);
 
     /**
+     * A tapered luminous filament: one closed fill polygon sampled along
+     * `poly` from sTail to sHead. The half-width opens smoothly from a 0px
+     * tip at the tail (t^power) to maxHalfW at the head, which carries a
+     * small rounded nose. One PathBuilder.fill() per filament replaces the
+     * old per-frame stroked slice fan.
      * @param {any} poly
-     * @param {number} s0
-     * @param {number} s1
-     * @param {number} width
+     * @param {number} sTail
+     * @param {number} sHead
+     * @param {number} maxHalfW
+     * @param {number} power
+     * @param {number} steps
      */
-    const sliceCurvePath = (poly, s0, s1, width) => {
-      if (!poly || s1 - s0 < 0.6) return null;
-      const p0 = this.pointAt(poly, s0);
-      let pb = PathBuilder.stroke(width).move_to(p0.x, p0.y);
-      const steps = Math.max(1, Math.ceil((s1 - s0) / 4.5));
-      const { len } = poly;
-      let cursor = 0;
-      for (let step = 1; step <= steps; step++) {
-        const s = Math.max(0, Math.min(poly.L, s0 + ((s1 - s0) * step) / steps));
-        while (cursor < len.length - 2 && len[cursor + 1] <= s) cursor++;
-        const lo = cursor, hi = cursor + 1;
-        const f = len[hi] > len[lo] ? (s - len[lo]) / (len[hi] - len[lo]) : 0;
-        pb = pb.line_to(poly.xs[lo] + (poly.xs[hi] - poly.xs[lo]) * f,
-          poly.ys[lo] + (poly.ys[hi] - poly.ys[lo]) * f);
+    const taperedRibbonPath = (poly, sTail, sHead, maxHalfW, power, steps) => {
+      if (!poly || sHead - sTail < 0.6) return null;
+      const n = Math.max(2, Math.round(steps));
+      /** @param {number} s */
+      const tangent = (s) => {
+        const ahead = this.pointAt(poly, Math.min(poly.L, s + 1.5));
+        const behind = this.pointAt(poly, Math.max(0, s - 1.5));
+        const dx = ahead.x - behind.x, dy = ahead.y - behind.y;
+        const dl = Math.hypot(dx, dy) || 1;
+        return [dx / dl, dy / dl];
+      };
+      /** @type {number[][]} */
+      const left = [], right = [];
+      for (let k = 0; k <= n; k++) {
+        const t = k / n;
+        const s = sTail + (sHead - sTail) * t;
+        const pt = this.pointAt(poly, s);
+        const [tx, ty] = tangent(s);
+        const hw = maxHalfW * Math.pow(t, power);
+        left.push([pt.x - ty * hw, pt.y + tx * hw]);
+        right.push([pt.x + ty * hw, pt.y - tx * hw]);
       }
-      return pb.build();
+      // The head's rounded nose: a half-turn around the head point, from the
+      // left edge through the tangent direction to the right edge.
+      const hp = this.pointAt(poly, sHead);
+      const [htx, hty] = tangent(sHead);
+      let pb = PathBuilder.fill().move_to(left[0][0], left[0][1]);
+      for (let k = 1; k <= n; k++) pb = pb.line_to(left[k][0], left[k][1]);
+      for (const th of [Math.PI / 3, (2 * Math.PI) / 3]) {
+        const cc = Math.cos(th), ss = Math.sin(th);
+        pb = pb.line_to(hp.x + (-hty * cc + htx * ss) * maxHalfW,
+          hp.y + (htx * cc + hty * ss) * maxHalfW);
+      }
+      for (let k = n; k >= 0; k--) pb = pb.line_to(right[k][0], right[k][1]);
+      return pb.close().build();
     };
 
     for (const w of orderedWires) {
@@ -948,81 +1010,86 @@ export const stageMethods = {
         if (this.stageStyle === "stream") {
           /** @param {number} a */
           const dim = (a) => a * dimFactor;
-          const glowPath = makeCurve(c, 3.5);
+          // Static underglow: a restrained base halo painted once. The old
+          // GPUI .loop("opacity") breathing is gone — with the JS frame loop
+          // driving sparks, a second animated layer would double-animate.
+          const glowPath = makeCurve(c, 3.0);
           children.push(div().id(`wire-glow-${w.agent}-${w.key}`).absolute().left(0).top(0).size_full()
-            .loop("opacity", { from: dim(0.04), to: dim(0.10), period: 1600 })
-            .child(window.paint_path(glowPath, color).absolute().left(0).top(0).size_full()));
+            .child(window.paint_path(glowPath, rgba(color, dim(0.055))).absolute().left(0).top(0).size_full()));
 
-          const corePath = makeCurve(c, 1.25);
+          // The hairline track: active and plain lines sit at dim(0.24); a
+          // historical wire the focus lifts brightens to dim(0.55).
+          const coreAlpha = !w.live && !shaking && matched ? 0.55 : 0.24;
+          const corePath = makeCurve(c, 1.0);
           children.push(div().id(`wire-core-${w.agent}-${w.key}`).absolute().left(0).top(0).size_full()
-            .child(window.paint_path(corePath, rgba(color, dim(0.24))).absolute().left(0).top(0).size_full()));
+            .child(window.paint_path(corePath, rgba(color, dim(coreAlpha))).absolute().left(0).top(0).size_full()));
 
-          const poly = getFlat(c);
-          if (poly && poly.L > 12) {
-            const idx = phaseOf(w);
-            const period = 1600;
-            const tailLen = Math.min(56, poly.L * 0.55);
-            const pulses = (poly.L > 115 && activeWireCount <= 3) ? [[0, 1.0], [0.5, 0.55]] : [[0, 1.0]];
-            let arrivalBloom = 0;
-
-            for (const [phaseOff, intensity] of pulses) {
-              const u = (((animNow + idx * 470) % period) / period + phaseOff) % 1;
-              const p = easeIO(u);
-              const headS = p * poly.L;
-              const tailStart = Math.max(0, headS - tailLen);
-              const env = Math.min(1, Math.sin(Math.PI * p) * 2.8);
-              const op = env * intensity;
-              if (p > 0.85) {
-                arrivalBloom = Math.max(arrivalBloom, ((p - 0.85) / 0.15) * intensity);
-              }
-              if (op <= 0.02 || headS <= tailStart + 0.6) continue;
-
-              const span = headS - tailStart;
-              if (intensity >= 0.8) {
-                const bloomStart = tailStart + span * 0.40;
-                const bloomSpan = headS - bloomStart;
-                const bloomSegs = 2;
-                for (let k = 0; k < bloomSegs; k++) {
-                  const seg0 = bloomStart + (bloomSpan * k) / bloomSegs;
-                  const seg1 = bloomStart + (bloomSpan * (k + 1)) / bloomSegs;
-                  const frac = (k + 1) / bloomSegs;
-                  const bloomPath = sliceCurvePath(poly, seg0, seg1, 3.6);
-                  if (bloomPath) {
-                    children.push(window.paint_path(bloomPath, rgba(color, dim(Math.pow(frac, 1.8) * 0.20 * op)))
-                      .absolute().left(0).top(0).size_full());
+          // Micro Sparks ride only a wire that is actually moving (live or
+          // shaking): one tapered filament per spark, a soft head glow and a
+          // high-contrast head core. A static historical line keeps its lit
+          // track and endpoints alone — no dynamic particles for it.
+          if (w.live || shaking) {
+            const poly = getFlat(c);
+            if (poly && poly.L > 12) {
+              const idx = phaseOf(w);
+              const period = shaking ? 1200 : w.stage === "streaming" ? 1600 : 2400;
+              const baseSparks = shaking ? 2 : w.stage === "streaming" ? 3 : w.stage === "thinking" ? 2 : 1;
+              const nSparks = Math.min(baseSparks, sparkCap);
+              for (let s_i = 0; s_i < nSparks; s_i++) {
+                const phase = animNow + idx * 410 + s_i * (period / nSparks);
+                const u = (((phase % period) + period) % period) / period;
+                if (u < 0.84) {
+                  const p = easeIO3(u / 0.84);
+                  const headS = p * poly.L;
+                  const tailLen = s_i === 0 ? Math.min(28, poly.L * 0.34) : Math.min(18, poly.L * 0.22);
+                  const tailS = Math.max(0, headS - tailLen);
+                  const env = Math.min(1, Math.sin(Math.PI * p) * 3.0);
+                  const inten = s_i === 0 ? 1.0 : s_i === 1 ? 0.72 : 0.52;
+                  const op = env * inten;
+                  if (op > 0.02 && headS > tailS + 0.6) {
+                    // One tapered filament per spark: a single closed fill, the
+                    // zero-width tip at the tail opening to the rounded nose.
+                    const ribbonPath = taperedRibbonPath(poly, tailS, headS, s_i === 0 ? 1.35 : 0.95, 1.8, 10);
+                    if (ribbonPath) {
+                      children.push(window.paint_path(ribbonPath, rgba(color, dim(0.65 * op)))
+                        .absolute().left(0).top(0).size_full());
+                    }
+                    const hp = this.pointAt(poly, headS);
+                    // Soft head glow: the primary spark carries the bigger one.
+                    const glowD = s_i === 0 ? 8.4 : 6.0;
+                    children.push(div().absolute().left(hp.x - glowD / 2).top(hp.y - glowD / 2)
+                      .size(glowD).rounded(glowD / 2)
+                      .bg(rgba(color, dim(0.20 * op))));
+                    // High-contrast head core: a colored outer core and a white
+                    // inner one. The light theme trades size for brightness so
+                    // the white kernel stays readable on a pale canvas.
+                    if (pal.light) {
+                      children.push(div().absolute().left(hp.x - 1.9).top(hp.y - 1.9).size(3.8).rounded(2.8)
+                        .bg(rgba(color, dim(0.78 * op))));
+                      children.push(div().absolute().left(hp.x - 0.9).top(hp.y - 0.9).size(1.8).rounded(1.4)
+                        .bg(rgba("#ffffff", dim(0.92 * op))));
+                    } else {
+                      children.push(div().absolute().left(hp.x - 2.1).top(hp.y - 2.1).size(4.2).rounded(3.2)
+                        .bg(rgba(color, dim(0.35 * op))));
+                      children.push(div().absolute().left(hp.x - 1.2).top(hp.y - 1.2).size(2.4).rounded(1.8)
+                        .bg(rgba("#ffffff", dim(0.95 * op))));
+                    }
                   }
                 }
-              }
-
-              const segs = intensity >= 0.8 ? 5 : 4;
-              for (let k = 0; k < segs; k++) {
-                const seg0 = tailStart + (span * k) / segs;
-                const seg1 = tailStart + (span * (k + 1)) / segs;
-                const frac = (k + 1) / segs;
-                const wSeg = 1.0 + 1.0 * frac;
-                const segPath = sliceCurvePath(poly, seg0, seg1, wSeg);
-                if (segPath) {
-                  children.push(window.paint_path(segPath, rgba(color, dim(Math.pow(frac, 2.0) * 0.88 * op)))
-                    .absolute().left(0).top(0).size_full());
+                // The arrival ripple, primary particle only, from u = 0.76 on:
+                // it grows from 4.4px and fades to exactly zero at u -> 1, so
+                // nothing snaps when the cycle wraps. It overlaps the last of
+                // the travel window while the head is still approaching.
+                if (s_i === 0 && u >= 0.76) {
+                  const rt = (u - 0.76) / 0.24;
+                  const re = 1 - Math.pow(1 - rt, 3);
+                  const rAlpha = Math.pow(1 - rt, 2) * 0.45 * dimFactor;
+                  const rSize = 4.4 + re * 10.0;
+                  children.push(div().absolute().left(c.x3 - rSize / 2).top(c.y3 - rSize / 2)
+                    .size(rSize).rounded(rSize / 2).border(1)
+                    .border_color(rgba(color, rAlpha)));
                 }
               }
-
-              const hp = this.pointAt(poly, headS);
-              if (intensity >= 0.8) {
-                children.push(div().absolute().left(hp.x - 5).top(hp.y - 5).size(10).rounded(5)
-                  .bg(rgba(color, dim(0.14 * op))));
-              }
-              children.push(div().absolute().left(hp.x - 2.5).top(hp.y - 2.5).size(5).rounded(2.5)
-                .bg(rgba(color, dim(0.48 * op))));
-              children.push(div().absolute().left(hp.x - 1.1).top(hp.y - 1.1).size(2.2).rounded(1.1)
-                .bg(rgba(pal.light ? color : "#ffffff", dim(0.95 * op))));
-            }
-
-            if (arrivalBloom > 0.02) {
-              const rSize = 5 + arrivalBloom * 7;
-              const fade = dim(1 - arrivalBloom * 0.72);
-              children.push(div().absolute().left(c.x3 - rSize / 2).top(c.y3 - rSize / 2)
-                .size(rSize).rounded(rSize / 2).border(1).border_color(rgba(color, 0.55 * fade)));
             }
           }
         } else {
@@ -1090,7 +1157,14 @@ export const stageMethods = {
     }
 
     for (const p of portDots.values()) {
-      if (p.live) {
+      if (p.live && this.stageStyle === "stream") {
+        // Stream keeps its live ports static — no second breathing loop on
+        // top of the wire animation: a 4px solid dot inside a soft halo.
+        children.push(div().absolute().left(p.x - 3.5).top(p.y - 3.5).size(7).rounded(3.5)
+          .bg(rgba(p.color, 0.14 * p.op)));
+        children.push(div().id(`port-live-${p.key}`).absolute().left(p.x - 2).top(p.y - 2).size(4).rounded(2)
+          .bg(p.color));
+      } else if (p.live) {
         children.push(div().id(`port-live-${p.key}`).absolute().left(p.x - 2).top(p.y - 2).size(4).rounded(2)
           .bg(p.color).loop("opacity", { from: 0.55, to: 1.0, period: 1100 }));
       } else {
@@ -1148,7 +1222,8 @@ export const stageMethods = {
             if (!this.hoveredAgent) this.cancelAgentMenuPrefetch?.();
           }
           if (prev !== this.hoveredAgent) {
-            if (this.stageStyle === "stream" && this.isPanelVisible()) this.ensureFrameTimer();
+            // No frame loop for a focus alone: the immediate repaint below
+            // lights the matched track, and static history never needs frames.
             this.notifyRootAndStage(cx2, Boolean(this._stageEntity));
           }
         })
@@ -1158,13 +1233,11 @@ export const stageMethods = {
         }))
         .on_click((_, cx2) => {
           const next = selected ? null : a.id;
-          const changed = next !== this.selectedAgent || this.selectedAcct !== null || this.selectedSource !== null || this.selectedTag !== null;
           this.selectedAgent = next;
           this.selectedAcct = null;
           this.selectedSource = null;
           this.selectedTag = null;
           this.selectedTagMeta = null;
-          if (changed && this.stageStyle === "stream" && this.isPanelVisible()) this.ensureFrameTimer();
           this.notifyAll(cx2, Boolean(this._stageEntity));
         })
         .child(leading)
@@ -1215,19 +1288,17 @@ export const stageMethods = {
           if (isOn) this.hoveredAcct = a.key;
           else if (prev === a.key) this.hoveredAcct = null;
           if (prev !== this.hoveredAcct) {
-            if (this.stageStyle === "stream" && this.isPanelVisible()) this.ensureFrameTimer();
+            // No frame loop for a focus alone: static history repaints once.
             this.notifyRootAndStage(cx2, Boolean(this._stageEntity));
           }
         })
         .on_click((_, cx2) => {
           const next = selected ? null : a.key;
-          const changed = next !== this.selectedAcct || this.selectedAgent !== null || this.selectedSource !== null || this.selectedTag !== null;
           this.selectedAcct = next;
           this.selectedAgent = null;
           this.selectedSource = null;
           this.selectedTag = null;
           this.selectedTagMeta = null;
-          if (changed && this.stageStyle === "stream" && this.isPanelVisible()) this.ensureFrameTimer();
           this.notifyAll(cx2, Boolean(this._stageEntity));
         })
         .when(Boolean(nameTxt), el => el
