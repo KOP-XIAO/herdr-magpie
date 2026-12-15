@@ -28,7 +28,7 @@ import {
 } from "./utils.js";
 import { gatewayMethods } from "./gateway.js";
 import { quotaMethods } from "./quota.js";
-import { stageMethods } from "./stage.js";
+import { stageMethods, WIRE_ENTER_MS, WIRE_EXIT_MS, PILL_DIM_MS } from "./stage.js";
 import { updaterMethods } from "./updater.js";
 import { popoverMethods } from "./popovers.js";
 import { requestMethods, gatewayRedactHosts } from "./requests.js";
@@ -368,6 +368,14 @@ export default class Routing extends View {
     this._rowModelCache = new WeakMap();
     this._seatMemo = new WeakMap();
     this._quotaModelCache = null;
+    this._wireAnim = new Map();
+    this._pendingBirthAgents = new Map();
+    this._stageDim = {
+      from: 1, to: 1, at: 0, seeded: false,
+      prevLiveAgents: new Set(), prevLiveSeats: new Set(),
+      exemptAgents: new Set(), exemptSeats: new Set(), exemptFrom: null,
+      exemptAgentFrom: new Map(), exemptSeatFrom: new Map(),
+    };
     this._wirePhase = new Map();
     this._wirePhaseCursor = 0;
     /** @type {any} */
@@ -469,10 +477,23 @@ export default class Routing extends View {
     });
   }
 
+  hasActiveStageTransitions(now) {
+    if (this.demo || this.offline || this.stageStyle === "minimal") return false;
+    if (this.stageStyle === "stream") {
+      for (const e of this._wireAnim.values()) {
+        if (e.birthAt > 0 && now >= e.birthAt && now - e.birthAt < WIRE_ENTER_MS) return true;
+        if (e.exitAt > 0 && now >= e.exitAt && now - e.exitAt < WIRE_EXIT_MS) return true;
+      }
+    }
+    const at = this._stageDim.at;
+    return at > 0 && now >= at && now - at < PILL_DIM_MS;
+  }
+
   needsFrameLoop() {
     if (this.demo || this.offline) return false;
     if (this.shakes.size > 0 || this.ticks.size > 0) return true;
     if (this.stageStyle === "minimal") return false;
+    if (this.hasActiveStageTransitions(Date.now())) return true;
     if (this.flights.size > 0) return true;
     for (const r of this.routes.values()) {
       if (!r.done) return true;
@@ -921,6 +942,37 @@ export default class Routing extends View {
     const now = Date.now();
     let changed = false;
     let goneAny = false;
+    const focusAgent = this.hoveredAgent || this.selectedAgent;
+    const focusAcct = this.hoveredAcct || this.selectedAcct;
+    for (const [key, e] of this._wireAnim) {
+      const matched = (focusAgent && e.agent === focusAgent) || (focusAcct && e.key === focusAcct);
+      if (e.exitSettled && !matched) {
+        this._wireAnim.delete(key); changed = true;
+      } else if (e.exitAt > 0 && (now < e.exitAt || now - e.exitAt >= WIRE_EXIT_MS)) {
+        if (matched) Object.assign(e, { exitAt: 0, birthAt: 0, exitSettled: true });
+        else this._wireAnim.delete(key);
+        changed = true;
+      } else if (e.birthAt > 0 && (now < e.birthAt || now - e.birthAt >= WIRE_ENTER_MS)) {
+        if (now < e.birthAt) e.originAt = 0;
+        e.birthAt = 0; changed = true;
+      }
+    }
+    if (this._pendingBirthAgents.size > 0) {
+      const unfinishedAgents = new Set();
+      for (const r of this.routes.values()) {
+        if (!r.done) unfinishedAgents.add(r.agent || FALLBACK_AGENT_KEY);
+      }
+      for (const agent of this._pendingBirthAgents.keys()) {
+        if (!unfinishedAgents.has(agent)) this._pendingBirthAgents.delete(agent);
+      }
+    }
+    const dimAt = this._stageDim.at;
+    if (dimAt > 0 && (now < dimAt || now - dimAt >= PILL_DIM_MS)) {
+      this._stageDim.from = this._stageDim.to;
+      this._stageDim.at = 0;
+      this.clearStageDimExemptions();
+      changed = true;
+    }
     for (const [id, f] of this.flights) {
       const prevState = f.state;
       const prevPhase = f.phase;
@@ -944,7 +996,7 @@ export default class Routing extends View {
     if (this.stageStyle !== "minimal") {
       for (const f of this.flights.values()) { if (f.state === "fly") { needsFly = true; break; } }
     }
-    const animating = stageMounted && (needsFlow || needsFly || this.shakes.size > 0 || this.ticks.size > 0);
+    const animating = stageMounted && (needsFlow || needsFly || this.shakes.size > 0 || this.ticks.size > 0 || this.hasActiveStageTransitions(now));
     const secTick = inFlightAny && (now < this.lastSecTick || now - this.lastSecTick >= 1000);
     if (secTick) this.lastSecTick = now;
     let delivered = false;
@@ -1620,7 +1672,7 @@ export default class Routing extends View {
     for (const f of this.flights.values()) {
       if (f.state === "gone" || this.agentIndex(f.agent) < 0) continue;
       const r = this.routes.get(f.id);
-      if (r && r.done && f.state !== "fly") continue;
+      if (r && r.done && f.state !== "fly" && f.state !== "held" && f.state !== "waitDone") continue;
       liveAgents.add(f.agent);
       // A flight that just finished keeps its animation state but paints with
       // the theme-aware hue, so the seat dot switches live with the pill.
