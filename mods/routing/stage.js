@@ -364,10 +364,10 @@ export const stageMethods = {
     if (qAcct?.balance) {
       quotaBadge = { text: String(qAcct.balance), color: pal?.ok || "#16a34a" };
     } else if (typeof qAcct?.left === "number" && Number.isFinite(qAcct.left)) {
-      const pct = Math.round(qAcct.left);
+      const pct = Math.max(0, Math.round(qAcct.left));
       quotaBadge = {
         text: pct <= 0 ? "Exhausted" : `${pct}% left`,
-        color: qAcct.left < 10 ? (pal?.err || "#dc2626") : qAcct.left < 30 ? (pal?.warn || "#d97706") : (pal?.ok || "#16a34a"),
+        color: pct < 10 ? (pal?.err || "#dc2626") : pct < 30 ? (pal?.warn || "#d97706") : (pal?.ok || "#16a34a"),
       };
     }
 

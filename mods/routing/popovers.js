@@ -7,7 +7,7 @@ import {
   redactDiagnosticText, redactDisplayText, nonLoopbackGatewayHost, safeProviderName, iconNamed, iconEl, hueOf, rgba,
   isLightTheme, statusPalette, surfaceTokens, effortTone, resolveEffectivePlan, planTierSpec, renderPlanBadge,
 } from "./utils.js";
-import { computeBurnRate } from "./quota.js";
+import { computeBurnRate, validResetsAt } from "./quota.js";
 import { gatewayRedactHosts } from "./requests.js";
 
 /**
@@ -798,13 +798,15 @@ export const popoverMethods = {
         const planTxt = effPlan ? (/^api$/i.test(effPlan) ? "API" : String(effPlan).replace(/\b([a-z])([a-z]*)\b/g, (_, a, b) => a.toUpperCase() + b)) : "";
         const showPlan = planTxt && planTxt.toLowerCase() !== lbl.toLowerCase();
         const qPlanSpec = showPlan ? planTierSpec(planTxt, pal.light) : null;
-        const dotCol = q.left != null
-          ? (q.left < 10 ? pal.err : q.left < 30 ? pal.warn : pal.okDot)
+        const qPct = typeof q.left === "number" && Number.isFinite(q.left) ? Math.max(0, Math.round(q.left)) : null;
+        const dotCol = qPct != null
+          ? (qPct < 10 ? pal.err : qPct < 30 ? pal.warn : pal.okDot)
           : (q.error && !q.balance ? pal.err : pal.okDot);
         const wins = (q.windows || []).filter((/** @type {any} */ w) => !w.text).slice(0, 4);
         const winRows = wins.map((/** @type {any} */ w) => {
           const { frac, color: col, barColor: barCol, valText: valTxt } = quotaWindowBarSpec(w, pal);
-          const resetTxt = w.resetsAt ? this.fmtUntil(w.resetsAt) : "";
+          const resetIso = validResetsAt(w.resetsAt);
+          const resetTxt = resetIso ? this.fmtUntil(resetIso) : "";
           return h_flex().items_center().gap(5)
             .child(div().w(winNameW).text_size(8.5).text_color(t.muted).flex_none().truncate().child(w.name || "Window"))
             .child(div().w(winBarW).h(4).rounded(2).bg(t.border).flex_none()
@@ -824,10 +826,10 @@ export const popoverMethods = {
             .when(Boolean(q.balance), (el) => el.child(div().text_size(8.5).text_color(pal.ok).flex_none().child(String(q.balance)))))
           .children(winRows)
           .when(!wins.length && Boolean(q.error) && !q.balance, (el) => el.child(div().text_size(8.5).text_color(pal.err).truncate().child(shortQuotaError(q.error, this.masked))))
-          .when(!wins.length && !q.error && !q.balance && typeof q.left === "number" && Number.isFinite(q.left), (el) => {
-            const pct = Math.round(q.left);
+          .when(!wins.length && !q.error && !q.balance && qPct != null, (el) => {
+            const pct = /** @type {number} */ (qPct);
             const exhausted = pct <= 0;
-            const col = exhausted ? pal.err : q.left < 10 ? pal.err : q.left < 30 ? pal.warn : pal.ok;
+            const col = pct < 10 ? pal.err : pct < 30 ? pal.warn : pal.ok;
             return el.child(div().text_size(8.5).font_semibold().text_color(col).child(exhausted ? "Exhausted" : `${pct}% left`));
           })
           .when(!wins.length && !q.error && !q.balance && !(typeof q.left === "number" && Number.isFinite(q.left)), (el) => el.child(div().text_size(8.5).text_color(pal.ok).child("Ready")));

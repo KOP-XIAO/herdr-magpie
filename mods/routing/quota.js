@@ -55,16 +55,21 @@ function tsOrInf(iso) {
   return Number.isFinite(t) ? t : Infinity;
 }
 
+const MIN_VALID_RESET_MS = 946684800000; // 2000-01-01T00:00:00Z
+
 /**
- * Keep only parseable timestamp strings; malformed non-empty strings ("TBD",
- * "not-a-timestamp") normalize to "".
+ * Keep only >=2000 ISO/YYYY-MM-DD reset timestamps; malformed strings ("TBD",
+ * "error 429"), numeric strings ("0") and Go/Unix zero times ("0001-01-01...",
+ * "1970-01-01...") normalize to "".
  * @param {any} raw
  * @returns {string}
  */
-function validResetsAt(raw) {
+export function validResetsAt(raw) {
   if (!raw) return "";
   const s = String(raw).trim();
-  return s && Number.isFinite(Date.parse(s)) ? s : "";
+  if (!/^\d{4}-\d{2}-\d{2}/.test(s)) return "";
+  const t = Date.parse(s);
+  return Number.isFinite(t) && t >= MIN_VALID_RESET_MS ? s : "";
 }
 
 /**
@@ -616,12 +621,13 @@ export const quotaMethods = {
         const baseLbl = baseLabels[idx];
         const seenIdx = (labelSeen.get(baseLbl) || 0) + 1;
         labelSeen.set(baseLbl, seenIdx);
+        const qPct = typeof q.left === "number" && Number.isFinite(q.left) ? Math.max(0, Math.round(q.left)) : null;
         return {
           acctPlan,
           acctPlanSpec: acctPlan ? planTierSpec(acctPlan, pal.light) : null,
           acctLabel: (labelCounts.get(baseLbl) || 0) > 1 ? `${baseLbl} #${seenIdx}` : baseLbl,
-          dotColor: q.left != null
-            ? (q.left < 10 ? pal.err : q.left < 30 ? pal.warn : pal.okDot)
+          dotColor: qPct != null
+            ? (qPct < 10 ? pal.err : qPct < 30 ? pal.warn : pal.okDot)
             : (q.error && !q.balance ? pal.err : pal.okDot),
           safeAlias: this.safeAcctAlias(q),
           badge: (() => {

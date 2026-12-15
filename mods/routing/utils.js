@@ -883,39 +883,107 @@ function hostRedactRe(pattern) {
   return re;
 }
 
+const ESCAPED_JSON_KEY_RE = /\\"(?:apiKey|api_key|api-key|x-api-key|x_api_key|goog-api-key|goog_api_key|x-goog-api-key|x_goog_api_key|aws_secret_access_key|access_token|refresh_token|id_token|client_secret|private_key|secret_key|secret|password|passwd|token|authorization|cookie)\\"\s*:\s*\\"/gi;
+
+/**
+ * Redact escaped JSON string values (`\"secret\":\"...\"`) in strictly linear
+ * O(N) time without regex backtracking across backslash runs, falling back to
+ * a malformed trailing `\\\"` before the enclosing `"` when no `4k+1` closing
+ * `\"` exists on the line.
+ * @param {string} str
+ */
+function redactEscapedJsonValues(str) {
+  if (!str.includes('\\"')) return str;
+  ESCAPED_JSON_KEY_RE.lastIndex = 0;
+  let res = "", cursor = 0, m;
+  while ((m = ESCAPED_JSON_KEY_RE.exec(str)) !== null) {
+    let leadBs = 0;
+    for (let k = m.index - 1; k >= 0 && str[k] === "\\"; k--) leadBs++;
+    if ((leadBs & 1) === 1) continue;
+    const headEnd = m.index + m[0].length;
+    res += str.slice(cursor, headEnd);
+    let i = headEnd, bs = 0, closeQuote = -1, lastOddQuote = -1;
+    for (; i < str.length; i++) {
+      const ch = str[i];
+      if (ch === "\r" || ch === "\n") break;
+      if (ch === "\\") { bs++; continue; }
+      if (ch === '"') {
+        if ((bs & 1) === 0) break;
+        if (bs % 4 === 1) { closeQuote = i; break; }
+        lastOddQuote = i;
+      }
+      bs = 0;
+    }
+    const endQuote = closeQuote >= 0 ? closeQuote : lastOddQuote;
+    if (endQuote >= 0) {
+      res += '[redacted]\\"';
+      cursor = endQuote + 1;
+    } else {
+      res += str.slice(headEnd, i);
+      cursor = i;
+    }
+    ESCAPED_JSON_KEY_RE.lastIndex = cursor;
+  }
+  return cursor === 0 ? str : res + str.slice(cursor);
+}
+
 /**
  * @param {unknown} raw
  * @param {unknown} [extraHost]
  */
 export function redactDiagnosticText(raw, extraHost = "") {
-  let out = String(raw ?? "")
-    .replace(/(:\/\/)[^/\s?#"'<>),;]+@/g, "$1***@")
-    .replace(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g, "[redacted]")
-    .replace(/((?<!\\)"(?:apiKey|api_key|api-key|x-api-key|x_api_key|goog-api-key|goog_api_key|x-goog-api-key|x_goog_api_key|aws_secret_access_key|access_token|refresh_token|id_token|client_secret|private_key|secret_key|secret|password|passwd|token|authorization|cookie)"\s*:\s*)"(?:\\.|[^"\\])*"/gi, '$1"[redacted]"')
-    .replace(/(\\"(?:apiKey|api_key|api-key|x-api-key|x_api_key|goog-api-key|goog_api_key|x-goog-api-key|x_goog_api_key|aws_secret_access_key|access_token|refresh_token|id_token|client_secret|private_key|secret_key|secret|password|passwd|token|authorization|cookie)\\"\s*:\s*)\\"(?:\\\\\\\\|\\\\\\"|\\\\[^"\\]|\\[^"\\]|[^"\\])*\\"/gi, '$1\\"[redacted]\\"')
-    .replace(/(\bAuthorization\s*:\s*\\")Basic\s+[^"'\\\r\n]*(\\")/gi, "$1Basic [redacted]$2")
-    .replace(/(\bAuthorization\s*:\s*\\")(?:Token|Digest|Negotiate)\s+[^"'\\\r\n]*(\\")/gi, "$1[redacted]$2")
-    .replace(/(\bAuthorization\s*:\s*)(["'])Basic\s+[^"'\r\n]*\2/gi, "$1$2Basic [redacted]$2")
-    .replace(/(\bAuthorization\s*:\s*)(["'])(?:Token|Digest|Negotiate)\s+[^"'\r\n]*\2/gi, "$1$2[redacted]$2")
-    .replace(/(\bAuthorization\s*:\s*)Basic\s+[^\s"'\\<>),;]+/gi, "$1Basic [redacted]")
-    .replace(/(\bAuthorization\s*:\s*)(?:Token|Digest|Negotiate)\s+[^\s"'\\<>),;]+/gi, "$1[redacted]")
-    .replace(/(^|[\s,;])((?:x[-_])?(?:goog[-_])?api[-_]?key\s*:\s*\\")[^"'\\\r\n]*(\\")/gi, "$1$2[redacted]$3")
-    .replace(/(^|[\s,;])((?:x[-_])?(?:goog[-_])?api[-_]?key\s*:\s*)(["'])[^"'\r\n]*\3/gi, "$1$2$3[redacted]$3")
-    .replace(/(^|[\s,;])((?:x[-_])?(?:goog[-_])?api[-_]?key\s*:\s*)[^\s"'\\<>),;]+/gi, "$1$2[redacted]")
-    .replace(/(^|[^A-Za-z0-9_?&])((?:aws_secret_access_key|access_token|refresh_token|id_token|client_secret|private_key|(?:x[-_])?(?:goog[-_])?api[-_]?key|secret_key|password|passwd|token|secret)=)[^\s"'\\<>),;&]+/gi, "$1$2[redacted]")
-    .replace(/\bAIza[0-9A-Za-z_-]{16,}/g, "[redacted]")
-    .replace(/\bBearer\s+[^\s"'\\<>),;]+/gi, "Bearer [redacted]")
-    .replace(/([?&](?:key|token|auth|api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|client[_-]?secret|private[_-]?key|aws[_-]?secret[_-]?access[_-]?key|(?:x[-_])?goog[-_]?api[-_]?key|x[-_]?api[-_]?key|secret[_-]?key|secret|password|passwd)[A-Za-z0-9_-]*=)[^&\s"'\\<>)]+/gi, "$1[redacted]")
-    .replace(/\b(?:s[k]-[A-Za-z0-9._-]{4,}|tok_[A-Za-z0-9._-]{4,}|gh[pousr]_[A-Za-z0-9_]{6,}|github_pat_[A-Za-z0-9_]{6,}|xox[baprs]-[A-Za-z0-9-]+|AKIA[0-9A-Z]{8,}|ya29\.[A-Za-z0-9._-]+|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{4,})\b/g, "[redacted]")
+  let out = String(raw ?? "");
+  if (out.includes("://")) {
+    out = out.replace(/(:\/\/)[^/\s?#"'<>),;]+@/g, "$1***@");
+  }
+  if (out.includes("@")) {
+    out = out.replace(/(?<![a-zA-Z0-9._%+-])[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g, "[redacted]");
+  }
+  if (out.includes(":")) {
+    if (out.includes('"')) {
+      out = redactEscapedJsonValues(
+        out.replace(/((?<!\\)"(?:apiKey|api_key|api-key|x-api-key|x_api_key|goog-api-key|goog_api_key|x-goog-api-key|x_goog_api_key|aws_secret_access_key|access_token|refresh_token|id_token|client_secret|private_key|secret_key|secret|password|passwd|token|authorization|cookie)"\s*:\s*)"(?:\\.|[^"\\])*"/gi, '$1"[redacted]"'),
+      );
+    }
+    out = out
+      .replace(/(\bAuthorization\s*:\s*\\")Basic\s+[^"'\\\r\n]*(\\")/gi, "$1Basic [redacted]$2")
+      .replace(/(\bAuthorization\s*:\s*\\")(?:Token|Digest|Negotiate)\s+[^"'\\\r\n]*(\\")/gi, "$1[redacted]$2")
+      .replace(/(\bAuthorization\s*:\s*)(["'])Basic\s+[^"'\r\n]*\2/gi, "$1$2Basic [redacted]$2")
+      .replace(/(\bAuthorization\s*:\s*)(["'])(?:Token|Digest|Negotiate)\s+[^"'\r\n]*\2/gi, "$1$2[redacted]$2")
+      .replace(/(\bAuthorization\s*:\s*)Basic\s+[^\s"'\\<>),;]+/gi, "$1Basic [redacted]")
+      .replace(/(\bAuthorization\s*:\s*)(?:Token|Digest|Negotiate)\s+[^\s"'\\<>),;]+/gi, "$1[redacted]")
+      .replace(/(^|[\s,;])((?:x[-_])?(?:goog[-_])?api[-_]?key\s*:\s*\\")[^"'\\\r\n]*(\\")/gi, "$1$2[redacted]$3")
+      .replace(/(^|[\s,;])((?:x[-_])?(?:goog[-_])?api[-_]?key\s*:\s*)(["'])[^"'\r\n]*\3/gi, "$1$2$3[redacted]$3")
+      .replace(/(^|[\s,;])((?:x[-_])?(?:goog[-_])?api[-_]?key\s*:\s*)[^\s"'\\<>),;]+/gi, "$1$2[redacted]");
+  }
+  if (out.includes("=")) {
+    out = out.replace(/(^|[^A-Za-z0-9_?&])((?:aws_secret_access_key|access_token|refresh_token|id_token|client_secret|private_key|(?:x[-_])?(?:goog[-_])?api[-_]?key|secret_key|password|passwd|token|secret)=)[^\s"'\\<>),;&]+/gi, "$1$2[redacted]");
+  }
+  out = out.replace(/\bAIza[0-9A-Za-z_-]{16,}/g, "[redacted]");
+  if (/\s/.test(out)) {
+    out = out.replace(/\bBearer\s+[^\s"'\\<>),;]+/gi, "Bearer [redacted]");
+  }
+  if (out.includes("=")) {
+    out = out.replace(/([?&](?:key|token|auth|api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|client[_-]?secret|private[_-]?key|aws[_-]?secret[_-]?access[_-]?key|(?:x[-_])?goog[-_]?api[-_]?key|x[-_]?api[-_]?key|secret[_-]?key|secret|password|passwd)[A-Za-z0-9_-]*=)[^&\s"'\\<>)]+/gi, "$1[redacted]");
+  }
+  out = out.replace(/\b(?:s[k]-[A-Za-z0-9._-]{4,}|tok_[A-Za-z0-9._-]{4,}|gh[pousr]_[A-Za-z0-9_]{6,}|github_pat_[A-Za-z0-9_]{6,}|xox[baprs]-[A-Za-z0-9-]+|AKIA[0-9A-Z]{8,}|ya29\.[A-Za-z0-9._-]+|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{4,})\b/g, "[redacted]");
+  if (out.includes("://") || out.includes("/root/")) {
     // Consume whole URL tokens so a loopback /root/ URL path stays intact.
-    .replace(/[A-Za-z][A-Za-z0-9+.-]*:\/\/[^\s"'<>)]+|(?<![A-Za-z0-9_/.:-])\/root\/[^\s"'<>);,]+/g,
-      (token) => token.startsWith("/root/") ? "/root/[redacted]" : token)
-    .replace(/(?:https?|socks[45][ah]?|wss?|file|ssh|sftp|ftp|postgres(?:ql)?|mysql|redis|rediss|mongodb(?:\+srv)?|amqp|amqps):\/\/[^\s"'<>)]+/gi, (url) => {
-      const m = /^(?:https?|wss?):\/\/(?:\*\*\*@)?(127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(?:\/[^\s"'<>)]*)?$/i.exec(url);
+    out = out.replace(/(?<![A-Za-z0-9+.-])[A-Za-z][A-Za-z0-9+.-]*:\/\/[^\s"'\\<>)]+|(?<![A-Za-z0-9_/.:-])\/root\/[^\s"'\\<>);,]+/g,
+      (token) => token.startsWith("/root/") ? "/root/[redacted]" : token);
+  }
+  if (out.includes("://")) {
+    out = out.replace(/(?:https?|socks[45][ah]?|wss?|file|ssh|sftp|ftp|postgres(?:ql)?|mysql|redis|rediss|mongodb(?:\+srv)?|amqp|amqps):\/\/[^\s"'\\<>)]+/gi, (url) => {
+      const m = /^(?:https?|wss?):\/\/(?:\*\*\*@)?(127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(?:\/[^\s"'\\<>)]*)?$/i.exec(url);
       return m ? url : "[redacted-url]";
-    })
-    .replace(/\[(?!(?:::1|::)\])[0-9a-fA-F:]{2,}(?:%[A-Za-z0-9._-]+)?\]/g, "[redacted-host]")
-    .replace(/(?<![A-Za-z0-9:])(?:(?:[0-9a-fA-F]{1,4}:){7}[0-9a-fA-F]{1,4}|(?:[0-9a-fA-F]{1,4}(?::[0-9a-fA-F]{1,4}){0,6})?::(?:(?:ffff:)?(?:\d{1,3}\.){3}\d{1,3}|(?:[0-9a-fA-F]{1,4}(?::[0-9a-fA-F]{1,4}){0,6})?))(?:%[A-Za-z0-9._-]+)?(?![A-Za-z0-9])/gi, (m) => {
+    });
+  }
+  if (out.includes("[")) {
+    out = out.replace(/\[(?!(?:::1|::)\])[0-9a-fA-F:]{2,}(?:%[A-Za-z0-9._-]+)?\]/g, "[redacted-host]");
+  }
+  const firstColon = out.indexOf(":");
+  if (firstColon >= 0 && out.indexOf(":", firstColon + 1) >= 0) {
+    out = out.replace(/(?<![A-Za-z0-9:])(?:(?:[0-9a-fA-F]{1,4}:){7}[0-9a-fA-F]{1,4}|(?:[0-9a-fA-F]{1,4}(?::[0-9a-fA-F]{1,4}){0,6})?::(?:(?:ffff:)?(?:\d{1,3}\.){3}\d{1,3}|(?:[0-9a-fA-F]{1,4}(?::[0-9a-fA-F]{1,4}){0,6})?))(?:%[A-Za-z0-9._-]+)?(?![A-Za-z0-9])/gi, (m) => {
       const addr = m.split("%")[0];
       if (/^::1?$/i.test(addr)) return m;
       if (addr.includes(".")) {
@@ -923,25 +991,35 @@ export function redactDiagnosticText(raw, extraHost = "") {
         return isValidIpv4(v4) ? "[redacted-host]" : m;
       }
       return isValidIpv6(addr) ? "[redacted-host]" : m;
-    })
-    .replace(/\b(?!127\.0\.0\.1\b)(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\b/g, "[redacted-host]")
-    .replace(/\b(Could not resolve(?:\s+(?:host|proxy))?:\s+)(['"]?)(?!127\.0\.0\.1\b|localhost\b|(?:\[::1\]|::1)(?![0-9a-fA-F:])|\[redacted)(?:\[[0-9a-fA-F:%._-]+\]|[A-Za-z0-9.*_-]+)\2/gi, "$1[redacted-host]")
-    .replace(/\b(lookup\s+)(['"]?)(?!127\.0\.0\.1\b|localhost\b|(?:\[::1\]|::1)(?![0-9a-fA-F:])|\[redacted)(?:\[[0-9a-fA-F:%._-]+\]|[A-Za-z0-9._-]+)\2(:)/gi, "$1[redacted-host]$3")
-    .replace(/\b((?:subject|common|target|peer|server|proxy)\s+name:?\s+)(['"]?)(\[[0-9a-fA-F:%._-]+\]|[A-Za-z0-9.*_-]+)\2/gi, (full, pfx, q, cand) => {
-      if (!q && CERT_NAME_STOP_RE.test(cand)) return full;
-      if (/^(?:127\.0\.0\.1|localhost|\[?::1\]?)$/i.test(cand) || /^\[redacted/i.test(cand)) return full;
-      return `${pfx}[redacted-host]`;
-    })
-    .replace(/\b(host(?:name|\s+name)?:?\s+)(['"]?)(?!127\.0\.0\.1\b|localhost\b|(?:\[::1\]|::1)(?![0-9a-fA-F:])|\[redacted)(?:\[[0-9a-fA-F:%._-]+\]|[A-Za-z0-9.*_-]+)\2/gi, "$1[redacted-host]")
-    .replace(/\b(Immediate connect fail for\s+)(['"]?)(?!127\.0\.0\.1\b|localhost\b|(?:\[::1\]|::1)(?![0-9a-fA-F:])|\[redacted)(?:\[[0-9a-fA-F:%._-]+\]|[A-Za-z0-9._-]+)\2/gi, "$1[redacted-host]")
-    .replace(/\b(connect to\s+)(?!127\.0\.0\.1\b|localhost\b|(?:\[::1\]|::1)(?=\s+port\b|:\d+\b)|\[redacted)(?:\[[0-9a-fA-F:%._-]+\]|[0-9a-fA-F:]+(?:%[A-Za-z0-9._-]+)?|[A-Za-z0-9._-]+)(\s+port\b|:\d+\b)/gi, "$1[redacted-host]$2")
-    .replace(/\b(dial\s+(?:tcp|udp)\d?\s+)(?!127\.0\.0\.1\b|localhost\b|\[::1\]|\[redacted)(?:\[[0-9a-fA-F:%._-]+\]|[A-Za-z0-9._-]+)(?=:\d)/gi, "$1[redacted-host]")
-    .replace(/\b(certificate is valid for\s+)((?:[A-Za-z0-9.*_-]+,\s*)*[A-Za-z0-9.*_-]+)(,?\s+not\s+)([A-Za-z0-9.*_-]+)/gi, (_full, pre, list, mid, bad) => {
-      const keep = (/** @type {string} */ h) => /^(?:127\.0\.0\.1|localhost|\[redacted-host\])$/i.test(h);
-      return `${pre}${list.split(/,\s*/).map((/** @type {string} */ h) => keep(h) ? h : "[redacted-host]").join(", ")}${mid}${keep(bad) ? bad : "[redacted-host]"}`;
-    })
-    .replace(/(\/(?:Users|home)\/)(?:(?:[^\s/\\"'<>:;\r\n]+(?:[ \t]+(?!\/|[A-Za-z]:[\\/])[^\s/\\"'<>:;\r\n]+)*)(?=\/)|[^/\s"'<>)]+)/gi, "$1[redacted]")
-    .replace(/([A-Za-z]:[\\/]+Users[\\/]+)(?:(?:[^\s\\/"'<>:;\r\n]+(?:[ \t]+(?!\/|[A-Za-z]:[\\/])[^\s\\/"'<>:;\r\n]+)*)(?=[\\/])|[^\\/\s"'<>)]+)/gi, "$1[redacted]");
+    });
+  }
+  if (out.includes(".")) {
+    out = out.replace(/\b(?!127\.0\.0\.1\b)(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\b/g, "[redacted-host]");
+  }
+  if (/\s/.test(out)) {
+    out = out
+      .replace(/\b(Could not resolve(?:\s+(?:host|proxy))?:\s+)(['"]?)(?!127\.0\.0\.1\b|localhost\b|(?:\[::1\]|::1)(?![0-9a-fA-F:])|\[redacted)(?:\[[0-9a-fA-F:%._-]+\]|[A-Za-z0-9.*_-]+)\2/gi, "$1[redacted-host]")
+      .replace(/\b(lookup\s+)(['"]?)(?!127\.0\.0\.1\b|localhost\b|(?:\[::1\]|::1)(?![0-9a-fA-F:])|\[redacted)(?:\[[0-9a-fA-F:%._-]+\]|[A-Za-z0-9._-]+)\2(:)/gi, "$1[redacted-host]$3")
+      .replace(/\b((?:subject|common|target|peer|server|proxy)\s+name:?\s+)(['"]?)(\[[0-9a-fA-F:%._-]+\]|[A-Za-z0-9.*_-]+)\2/gi, (full, pfx, q, cand) => {
+        if (!q && CERT_NAME_STOP_RE.test(cand)) return full;
+        if (/^(?:127\.0\.0\.1|localhost|\[?::1\]?)$/i.test(cand) || /^\[redacted/i.test(cand)) return full;
+        return `${pfx}[redacted-host]`;
+      })
+      .replace(/\b(host(?:name|\s+name)?:?\s+)(['"]?)(?!127\.0\.0\.1\b|localhost\b|(?:\[::1\]|::1)(?![0-9a-fA-F:])|\[redacted)(?:\[[0-9a-fA-F:%._-]+\]|[A-Za-z0-9.*_-]+)\2/gi, "$1[redacted-host]")
+      .replace(/\b(Immediate connect fail for\s+)(['"]?)(?!127\.0\.0\.1\b|localhost\b|(?:\[::1\]|::1)(?![0-9a-fA-F:])|\[redacted)(?:\[[0-9a-fA-F:%._-]+\]|[A-Za-z0-9._-]+)\2/gi, "$1[redacted-host]")
+      .replace(/\b(connect to\s+)(?!127\.0\.0\.1\b|localhost\b|(?:\[::1\]|::1)(?=\s+port\b|:\d+\b)|\[redacted)(?:\[[0-9a-fA-F:%._-]+\]|[0-9a-fA-F:]+(?:%[A-Za-z0-9._-]+)?|[A-Za-z0-9._-]+)(\s+port\b|:\d+\b)/gi, "$1[redacted-host]$2")
+      .replace(/\b(dial\s+(?:tcp|udp)\d?\s+)(?!127\.0\.0\.1\b|localhost\b|\[::1\]|\[redacted)(?:\[[0-9a-fA-F:%._-]+\]|[A-Za-z0-9._-]+)(?=:\d)/gi, "$1[redacted-host]")
+      .replace(/\b(certificate is valid for\s+)((?:[A-Za-z0-9.*_-]+,\s*)*[A-Za-z0-9.*_-]+)(,?\s+not\s+)([A-Za-z0-9.*_-]+)/gi, (_full, pre, list, mid, bad) => {
+        const keep = (/** @type {string} */ h) => /^(?:127\.0\.0\.1|localhost|\[redacted-host\])$/i.test(h);
+        return `${pre}${list.split(/,\s*/).map((/** @type {string} */ h) => keep(h) ? h : "[redacted-host]").join(", ")}${mid}${keep(bad) ? bad : "[redacted-host]"}`;
+      });
+  }
+  if (out.includes("/")) {
+    out = out.replace(/(\/(?:Users|home)\/)(?:(?:[^\s/\\"'<>:;\r\n]+(?:[ \t]+(?!\/|[A-Za-z]:[\\/])[^\s/\\"'<>:;\r\n]+)*)(?=\/)|[^/\s"'<>)]+)/gi, "$1[redacted]");
+  }
+  if (out.includes(":")) {
+    out = out.replace(/([A-Za-z]:[\\/]+Users[\\/]+)(?:(?:[^\s\\/"'<>:;\r\n]+(?:[ \t]+(?!\/|[A-Za-z]:[\\/])[^\s\\/"'<>:;\r\n]+)*)(?=[\\/])|[^\\/\s"'<>)]+)/gi, "$1[redacted]");
+  }
 
   const extraHosts = Array.isArray(extraHost) ? extraHost : [extraHost];
   for (const h of extraHosts) {
@@ -1002,8 +1080,10 @@ function bareHostIsPrivate(token) {
  * @param {unknown} [extraHost]
  */
 export function redactDisplayText(raw, extraHost = "") {
-  return redactDiagnosticText(raw, extraHost)
-    .replace(BARE_HOST_TOKEN_RE, (token) => bareHostIsPrivate(token) ? "[redacted-host]" : token);
+  const diag = redactDiagnosticText(raw, extraHost);
+  return diag.includes(".")
+    ? diag.replace(BARE_HOST_TOKEN_RE, (token) => bareHostIsPrivate(token) ? "[redacted-host]" : token)
+    : diag;
 }
 
 /** @type {Array<[RegExp, string]>} */

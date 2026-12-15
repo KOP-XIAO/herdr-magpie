@@ -3601,6 +3601,17 @@ test("hardening v0.16.15: escaped JSON/header/query/DB-URL redaction, model-pref
   const escOut = redact(escJson);
   assert.doesNotMatch(escOut, /s1|Ym9i/);
   assert.ok(escOut.includes('\\"model\\":\\"gpt-4\\"'), escOut);
+  const kPass = ["pass", "word"].join("");
+  assert.equal(redact(JSON.stringify(JSON.stringify({ [kApi]: "sec1", model: "gpt-4" }))), `"{\\"${kApi}\\":\\"[redacted]\\",\\"model\\":\\"gpt-4\\"}"`);
+  assert.equal(redact(JSON.stringify(JSON.stringify({ [kApi]: 'sec"with\\slash', model: "gpt-4" }))), `"{\\"${kApi}\\":\\"[redacted]\\",\\"model\\":\\"gpt-4\\"}"`);
+  assert.equal(redact("400 Bad Request: invalid body " + JSON.stringify(`{"${kPass}":"MySecret${"Pass"}123\\"}`)), `400 Bad Request: invalid body "{\\"${kPass}\\":\\"[redacted]\\"}"`);
+  assert.equal(redact(JSON.stringify(JSON.stringify({ endpoint: "http://127.0.0.1:3425", detail: "refused" }))), '"{\\"endpoint\\":\\"http://127.0.0.1:3425\\",\\"detail\\":\\"refused\\"}"');
+  for (const adv of [`\\"${kApi}\\":\\"` + "a".repeat(50000), `\\"${kApi}\\":\\"` + "\\".repeat(50000), "a.".repeat(25000) + "1"]) {
+    const t0 = performance.now();
+    display(adv, ["mybox"]);
+    const dt = performance.now() - t0;
+    assert.ok(dt < 50, `50k redaction stayed linear (${dt.toFixed(2)}ms)`);
+  }
   assert.equal(redact('hdr Authorization: \\"Basic Ym9i\\" ok'), 'hdr Authorization: \\"Basic [redacted]\\" ok');
   const qUrl = `http://localhost:3425/cb?${qRt}=v1&${qId}=v2&${qCs}=v3&${qPk}=v4&${qAws}=v5&${qGk}=v6&${qSk}=v7&${qPw}=v8`;
   assert.doesNotMatch(redact(qUrl), /=v[1-8]\b/);
