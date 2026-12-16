@@ -77,7 +77,7 @@ irm https://dorokuma.github.io/hm.ps1 | iex
 
 - **Localhost**（`127.0.0.1:3425`，默认）：连接本机 Magpie 网关，并从 Magpie 配置目录（优先 `$XDG_CONFIG_HOME/magpie`，未设置时 macOS/Linux 默认为 `~/.config/magpie`，Windows 默认为 `%USERPROFILE%\.config\magpie`）自动读取 `gateway.json` 中的自定义端口与 `providers.json` 中的自定义供应商图标。
 - **Herdr Host**（`herdr-core` 远端主机）：经 `herdr-core` 转发网关流量、配额查询与远端 CLI 操作，无需开放公网或局域网 `3425` 端口。菜单会自动列出 `hc machine ls` 中的主机供一键添加；未填端口时同样自动发现远端 `gateway.json` 端口，同一台主机运行多个实例时可填写自定义端口或 URL。
-- **Direct URL**（本机或无密钥地址支持 `http://`，远端地址携带 Bearer 密钥时要求 `https://`）：直接连接局域网或安全隧道地址，可选填写网关 Bearer Key（保存在 `config.json` 中；对同一地址留空重新提交即可清除已保存密钥）。当远端或只读密钥访问 `/v1/magpie/trace` 返回 `HTTP 403` 时，面板会自动切换为 `/v1/magpie/route-events/snapshot` 与增量 `/v1/magpie/route-events` 轮询，同时保持配额与用量正常更新。
+- **Direct URL**（本机或无密钥地址支持 `http://`，远端地址携带 Bearer 密钥时要求 `https://`）：直接连接局域网或安全隧道地址，可选填写网关 Bearer Key（保存在 `config.json` 中；对同一地址留空重新提交即可清除已保存密钥）。当远端或只读密钥访问 `/v1/magpie/trace` 返回 `HTTP 403` 时，面板会自动切换为 `/v1/magpie/route-events/snapshot` 轮询，同时保持配额与用量正常更新。
 
 网关目标的增删与切换会自动写回 `~/.config/herdr-app/mods/routing/config.json`（Windows 为 `%USERPROFILE%\.config\herdr-app\mods\routing\config.json`），动效风格、配额折叠与排序以及通知静音状态保存在 Herdr 本地存储中。你也可以参考 `mods/routing/config.example.json` 手动编辑 `config.json`：
 

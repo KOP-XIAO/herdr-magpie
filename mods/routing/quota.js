@@ -1394,7 +1394,37 @@ export const quotaMethods = {
         };
         const rawAccts = Array.isArray(d.by_account || d.accounts) ? (d.by_account || d.accounts) : [];
         const rawProvKeys = Array.isArray(d.providerKeys) ? d.providerKeys : [];
-        const mergedAccts = rawProvKeys.length ? [...rawAccts, ...rawProvKeys] : rawAccts;
+        const acctProviders = new Set(
+          rawAccts
+            .filter((x) => x && typeof x === "object")
+            .map((x) => String(x.provider || "").trim().toLowerCase())
+            .filter(Boolean),
+        );
+        const validProvKeys = rawProvKeys.filter((x) => {
+          if (!x || typeof x !== "object") return false;
+          const noKeyMeta = !String(x.providerKeyId ?? "").trim() && !String(x.providerKeyName ?? "").trim();
+          if (noKeyMeta && String(x.id || "").endsWith("#") && acctProviders.has(String(x.provider || "").trim().toLowerCase())) {
+            return false;
+          }
+          return true;
+        });
+        const pkCountByProv = new Map();
+        for (const x of validProvKeys) {
+          const pk = String(x.provider || "").trim().toLowerCase();
+          pkCountByProv.set(pk, (pkCountByProv.get(pk) || 0) + 1);
+        }
+        const normProvKeys = validProvKeys.map((x) => {
+          const pk = String(x.provider || "").trim().toLowerCase();
+          const explicitName = String(x.name ?? x.account ?? "").trim() || String(x.providerKeyName ?? "").trim();
+          const resolvedAcct = explicitName || ((pkCountByProv.get(pk) || 0) > 1 ? String(x.providerKeyId ?? "").trim() : "");
+          return {
+            ...x,
+            id: String(x.id || x.providerKeyId || explicitName || x.provider || ""),
+            name: resolvedAcct,
+            account: resolvedAcct,
+          };
+        });
+        const mergedAccts = normProvKeys.length ? [...rawAccts, ...normProvKeys] : rawAccts;
         const timed = safeNum(d.timed);
         const ttftMs = safeNum(d.ttft_ms);
         const decMs = safeNum(d.decode_ms);

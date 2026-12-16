@@ -119,6 +119,9 @@ export const gatewayMethods = {
     }
     const escKey = key.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
     const nextText = `header = "Authorization: Bearer ${escKey}"\n`;
+    if (!this._curlAuthWrittenByFile.has(authPath)) {
+      this._curlAuthWrittenByFile.set(authPath, "");
+    }
     this._curlAuthPending = (this._curlAuthPending || 0) + 1;
     const task = (this._curlAuthChain || Promise.resolve()).catch(() => {}).then(async () => {
       if (this._closed) return false;
@@ -587,7 +590,6 @@ export const gatewayMethods = {
     this.usagePeriod = "today";
     this.traceRestricted = false;
     this._routeEventsCursor = "";
-    this._routeEventsDeltaUnsupported = false;
     this._routeOrderSeq = 0;
     this.profiles = [];
     this.profileMenuBusy = "";
@@ -833,7 +835,6 @@ export const gatewayMethods = {
     this._quotaActionBusy = "";
     this.traceRestricted = false;
     this._routeEventsCursor = "";
-    this._routeEventsDeltaUnsupported = false;
     this._routeOrderSeq = 0;
     this.profiles = [];
     this.profileMenuBusy = "";
@@ -1002,7 +1003,6 @@ export const gatewayMethods = {
     this.trimRoutes(d.ids);
     this.traceRestricted = false;
     this._routeEventsCursor = "";
-    this._routeEventsDeltaUnsupported = false;
     this.loaded = true;
     this.failCount = 0;
     this.traceOkSeq += 1;
@@ -1326,81 +1326,11 @@ export const gatewayMethods = {
     });
   },
 
-  applyRouteEventsDelta(d, cx, opts = {}) {
-    if (this._closed) return false;
-    const { sentGen = this.traceGen, fromPoll = false } = opts;
-    if (sentGen !== this.traceGen) return false;
-    if (!d || typeof d !== "object" || Array.isArray(d) || !Array.isArray(d.events)) {
-      throw new Error("Invalid route-events delta");
-    }
-    const cursorBefore = this._routeEventsCursor || "";
-    const nextCursor = d.cursor != null ? String(d.cursor) : cursorBefore;
-    const routesBefore = this.routes.size;
-    const flightsBefore = this.flights.size;
-    const first = !this.loaded;
-    const nowMs = Date.now();
-    const toStart = [];
-    let stateChanged = nextCursor !== cursorBefore;
-    for (const ev of d.events) {
-      const lookupId = (typeof ev?.id === "number" && Number.isFinite(ev.id)) ? ev.id : String(ev?.id ?? "").trim();
-      const prev = this.routes.get(lookupId);
-      const mapped = this._normalizeRouteEvent(ev, prev, nowMs);
-      if (!mapped) continue;
-      const changed = !prev || prev.done !== mapped.done || prev.status !== mapped.status
-        || prev.ms !== mapped.ms || prev.phase !== mapped.phase || (prev.tries?.length || 0) !== (mapped.tries?.length || 0);
-      if (changed) stateChanged = true;
-      this.routes.set(mapped.id, mapped);
-      if (!prev && (!first || !mapped.done)) toStart.push(mapped);
-      if (mapped.done && mapped.status >= 400) {
-        if (first) this.notifiedErrors.add(mapped.id);
-        else if (!prev?.done) this.maybeAlertError(mapped);
-      }
-    }
-    this._routeEventsCursor = nextCursor;
-    return this._commitRouteEventsFrame(cx, {
-      toStart,
-      stateChanged,
-      routesBefore,
-      flightsBefore,
-      first,
-      fromPoll,
-      hasActiveHint: false,
-      rawTotals: d.totals,
-    });
-  },
-
   async _pollRouteEventsFallback(cx, { startBaseUrl, authArgs, execOpts, startEpoch, sentGen, myPollEpoch = null, fromPoll = false }) {
     const isStale = () => this._closed
       || startEpoch !== this.targetEpoch
       || sentGen !== this.traceGen
       || (myPollEpoch != null && myPollEpoch !== this.pollEpoch);
-    if (this.traceRestricted && this._routeEventsCursor && !this._routeEventsDeltaUnsupported) {
-      const deltaUrl = `${startBaseUrl}/v1/magpie/route-events?after=${encodeURIComponent(this._routeEventsCursor)}`;
-      const dr = await this.raceWithTimeout(cx, exec(
-        "curl",
-        ["-g", "--proto", "=http,https", "-sS", ...authArgs, "--max-time", "10", "-w", `${CURL_STATUS_MARKER}%{http_code}`, "--", deltaUrl],
-        execOpts,
-      ), 20000, "route events poll");
-      if (myPollEpoch != null && !this._closed && myPollEpoch === this.pollEpoch) this.markPollActivity();
-      if (isStale()) return false;
-      try {
-        const deltaData = parseCurlJsonResponse(dr);
-        const needReseed = !deltaData || typeof deltaData !== "object" || Array.isArray(deltaData)
-          || !Array.isArray(deltaData.events)
-          || this._didRouteEventsCursorReset(this._routeEventsCursor, deltaData.cursor, deltaData.reset === true);
-        if (!needReseed) {
-          return this.applyRouteEventsDelta(deltaData, cx, { sentGen, fromPoll });
-        }
-        this._resetRouteEventsState();
-      } catch (deltaErr) {
-        const dst = Number(/** @type {any} */ (deltaErr)?.httpStatus);
-        if ([404, 405, 501].includes(dst)) {
-          this._routeEventsDeltaUnsupported = true;
-        } else {
-          throw deltaErr;
-        }
-      }
-    }
     if (isStale()) return false;
     const snapUrl = `${startBaseUrl}/v1/magpie/route-events/snapshot`;
     const sr = await this.raceWithTimeout(cx, exec(

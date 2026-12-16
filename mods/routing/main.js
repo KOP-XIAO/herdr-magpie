@@ -246,7 +246,6 @@ export default class Routing extends View {
     this._quotaHistoryAt = 0;
     this.traceRestricted = false;
     this._routeEventsCursor = "";
-    this._routeEventsDeltaUnsupported = false;
     this._routeOrderSeq = 0;
     this._modelTierCache = new Map();
     this._curlAuthWrittenByFile = new Map();
@@ -670,8 +669,8 @@ export default class Routing extends View {
   }
 
   close() {
-    const hasStagedAuth = this._curlAuthWrittenByFile
-      && [...this._curlAuthWrittenByFile.values()].some(Boolean);
+    const hasStagedAuth = (this._curlAuthPending || 0) > 0
+      || Boolean(this._curlAuthWrittenByFile && [...this._curlAuthWrittenByFile.values()].some(Boolean));
     if (hasStagedAuth) {
       try { void this.clearCurlAuthFile?.({ allowClosed: true, includeLegacy: true }); } catch (_) {}
     }
@@ -697,7 +696,6 @@ export default class Routing extends View {
     this.profileMenuOpen = false;
     this.traceRestricted = false;
     this._routeEventsCursor = "";
-    this._routeEventsDeltaUnsupported = false;
     this._agentSearchQuery = "";
     this._concurrency = null;
     this._concurrencyInFlight = null;

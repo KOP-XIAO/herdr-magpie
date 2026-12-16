@@ -3800,7 +3800,11 @@ test("P1/P3 usage popover: footer toggle, period/tab switch, rate stripping, Mas
             { id: "ds-key", name: "", provider: "deepseek", calls: 4, input: 2000, output: 500, cost: 0.10 },
           ],
           providerKeys: [
+            { id: "codex#", provider: "codex", providerKeyId: "", providerKeyName: "", requests: 8, tokens: 9500, cost: 0.35 },
             { provider: "openrouter", providerKeyId: "pk-or", providerKeyName: "OR Key", requests: 5, tokens: 3000, cost: 0.20 },
+            { provider: "anthropic", providerKeyId: "a1b2c3d4e5", providerKeyName: "", requests: 3, tokens: 1200, cost: 0.08 },
+            { provider: "groq", providerKeyId: "1111111111", requests: 2, tokens: 800, cost: 0.04 },
+            { provider: "groq", providerKeyId: "2222222222", providerKeyName: "", requests: 1, tokens: 400, cost: 0.02 },
           ],
         }) + "\n__HM_HTTP_STATUS__:200",
       };
@@ -3816,6 +3820,11 @@ test("P1/P3 usage popover: footer toggle, period/tab switch, rate stripping, Mas
       "todayUsage keeps exact 9-key shape",
     );
     assert.equal(o.usageDetailByPeriod.today.rates, undefined, "bulky rates histogram is dropped");
+    assert.equal(
+      o.usageDetailByPeriod.today.accounts.filter((r) => r.provider === "codex").length,
+      1,
+      "unattributed codex# shadow bucket is skipped when codex exists in by_account",
+    );
 
     // Click #footer-usage-tokens -> opens #usage-popover
     const tree1 = o.render(m.cx);
@@ -3833,11 +3842,18 @@ test("P1/P3 usage popover: footer toggle, period/tab switch, rate stripping, Mas
     assert.ok(find(o.render(m.cx), "usage-row-agents-0"), "agent breakdown row renders");
     find(o.render(m.cx), "usage-tab-accounts").__node.args.on_click({}, { ...m.cx, stop_propagation() {} });
     assert.equal(o.usagePopoverTab, "accounts");
-    const acctRow1Txt = texts(find(o.render(m.cx), "usage-row-accounts-1")).join(" ");
+    const renderedAccounts = o.render(m.cx);
+    const acctRow1Txt = texts(find(renderedAccounts, "usage-row-accounts-1")).join(" ");
     assert.match(acctRow1Txt, /OR Key/i, "providerKeys merge into usage Accounts tab");
-    const acctRow2Txt = texts(find(o.render(m.cx), "usage-row-accounts-2")).join(" ");
+    const acctRow2Txt = texts(find(renderedAccounts, "usage-row-accounts-2")).join(" ");
     assert.match(acctRow2Txt, /deepseek/i);
     assert.doesNotMatch(acctRow2Txt, /deepseek.*deepseek|unknown/i, "unnamed API-key row shows clean provider title once");
+    const acctRow3Txt = texts(find(renderedAccounts, "usage-row-accounts-3")).join(" ");
+    assert.match(acctRow3Txt, /anthropic/i);
+    assert.doesNotMatch(acctRow3Txt, /a1b2c3d4e5/i, "single unnamed providerKey hides 10-char hash fingerprint");
+    const acctRow4Txt = texts(find(renderedAccounts, "usage-row-accounts-4")).join(" ");
+    const acctRow5Txt = texts(find(renderedAccounts, "usage-row-accounts-5")).join(" ");
+    assert.match(`${acctRow4Txt} ${acctRow5Txt}`, /1111111111.*2222222222/, "multiple unnamed keys for same provider retain providerKeyId to distinguish rows");
 
     // Switch period to 7d inside popover
     find(o.render(m.cx), "usage-pop-period-7d").__node.args.on_click({}, { ...m.cx, stop_propagation() {} });
@@ -4039,31 +4055,45 @@ test("P1/P2 controls: gateway Bearer auth (-K file & HTTPS), agent search & mode
   o.close();
 });
 
-test("trace 403 route-events snapshot+delta, Base-36 IDs, HH:MM:SS, per-gw .gw-auth & startup wipe, Masked privacy, and ms/epoch guards", async () => {
+test("trace 403 snapshot-only route-events, Base-36 IDs, HH:MM:SS, per-gw .gw-auth & in-flight close wipe, Masked privacy, and ms/epoch guards", async () => {
   let wbExit = 0;
   let wbThrow = false;
   let snapStatus = 200;
-  let deltaStatus = 200;
   let snapPayload = {
     cursor: "1700000000:5",
-    active: 1,
-    routes: [{
-      id: "a",
-      time: "14:20:00",
-      agent: "codex",
-      provider: "openai",
-      model: "openai/gpt-5",
-      attempt: 1,
-      phase: "responding",
-      status: 200,
-    }],
-  };
-  let deltaPayload = {
-    cursor: "1700000000:8",
-    events: [
-      { id: "a", time: "14:20:02", agent: "codex", provider: "openai", model: "openai/gpt-5", attempt: 1, phase: "done", status: 200, ms: 920, ttft_ms: 140 },
-      { id: "10", time: "14:20:03", agent: "codex", provider: "openai", model: "openai/gpt-5", attempt: 1, phase: "attempt_done", failed: true, status: 502 },
-      { id: "1a", time: "14:20:04", agent: "codex", provider: "anthropic", model: "anthropic/claude-sonnet-4", attempt: 1, phase: "responding", status: 200 },
+    active: 3,
+    routes: [
+      {
+        id: "a",
+        time: "14:20:00",
+        agent: "codex",
+        provider: "openai",
+        model: "openai/gpt-5",
+        attempt: 1,
+        phase: "responding",
+        status: 200,
+      },
+      {
+        id: "10",
+        time: "14:20:03",
+        agent: "codex",
+        provider: "openai",
+        model: "openai/gpt-5",
+        attempt: 1,
+        phase: "attempt_done",
+        failed: true,
+        status: 502,
+      },
+      {
+        id: "1a",
+        time: "14:20:04",
+        agent: "codex",
+        provider: "anthropic",
+        model: "anthropic/claude-sonnet-4",
+        attempt: 1,
+        phase: "responding",
+        status: 200,
+      },
     ],
   };
   const seenUrls = [];
@@ -4075,17 +4105,14 @@ test("trace 403 route-events snapshot+delta, Base-36 IDs, HH:MM:SS, per-gw .gw-a
       if (joined.includes("/v1/magpie/trace")) {
         return { code: 0, stdout: '{"error":"gateway_key_read_only"}\n__HM_HTTP_STATUS__:403' };
       }
+      if (joined.includes("/v1/magpie/route-events?after=")) {
+        throw new Error("unexpected one-shot curl to infinite SSE /v1/magpie/route-events?after=");
+      }
       if (joined.includes("/v1/magpie/route-events/snapshot")) {
         if (snapStatus !== 200) {
           return { code: 0, stdout: `{"error":"forbidden"}\n__HM_HTTP_STATUS__:${snapStatus}` };
         }
         return { code: 0, stdout: JSON.stringify(snapPayload) + "\n__HM_HTTP_STATUS__:200" };
-      }
-      if (joined.includes("/v1/magpie/route-events?after=")) {
-        if (deltaStatus !== 200) {
-          return { code: 0, stdout: `{"error":"not found"}\n__HM_HTTP_STATUS__:${deltaStatus}` };
-        }
-        return { code: 0, stdout: JSON.stringify(deltaPayload) + "\n__HM_HTTP_STATUS__:200" };
       }
       if (joined.includes("checkin")) {
         if (wbThrow) throw new Error("bridge disconnected");
@@ -4154,7 +4181,8 @@ test("trace 403 route-events snapshot+delta, Base-36 IDs, HH:MM:SS, per-gw .gw-a
   oDenied.close();
   snapStatus = 200;
 
-  // 1) Initial /trace 403 -> /route-events/snapshot 200: "responding" with status 200 stays active (done: false)
+  // 1) Frame 1 (/trace 403 -> /route-events/snapshot 200): Base-36 "a", "10" (attempt_done), "1a" stay in-flight
+  m.notes.length = 0;
   const o = m.make({
     loaded: false,
     offline: "",
@@ -4175,22 +4203,41 @@ test("trace 403 route-events snapshot+delta, Base-36 IDs, HH:MM:SS, per-gw .gw-a
   const routeA1 = o.routes.get("a");
   assert.ok(routeA1 && routeA1.done === false, "phase 'responding' with status 200 stays in-flight (done: false)");
   assert.equal(routeA1.firstReasoning, undefined, "no fake client Date.now() firstReasoning synthesized");
-  assert.ok(find(o.render(m.cx), "trace-restricted-note"), "trace-restricted-note banner renders");
-
-  // Masked mode never leaks custom gateway name "alice@gw.corp.internal"
-  assert.doesNotMatch(o.safeHeaderTargetLabel(), /alice|gw\.corp\.internal/, "Masked safeHeaderTargetLabel scrubs email/domain custom gw.name");
-  assert.doesNotMatch(o.gatewayToggleSpec({ W: 360 }).shortLabel, /alice|gw\.corp\.internal/, "Masked gatewayToggleSpec scrubs custom gw.name");
-  assert.equal(o.gatewayItemDisplay(o.gateways[1]).title, "Remote URL", "Masked gatewayItemDisplay replaces email/domain gw.name with Remote URL");
-
-  // 2) Next refreshAll uses incremental /v1/magpie/route-events?after=1700000000%3A5
-  m.notes.length = 0;
-  await o.refreshAll(m.cx);
-  assert.ok(seenUrls.some((u) => u.includes("/v1/magpie/route-events?after=1700000000%3A5")), "subsequent poll uses incremental /route-events?after=<cursor>");
-  assert.equal(o.routes.get("a")?.done, true, "delta 'done' completes route 'a'");
   const route10 = o.routes.get("10");
   assert.ok(route10 && route10.done === false, "phase 'attempt_done' with failed:true stays in-flight for fallback");
   assert.equal(route10.tries?.[0]?.status, 502, "attempt_done records failed try status");
   assert.equal(m.notes.length, 0, "attempt_done never triggers premature route error alert");
+  assert.ok(find(o.render(m.cx), "trace-restricted-note"), "trace-restricted-note banner renders");
+
+  // Masked mode never leaks custom gateway name on active OR non-active gateway items (RF-03)
+  assert.doesNotMatch(o.safeHeaderTargetLabel(), /alice|gw\.corp\.internal/, "Masked safeHeaderTargetLabel scrubs email/domain custom gw.name");
+  assert.doesNotMatch(o.gatewayToggleSpec({ W: 360 }).shortLabel, /alice|gw\.corp\.internal/, "Masked gatewayToggleSpec scrubs custom gw.name");
+  assert.equal(o.gatewayItemDisplay(o.gateways[1]).title, "Remote URL", "Masked gatewayItemDisplay replaces email/domain gw.name with Remote URL");
+  const oLocalMenu = m.make({ loaded: true, offline: "", masked: true, configReady: true, activeGatewayId: "local", baseUrl: "http://127.0.0.1:3425", gatewayApiKey: "" });
+  assert.equal(
+    oLocalMenu.gatewayItemDisplay({ id: "url-lan", kind: "url", name: "omarchy-gw", baseUrl: "https://omarchy-gw:8443", apiKey: "tok-lan" }).title,
+    "Remote URL",
+    "non-active gateway item redacts custom name matching its own baseUrl host while Localhost is active",
+  );
+  assert.equal(
+    oLocalMenu.gatewayItemDisplay({ id: "url-key", kind: "url", name: "Key tok-lan", baseUrl: "https://10.0.0.8:8443", apiKey: "tok-lan" }).title,
+    "Remote URL",
+    "non-active gateway item redacts custom name containing its own apiKey while Localhost is active",
+  );
+  oLocalMenu.close();
+
+  // 2) Frame 2 (/v1/magpie/route-events/snapshot with routes: []): vanished active routes retire to done:true in recent, sorted "1a", "10", "a"
+  snapPayload = { cursor: "1700000000:9", active: 0, routes: [] };
+  await o.refreshAll(m.cx);
+  assert.equal(seenUrls.some((u) => u.includes("/v1/magpie/route-events?after=")), false, "never polls infinite SSE /route-events?after=");
+  assert.equal(o.routes.get("a")?.done, true, "vanished route 'a' auto-retires to done:true");
+  assert.equal(o.routes.get("10")?.done, true, "vanished route '10' auto-retires to done:true");
+  assert.equal(o.routes.get("1a")?.done, true, "vanished route '1a' auto-retires to done:true");
+  assert.deepEqual(
+    o.derivedViews().recentAll.map((r) => r.id),
+    ["1a", "10", "a"],
+    "retired snapshot routes stay in recent ordered newest-first ('1a', '10', 'a')",
+  );
 
   // Base-36 ID ordering across > 40 routes: "1a" (46) > "10" (36) > "z" (35) > "a" (10) > "1" (1)
   for (let n = 1; n <= 44; n++) {
@@ -4199,17 +4246,12 @@ test("trace 403 route-events snapshot+delta, Base-36 IDs, HH:MM:SS, per-gw .gw-a
       o.routes.set(bid, { id: bid, time: routeA1.time, agent: "codex", provider: "openai", model: "openai/gpt-5", done: true, status: 200, ms: 100, tries: [{ id: "openai", provider: "openai", done: true, status: 200 }] });
     }
   }
-  o.routes.set("10", { ...route10, done: true, status: 200, ms: 300 });
   const views = o.derivedViews();
   assert.equal(views.sortedRoutes[0].id, "1a", "Base-36 '1a' sorts newest ahead of '10' and 'z'");
   assert.ok(views.recentAll.some((r) => r.id === "10"), "Base-36 '10' (36) is retained in top-40 recentAll");
   assert.equal(o.agentHoverInfo({ id: "codex" })?.routeTxt.includes("claude-sonnet-4"), true, "agentHoverInfo picks latest Base-36 route '1a'");
 
-  // 3) Snapshot disappearance retirement & cursor epoch reset
-  deltaStatus = 404;
-  snapPayload = { cursor: "1700000000:12", active: 0, routes: [] };
-  await o.refreshAll(m.cx);
-  assert.equal(o.routes.get("1a")?.done, true, "in-flight route absent from next snapshot retires to done:true in history");
+  // 3) Frame 3 (/v1/magpie/route-events/snapshot with new epoch cursor): gateway restart clears stale routes
   snapPayload = { cursor: "1700000999:1", active: 0, routes: [] };
   await o.refreshAll(m.cx);
   assert.equal(o.routes.size, 0, "gateway epoch change in cursor clears stale routes");
@@ -4234,7 +4276,7 @@ test("trace 403 route-events snapshot+delta, Base-36 IDs, HH:MM:SS, per-gw .gw-a
   assert.match(rowTxt, /cached 4(?:\.0)?k/i, "100% cache-hit row displays cached token count");
   assert.doesNotMatch(rowTxt, /TTFT\s*(?:ms|—|-1)/i, "blank ttft omits TTFT metric cleanly");
 
-  // 5) Per-gateway .gw-auth-<id>.curl isolation, pending _curlAuthChain race & startup residual wipe
+  // 5) Per-gateway .gw-auth-<id>.curl isolation, pending _curlAuthChain race, in-flight close() wipe & startup residual wipe
   const fsMod = await import("node:fs");
   const pathMod = await import("node:path");
   const a1 = await o.prepareCurlAuthArgs("tok-gw-one", "url-gw1");
@@ -4245,6 +4287,35 @@ test("trace 403 route-events snapshot+delta, Base-36 IDs, HH:MM:SS, per-gw .gw-a
   const restaged = await o.prepareCurlAuthArgs("tok-gw-one", "url-gw1");
   await wipeP;
   assert.match(fsMod.readFileSync(restaged[1], "utf8"), /tok-gw-one/, "prepareCurlAuthArgs awaits pending wipe before staging");
+
+  // RF-02: close() called while initial .gw-auth-<id>.curl write is still in-flight (_curlAuthPending > 0) wipes disk file cleanly
+  const realWrite = m.env.writeTextFile;
+  let notifyDispatched = () => {};
+  const writeDispatched = new Promise((res) => { notifyDispatched = res; });
+  let releaseWrite = () => {};
+  const holdWrite = new Promise((res) => { releaseWrite = res; });
+  m.env.writeTextFile = async (p, text, expected) => {
+    const res = await realWrite(p, text, expected);
+    if (p.endsWith(".gw-auth-url-inflight.curl") && text.includes("tok-inflight-close")) {
+      notifyDispatched();
+      await holdWrite;
+    }
+    return res;
+  };
+  try {
+    const oInflight = m.make({ loaded: true, offline: "", masked: true, configReady: true, activeGatewayId: "url-inflight", baseUrl: "https://gw.example.com", gatewayApiKey: "tok-inflight-close" });
+    const inflightPath = pathMod.join(m.env.home, "mods/routing/.gw-auth-url-inflight.curl");
+    const inflightStage = oInflight.prepareCurlAuthArgs("tok-inflight-close", "url-inflight");
+    await writeDispatched;
+    assert.ok((oInflight._curlAuthPending || 0) > 0, "_curlAuthPending > 0 while initial write is mid-flight");
+    oInflight.close();
+    releaseWrite();
+    await inflightStage.catch(() => {});
+    await oInflight._curlAuthChain;
+    assert.equal(fsMod.readFileSync(inflightPath, "utf8"), "", "close() during in-flight initial write appends wipe onto _curlAuthChain");
+  } finally {
+    m.env.writeTextFile = realWrite;
+  }
 
   // Pre-seed leftover crash tokens on disk and verify initTarget wipes them on startup
   const legacyAuthFile = pathMod.join(m.env.home, "mods/routing/.gw-auth.curl");

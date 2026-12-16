@@ -341,16 +341,20 @@ export const popoverMethods = {
       : String(this.discoveredBaseUrl || this.baseUrl || DEFAULT_BASE_URL);
   },
 
-  _maskCustomGwLabel(rawName, fallback = "") {
+  _maskCustomGwLabel(rawName, fallback = "", targetGw = null) {
     const s = String(rawName || "").trim();
     if (!s) return "";
     if (!this.masked) return s;
     const remStr = String(this.remote || "");
+    const targetRem = String(targetGw?.remote || "");
     const sensHosts = [
       nonLoopbackGatewayHost(this.effectiveGatewayBaseUrl?.() || this.baseUrl),
+      nonLoopbackGatewayHost(targetGw?.baseUrl),
       (remStr.includes(".") || remStr.includes("@")) ? remStr : "",
+      (targetRem.includes(".") || targetRem.includes("@")) ? targetRem : "",
     ];
-    const red = redactDisplayText(s, sensHosts, this.gatewayApiKey || null);
+    const extraKeys = [this.gatewayApiKey, targetGw?.apiKey].filter(Boolean);
+    const red = redactDisplayText(s, sensHosts, extraKeys.length ? extraKeys : null);
     if (s.includes("@") || s.includes("://") || red.includes("[redacted")) {
       return fallback;
     }
@@ -463,7 +467,7 @@ export const popoverMethods = {
         : eff.replace(/^https?:\/\//i, "");
       const rawName = String(gw.name || "").trim();
       const autoFiltered = isAutoRemoteLabel(rawName, gw.remote) ? "" : rawName;
-      const customName = this._maskCustomGwLabel(autoFiltered, "");
+      const customName = this._maskCustomGwLabel(autoFiltered, "", gw);
       const hideRem = Boolean(this.masked && (String(gw.remote || "").includes(".") || String(gw.remote || "").includes("@")));
       const remDisp = hideRem ? "Remote Host" : gw.remote;
       const title = customName || remDisp;
@@ -474,10 +478,10 @@ export const popoverMethods = {
     }
     const url = String(gw.baseUrl || "");
     if (this.masked && url && !isLoopbackOrigin(url)) {
-      const safeName = this._maskCustomGwLabel(gw.name, "Remote URL");
+      const safeName = this._maskCustomGwLabel(gw.name, "Remote URL", gw);
       return { title: safeName || "Remote URL", subtitle: `${urlSchemeOf(url)}://•••` };
     }
-    const safeLocalName = this.masked ? this._maskCustomGwLabel(gw.name, url || "Localhost") : gw.name;
+    const safeLocalName = this.masked ? this._maskCustomGwLabel(gw.name, url || "Localhost", gw) : gw.name;
     return { title: safeLocalName || url, subtitle: url };
   },
 
