@@ -2,7 +2,8 @@ import { div, svg, PathBuilder } from "gpui-kit";
 import { h_flex } from "gpui-base";
 import { theme } from "herdr";
 import {
-  PAD, ROW_H, MAX_AGENTS, MAX_ACCOUNTS, PNG_ICONS, MONO_SVGS,
+  STAGE_PILL_H, STAGE_EDGE_PAD, STAGE_MIN_H, STAGE_GAP_MIN, STAGE_GAP_MAX,
+  MAX_AGENTS, MAX_ACCOUNTS, PNG_ICONS, MONO_SVGS,
   provLabel, resolveIconName, iconNamed, agentLabel, resolveCliAgent,
   shortModelName, hueOf, easeIO, rgba, isLightTheme, resolveEffectivePlan, planTierSpec,
   FALLBACK_AGENT_KEY, safeProviderName, redactDisplayText, nonLoopbackGatewayHost, routeOrderKey,
@@ -458,9 +459,20 @@ export const stageMethods = {
       return memo.g;
     }
     const n = Math.max(1, agents.length, accounts.length);
-    const H = 2 * PAD + n * ROW_H;
-    /** @param {number} i */
-    const cy = (i) => PAD + i * ROW_H + ROW_H / 2;
+    const rowGap = n <= 1 ? 0 : Math.max(STAGE_GAP_MIN, Math.min(STAGE_GAP_MAX, 16 - 2 * n));
+    const rowStep = STAGE_PILL_H + rowGap;
+    const H = Math.max(STAGE_MIN_H, 2 * STAGE_EDGE_PAD + n * STAGE_PILL_H + Math.max(0, n - 1) * rowGap);
+    /**
+     * Vertically center a column of `count` pills inside `H` using the adaptive `rowGap`.
+     * @param {number} count
+     * @param {number} i
+     */
+    const colCy = (count, i) => {
+      const c = Math.max(1, count);
+      const colH = c * STAGE_PILL_H + Math.max(0, c - 1) * rowGap;
+      const topY = (H - colH) / 2;
+      return topY + i * rowStep + STAGE_PILL_H / 2;
+    };
     const ax = W < 280 ? 2 : 5;
     const agentNeed = agents.reduce((m, a) => {
       const canCli = cliWritable && Boolean(resolveCliAgent(a?.id));
@@ -474,12 +486,12 @@ export const stageMethods = {
     const agentNameMax = Math.max(12, agentW - AGENT_CHROME);
     const agentTxts = agents.map((a) => this.fitText(agentLabel(a?.id), 11, agentNameMax, true));
     const g = {
-      W, H, agentW, acctW, sky,
+      W, H, agentW, acctW, sky, rowGap, rowStep,
       gapX: (ax + agentW + sx) / 2,
       acctLayout,
       agentTxts,
-      agent: (/** @type {number} */ i) => ({ x1: ax, x2: ax + agentW, cy: cy(i) }),
-      acct: (/** @type {number} */ i) => ({ x1: sx, x2: sx + acctW, cy: cy(i) }),
+      agent: (/** @type {number} */ i) => ({ x1: ax, x2: ax + agentW, cy: colCy(agents.length, i) }),
+      acct: (/** @type {number} */ i) => ({ x1: sx, x2: sx + acctW, cy: colCy(accounts.length, i) }),
     };
     this._geoCache = {
       W, agents, accounts, agentsN: agents.length, accountsN: accounts.length,
@@ -1493,7 +1505,7 @@ export const stageMethods = {
       if (cornerSpec && cornerSpec.corner && pillW >= 84) {
         const pipW = Math.ceil(cornerSpec.corner.length * 4.3) + 6;
         const pipLeft = Math.round(b.x1 + shake(a.key) + pillW - pipW - 4);
-        const pipTop = j === 0 ? (b.cy - 15.5) : (b.cy - 14.6);
+        const pipTop = b.cy - 15.5;
         children.push(h_flex().id(`acct-plan-${a.key}`).absolute().left(pipLeft).top(pipTop)
           .h(8.5).px(2.5).rounded(2.5).items_center().justify_center()
           .bg(/** @type {import("gpui-kit").Color} */ (cornerSpec.cornerBg))
