@@ -152,8 +152,10 @@ function buildRouteDisplayFields(app, r, acctRow) {
   const inMetric = uTot.input > 0
     ? `in ${app.fmtTok(uTot.input)}`
     : (uTot.cacheRead > 0 ? `cached ${app.fmtTok(uTot.cacheRead)}` : null);
+  const validTtft = r.ttft != null && r.ttft !== "" && typeof r.ttft !== "boolean"
+    && Number.isFinite(Number(r.ttft)) && Number(r.ttft) >= 0;
   const metrics = [
-    r.ttft != null ? `TTFT ${app.fmtMs(r.ttft)}` : null,
+    validTtft ? `TTFT ${app.fmtMs(Number(r.ttft))}` : null,
     inMetric,
     uTot.output ? `out ${app.fmtTok(uTot.output)}` : null,
     uTot.reasoning ? `reason ${app.fmtTok(uTot.reasoning)}` : null,

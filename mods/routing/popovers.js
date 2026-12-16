@@ -341,6 +341,22 @@ export const popoverMethods = {
       : String(this.discoveredBaseUrl || this.baseUrl || DEFAULT_BASE_URL);
   },
 
+  _maskCustomGwLabel(rawName, fallback = "") {
+    const s = String(rawName || "").trim();
+    if (!s) return "";
+    if (!this.masked) return s;
+    const remStr = String(this.remote || "");
+    const sensHosts = [
+      nonLoopbackGatewayHost(this.effectiveGatewayBaseUrl?.() || this.baseUrl),
+      (remStr.includes(".") || remStr.includes("@")) ? remStr : "",
+    ];
+    const red = redactDisplayText(s, sensHosts, this.gatewayApiKey || null);
+    if (s.includes("@") || s.includes("://") || red.includes("[redacted")) {
+      return fallback;
+    }
+    return red;
+  },
+
   safeHeaderTargetLabel() {
     const eff = this.effectiveGatewayBaseUrl();
     const activeGw = (this.gateways || []).find((x) => x.id === this.activeGatewayId) || null;
@@ -354,17 +370,22 @@ export const popoverMethods = {
       if (this.masked && remHost === "Remote Host") {
         return `${remHost} · ${(eff || DEFAULT_BASE_URL).replace(/^https?:\/\//i, "")}`;
       }
-      return String(this.remoteLabel || `${this.remote} · ${(eff || DEFAULT_BASE_URL).replace(/^https?:\/\//i, "")}`);
+      const defRem = `${remHost} · ${(eff || DEFAULT_BASE_URL).replace(/^https?:\/\//i, "")}`;
+      const rawRemLbl = String(this.remoteLabel || defRem);
+      return this.masked ? (this._maskCustomGwLabel(rawRemLbl, defRem) || defRem) : rawRemLbl;
     }
     if (eff && !isLoopbackOrigin(eff)) {
       const customName = activeGw?.kind === "url" ? String(activeGw.name || "") : "";
       if (this.masked) {
+        const safeName = this._maskCustomGwLabel(customName, "");
         const maskedAddr = `${urlSchemeOf(eff)}://•••`;
-        return customName ? `${customName} · ${maskedAddr}` : maskedAddr;
+        return safeName ? `${safeName} · ${maskedAddr}` : maskedAddr;
       }
       return customName ? `${customName} · ${eff}` : eff;
     }
-    return String(this.remoteLabel || "");
+    const rawLbl = String(this.remoteLabel || "");
+    if (!this.masked || !rawLbl) return rawLbl;
+    return this._maskCustomGwLabel(rawLbl, eff ? eff.replace(/^https?:\/\//i, "") : "Localhost");
   },
 
   gatewayToggleSpec(g) {
@@ -382,7 +403,8 @@ export const popoverMethods = {
     const activeGw = (this.gateways || []).find((x) => x.id === this.activeGatewayId) || null;
     if (this.remote) {
       const rawCustomName = activeGw?.kind === "remote" ? String(activeGw.name || "").trim() : "";
-      const customName = isAutoRemoteLabel(rawCustomName, this.remote) ? "" : rawCustomName;
+      const autoFiltered = isAutoRemoteLabel(rawCustomName, this.remote) ? "" : rawCustomName;
+      const customName = this._maskCustomGwLabel(autoFiltered, "");
       const remHost = (this.masked && (String(this.remote).includes(".") || String(this.remote).includes("@")))
         ? "Remote Host"
         : String(this.remote);
@@ -397,7 +419,8 @@ export const popoverMethods = {
         tooltip: `${customName ? `${customName} (${hostSummary})` : hostSummary} · Switch gateway`,
       };
     }
-    const customUrlName = activeGw?.kind === "url" ? String(activeGw.name || "") : "";
+    const rawUrlName = activeGw?.kind === "url" ? String(activeGw.name || "") : "";
+    const customUrlName = this._maskCustomGwLabel(rawUrlName, "");
     if (eff && !isLoopbackOrigin(eff)) {
       if (this.masked) {
         const maskedAddr = `${urlSchemeOf(eff)}://•••`;
@@ -439,7 +462,8 @@ export const popoverMethods = {
         ? `${urlSchemeOf(eff)}://•••`
         : eff.replace(/^https?:\/\//i, "");
       const rawName = String(gw.name || "").trim();
-      const customName = isAutoRemoteLabel(rawName, gw.remote) ? "" : rawName;
+      const autoFiltered = isAutoRemoteLabel(rawName, gw.remote) ? "" : rawName;
+      const customName = this._maskCustomGwLabel(autoFiltered, "");
       const hideRem = Boolean(this.masked && (String(gw.remote || "").includes(".") || String(gw.remote || "").includes("@")));
       const remDisp = hideRem ? "Remote Host" : gw.remote;
       const title = customName || remDisp;
@@ -450,9 +474,11 @@ export const popoverMethods = {
     }
     const url = String(gw.baseUrl || "");
     if (this.masked && url && !isLoopbackOrigin(url)) {
-      return { title: gw.name || "Remote URL", subtitle: `${urlSchemeOf(url)}://•••` };
+      const safeName = this._maskCustomGwLabel(gw.name, "Remote URL");
+      return { title: safeName || "Remote URL", subtitle: `${urlSchemeOf(url)}://•••` };
     }
-    return { title: gw.name || url, subtitle: url };
+    const safeLocalName = this.masked ? this._maskCustomGwLabel(gw.name, url || "Localhost") : gw.name;
+    return { title: safeLocalName || url, subtitle: url };
   },
 
   renderGatewayToggle(t, g) {
@@ -925,6 +951,8 @@ export const popoverMethods = {
           }
           if (q.maxHoldsCost >= 1) hoverMetaParts.push(`~${fmtUsageCost(q.maxHoldsCost, true)} routed`);
         }
+        const shownBal = this.masked ? "" : q.balance;
+        const hasRawBal = Boolean(q.balance);
         return v_flex().flex_none().p(6).gap(3).rounded(6).bg(sf.popWellBg).border(1).border_color(t.border)
           .child(h_flex().items_center().gap(5).min_w(0)
             .child(div().size(5).rounded(2.5).bg(dotCol).flex_none())
@@ -933,17 +961,17 @@ export const popoverMethods = {
               .child(div().text_size(8.5).text_color(t.dim).flex_none().child("·"))
               .child(renderPlanBadge(/** @type {any} */ (qPlanSpec), { mini: true })))
             .child(div().flex_1().min_w(4))
-            .when(Boolean(q.balance), (el) => el.child(div().text_size(8.5).text_color(pal.ok).flex_none().child(String(q.balance)))))
+            .when(Boolean(shownBal), (el) => el.child(div().text_size(8.5).text_color(pal.ok).flex_none().child(String(shownBal)))))
           .children(winRows)
           .when(hoverMetaParts.length > 0, (el) => el.child(div().text_size(8).text_color(t.dim).truncate().child(hoverMetaParts.join(" · "))))
-          .when(!wins.length && Boolean(q.error) && !q.balance, (el) => el.child(div().text_size(8.5).text_color(pal.err).truncate().child(shortQuotaError(q.error, this.masked))))
-          .when(!wins.length && !q.error && !q.balance && qPct != null, (el) => {
+          .when(!wins.length && Boolean(q.error) && !hasRawBal, (el) => el.child(div().text_size(8.5).text_color(pal.err).truncate().child(shortQuotaError(q.error, this.masked))))
+          .when(!wins.length && !q.error && !shownBal && qPct != null, (el) => {
             const pct = /** @type {number} */ (qPct);
             const exhausted = pct <= 0;
             const col = pct < 10 ? pal.err : pct < 30 ? pal.warn : pal.ok;
             return el.child(div().text_size(8.5).font_semibold().text_color(col).child(exhausted ? "Exhausted" : `${pct}% left`));
           })
-          .when(!wins.length && !q.error && !q.balance && !(typeof q.left === "number" && Number.isFinite(q.left)), (el) => el.child(div().text_size(8.5).text_color(pal.ok).child("Ready")));
+          .when(!wins.length && (!q.error || hasRawBal) && !shownBal && !(typeof q.left === "number" && Number.isFinite(q.left)), (el) => el.child(div().text_size(8.5).text_color(pal.ok).child("Ready")));
       });
       const quotaTop = 56 + dy + g.H;
       const quotaBottom = g.H + 114 + dy;

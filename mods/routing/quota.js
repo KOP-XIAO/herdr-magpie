@@ -62,6 +62,9 @@ function parseHistoryTimestamp(rawAt) {
  */
 function primaryQuotaAccounts(accts) {
   if (!Array.isArray(accts) || accts.length <= 1) return accts || [];
+  const anyRealPrimary = accts.some((/** @type {any} */ a) =>
+    (a?.windows || []).some((/** @type {any} */ w) => !w?.text && !w?.aside));
+  if (!anyRealPrimary) return accts;
   const hasPrimary = (/** @type {any} */ a) => {
     const wins = (a?.windows || []).filter((/** @type {any} */ w) => !w?.text);
     return !wins.length || wins.some((/** @type {any} */ w) => !w?.aside);
@@ -628,8 +631,9 @@ export const quotaMethods = {
         if (better) best.set(label, h);
       }
       const allow = [...best.values()];
-      const bestBalance = allow.length ? "" : (allAccts.find((/** @type {any} */ a) => a.balance)?.balance || "");
-      const allErr = !allow.length && !bestBalance && allAccts.length > 0 && allAccts.every((/** @type {any} */ a) => Boolean(a.error));
+      const rawBestBalance = allow.length ? "" : (allAccts.find((/** @type {any} */ a) => a.balance)?.balance || "");
+      const bestBalance = this.masked ? "" : rawBestBalance;
+      const allErr = !allow.length && !rawBestBalance && allAccts.length > 0 && allAccts.every((/** @type {any} */ a) => Boolean(a.error));
       return { allow, bestBalance, allErr, count: allAccts.length };
     };
     /**
@@ -678,11 +682,12 @@ export const quotaMethods = {
         return { label, frac, color, barColor, valText, aside: Boolean(w.aside), tooltip: tipParts.join(" · ") };
       });
       let foot = null;
-      if (wins.length && q.balance) foot = { text: `Balance: ${q.balance}`, color: t.muted, size: 8.5 };
+      const shownBal = this.masked ? "" : q.balance;
+      if (wins.length && shownBal) foot = { text: `Balance: ${shownBal}`, color: t.muted, size: 8.5 };
       else if (wins.length && q.balanceError) foot = { text: `Balance: ${shortQuotaError(q.balanceError, this.masked)}`, color: t.dim, size: 8.5 };
-      else if (!wins.length && q.balance) foot = { text: `${q.balance} left`, color: pal.ok, size: 9.5 };
-      else if (!wins.length && q.error) foot = { text: `Balance: ${shortQuotaError(q.error, this.masked)}`, color: t.dim, size: 8.5 };
-      else if (!wins.length && typeof q.left === "number" && Number.isFinite(q.left) && Math.round(q.left) <= 0) foot = { text: "Exhausted", color: pal.err, size: 9, dot: true, bold: true };
+      else if (!wins.length && shownBal) foot = { text: `${shownBal} left`, color: pal.ok, size: 9.5 };
+      else if (!wins.length && q.error && !q.balance) foot = { text: `Balance: ${shortQuotaError(q.error, this.masked)}`, color: t.dim, size: 8.5 };
+      else if (!wins.length && !q.balance && typeof q.left === "number" && Number.isFinite(q.left) && Math.round(q.left) <= 0) foot = { text: "Exhausted", color: pal.err, size: 9, dot: true, bold: true };
       else if (!wins.length) foot = { text: "Plenty Of Juice — Build On.", color: pal.ok, dotColor: pal.okDot, size: 9, dot: true };
       let meta = null;
       if (!this.masked) {
@@ -1071,14 +1076,25 @@ export const quotaMethods = {
 
   async fetchQuotas(cx, opts = null) {
     if (this._closed || this.demo || this.configError || !parseDirectGatewayUrl(this.baseUrl).ok) return;
-    if (this.quotaInFlight) return this.quotaInFlight;
     const startEpoch = this.targetEpoch;
+    const wantRefreshReq = Boolean(opts?.refresh) && !this._quotaRefreshUnsupported;
+    if (this.quotaInFlight) {
+      if (wantRefreshReq && !this._quotaInFlightIsRefresh) {
+        try { await this.quotaInFlight; } catch (_) {}
+        if (this._closed || this.demo || this.configError || startEpoch !== this.targetEpoch || !parseDirectGatewayUrl(this.baseUrl).ok) return;
+        if (this.quotaInFlight) return this.quotaInFlight;
+      } else {
+        return this.quotaInFlight;
+      }
+    }
     const startBaseUrl = this.baseUrl;
     const startApiKey = this.remote ? "" : this.gatewayApiKey;
+    const startGwId = this.activeGatewayId;
     const startExecOpts = this.execOpts(25000);
     const wantRefresh = Boolean(opts?.refresh) && !this._quotaRefreshUnsupported;
     const silent = Boolean(opts?.silent) && !wantRefresh;
     const mySeq = ++this.quotaFetchSeq;
+    const myBusySeq = silent ? 0 : (this._quotaBusySeq = (this._quotaBusySeq || 0) + 1);
     const startedVisible = this.isPanelVisible();
     if (!silent) {
       this.quotaBusy = true;
@@ -1087,9 +1103,10 @@ export const quotaMethods = {
       }
     }
     const t0 = Date.now();
+    this._quotaInFlightIsRefresh = wantRefresh;
     this.quotaInFlight = (async () => {
       try {
-        const maybeAuth = this.prepareCurlAuthArgs ? this.prepareCurlAuthArgs(startApiKey) : [];
+        const maybeAuth = this.prepareCurlAuthArgs ? this.prepareCurlAuthArgs(startApiKey, startGwId) : [];
         const authArgs = Array.isArray(maybeAuth) ? maybeAuth : await maybeAuth;
         if (this._closed || mySeq !== this.quotaFetchSeq || startEpoch !== this.targetEpoch) return;
         const fetchQuotaUrl = async (url, isRefreshPost) => {
@@ -1109,12 +1126,12 @@ export const quotaMethods = {
             if (!Array.isArray(postRes?.data)) {
               this._quotaRefreshUnsupported = true;
             } else {
-              // Upstream POST /quotas/refresh returns PeerCards (no object:"list" / kind),
-              // omitting API-key and disabled accounts; read ?kept=1 to preserve full []Quota.
-              const isPeerCards = postRes.data.length > 0
-                && postRes?.object !== "list"
-                && postRes.data.every((/** @type {any} */ x) => !x?.kind);
-              if (isPeerCards) {
+              // Upstream POST /quotas/refresh writes {object:"list", data: [...]} containing
+              // only SubscriptionQuota entries (no `kind`, and `data: []` when only API-key
+              // accounts exist); follow up with ?kept=1 to preserve the full []Quota view.
+              const needsKept = postRes.data.length === 0
+                || postRes.data.some((/** @type {any} */ x) => !x?.kind);
+              if (needsKept) {
                 const keptRes = await fetchQuotaUrl(`${startBaseUrl}/v1/magpie/quotas?kept=1`, false).catch(() => null);
                 if (this._closed || mySeq !== this.quotaFetchSeq || startEpoch !== this.targetEpoch) return;
                 d = Array.isArray(keptRes?.data) ? keptRes : postRes;
@@ -1168,13 +1185,14 @@ export const quotaMethods = {
       } finally {
         if (mySeq === this.quotaFetchSeq) {
           this.quotaInFlight = null;
+          this._quotaInFlightIsRefresh = false;
         }
       }
     })().finally(async () => {
       if (silent) return;
       try {
         const held = Date.now() - t0;
-        if (!this._closed && mySeq === this.quotaFetchSeq && held < 800 && cx?.sleep && this.isPanelVisible()) {
+        if (!this._closed && myBusySeq === this._quotaBusySeq && held < 800 && cx?.sleep && this.isPanelVisible()) {
           try {
             await cx.sleep(800 - held);
           } catch (e) {
@@ -1182,7 +1200,7 @@ export const quotaMethods = {
           }
         }
       } finally {
-        if (mySeq === this.quotaFetchSeq) {
+        if (myBusySeq === this._quotaBusySeq) {
           this.quotaBusy = false;
           if (!this._closed) {
             if (this.isPanelVisible()) {
@@ -1284,6 +1302,7 @@ export const quotaMethods = {
     const startEpoch = this.targetEpoch;
     const startBaseUrl = this.baseUrl;
     const startApiKey = this.remote ? "" : this.gatewayApiKey;
+    const startGwId = this.activeGatewayId;
     const startExecOpts = this.execOpts(15000);
     const entry = { seq: mySeq, targetEpoch: startEpoch, reqDayKey, period, active: true, promise: null };
     // The new probe is the only committable generation. Parked probes of other
@@ -1297,7 +1316,7 @@ export const quotaMethods = {
     const myProbe = (async () => {
       try {
         const usageUrl = `${startBaseUrl}/v1/magpie/usage?period=${encodeURIComponent(period)}`;
-        const maybeAuth = this.prepareCurlAuthArgs ? this.prepareCurlAuthArgs(startApiKey) : [];
+        const maybeAuth = this.prepareCurlAuthArgs ? this.prepareCurlAuthArgs(startApiKey, startGwId) : [];
         const authArgs = Array.isArray(maybeAuth) ? maybeAuth : await maybeAuth;
         if (!canCommit()) return null;
         // A host exec that never settles must not pin usageInFlight forever.
@@ -1333,35 +1352,49 @@ export const quotaMethods = {
         if (!this.usageDetailByPeriod || typeof this.usageDetailByPeriod !== "object") {
           this.usageDetailByPeriod = Object.create(null);
         }
-        const mapRows = (arr, kind) => (Array.isArray(arr) ? arr : [])
-          .filter((x) => x && typeof x === "object")
-          .map((x) => {
-            const rIn = safeNum(x.input), rOut = safeNum(x.output), rCr = safeNum(x.cache_read), rCw = safeNum(x.cache_write);
-            const rTok = rIn + rOut + rCr + rCw;
-            const acctField = String(x.name ?? x.account ?? "").trim();
-            const provStr = String(x.provider || "").trim();
-            const idStr = String(x.id || acctField || x.model || provStr || "");
-            const rawName = kind === "models"
-              ? String(x.model || x.name || idStr)
-              : kind === "accounts"
-                ? String(acctField || provStr || idStr)
-                : String(x.agent || x.name || idStr);
-            return {
-              id: idStr,
-              name: rawName,
-              account: acctField,
-              provider: provStr,
-              calls: safeNum(x.calls),
-              errors: safeNum(x.errors),
-              input: rIn,
-              output: rOut,
-              cacheRead: rCr,
-              tokens: Number.isFinite(rTok) ? rTok : 0,
-              cost: safeNum(x.cost),
-            };
-          })
-          .sort((a, b) => (b.cost - a.cost) || (b.tokens - a.tokens) || (b.calls - a.calls))
-          .slice(0, 6);
+        const mapRows = (arr, kind) => {
+          const seenAcctKeys = new Set();
+          return (Array.isArray(arr) ? arr : [])
+            .filter((x) => x && typeof x === "object")
+            .map((x) => {
+              const rIn = safeNum(x.input), rOut = safeNum(x.output), rCr = safeNum(x.cache_read), rCw = safeNum(x.cache_write);
+              const rSum = rIn + rOut + rCr + rCw;
+              const rTok = Math.max(Number.isFinite(rSum) ? rSum : 0, safeNum(x.tokens));
+              const acctField = String(x.name ?? x.account ?? x.providerKeyName ?? x.providerKeyId ?? "").trim();
+              const provStr = String(x.provider || "").trim();
+              const idStr = String(x.id || x.providerKeyId || acctField || x.model || provStr || "");
+              const rawName = kind === "models"
+                ? String(x.model || x.name || idStr)
+                : kind === "accounts"
+                  ? String(acctField || provStr || idStr)
+                  : String(x.agent || x.name || idStr);
+              return {
+                id: idStr,
+                name: rawName,
+                account: acctField,
+                provider: provStr,
+                calls: safeNum(x.calls ?? x.requests),
+                errors: safeNum(x.errors),
+                input: rIn,
+                output: rOut,
+                cacheRead: rCr,
+                tokens: Number.isFinite(rTok) ? rTok : 0,
+                cost: safeNum(x.cost),
+              };
+            })
+            .filter((row) => {
+              if (kind !== "accounts") return true;
+              const dedupeKey = `${row.provider.toLowerCase()}\u0000${row.account.toLowerCase()}\u0000${row.id.toLowerCase()}`;
+              if (seenAcctKeys.has(dedupeKey)) return false;
+              seenAcctKeys.add(dedupeKey);
+              return true;
+            })
+            .sort((a, b) => (b.cost - a.cost) || (b.tokens - a.tokens) || (b.calls - a.calls))
+            .slice(0, 6);
+        };
+        const rawAccts = Array.isArray(d.by_account || d.accounts) ? (d.by_account || d.accounts) : [];
+        const rawProvKeys = Array.isArray(d.providerKeys) ? d.providerKeys : [];
+        const mergedAccts = rawProvKeys.length ? [...rawAccts, ...rawProvKeys] : rawAccts;
         const timed = safeNum(d.timed);
         const ttftMs = safeNum(d.ttft_ms);
         const decMs = safeNum(d.decode_ms);
@@ -1378,7 +1411,7 @@ export const quotaMethods = {
           avgTokPerS: decMs > 0 && decOut > 0 ? Math.round(decOut / (decMs / 1000)) : null,
           models: mapRows(d.by_model || d.models, "models"),
           agents: mapRows(d.by_agent || d.agents, "agents"),
-          accounts: mapRows(d.by_account || d.accounts, "accounts"),
+          accounts: mapRows(mergedAccts, "accounts"),
           series: rawSeries.map((s) => ({
             label: String(s?.label || ""),
             calls: safeNum(s?.calls),
@@ -1577,11 +1610,12 @@ export const quotaMethods = {
     const startEpoch = this.targetEpoch;
     const startBaseUrl = this.baseUrl;
     const startApiKey = this.remote ? "" : this.gatewayApiKey;
+    const startGwId = this.activeGatewayId;
     const startExecOpts = this.execOpts(20000);
     const p = (async () => {
       try {
         const url = `${startBaseUrl}/v1/magpie/quotas/history`;
-        const maybeAuth = this.prepareCurlAuthArgs ? this.prepareCurlAuthArgs(startApiKey) : [];
+        const maybeAuth = this.prepareCurlAuthArgs ? this.prepareCurlAuthArgs(startApiKey, startGwId) : [];
         const authArgs = Array.isArray(maybeAuth) ? maybeAuth : await maybeAuth;
         if (this._closed || startEpoch !== this.targetEpoch) return null;
         const r = await this.raceWithTimeout(cx, exec(
@@ -1597,10 +1631,18 @@ export const quotaMethods = {
         const cutoff = fetchNow - 60 * 60 * 1000;
         /** @type {Map<string, Array<{ buckets: Map<number, number>, raw: Array<{ ts: number, left: number }> }>>} */
         const acctsByProv = new Map();
+        const quotaKeys = Object.keys(this.quotas || {});
         for (const item of d.data) {
-          const prov = String(item?.provider || "").replace(/^remote-magpie\//, "").trim();
-          if (!prov || !Array.isArray(item?.lines) || !item.lines.length) continue;
+          const rawProv = String(item?.provider || "").trim();
+          if (!rawProv || !Array.isArray(item?.lines) || !item.lines.length) continue;
+          const prov = (this.quotas && Object.hasOwn(this.quotas, rawProv))
+            ? rawProv
+            : (quotaKeys.find((k) => k.toLowerCase() === rawProv.toLowerCase()) || rawProv);
+          const groupAccts = this.quotas?.[prov]?.accounts || [];
+          const groupHasPrimaryWin = groupAccts.some((/** @type {any} */ a) =>
+            (a?.windows || []).some((/** @type {any} */ w) => !w?.text && !w?.aside));
           const nonAsideLines = item.lines.filter((/** @type {any} */ ln) => !ln?.aside);
+          if (!nonAsideLines.length && groupHasPrimaryWin) continue;
           const candidateLines = nonAsideLines.length ? nonAsideLines : item.lines;
           const buckets = new Map();
           const rawPts = [];
@@ -1904,7 +1946,7 @@ export const quotaMethods = {
         return plainEl("Ready", pal.ok, size);
       };
       /** @param {any} q */
-      const acctStatusBadge = (q) => statusEl(q.allow, q.balance, q.error, 8.5);
+      const acctStatusBadge = (q) => statusEl(q.allow, this.masked ? "" : q.balance, q.balance ? "" : q.error, 8.5);
       /**
        * @param {any} q
        * @param {number} idx

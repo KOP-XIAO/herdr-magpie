@@ -5,7 +5,7 @@ import {
   PAD, ROW_H, MAX_AGENTS, MAX_ACCOUNTS, PNG_ICONS, MONO_SVGS,
   provLabel, resolveIconName, iconNamed, agentLabel, resolveCliAgent,
   shortModelName, hueOf, easeIO, rgba, isLightTheme, resolveEffectivePlan, planTierSpec,
-  FALLBACK_AGENT_KEY, safeProviderName, redactDisplayText, nonLoopbackGatewayHost,
+  FALLBACK_AGENT_KEY, safeProviderName, redactDisplayText, nonLoopbackGatewayHost, routeOrderKey,
 } from "./utils.js";
 import { extraRedactHosts } from "./requests.js";
 
@@ -71,7 +71,7 @@ const easeIO3 = (k) => (k < 0.5 ? 4 * k * k * k : 1 - Math.pow(-2 * k + 2, 3) / 
 
 export const stageMethods = {
   recompute() {
-    const all = [...this.routes.values()].sort((a, b) => b.id - a.id);
+    const all = [...this.routes.values()].sort((a, b) => routeOrderKey(b) - routeOrderKey(a));
     /** @param {any} r */
     const isLive = (r) => {
       if (!r.done) return true;
@@ -367,7 +367,7 @@ export const stageMethods = {
     const statsTxt = statParts.join(" · ");
 
     let quotaBadge = null;
-    if (qAcct?.balance) {
+    if (qAcct?.balance && !this.masked) {
       quotaBadge = { text: String(qAcct.balance), color: pal?.ok || "#16a34a" };
     } else if (typeof qAcct?.left === "number" && Number.isFinite(qAcct.left)) {
       const pct = Math.max(0, Math.round(qAcct.left));
@@ -375,6 +375,8 @@ export const stageMethods = {
         text: pct <= 0 ? "Exhausted" : `${pct}% left`,
         color: pct < 10 ? (pal?.err || "#dc2626") : pct < 30 ? (pal?.warn || "#d97706") : (pal?.ok || "#16a34a"),
       };
+    } else if (qAcct?.balance && this.masked) {
+      quotaBadge = { text: "Ready", color: pal?.ok || "#16a34a" };
     }
 
     return {
@@ -394,11 +396,11 @@ export const stageMethods = {
       if ((r.agent || FALLBACK_AGENT_KEY) !== a.id) continue;
       if (!r.done) {
         activeCount++;
-        if (!latestActive || r.id > latestActive.id) latestActive = r;
+        if (!latestActive || routeOrderKey(r) > routeOrderKey(latestActive)) latestActive = r;
       } else {
         recentCount++;
         if (r.status && r.status >= 400) errCount++;
-        if (!latestDone || r.id > latestDone.id) latestDone = r;
+        if (!latestDone || routeOrderKey(r) > routeOrderKey(latestDone)) latestDone = r;
       }
     }
     const latestRoute = latestActive || latestDone;

@@ -518,7 +518,7 @@ test("the three refresh semantics stay isolated: sync, quota and version never c
   assert.deepEqual(texts(quotaBtn), ["mods/routing/icons/refresh.svg"]);
   assert.equal(quotaBtn.__node.args.tooltip, "Refresh quotas");
   await clickAndRun(quotaBtn);
-  assert.deepEqual(requests, ["/v1/magpie/quotas/refresh"]);
+  assert.deepEqual(requests, ["/v1/magpie/quotas/refresh", "/v1/magpie/quotas"]);
   assert.ok(o.quotasAt > 1, "quota refresh updates its timestamp");
   assert.equal(checked, 0, "clicking quota-refresh never triggers a version check");
   const icon = (name) => readFileSync(new URL(`../mods/routing/icons/${name}.svg`, import.meta.url), "utf8");
@@ -787,7 +787,7 @@ test("the demo stage shows the current quota designs", async () => {
   assert.ok(q.includes("Claude 76% · 88% 2 Accounts"), q);
   assert.ok(q.includes("OpenAI Codex 18%"), q);
   assert.ok(q.includes("Cursor Exhausted"), q);
-  assert.ok(q.includes("DeepSeek $48.20"), q);
+  assert.ok(q.includes("DeepSeek Ready") && !q.includes("$48.20"), q);
   assert.ok(q.includes("Google AI Studio Ready"), q);
   assert.ok(!q.includes("Max Plan") && !q.includes("Pro Plan"), q);
 
@@ -3799,6 +3799,9 @@ test("P1/P3 usage popover: footer toggle, period/tab switch, rate stripping, Mas
             { id: "work", name: "work@example.com", provider: "codex", calls: 8, input: 8000, output: 1500, cost: 0.35 },
             { id: "ds-key", name: "", provider: "deepseek", calls: 4, input: 2000, output: 500, cost: 0.10 },
           ],
+          providerKeys: [
+            { provider: "openrouter", providerKeyId: "pk-or", providerKeyName: "OR Key", requests: 5, tokens: 3000, cost: 0.20 },
+          ],
         }) + "\n__HM_HTTP_STATUS__:200",
       };
     },
@@ -3831,8 +3834,10 @@ test("P1/P3 usage popover: footer toggle, period/tab switch, rate stripping, Mas
     find(o.render(m.cx), "usage-tab-accounts").__node.args.on_click({}, { ...m.cx, stop_propagation() {} });
     assert.equal(o.usagePopoverTab, "accounts");
     const acctRow1Txt = texts(find(o.render(m.cx), "usage-row-accounts-1")).join(" ");
-    assert.match(acctRow1Txt, /deepseek/i);
-    assert.doesNotMatch(acctRow1Txt, /deepseek.*deepseek|unknown/i, "unnamed API-key row shows clean provider title once");
+    assert.match(acctRow1Txt, /OR Key/i, "providerKeys merge into usage Accounts tab");
+    const acctRow2Txt = texts(find(o.render(m.cx), "usage-row-accounts-2")).join(" ");
+    assert.match(acctRow2Txt, /deepseek/i);
+    assert.doesNotMatch(acctRow2Txt, /deepseek.*deepseek|unknown/i, "unnamed API-key row shows clean provider title once");
 
     // Switch period to 7d inside popover
     find(o.render(m.cx), "usage-pop-period-7d").__node.args.on_click({}, { ...m.cx, stop_propagation() {} });
@@ -4034,37 +4039,56 @@ test("P1/P2 controls: gateway Bearer auth (-K file & HTTPS), agent search & mode
   o.close();
 });
 
-test("trace 403 route-events/snapshot fallback, Masked extraRedact & WorkBuddy privacy, planTierSpec, and pure-reasoning/cached metrics", async () => {
+test("trace 403 route-events snapshot+delta, Base-36 IDs, HH:MM:SS, per-gw .gw-auth & startup wipe, Masked privacy, and ms/epoch guards", async () => {
   let wbExit = 0;
+  let wbThrow = false;
+  let snapStatus = 200;
+  let deltaStatus = 200;
+  let snapPayload = {
+    cursor: "1700000000:5",
+    active: 1,
+    routes: [{
+      id: "a",
+      time: "14:20:00",
+      agent: "codex",
+      provider: "openai",
+      model: "openai/gpt-5",
+      attempt: 1,
+      phase: "responding",
+      status: 200,
+    }],
+  };
+  let deltaPayload = {
+    cursor: "1700000000:8",
+    events: [
+      { id: "a", time: "14:20:02", agent: "codex", provider: "openai", model: "openai/gpt-5", attempt: 1, phase: "done", status: 200, ms: 920, ttft_ms: 140 },
+      { id: "10", time: "14:20:03", agent: "codex", provider: "openai", model: "openai/gpt-5", attempt: 1, phase: "attempt_done", failed: true, status: 502 },
+      { id: "1a", time: "14:20:04", agent: "codex", provider: "anthropic", model: "anthropic/claude-sonnet-4", attempt: 1, phase: "responding", status: 200 },
+    ],
+  };
+  const seenUrls = [];
   const m = await loadMod({
     exec: async (_bin, args = []) => {
       const joined = args.join(" ");
+      const lastArg = args.at(-1) || "";
+      if (lastArg.startsWith("http")) seenUrls.push(lastArg);
       if (joined.includes("/v1/magpie/trace")) {
         return { code: 0, stdout: '{"error":"gateway_key_read_only"}\n__HM_HTTP_STATUS__:403' };
       }
       if (joined.includes("/v1/magpie/route-events/snapshot")) {
-        return {
-          code: 0,
-          stdout: JSON.stringify({
-            cursor: 9,
-            active: 0,
-            routes: [{
-              id: "snap-1",
-              time: "14:20:00",
-              agent: "codex",
-              provider: "openai",
-              model: "openai/gpt-5",
-              attempt: 1,
-              phase: "done",
-              status: 200,
-              failed: false,
-              ms: 920,
-              ttft_ms: 140,
-            }],
-          }) + "\n__HM_HTTP_STATUS__:200",
-        };
+        if (snapStatus !== 200) {
+          return { code: 0, stdout: `{"error":"forbidden"}\n__HM_HTTP_STATUS__:${snapStatus}` };
+        }
+        return { code: 0, stdout: JSON.stringify(snapPayload) + "\n__HM_HTTP_STATUS__:200" };
+      }
+      if (joined.includes("/v1/magpie/route-events?after=")) {
+        if (deltaStatus !== 200) {
+          return { code: 0, stdout: `{"error":"not found"}\n__HM_HTTP_STATUS__:${deltaStatus}` };
+        }
+        return { code: 0, stdout: JSON.stringify(deltaPayload) + "\n__HM_HTTP_STATUS__:200" };
       }
       if (joined.includes("checkin")) {
+        if (wbThrow) throw new Error("bridge disconnected");
         return wbExit === 0
           ? { code: 0, stdout: "Checked in user alice@corp.internal (+100 credits)\n" }
           : { code: 1, stderr: "Failed at internal-gw.corp:8443 with tok-10.0.0.5-tail\n" };
@@ -4073,11 +4097,25 @@ test("trace 403 route-events/snapshot fallback, Masked extraRedact & WorkBuddy p
     },
   });
 
-  // extraRedact priority before IP split + bare hostname:port redaction
+  // extraRedact priority before IP split + bare hostname:port (including underscore & alphanumeric TLD)
   const customTok = "tok-10.0.0.5-tail";
-  const redacted = m.exports.redactDiagnosticText(`auth ${customTok} via edge-node.corp:8443`, [], customTok);
-  assert.doesNotMatch(redacted, /10\.0\.0\.5|-tail|edge-node\.corp/, "extraRedact runs before IP regex and redacts bare hostname before :port");
-  assert.match(redacted, /\[redacted-host\]:8443/, "bare hostname:port redacts hostname to [redacted-host]:port");
+  const redacted = m.exports.redactDiagnosticText(`auth ${customTok} via api_v2.corp2:8443 and 127.0.0.1:3425`, [], customTok);
+  assert.doesNotMatch(redacted, /10\.0\.0\.5|-tail|api_v2\.corp2/, "extraRedact runs before IP regex and redacts api_v2.corp2:8443");
+  assert.match(redacted, /\[redacted-host\]:8443/, "underscore/alphanumeric host:port redacts to [redacted-host]:port");
+  assert.match(redacted, /127\.0\.0\.1:3425/, "loopback IPv4:port preserved");
+
+  // fmtMsValue & computeTimingPhases numeric bounds + HH:MM:SS timestamp normalization
+  assert.equal(m.exports.fmtMsValue(""), "—");
+  assert.equal(m.exports.fmtMsValue("   "), "—");
+  assert.equal(m.exports.fmtMsValue(true), "—");
+  assert.equal(m.exports.fmtMsValue(-1), "—");
+  assert.equal(m.exports.fmtMsValue(Infinity), "—");
+  assert.deepEqual(m.exports.computeTimingPhases({ done: true, ms: Infinity, ttft: 100 }), []);
+  assert.deepEqual(m.exports.computeTimingPhases({ done: true, ms: 500, ttft: -1 }), []);
+  assert.equal(m.exports.fmtRouteTime("14:20:00"), "14:20:00", "HH:MM:SS formats cleanly without NaN");
+  const refNow = new Date();
+  refNow.setHours(14, 20, 5, 0);
+  assert.ok(m.exports.elapsedSinceIso(refNow.getTime(), "14:20:00") >= 5000, "elapsedSinceIso computes non-zero elapsed from HH:MM:SS");
 
   // planTierSpec ordering & placeholder nulling
   assert.equal(m.exports.planTierSpec("Pay-as-you-go")?.tier, "api", "Pay-as-you-go classifies as API before go");
@@ -4107,23 +4145,76 @@ test("trace 403 route-events/snapshot fallback, Masked extraRedact & WorkBuddy p
   });
   assert.equal(uMax.input, 500, "routeUsageTotals takes max of top-level vs incomplete usage[] sum");
 
-  // Remote Direct URL with HTTP 403 on /trace falls back to /route-events/snapshot without going offline
+  // If BOTH /trace and /route-events/snapshot return 403, traceRestricted stays false
+  snapStatus = 403;
+  const oDenied = m.make({ loaded: false, offline: "", masked: true, configReady: true, baseUrl: "https://gw.example.com", gatewayApiKey: customTok });
+  await oDenied.refreshAll(m.cx);
+  assert.equal(oDenied.traceRestricted, false, "traceRestricted stays false when snapshot also returns 403");
+  assert.equal(find(oDenied.render(m.cx), "trace-restricted-note"), null);
+  oDenied.close();
+  snapStatus = 200;
+
+  // 1) Initial /trace 403 -> /route-events/snapshot 200: "responding" with status 200 stays active (done: false)
   const o = m.make({
     loaded: false,
     offline: "",
     masked: true,
     configReady: true,
+    activeGatewayId: "url-gw1",
+    gateways: [
+      { id: "local", kind: "local", name: "Localhost", remote: null, baseUrl: "http://127.0.0.1:3425" },
+      { id: "url-gw1", kind: "url", name: "alice@gw.corp.internal", remote: null, baseUrl: "https://gw.example.com", explicitBaseUrl: true, apiKey: customTok },
+    ],
     baseUrl: "https://gw.example.com",
+    explicitBaseUrl: true,
     gatewayApiKey: customTok,
   });
   await o.refreshAll(m.cx);
   assert.equal(o.offline, "", "HTTP 403 on /trace does not mark panel offline");
-  assert.equal(o.traceRestricted, true, "traceRestricted activates on /trace 403");
-  assert.ok(o.routes.has("snap-1"), "route-events/snapshot populates routes");
-  const tree = o.render(m.cx);
-  assert.ok(find(tree, "trace-restricted-note"), "trace-restricted-note banner renders");
+  assert.equal(o.traceRestricted, true, "traceRestricted activates after snapshot 200");
+  const routeA1 = o.routes.get("a");
+  assert.ok(routeA1 && routeA1.done === false, "phase 'responding' with status 200 stays in-flight (done: false)");
+  assert.equal(routeA1.firstReasoning, undefined, "no fake client Date.now() firstReasoning synthesized");
+  assert.ok(find(o.render(m.cx), "trace-restricted-note"), "trace-restricted-note banner renders");
 
-  // 100% cache-hit completed row displays `cached <N>` instead of blank cache metric in expanded detail
+  // Masked mode never leaks custom gateway name "alice@gw.corp.internal"
+  assert.doesNotMatch(o.safeHeaderTargetLabel(), /alice|gw\.corp\.internal/, "Masked safeHeaderTargetLabel scrubs email/domain custom gw.name");
+  assert.doesNotMatch(o.gatewayToggleSpec({ W: 360 }).shortLabel, /alice|gw\.corp\.internal/, "Masked gatewayToggleSpec scrubs custom gw.name");
+  assert.equal(o.gatewayItemDisplay(o.gateways[1]).title, "Remote URL", "Masked gatewayItemDisplay replaces email/domain gw.name with Remote URL");
+
+  // 2) Next refreshAll uses incremental /v1/magpie/route-events?after=1700000000%3A5
+  m.notes.length = 0;
+  await o.refreshAll(m.cx);
+  assert.ok(seenUrls.some((u) => u.includes("/v1/magpie/route-events?after=1700000000%3A5")), "subsequent poll uses incremental /route-events?after=<cursor>");
+  assert.equal(o.routes.get("a")?.done, true, "delta 'done' completes route 'a'");
+  const route10 = o.routes.get("10");
+  assert.ok(route10 && route10.done === false, "phase 'attempt_done' with failed:true stays in-flight for fallback");
+  assert.equal(route10.tries?.[0]?.status, 502, "attempt_done records failed try status");
+  assert.equal(m.notes.length, 0, "attempt_done never triggers premature route error alert");
+
+  // Base-36 ID ordering across > 40 routes: "1a" (46) > "10" (36) > "z" (35) > "a" (10) > "1" (1)
+  for (let n = 1; n <= 44; n++) {
+    const bid = n.toString(36);
+    if (!o.routes.has(bid)) {
+      o.routes.set(bid, { id: bid, time: routeA1.time, agent: "codex", provider: "openai", model: "openai/gpt-5", done: true, status: 200, ms: 100, tries: [{ id: "openai", provider: "openai", done: true, status: 200 }] });
+    }
+  }
+  o.routes.set("10", { ...route10, done: true, status: 200, ms: 300 });
+  const views = o.derivedViews();
+  assert.equal(views.sortedRoutes[0].id, "1a", "Base-36 '1a' sorts newest ahead of '10' and 'z'");
+  assert.ok(views.recentAll.some((r) => r.id === "10"), "Base-36 '10' (36) is retained in top-40 recentAll");
+  assert.equal(o.agentHoverInfo({ id: "codex" })?.routeTxt.includes("claude-sonnet-4"), true, "agentHoverInfo picks latest Base-36 route '1a'");
+
+  // 3) Snapshot disappearance retirement & cursor epoch reset
+  deltaStatus = 404;
+  snapPayload = { cursor: "1700000000:12", active: 0, routes: [] };
+  await o.refreshAll(m.cx);
+  assert.equal(o.routes.get("1a")?.done, true, "in-flight route absent from next snapshot retires to done:true in history");
+  snapPayload = { cursor: "1700000999:1", active: 0, routes: [] };
+  await o.refreshAll(m.cx);
+  assert.equal(o.routes.size, 0, "gateway epoch change in cursor clears stale routes");
+
+  // 4) 100% cache-hit row + empty/negative ttft never renders 'TTFT ms' or 'TTFT -1ms'
   o.routes.set("cache-100", {
     id: "cache-100",
     time: "14:21:00",
@@ -4133,16 +4224,42 @@ test("trace 403 route-events/snapshot fallback, Masked extraRedact & WorkBuddy p
     done: true,
     failed: false,
     ms: 500,
-    ttft: 100,
+    ttft: "",
     usage: [{ in: 0, cache_read: 4000, out: 120 }],
-    tries: [{ provider: "openai", status: 200, done: true, ms: 500, ttft: 100 }],
+    tries: [{ provider: "openai", status: 200, done: true, ms: 500 }],
   });
   o.expandedRouteId = "cache-100";
   o.recompute();
   const rowTxt = texts(find(o.render(m.cx), "req-detail-cache-100")).join(" ");
   assert.match(rowTxt, /cached 4(?:\.0)?k/i, "100% cache-hit row displays cached token count");
+  assert.doesNotMatch(rowTxt, /TTFT\s*(?:ms|—|-1)/i, "blank ttft omits TTFT metric cleanly");
 
-  // WorkBuddy check-in under Masked on local target
+  // 5) Per-gateway .gw-auth-<id>.curl isolation, pending _curlAuthChain race & startup residual wipe
+  const fsMod = await import("node:fs");
+  const pathMod = await import("node:path");
+  const a1 = await o.prepareCurlAuthArgs("tok-gw-one", "url-gw1");
+  const a2 = await o.prepareCurlAuthArgs("tok-gw-two", "url-gw2");
+  assert.notEqual(a1[1], a2[1], "distinct gateways use isolated .gw-auth-<id>.curl files");
+  // Fire clearCurlAuthFile WITHOUT awaiting, then immediately re-stage same key: must wait for wipe and re-write
+  const wipeP = o.clearCurlAuthFile({ gwId: "url-gw1" });
+  const restaged = await o.prepareCurlAuthArgs("tok-gw-one", "url-gw1");
+  await wipeP;
+  assert.match(fsMod.readFileSync(restaged[1], "utf8"), /tok-gw-one/, "prepareCurlAuthArgs awaits pending wipe before staging");
+
+  // Pre-seed leftover crash tokens on disk and verify initTarget wipes them on startup
+  const legacyAuthFile = pathMod.join(m.env.home, "mods/routing/.gw-auth.curl");
+  const staleLocalFile = pathMod.join(m.env.home, "mods/routing/.gw-auth-local.curl");
+  fsMod.mkdirSync(pathMod.dirname(legacyAuthFile), { recursive: true });
+  fsMod.writeFileSync(legacyAuthFile, 'header = "Authorization: Bearer tok-crash-leftover"\n', "utf8");
+  fsMod.writeFileSync(staleLocalFile, 'header = "Authorization: Bearer tok-local-leftover"\n', "utf8");
+  const oBoot = m.make({ masked: true });
+  await oBoot.initTarget(m.cx);
+  await oBoot._curlAuthChain;
+  assert.equal(fsMod.readFileSync(legacyAuthFile, "utf8"), "", "initTarget wipes legacy .gw-auth.curl leftover");
+  assert.equal(fsMod.readFileSync(staleLocalFile, "utf8"), "", "initTarget wipes keyless gateway .gw-auth-local.curl leftover");
+  oBoot.close();
+
+  // 6) WorkBuddy check-in Masked privacy + CLI startEpoch/_cliActionSeq guard on epoch switch
   const oLocal = m.make({ loaded: true, offline: "", masked: true, configReady: true, baseUrl: "http://127.0.0.1:3425", gatewayApiKey: customTok });
   m.notes.length = 0;
   await oLocal.runWorkbuddyCheckin(m.cx);
@@ -4150,6 +4267,17 @@ test("trace 403 route-events/snapshot fallback, Masked extraRedact & WorkBuddy p
   wbExit = 1;
   await oLocal.runWorkbuddyCheckin(m.cx);
   assert.doesNotMatch(String(m.notes.at(-1)?.body || ""), /internal-gw\.corp|10\.0\.0\.5|-tail/, "Masked WorkBuddy error redacts host and gatewayApiKey");
+  wbThrow = true;
+  m.notes.length = 0;
+  const origRun = oLocal.runMagpieCli.bind(oLocal);
+  oLocal.runMagpieCli = async (...a) => {
+    oLocal.switchTarget("http://127.0.0.1:4425", m.cx);
+    oLocal._quotaActionBusy = "switch:codex";
+    return origRun(...a);
+  };
+  await oLocal.runWorkbuddyCheckin(m.cx);
+  assert.equal(m.notes.length, 0, "throwing CLI action from old epoch suppresses stale error toast");
+  assert.equal(oLocal._quotaActionBusy, "switch:codex", "old epoch finally never unlocks new epoch _quotaActionBusy");
   oLocal.close();
   o.close();
 });

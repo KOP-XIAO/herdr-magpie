@@ -21,7 +21,7 @@ import {
   agentLabel, FALLBACK_AGENT_KEY,
   hueOf, rgba, statusPalette, surfaceTokens, isLightTheme,
   normalizeSourceId, matchesRouteTag, formatRouteTagLabel,
-  fmtTokValue, fmtMsValue, fmtElapsedValue, toksPerSValue, cacheHitValue,
+  fmtTokValue, fmtMsValue, fmtElapsedValue, toksPerSValue, cacheHitValue, routeOrderKey,
   USAGE_PERIODS, USAGE_PERIOD_DISPLAY, fmtUsageTok, fmtUsageCost, fmtIntCommas, usageDayKey,
   redactDiagnosticText, redactDisplayText, nonLoopbackGatewayHost, nonLoopbackProviderHost,
   parseDirectGatewayUrl,
@@ -236,14 +236,21 @@ export default class Routing extends View {
     this.usageUnsupportedUntil = 0;
     this.quotaOpen = false;
     this.quotaBusy = false;
+    this._quotaBusySeq = 0;
+    this._quotaInFlightIsRefresh = false;
     this._quotaActionBusy = "";
+    this._cliActionSeq = 0;
     this._quotaRefreshUnsupported = false;
     this._quotaHistoryUnsupported = false;
     this._quotaHistoryInFlight = null;
     this._quotaHistoryAt = 0;
     this.traceRestricted = false;
+    this._routeEventsCursor = "";
+    this._routeEventsDeltaUnsupported = false;
+    this._routeOrderSeq = 0;
     this._modelTierCache = new Map();
-    this._curlAuthWrittenKey = null;
+    this._curlAuthWrittenByFile = new Map();
+    this._curlAuthPending = 0;
     this._curlAuthChain = null;
     this._concurrency = null;
     this._concurrencyAt = 0;
@@ -640,7 +647,9 @@ export default class Routing extends View {
     this.traceInFlight = null;
     this.traceBusy = false;
     this.quotaFetchSeq = (this.quotaFetchSeq || 0) + 1;
+    this._quotaBusySeq = (this._quotaBusySeq || 0) + 1;
     this.quotaInFlight = null;
+    this._quotaInFlightIsRefresh = false;
     this.quotaBusy = false;
     // Retire the old usage probe without dropping the cache or backoff.
     this.retireUsageFetch();
@@ -661,11 +670,18 @@ export default class Routing extends View {
   }
 
   close() {
-    const hadCurlAuth = Boolean(this._curlAuthWrittenKey);
-    if (hadCurlAuth) {
-      try { void this.clearCurlAuthFile?.({ allowClosed: true }); } catch (_) {}
+    const hasStagedAuth = this._curlAuthWrittenByFile
+      && [...this._curlAuthWrittenByFile.values()].some(Boolean);
+    if (hasStagedAuth) {
+      try { void this.clearCurlAuthFile?.({ allowClosed: true, includeLegacy: true }); } catch (_) {}
     }
     this._closed = true;
+    this._cliActionSeq = (this._cliActionSeq || 0) + 1;
+    this.quotaFetchSeq = (this.quotaFetchSeq || 0) + 1;
+    this._quotaBusySeq = (this._quotaBusySeq || 0) + 1;
+    this.quotaInFlight = null;
+    this._quotaInFlightIsRefresh = false;
+    this.quotaBusy = false;
     this._bootPollingRequested = false;
     this._livePolling = false;
     this._quotaPolling = false;
@@ -680,6 +696,8 @@ export default class Routing extends View {
     this.usagePopoverOpen = false;
     this.profileMenuOpen = false;
     this.traceRestricted = false;
+    this._routeEventsCursor = "";
+    this._routeEventsDeltaUnsupported = false;
     this._agentSearchQuery = "";
     this._concurrency = null;
     this._concurrencyInFlight = null;
@@ -1496,8 +1514,8 @@ export default class Routing extends View {
     }
     const removable = [...this.routes.entries()]
       .filter(([id, r]) => r.done && !this.flights.has(id))
-      .map(([id]) => id)
-      .sort((a, b) => a - b);
+      .sort((a, b) => routeOrderKey(a[1]) - routeOrderKey(b[1]))
+      .map(([id]) => id);
     const keepDone = Math.max(0, 60 - (this.routes.size - removable.length));
     for (const id of removable.slice(0, Math.max(0, removable.length - keepDone))) {
       this.routes.delete(id);
@@ -1691,7 +1709,7 @@ export default class Routing extends View {
       snap[i + 5] = r.conv ?? "";
       i += 6;
     }
-    sortedRoutes.sort((a, b) => b.id - a.id);
+    sortedRoutes.sort((a, b) => routeOrderKey(b) - routeOrderKey(a));
     const distinctSources = new Set();
     for (const r of sortedRoutes) {
       const sid = normalizeSourceId(r);

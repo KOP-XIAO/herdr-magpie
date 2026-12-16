@@ -7,6 +7,7 @@ import {
   parseHcMachines, normalizeGatewaysConfig, parseCurlJsonResponse, normalizeGatewayApiKey, parseMagpieProfiles, parseModelTier,
   redactDiagnosticText, redactDisplayText, resolveCliAgent, agentLabel, shortModelName, stripAnsi, shellQuote,
   isSafeCliToken, parseAgentStatus, parseAgentModels, hueOf, titleCase, provLabel,
+  normalizeRouteTimestamp, elapsedSinceIso, routeOrderKey,
 } from "./utils.js";
 
 const GATEWAYS_STORAGE_KEY = "routing.gateways";
@@ -21,65 +22,126 @@ export const gatewayMethods = {
     return this.remote ? { on: this.remote, timeout } : { timeout };
   },
 
-  clearCurlAuthFile({ allowClosed = false } = {}) {
-    if (!allowClosed && (this._closed || this.demo || checking?.())) return Promise.resolve(false);
-    const authPath = `${appHome()}/mods/routing/.gw-auth.curl`;
+  _curlAuthFilePath(gwId = this.activeGatewayId) {
+    const raw = String(gwId || "default").trim();
+    const safe = raw.replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 64) || "default";
+    return `${appHome()}/mods/routing/.gw-auth-${safe}.curl`;
+  },
+
+  _enqueueCurlAuthWipe(paths, { allowClosed = false } = {}) {
+    if (!paths.length) return Promise.resolve(true);
+    if (!this._curlAuthWrittenByFile) this._curlAuthWrittenByFile = new Map();
+    this._curlAuthPending = (this._curlAuthPending || 0) + 1;
     const task = (this._curlAuthChain || Promise.resolve()).catch(() => {}).then(async () => {
       if (!allowClosed && this._closed) return false;
-      for (let attempt = 0; attempt < 3; attempt++) {
-        const snap = await this._readRawFileSnapshot(authPath);
-        if (snap.status === "missing" || (snap.status === "ok" && snap.raw === "")) {
-          this._curlAuthWrittenKey = "";
-          return true;
+      let allOk = true;
+      for (const authPath of paths) {
+        let wiped = false;
+        for (let attempt = 0; attempt < 3; attempt++) {
+          if (!allowClosed && this._closed) return false;
+          const snap = await this._readRawFileSnapshot(authPath);
+          if (snap.status === "missing" || (snap.status === "ok" && snap.raw === "")) {
+            this._curlAuthWrittenByFile.set(authPath, "");
+            wiped = true;
+            break;
+          }
+          if (snap.status === "error") break;
+          try {
+            await writeTextFile(authPath, "", snap.raw);
+            this._curlAuthWrittenByFile.set(authPath, "");
+            wiped = true;
+            break;
+          } catch (_) {
+            // Retry with fresh CAS snapshot
+          }
         }
-        if (snap.status === "error") return false;
-        try {
-          await writeTextFile(authPath, "", snap.raw);
-          this._curlAuthWrittenKey = "";
-          return true;
-        } catch (_) {
-          // Retry with fresh CAS snapshot
-        }
+        if (!wiped) allOk = false;
       }
-      return false;
+      return allOk;
+    }).finally(() => {
+      this._curlAuthPending = Math.max(0, (this._curlAuthPending || 1) - 1);
     });
     this._curlAuthChain = task;
     return task;
   },
 
-  prepareCurlAuthArgs(rawKey = this.gatewayApiKey) {
+  clearCurlAuthFile({ allowClosed = false, gwId = null, includeLegacy = false } = {}) {
+    if (!allowClosed && (this._closed || checking?.())) return Promise.resolve(false);
+    const paths = new Set();
+    if (includeLegacy || !gwId) {
+      paths.add(`${appHome()}/mods/routing/.gw-auth.curl`);
+    }
+    if (gwId) {
+      paths.add(this._curlAuthFilePath(gwId));
+    } else {
+      paths.add(this._curlAuthFilePath(this.activeGatewayId));
+      for (const p of (this._curlAuthWrittenByFile ? this._curlAuthWrittenByFile.keys() : [])) {
+        paths.add(p);
+      }
+      for (const g of (this.gateways || [])) {
+        if (g?.id) paths.add(this._curlAuthFilePath(g.id));
+      }
+    }
+    return this._enqueueCurlAuthWipe([...paths], { allowClosed });
+  },
+
+  _sweepStartupCurlAuthFiles() {
+    if (this._closed || checking?.()) return Promise.resolve(false);
+    const paths = new Set([`${appHome()}/mods/routing/.gw-auth.curl`]);
+    for (const g of (this.gateways || [])) {
+      if (!g?.id) continue;
+      if (this.demo || g.kind !== "url" || !String(g.apiKey || "").trim()) {
+        paths.add(this._curlAuthFilePath(g.id));
+      }
+    }
+    if (!this.gatewayApiKey || this.remote || this.demo) {
+      paths.add(this._curlAuthFilePath(this.activeGatewayId));
+    }
+    return this._enqueueCurlAuthWipe([...paths], { allowClosed: false });
+  },
+
+  prepareCurlAuthArgs(rawKey = this.gatewayApiKey, gwId = this.activeGatewayId) {
     const key = this.remote ? "" : String(rawKey || "").trim();
+    if (this.demo || checking?.()) return [];
+    const authPath = this._curlAuthFilePath(gwId);
+    if (!this._curlAuthWrittenByFile) this._curlAuthWrittenByFile = new Map();
     if (!key) {
-      if (this._curlAuthWrittenKey) {
-        void this.clearCurlAuthFile();
+      if (this._curlAuthWrittenByFile.get(authPath)) {
+        void this.clearCurlAuthFile({ gwId });
+      }
+      if ((this._curlAuthPending || 0) > 0 && this._curlAuthChain) {
+        return this._curlAuthChain.catch(() => {}).then(() => []);
       }
       return [];
     }
-    if (this.demo || checking?.()) return [];
-    const authPath = `${appHome()}/mods/routing/.gw-auth.curl`;
-    if (this._curlAuthWrittenKey === key) return ["-K", authPath];
+    if ((this._curlAuthPending || 0) === 0 && this._curlAuthWrittenByFile.get(authPath) === key) {
+      return ["-K", authPath];
+    }
     const escKey = key.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
     const nextText = `header = "Authorization: Bearer ${escKey}"\n`;
+    this._curlAuthPending = (this._curlAuthPending || 0) + 1;
     const task = (this._curlAuthChain || Promise.resolve()).catch(() => {}).then(async () => {
       if (this._closed) return false;
-      if (this._curlAuthWrittenKey === key) return true;
+      if (this._curlAuthWrittenByFile.get(authPath) === key) return true;
       for (let attempt = 0; attempt < 3; attempt++) {
         if (this._closed) return false;
         const snap = await this._readRawFileSnapshot(authPath);
         if (snap.status === "error") return false;
         if (snap.status === "ok" && snap.raw === nextText) {
-          this._curlAuthWrittenKey = key;
+          this._curlAuthWrittenByFile.set(authPath, key);
           return true;
         }
         try {
           await writeTextFile(authPath, nextText, snap.raw);
-          this._curlAuthWrittenKey = key;
+          this._curlAuthWrittenByFile.set(authPath, key);
           return true;
         } catch (_) {
           // Retry with fresh CAS snapshot
         }
       }
       return false;
+    }).finally(() => {
+      this._curlAuthPending = Math.max(0, (this._curlAuthPending || 1) - 1);
     });
     this._curlAuthChain = task;
     return task.then((ok) => {
@@ -468,6 +530,7 @@ export const gatewayMethods = {
       return;
     }
     const startEpoch = this.targetEpoch;
+    void this._sweepStartupCurlAuthFiles();
     this.configReady = true;
     this._ensureModVersion(cx);
     if (!this.configError && !this.explicitBaseUrl) {
@@ -504,8 +567,12 @@ export const gatewayMethods = {
     this.traceInFlight = null;
     this.traceBusy = false;
     this.quotaFetchSeq = (this.quotaFetchSeq || 0) + 1;
+    this._quotaBusySeq = (this._quotaBusySeq || 0) + 1;
+    this._cliActionSeq = (this._cliActionSeq || 0) + 1;
     this.quotaInFlight = null;
+    this._quotaInFlightIsRefresh = false;
     this.quotaBusy = false;
+    void this.clearCurlAuthFile({ includeLegacy: true });
     this.discoverySeq += 1;
     this.agentMenuGen += 1;
     this.agentWrites.clear();
@@ -519,6 +586,9 @@ export const gatewayMethods = {
     this.selectedTagMeta = null;
     this.usagePeriod = "today";
     this.traceRestricted = false;
+    this._routeEventsCursor = "";
+    this._routeEventsDeltaUnsupported = false;
+    this._routeOrderSeq = 0;
     this.profiles = [];
     this.profileMenuBusy = "";
     this.profileMenuLoading = false;
@@ -706,7 +776,10 @@ export const gatewayMethods = {
     this.traceInFlight = null;
     this.traceBusy = false;
     this.quotaFetchSeq += 1;
+    this._quotaBusySeq = (this._quotaBusySeq || 0) + 1;
+    this._cliActionSeq = (this._cliActionSeq || 0) + 1;
     this.quotaInFlight = null;
+    this._quotaInFlightIsRefresh = false;
     this.quotaBusy = false;
     this.agentWrites.clear();
     this.cancelAgentMenuPrefetch();
@@ -759,6 +832,9 @@ export const gatewayMethods = {
     this._quotaHistoryAt = 0;
     this._quotaActionBusy = "";
     this.traceRestricted = false;
+    this._routeEventsCursor = "";
+    this._routeEventsDeltaUnsupported = false;
+    this._routeOrderSeq = 0;
     this.profiles = [];
     this.profileMenuBusy = "";
     this.profileMenuLoading = false;
@@ -770,7 +846,10 @@ export const gatewayMethods = {
     try { this._agentSearchInput?.blur?.(); } catch (_) {}
     try { this._agentSearchInput?.set_value?.("", cx); } catch (_) {}
     if (!this.gatewayApiKey || this.remote) {
-      void this.clearCurlAuthFile?.();
+      const curAuthPath = this._curlAuthFilePath?.(this.activeGatewayId);
+      if (curAuthPath && this._curlAuthWrittenByFile?.get(curAuthPath)) {
+        void this.clearCurlAuthFile?.({ gwId: this.activeGatewayId });
+      }
     }
     this.gatewayServes = "";
     this._concurrency = null;
@@ -902,6 +981,15 @@ export const gatewayMethods = {
       }
       const prev = this.routes.get(r.id);
       const isNew = !prev;
+      if (typeof r._order !== "number" || !Number.isFinite(r._order)) {
+        if (prev && typeof prev._order === "number" && Number.isFinite(prev._order)) {
+          r._order = prev._order;
+        } else {
+          const parsedOrd = routeOrderKey(r.id);
+          this._routeOrderSeq = Math.max((this._routeOrderSeq || 0) + 1, parsedOrd);
+          r._order = parsedOrd > 0 ? parsedOrd : this._routeOrderSeq;
+        }
+      }
       this.routes.set(r.id, r);
       if (isNew && (!first || !r.done)) toStart.push(r);
       if (r.done && r.status >= 400) {
@@ -913,6 +1001,8 @@ export const gatewayMethods = {
     if (!panelVisible) this.retireHiddenFlights();
     this.trimRoutes(d.ids);
     this.traceRestricted = false;
+    this._routeEventsCursor = "";
+    this._routeEventsDeltaUnsupported = false;
     this.loaded = true;
     this.failCount = 0;
     this.traceOkSeq += 1;
@@ -970,53 +1060,88 @@ export const gatewayMethods = {
     return true;
   },
 
-  _normalizeRouteEvent(ev, prev, activeIdSet) {
-    const id = Number.isFinite(Number(ev?.id)) ? Number(ev.id) : ev?.id;
-    if (id == null || id === "") return null;
-    const rawTime = ev?.time;
-    let timeIso = prev?.time || "";
-    if (rawTime != null && rawTime !== "") {
-      if (typeof rawTime === "number" && Number.isFinite(rawTime)) {
-        const d = new Date(rawTime < 1e11 ? rawTime * 1000 : rawTime);
-        if (Number.isFinite(d.getTime())) timeIso = d.toISOString();
-      } else {
-        const s = String(rawTime).trim();
-        const ts = Date.parse(s);
-        timeIso = Number.isFinite(ts) ? new Date(ts).toISOString() : s;
-      }
+  _parseRouteEventsCursor(raw) {
+    const s = String(raw ?? "").trim();
+    if (!s) return null;
+    const colon = s.lastIndexOf(":");
+    if (colon > 0) {
+      const epoch = s.slice(0, colon);
+      const seqNum = Number(s.slice(colon + 1));
+      return Number.isFinite(seqNum) ? { raw: s, epoch, seq: seqNum } : { raw: s, epoch: s, seq: null };
     }
-    if (!timeIso) timeIso = new Date().toISOString();
+    const n = Number(s);
+    return Number.isFinite(n) ? { raw: s, epoch: "", seq: n } : { raw: s, epoch: s, seq: null };
+  },
+
+  _didRouteEventsCursorReset(prevCur, nextCur, explicitReset) {
+    if (explicitReset === true) return true;
+    const p = this._parseRouteEventsCursor(prevCur);
+    const n = this._parseRouteEventsCursor(nextCur);
+    if (!p || !n) return false;
+    if (p.epoch !== n.epoch) return true;
+    if (p.seq != null && n.seq != null && n.seq < p.seq) return true;
+    return false;
+  },
+
+  _resetRouteEventsState() {
+    this.resetStageTransitions();
+    this.routes.clear();
+    this.flights.clear();
+    this.notifiedErrors.clear();
+    this.totals = { requests: 0, rerouted: 0, errors: 0 };
+    this._routeOrderSeq = 0;
+    this._routeEventsCursor = "";
+  },
+
+  _normalizeRouteEvent(ev, prev, nowMs = Date.now()) {
+    const rawId = ev?.id;
+    const id = (typeof rawId === "number" && Number.isFinite(rawId)) ? rawId : String(rawId ?? "").trim();
+    if (id == null || id === "") return null;
+    let order = (prev && typeof prev._order === "number" && Number.isFinite(prev._order)) ? prev._order : null;
+    if (order == null) {
+      const parsedOrd = routeOrderKey(id);
+      this._routeOrderSeq = Math.max((this._routeOrderSeq || 0) + 1, parsedOrd);
+      order = parsedOrd > 0 ? parsedOrd : this._routeOrderSeq;
+    }
+    const normT = normalizeRouteTimestamp(ev?.time, nowMs);
+    const timeIso = normT || prev?.time || new Date(nowMs).toISOString();
     const ph = String(ev?.phase || "").trim().toLowerCase();
-    const inActiveSet = activeIdSet ? activeIdSet.has(id) : false;
-    const activePhase = ph === "start" || ph === "started" || ph === "waiting"
+    const activePhase = ph === "started" || ph === "start" || ph === "attempt"
+      || ph === "responding" || ph === "attempt_done" || ph === "waiting"
       || ph === "connecting" || ph === "routing" || ph === "thinking"
       || ph === "streaming" || ph === "retry" || ph === "active" || ph === "inflight" || ph === "in_flight";
     const isDone = typeof ev?.done === "boolean"
       ? ev.done
-      : (!inActiveSet && !activePhase && (
-          ph === "done" || ph === "complete" || ph === "completed" || ph === "finished"
-          || ph === "canceled" || ph === "cancelled" || ph === "error" || ph === "failed"
-          || Boolean(ev?.failed) || Number(ev?.status) >= 200 || (Number(ev?.ms) > 0 && !ph)
+      : (!activePhase && (
+          ph === "done" || ph === "dropped" || ph === "complete" || ph === "completed"
+          || ph === "finished" || ph === "canceled" || ph === "cancelled"
+          || ph === "error" || ph === "failed" || (!ph && (Boolean(ev?.failed) || Number(ev?.ms) > 0))
         ));
-    const failed = Boolean(ev?.failed) || (Number(ev?.status) >= 400);
-    const status = Number.isFinite(Number(ev?.status)) && Number(ev.status) > 0
-      ? Number(ev.status)
-      : (failed ? 502 : (isDone ? 200 : 0));
+    const isAttemptDone = !isDone && ph === "attempt_done";
+    const evFailed = Boolean(ev?.failed) || (Number(ev?.status) >= 400);
+    const routeFailed = isDone && (evFailed || ph === "dropped" || ph === "failed" || ph === "error");
+    const rawStatus = Number.isFinite(Number(ev?.status)) && Number(ev.status) > 0 ? Number(ev.status) : 0;
+    const tryStatus = rawStatus > 0
+      ? rawStatus
+      : ((isAttemptDone && evFailed) || routeFailed ? (ph === "dropped" ? 499 : 502) : (isDone ? 200 : 0));
+    const status = isDone ? tryStatus : (isAttemptDone ? 0 : rawStatus);
     const ms = Number.isFinite(Number(ev?.ms)) && Number(ev.ms) >= 0 ? Number(ev.ms) : (prev?.ms ?? 0);
-    const ttftCand = ev?.ttft != null ? Number(ev.ttft) : (ev?.ttft_ms != null ? Number(ev.ttft_ms) : NaN);
+    const ttftCand = (ev?.ttft != null && ev.ttft !== "" && typeof ev.ttft !== "boolean")
+      ? Number(ev.ttft)
+      : ((ev?.ttft_ms != null && ev.ttft_ms !== "" && typeof ev.ttft_ms !== "boolean") ? Number(ev.ttft_ms) : NaN);
     const ttft = Number.isFinite(ttftCand) && ttftCand >= 0 ? ttftCand : (prev?.ttft ?? null);
     const prov = String(ev?.provider || prev?.provider || "provider").trim() || "provider";
     const mod = String(ev?.model || prev?.model || "").trim();
     const agent = String(ev?.agent || prev?.agent || "").trim();
     const attemptCount = Number.isFinite(Number(ev?.attempt)) && Number(ev.attempt) >= 1
       ? Math.min(8, Math.round(Number(ev.attempt)))
-      : (ev?.fallback ? 2 : 1);
+      : (ev?.fallback ? Math.max(2, prev?.tries?.length || 2) : Math.max(1, prev?.tries?.length || 1));
     let tries = Array.isArray(ev?.tries) && ev.tries.length ? ev.tries : null;
     if (!tries) {
       tries = [];
       for (let i = 0; i < attemptCount - 1; i++) {
         const prevTry = prev?.tries?.[i];
-        tries.push(prevTry && prevTry.done ? prevTry : {
+        tries.push(prevTry ? { ...prevTry, done: true, status: prevTry.status > 0 ? prevTry.status : 502 } : {
           id: prov,
           provider: prov,
           name: provLabel(prov),
@@ -1026,81 +1151,44 @@ export const gatewayMethods = {
           fail: "fallback",
         });
       }
+      const tryDone = isDone || isAttemptDone;
+      const tryFailReason = (isAttemptDone && evFailed)
+        ? "attempt_done"
+        : (routeFailed ? (ph && ph !== "done" ? ph : "failed") : "");
       tries.push({
         id: prov,
         provider: prov,
         name: provLabel(prov),
         model: mod,
-        done: isDone,
-        status,
-        ...(isDone && ms > 0 ? { ms } : {}),
-        ...(failed ? { fail: ph && ph !== "done" ? ph : "failed" } : {}),
+        done: tryDone,
+        status: tryStatus,
+        ...(tryDone && ms > 0 ? { ms } : {}),
+        ...(tryFailReason ? { fail: tryFailReason } : {}),
       });
     }
-    const stampNow = Date.now();
     return {
       ...(prev || {}),
       id,
+      _order: order,
       time: timeIso,
       agent,
       provider: prov,
       model: mod,
       phase: ph,
       done: isDone,
+      failed: routeFailed,
       status,
       ms,
       ...(ttft != null ? { ttft } : {}),
-      ...(ph === "thinking" && !prev?.firstReasoning ? { firstReasoning: stampNow } : {}),
-      ...(ph === "streaming" && !prev?.firstText ? { firstText: stampNow } : {}),
-      fallback: Boolean(ev?.fallback || attemptCount > 1),
+      fallback: Boolean(ev?.fallback || prev?.fallback || attemptCount > 1),
       tries,
     };
   },
 
-  applyRouteEventsSnapshot(d, cx, opts = {}) {
-    if (this._closed) return false;
-    const { sentGen = this.traceGen, fromPoll = false } = opts;
-    if (sentGen !== this.traceGen) return false;
-    if (!d || typeof d !== "object" || Array.isArray(d)) {
-      throw new Error("Invalid route-events snapshot");
-    }
-    const prevRestricted = this.traceRestricted;
-    const cursorBefore = this._routeEventsCursor;
-    const routesBefore = this.routes.size;
-    const flightsBefore = this.flights.size;
-    const first = !this.loaded;
-    const activeIdSet = new Set();
-    if (Array.isArray(d.active)) {
-      for (const a of d.active) {
-        const aid = typeof a === "object" && a ? a.id : a;
-        const normAid = Number.isFinite(Number(aid)) ? Number(aid) : aid;
-        if (normAid != null && normAid !== "") activeIdSet.add(normAid);
-      }
-    }
-    const toStart = [];
-    let stateChanged = !prevRestricted || d.cursor !== cursorBefore;
-    const rawRoutes = Array.isArray(d.routes) ? d.routes : [];
-    for (const ev of rawRoutes) {
-      const id = Number.isFinite(Number(ev?.id)) ? Number(ev.id) : ev?.id;
-      if (id == null || id === "") continue;
-      const prev = this.routes.get(id);
-      const mapped = this._normalizeRouteEvent(ev, prev, activeIdSet.size ? activeIdSet : null);
-      if (!mapped) continue;
-      if (!mapped.done) activeIdSet.add(mapped.id);
-      const changed = !prev || prev.done !== mapped.done || prev.status !== mapped.status
-        || prev.ms !== mapped.ms || prev.phase !== mapped.phase || (prev.tries?.length || 0) !== (mapped.tries?.length || 0);
-      if (changed) stateChanged = true;
-      this.routes.set(mapped.id, mapped);
-      if (!prev && (!first || !mapped.done)) toStart.push(mapped);
-      if (mapped.done && mapped.status >= 400) {
-        if (first) this.notifiedErrors.add(mapped.id);
-        else if (!prev?.done) this.maybeAlertError(mapped);
-      }
-    }
-    this._routeEventsCursor = d.cursor ?? null;
+  _commitRouteEventsFrame(cx, { toStart, stateChanged, routesBefore, flightsBefore, first, fromPoll, hasActiveHint, rawTotals }) {
     const panelVisible = this.isPanelVisible();
     if (!panelVisible) this.retireHiddenFlights();
-    this.trimRoutes([...activeIdSet]);
+    this.trimRoutes();
     let reqCount = 0, rerouted = 0, errors = 0;
     for (const r of this.routes.values()) {
       reqCount++;
@@ -1108,9 +1196,9 @@ export const gatewayMethods = {
       if (r.done && r.status >= 400) errors++;
     }
     this.totals = {
-      requests: Math.max(Number(d?.totals?.requests) || 0, reqCount),
-      rerouted: Math.max(Number(d?.totals?.rerouted) || 0, rerouted),
-      errors: Math.max(Number(d?.totals?.errors) || 0, errors),
+      requests: Math.max(Number(rawTotals?.requests) || 0, this.totals?.requests || 0, reqCount),
+      rerouted: Math.max(Number(rawTotals?.rerouted) || 0, this.totals?.rerouted || 0, rerouted),
+      errors: Math.max(Number(rawTotals?.errors) || 0, this.totals?.errors || 0, errors),
     };
     this.traceRestricted = true;
     this.loaded = true;
@@ -1144,7 +1232,7 @@ export const gatewayMethods = {
       if (usageP && typeof usageP.catch === "function") usageP.catch(() => {});
     }
     if (fromPoll && panelVisible && !this.demo && !this._concurrencyUnsupported) {
-      let hasActive = activeIdSet.size > 0 || this.flights.size > 0;
+      let hasActive = Boolean(hasActiveHint) || this.flights.size > 0;
       if (!hasActive) {
         for (const r of this.routes.values()) { if (!r.done) { hasActive = true; break; } }
       }
@@ -1158,6 +1246,172 @@ export const gatewayMethods = {
       }
     }
     return true;
+  },
+
+  applyRouteEventsSnapshot(d, cx, opts = {}) {
+    if (this._closed) return false;
+    const { sentGen = this.traceGen, fromPoll = false } = opts;
+    if (sentGen !== this.traceGen) return false;
+    if (!d || typeof d !== "object" || Array.isArray(d)) {
+      throw new Error("Invalid route-events snapshot");
+    }
+    const prevRestricted = this.traceRestricted;
+    const cursorBefore = this._routeEventsCursor || "";
+    const nextCursor = d.cursor != null ? String(d.cursor) : "";
+    const didReset = this._didRouteEventsCursorReset(cursorBefore, nextCursor, d.reset === true);
+    if (didReset) {
+      this._resetRouteEventsState();
+    }
+    const routesBefore = this.routes.size;
+    const flightsBefore = this.flights.size;
+    const first = !this.loaded || didReset;
+    const nowMs = Date.now();
+    const seenIds = new Set();
+    const toStart = [];
+    let stateChanged = !prevRestricted || nextCursor !== cursorBefore || didReset;
+    const rawRoutes = Array.isArray(d.routes) ? d.routes : [];
+    for (const ev of rawRoutes) {
+      const mapped = this._normalizeRouteEvent(ev, this.routes.get(
+        (typeof ev?.id === "number" && Number.isFinite(ev.id)) ? ev.id : String(ev?.id ?? "").trim(),
+      ), nowMs);
+      if (!mapped) continue;
+      seenIds.add(mapped.id);
+      const prev = this.routes.get(mapped.id);
+      const changed = !prev || prev.done !== mapped.done || prev.status !== mapped.status
+        || prev.ms !== mapped.ms || prev.phase !== mapped.phase || (prev.tries?.length || 0) !== (mapped.tries?.length || 0);
+      if (changed) stateChanged = true;
+      this.routes.set(mapped.id, mapped);
+      if (!prev && (!first || !mapped.done)) toStart.push(mapped);
+      if (mapped.done && mapped.status >= 400) {
+        if (first) this.notifiedErrors.add(mapped.id);
+        else if (!prev?.done) this.maybeAlertError(mapped);
+      }
+    }
+    // Upstream /route-events/snapshot lists only active (!r.Done) routes; when
+    // polling snapshot-only, retire vanished active routes into completed history.
+    if (!didReset) {
+      for (const [id, prevRoute] of this.routes) {
+        if (!prevRoute.done && !seenIds.has(id)) {
+          const doneMs = Math.max(prevRoute.ms || 0, elapsedSinceIso(nowMs, prevRoute.time));
+          const finishedTries = (prevRoute.tries || []).map((t, idx, arr) =>
+            idx === arr.length - 1
+              ? { ...t, done: true, status: t.status > 0 ? t.status : 200, ...(doneMs > 0 ? { ms: doneMs } : {}) }
+              : t,
+          );
+          this.routes.set(id, {
+            ...prevRoute,
+            phase: "done",
+            done: true,
+            failed: false,
+            status: prevRoute.status >= 400 ? prevRoute.status : (prevRoute.status > 0 ? prevRoute.status : 200),
+            ms: doneMs,
+            tries: finishedTries,
+          });
+          stateChanged = true;
+        }
+      }
+    }
+    this._routeEventsCursor = nextCursor;
+    const activeHint = (typeof d.active === "number" && d.active > 0)
+      || (Array.isArray(d.active) && d.active.length > 0);
+    return this._commitRouteEventsFrame(cx, {
+      toStart,
+      stateChanged,
+      routesBefore,
+      flightsBefore,
+      first,
+      fromPoll,
+      hasActiveHint: activeHint,
+      rawTotals: d.totals,
+    });
+  },
+
+  applyRouteEventsDelta(d, cx, opts = {}) {
+    if (this._closed) return false;
+    const { sentGen = this.traceGen, fromPoll = false } = opts;
+    if (sentGen !== this.traceGen) return false;
+    if (!d || typeof d !== "object" || Array.isArray(d) || !Array.isArray(d.events)) {
+      throw new Error("Invalid route-events delta");
+    }
+    const cursorBefore = this._routeEventsCursor || "";
+    const nextCursor = d.cursor != null ? String(d.cursor) : cursorBefore;
+    const routesBefore = this.routes.size;
+    const flightsBefore = this.flights.size;
+    const first = !this.loaded;
+    const nowMs = Date.now();
+    const toStart = [];
+    let stateChanged = nextCursor !== cursorBefore;
+    for (const ev of d.events) {
+      const lookupId = (typeof ev?.id === "number" && Number.isFinite(ev.id)) ? ev.id : String(ev?.id ?? "").trim();
+      const prev = this.routes.get(lookupId);
+      const mapped = this._normalizeRouteEvent(ev, prev, nowMs);
+      if (!mapped) continue;
+      const changed = !prev || prev.done !== mapped.done || prev.status !== mapped.status
+        || prev.ms !== mapped.ms || prev.phase !== mapped.phase || (prev.tries?.length || 0) !== (mapped.tries?.length || 0);
+      if (changed) stateChanged = true;
+      this.routes.set(mapped.id, mapped);
+      if (!prev && (!first || !mapped.done)) toStart.push(mapped);
+      if (mapped.done && mapped.status >= 400) {
+        if (first) this.notifiedErrors.add(mapped.id);
+        else if (!prev?.done) this.maybeAlertError(mapped);
+      }
+    }
+    this._routeEventsCursor = nextCursor;
+    return this._commitRouteEventsFrame(cx, {
+      toStart,
+      stateChanged,
+      routesBefore,
+      flightsBefore,
+      first,
+      fromPoll,
+      hasActiveHint: false,
+      rawTotals: d.totals,
+    });
+  },
+
+  async _pollRouteEventsFallback(cx, { startBaseUrl, authArgs, execOpts, startEpoch, sentGen, myPollEpoch = null, fromPoll = false }) {
+    const isStale = () => this._closed
+      || startEpoch !== this.targetEpoch
+      || sentGen !== this.traceGen
+      || (myPollEpoch != null && myPollEpoch !== this.pollEpoch);
+    if (this.traceRestricted && this._routeEventsCursor && !this._routeEventsDeltaUnsupported) {
+      const deltaUrl = `${startBaseUrl}/v1/magpie/route-events?after=${encodeURIComponent(this._routeEventsCursor)}`;
+      const dr = await this.raceWithTimeout(cx, exec(
+        "curl",
+        ["-g", "--proto", "=http,https", "-sS", ...authArgs, "--max-time", "10", "-w", `${CURL_STATUS_MARKER}%{http_code}`, "--", deltaUrl],
+        execOpts,
+      ), 20000, "route events poll");
+      if (myPollEpoch != null && !this._closed && myPollEpoch === this.pollEpoch) this.markPollActivity();
+      if (isStale()) return false;
+      try {
+        const deltaData = parseCurlJsonResponse(dr);
+        const needReseed = !deltaData || typeof deltaData !== "object" || Array.isArray(deltaData)
+          || !Array.isArray(deltaData.events)
+          || this._didRouteEventsCursorReset(this._routeEventsCursor, deltaData.cursor, deltaData.reset === true);
+        if (!needReseed) {
+          return this.applyRouteEventsDelta(deltaData, cx, { sentGen, fromPoll });
+        }
+        this._resetRouteEventsState();
+      } catch (deltaErr) {
+        const dst = Number(/** @type {any} */ (deltaErr)?.httpStatus);
+        if ([404, 405, 501].includes(dst)) {
+          this._routeEventsDeltaUnsupported = true;
+        } else {
+          throw deltaErr;
+        }
+      }
+    }
+    if (isStale()) return false;
+    const snapUrl = `${startBaseUrl}/v1/magpie/route-events/snapshot`;
+    const sr = await this.raceWithTimeout(cx, exec(
+      "curl",
+      ["-g", "--proto", "=http,https", "-sS", ...authArgs, "--max-time", "10", "-w", `${CURL_STATUS_MARKER}%{http_code}`, "--", snapUrl],
+      execOpts,
+    ), 20000, "route snapshot poll");
+    if (myPollEpoch != null && !this._closed && myPollEpoch === this.pollEpoch) this.markPollActivity();
+    if (isStale()) return false;
+    const snapData = parseCurlJsonResponse(sr);
+    return this.applyRouteEventsSnapshot(snapData, cx, { sentGen, fromPoll });
   },
 
   async poll(cx, opts = {}) {
@@ -1207,17 +1461,18 @@ export const gatewayMethods = {
         const startEpoch = this.targetEpoch;
         const startBaseUrl = this.baseUrl;
         const startApiKey = this.remote ? "" : this.gatewayApiKey;
+        const startGwId = this.activeGatewayId;
         const traceExecOpts = this.execOpts(40000);
         const snapExecOpts = this.execOpts(15000);
         try {
           const sentAfter = this.seq;
           sentGen = this.traceGen;
           sentOkSeq = this.traceOkSeq;
-          const maybeAuth = this.prepareCurlAuthArgs(startApiKey);
+          const maybeAuth = this.prepareCurlAuthArgs(startApiKey, startGwId);
           const authArgs = Array.isArray(maybeAuth) ? maybeAuth : await maybeAuth;
           if (this._closed || myPollEpoch !== this.pollEpoch || startEpoch !== this.targetEpoch || sentGen !== this.traceGen) continue;
-          let useSnapshot = Boolean(this.traceRestricted);
-          if (!useSnapshot) {
+          let useRouteEvents = Boolean(this.traceRestricted);
+          if (!useRouteEvents) {
             const url = `${startBaseUrl}/v1/magpie/trace?after=${sentAfter}${this.loaded ? "&wait=1" : ""}`;
             const r = await this.raceWithTimeout(cx, exec(
               "curl",
@@ -1232,25 +1487,23 @@ export const gatewayMethods = {
               this.applyTraceSnapshot(d, cx, { sentAfter, sentGen, fromPoll: true });
             } catch (traceErr) {
               if (Number(/** @type {any} */ (traceErr)?.httpStatus) === 403) {
-                this.traceRestricted = true;
-                useSnapshot = true;
+                useRouteEvents = true;
               } else {
                 throw traceErr;
               }
             }
           }
-          if (useSnapshot) {
-            const snapUrl = `${startBaseUrl}/v1/magpie/route-events/snapshot`;
-            const sr = await this.raceWithTimeout(cx, exec(
-              "curl",
-              ["-g", "--proto", "=http,https", "-sS", ...authArgs, "--max-time", "10", "-w", `${CURL_STATUS_MARKER}%{http_code}`, "--", snapUrl],
-              snapExecOpts,
-            ), 20000, "route snapshot poll");
+          if (useRouteEvents) {
+            await this._pollRouteEventsFallback(cx, {
+              startBaseUrl,
+              authArgs,
+              execOpts: snapExecOpts,
+              startEpoch,
+              sentGen,
+              myPollEpoch,
+              fromPoll: true,
+            });
             if (this._closed || myPollEpoch !== this.pollEpoch) return;
-            this.markPollActivity();
-            if (startEpoch !== this.targetEpoch || sentGen !== this.traceGen) continue;
-            const snapData = parseCurlJsonResponse(sr);
-            this.applyRouteEventsSnapshot(snapData, cx, { sentGen, fromPoll: true });
             await this.sleepWithWaiters(cx, 2500, this._backoffWaiters);
             if (this._closed || myPollEpoch !== this.pollEpoch) return;
             this.markPollActivity();
@@ -1346,6 +1599,7 @@ export const gatewayMethods = {
     const startEpoch = this.targetEpoch;
     const startBaseUrl = this.baseUrl;
     const startApiKey = this.remote ? "" : this.gatewayApiKey;
+    const startGwId = this.activeGatewayId;
     const startExecOpts = this.execOpts(20000);
     this.traceBusy = true;
     try { cx?.notify?.(); } catch (_) {}
@@ -1353,11 +1607,11 @@ export const gatewayMethods = {
       try {
         const sentAfter = this.seq;
         const sentGen = this.traceGen;
-        const maybeAuth = this.prepareCurlAuthArgs(startApiKey);
+        const maybeAuth = this.prepareCurlAuthArgs(startApiKey, startGwId);
         const authArgs = Array.isArray(maybeAuth) ? maybeAuth : await maybeAuth;
         if (this._closed || startEpoch !== this.targetEpoch || sentGen !== this.traceGen) return;
-        let useSnapshot = Boolean(this.traceRestricted);
-        if (!useSnapshot) {
+        let useRouteEvents = Boolean(this.traceRestricted);
+        if (!useRouteEvents) {
           const url = `${startBaseUrl}/v1/magpie/trace?after=${sentAfter}`;
           const r = await this.raceWithTimeout(cx, exec(
             "curl",
@@ -1372,23 +1626,22 @@ export const gatewayMethods = {
             }
           } catch (traceErr) {
             if (Number(/** @type {any} */ (traceErr)?.httpStatus) === 403) {
-              this.traceRestricted = true;
-              useSnapshot = true;
+              useRouteEvents = true;
             } else {
               throw traceErr;
             }
           }
         }
-        if (useSnapshot && !this._closed && startEpoch === this.targetEpoch && sentGen === this.traceGen) {
-          const snapUrl = `${startBaseUrl}/v1/magpie/route-events/snapshot`;
-          const sr = await this.raceWithTimeout(cx, exec(
-            "curl",
-            ["-g", "--proto", "=http,https", "-sS", ...authArgs, "--max-time", "10", "-w", `${CURL_STATUS_MARKER}%{http_code}`, "--", snapUrl],
-            startExecOpts,
-          ), 20000, "refreshAll snapshot");
-          if (this._closed || startEpoch !== this.targetEpoch || sentGen !== this.traceGen) return;
-          const snapData = parseCurlJsonResponse(sr);
-          this.applyRouteEventsSnapshot(snapData, cx, { sentGen, fromPoll: false });
+        if (useRouteEvents && !this._closed && startEpoch === this.targetEpoch && sentGen === this.traceGen) {
+          await this._pollRouteEventsFallback(cx, {
+            startBaseUrl,
+            authArgs,
+            execOpts: startExecOpts,
+            startEpoch,
+            sentGen,
+            myPollEpoch: null,
+            fromPoll: false,
+          });
         }
       } catch (_) { /* keep existing state */ }
       finally {
@@ -2163,8 +2416,12 @@ export const gatewayMethods = {
       let hit = this.gateways.find((g) => g.kind === "url" && g.baseUrl === parsed.baseUrl) || null;
       if (hit) {
         if (customName) hit.name = customName;
-        if (kv.key) hit.apiKey = kv.key;
-        else delete hit.apiKey;
+        if (kv.key) {
+          hit.apiKey = kv.key;
+        } else {
+          delete hit.apiKey;
+          void this.clearCurlAuthFile({ gwId: hit.id });
+        }
         return hit;
       }
       hit = {
@@ -2269,6 +2526,7 @@ export const gatewayMethods = {
     const idx = this.gateways.findIndex((g) => g.id === id && g.id !== "local" && g.kind !== "local");
     if (idx < 0) return false;
     const removedGw = this.gateways[idx];
+    void this.clearCurlAuthFile({ gwId: removedGw.id });
     this._deletedGatewayIds.add(id);
     this._deletedGatewayEndpoints.add(this._gatewayEndpointKey(removedGw));
     const wasActive = this.activeGatewayId === id;
@@ -2612,8 +2870,9 @@ export const gatewayMethods = {
     try {
       const startEpoch = this.targetEpoch;
       const startApiKey = this.remote ? "" : this.gatewayApiKey;
+      const startGwId = this.activeGatewayId;
       const startExecOpts = this.execOpts(timeout);
-      const maybeAuth = this.prepareCurlAuthArgs(startApiKey);
+      const maybeAuth = this.prepareCurlAuthArgs(startApiKey, startGwId);
       const authArgs = Array.isArray(maybeAuth) ? maybeAuth : await maybeAuth;
       if (this._closed || startEpoch !== this.targetEpoch) return null;
       const r = await exec(
@@ -3293,6 +3552,7 @@ export const gatewayMethods = {
   async runWorkbuddyCheckin(cx) {
     if (this._closed || this.demo || this._quotaActionBusy || !this.cliControlState().writable) return false;
     const startEpoch = this.targetEpoch;
+    const actionSeq = (this._cliActionSeq = (this._cliActionSeq || 0) + 1);
     this._quotaActionBusy = "checkin";
     try { cx?.notify?.(); } catch (_) {}
     const redactBody = (s) => redactDiagnosticText(
@@ -3317,15 +3577,17 @@ export const gatewayMethods = {
       notify({ title: "WorkBuddy", level: "error", timeout: 5000, body: err });
       return false;
     } catch (e) {
-      if (!this._closed) {
+      if (!this._closed && this.targetEpoch === startEpoch) {
         const rawErr = String(/** @type {any} */ (e)?.message || e);
         const err = this.masked ? (redactBody(rawErr) || "Check-in failed") : rawErr.slice(0, 140);
         notify({ title: "WorkBuddy", level: "error", timeout: 5000, body: err });
       }
       return false;
     } finally {
-      if (this._quotaActionBusy === "checkin") this._quotaActionBusy = "";
-      if (!this._closed) { try { cx?.notify?.(); } catch (_) {} }
+      if (this._cliActionSeq === actionSeq && this._quotaActionBusy === "checkin") {
+        this._quotaActionBusy = "";
+        if (!this._closed && this.targetEpoch === startEpoch) { try { cx?.notify?.(); } catch (_) {} }
+      }
     }
   },
 
@@ -3334,6 +3596,7 @@ export const gatewayMethods = {
     const prov = String(provider || "").trim().toLowerCase();
     if (!isSafeCliToken(prov) || !isSafeCliToken(target)) return false;
     const startEpoch = this.targetEpoch;
+    const actionSeq = (this._cliActionSeq = (this._cliActionSeq || 0) + 1);
     this._quotaActionBusy = `switch:${prov}`;
     try { cx?.notify?.(); } catch (_) {}
     try {
@@ -3356,9 +3619,19 @@ export const gatewayMethods = {
         : (stripAnsi(r?.stderr || r?.stdout || "Switch failed").trim().split(/\r?\n/).pop() || "Switch failed");
       notify({ title: titleCase(prov), level: "error", timeout: 5000, body: err.slice(0, 140) });
       return false;
+    } catch (e) {
+      if (!this._closed && this.targetEpoch === startEpoch) {
+        const err = this.masked
+          ? "Switch failed"
+          : String(/** @type {any} */ (e)?.message || e).slice(0, 140);
+        notify({ title: titleCase(prov), level: "error", timeout: 5000, body: err });
+      }
+      return false;
     } finally {
-      if (this._quotaActionBusy === `switch:${prov}`) this._quotaActionBusy = "";
-      if (!this._closed) { try { cx?.notify?.(); } catch (_) {} }
+      if (this._cliActionSeq === actionSeq && this._quotaActionBusy === `switch:${prov}`) {
+        this._quotaActionBusy = "";
+        if (!this._closed && this.targetEpoch === startEpoch) { try { cx?.notify?.(); } catch (_) {} }
+      }
     }
   },
 
@@ -3376,10 +3649,11 @@ export const gatewayMethods = {
     const startEpoch = this.targetEpoch;
     const startBaseUrl = parsedBase.baseUrl;
     const startApiKey = this.remote ? "" : this.gatewayApiKey;
+    const startGwId = this.activeGatewayId;
     const startExecOpts = this.execOpts(8000);
     const p = (async () => {
       try {
-        const maybeAuth = this.prepareCurlAuthArgs(startApiKey);
+        const maybeAuth = this.prepareCurlAuthArgs(startApiKey, startGwId);
         const authArgs = Array.isArray(maybeAuth) ? maybeAuth : await maybeAuth;
         if (this._closed || startEpoch !== this.targetEpoch) return null;
         const url = `${startBaseUrl}/v1/magpie/concurrency`;
@@ -3473,6 +3747,7 @@ export const gatewayMethods = {
   async applyProfile(name, cx) {
     if (this._closed || this.demo || this.profileMenuBusy || !isSafeCliToken(name) || !this.cliControlState().writable) return false;
     const startEpoch = this.targetEpoch;
+    const actionSeq = (this._cliActionSeq = (this._cliActionSeq || 0) + 1);
     this.profileMenuBusy = name;
     this.profileMenuError = "";
     try { cx?.notify?.(); } catch (_) {}
@@ -3494,9 +3769,18 @@ export const gatewayMethods = {
         ? `Failed to apply profile${r?.code != null ? ` (exit ${r.code})` : ""}`
         : (stripAnsi(r?.stderr || r?.stdout || "Failed to apply profile").trim().split(/\r?\n/).pop() || "Failed to apply profile");
       return false;
+    } catch (e) {
+      if (!this._closed && this.targetEpoch === startEpoch) {
+        this.profileMenuError = this.masked
+          ? "Failed to apply profile"
+          : String(/** @type {any} */ (e)?.message || e).slice(0, 140);
+      }
+      return false;
     } finally {
-      if (this.profileMenuBusy === name) this.profileMenuBusy = "";
-      if (!this._closed) { try { cx?.notify?.(); } catch (_) {} }
+      if (this._cliActionSeq === actionSeq && this.profileMenuBusy === name) {
+        this.profileMenuBusy = "";
+        if (!this._closed && this.targetEpoch === startEpoch) { try { cx?.notify?.(); } catch (_) {} }
+      }
     }
   },
 };
