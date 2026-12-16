@@ -283,7 +283,7 @@ test("every account of a provider is kept", async () => {
 });
 
 test("folded provider rows read as designed", async () => {
-  const { row } = await panel();
+  const { p, row } = await panel();
   // provider                 what its windows hold                         -> the row
   assert.match(row("quota-prov-hdr-gemini-web"), /71% · 96%/);          // 5h 71, 7d 96
   assert.match(row("quota-prov-hdr-devin"), /Exhausted/);                // 1d 100, 7d 0
@@ -291,7 +291,10 @@ test("folded provider rows read as designed", async () => {
   assert.match(row("quota-prov-hdr-workbuddy"), /(^| )7%/);              // Total credits 7.2
   assert.match(row("quota-prov-hdr-cursor"), /48%/);                     // its Grok meter
   assert.match(row("quota-prov-hdr-stepfun"), /97%/);
-  assert.match(row("quota-prov-hdr-arkapi"), /\$12\.50/);                // a balance
+  assert.match(row("quota-prov-hdr-arkapi"), /Ready/);                   // Masked hides dollar balance
+  assert.doesNotMatch(row("quota-prov-hdr-arkapi"), /\$12\.50/);
+  p.masked = false;
+  assert.match(row("quota-prov-hdr-arkapi"), /\$12\.50/);                // Shown reveals balance
   assert.match(row("quota-prov-hdr-agentrouter-github"), /Error/);
 });
 
@@ -942,6 +945,7 @@ test("pack 1 perf: quotaPanelModel ignores hover/busy/drag/quotasAt churn and in
   }
 
   // Direct test reassignment of p.quotas followed by in-place w.used and a.balance mutations also invalidate.
+  p.masked = false;
   p.quotas = {
     codex: {
       name: "Codex",
@@ -1369,4 +1373,234 @@ test("hardening v0.16.15: malformed resetsAt filtering, multi-user anonymous bal
   find(p.render(m.cx), "quota-header").__node.args.on_click({}, m.cx);
   assert.equal(p.quotaOpen, !openBefore, "future lastDragEndAt after clock step-back does not block header click");
   p.close();
+});
+
+test("P0/P1 quota: aside window exclusion, POST /quotas/refresh {object:list}+?kept=1 & epoch guard, silent/refresh interlock, and RFC3339 history", async () => {
+  const urls = [];
+  let refreshStatus = 403;
+  let refreshEmptyData = false;
+  let triggerEpochSwitchOnRefresh = false;
+  let targetPanel = null;
+  let parkSilentGate = null;
+  const nowMs = Date.now();
+  const isoAt = (offsetMs) => new Date(nowMs + offsetMs).toISOString();
+  const m = await loadMod({
+    exec: async (_bin, args = []) => {
+      const url = args.at(-1) || "";
+      urls.push(url);
+      if (parkSilentGate && !args.includes("POST") && url.endsWith("/v1/magpie/quotas")) {
+        const gate = parkSilentGate;
+        parkSilentGate = null;
+        await gate.promise;
+      }
+      if (url.includes("/v1/magpie/quotas/refresh")) {
+        if (triggerEpochSwitchOnRefresh && targetPanel) {
+          targetPanel.targetEpoch += 1;
+          targetPanel.baseUrl = "https://other-gw.example.com";
+        }
+        if (refreshStatus !== 200) {
+          return { code: 0, stdout: `{"error":"forbidden"}\n__HM_HTTP_STATUS__:${refreshStatus}` };
+        }
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            object: "list",
+            data: refreshEmptyData ? [] : [{
+              provider: "copilot",
+              user: "octo",
+              plan: "pro",
+              windows: [{ name: "Premium requests", used: 100, left: 0, resetsIn: 1800 }],
+            }],
+          }) + "\n__HM_HTTP_STATUS__:200",
+        };
+      }
+      if (url.includes("/v1/magpie/quotas/history")) {
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            data: [
+              {
+                provider: "copilot",
+                user: "octo",
+                lines: [{
+                  name: "Premium requests",
+                  points: [
+                    { at: isoAt(-30 * 60_000), left: 0 },
+                    { at: isoAt(-15 * 60_000), left: 0 },
+                    { at: isoAt(-2 * 60_000), left: 0 },
+                  ],
+                }],
+              },
+              {
+                provider: "copilot",
+                user: "backup",
+                lines: [{
+                  name: "Premium requests",
+                  points: [
+                    { at: isoAt(-29 * 60_000), left: 80 },
+                    { at: isoAt(-14 * 60_000), left: 70 },
+                    { at: isoAt(-1 * 60_000), left: 60 },
+                  ],
+                }],
+              },
+              {
+                provider: "copilot",
+                user: "chat-only",
+                lines: [{
+                  name: "Chat requests",
+                  aside: true,
+                  points: [
+                    { at: isoAt(-29 * 60_000), left: 100 },
+                    { at: isoAt(-14 * 60_000), left: 100 },
+                    { at: isoAt(-1 * 60_000), left: 100 },
+                  ],
+                }],
+              },
+              {
+                provider: "remote-magpie/cursor",
+                user: "rem",
+                lines: [{
+                  name: "Requests",
+                  points: [
+                    { at: isoAt(-25 * 60_000), left: 50 },
+                    { at: isoAt(-5 * 60_000), left: 30 },
+                  ],
+                }],
+              },
+            ],
+          }) + "\n__HM_HTTP_STATUS__:200",
+        };
+      }
+      if (url.includes("/v1/magpie/quotas")) {
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            object: "list",
+            data: [
+              {
+                provider: "copilot",
+                user: "octo",
+                plan: "pro",
+                resets: { count: 2, until: "2026-12-31T00:00:00Z" },
+                until: "2027-01-15T00:00:00Z",
+                renew: "auto",
+                windows: [
+                  { name: "Premium requests", used: 100, left: 0, resetsIn: 1800, display: "300 / 300 req", holds: { cost: 4.5, tokens: 12000, routed: { calls: 9 } } },
+                  { name: "Chat requests", used: 0, left: 100, aside: true, display: "Unlimited" },
+                ],
+              },
+              {
+                provider: "deepseek",
+                kind: "apikey",
+                balance: "$17.00",
+                windows: [],
+              },
+              {
+                provider: "remote-magpie/cursor",
+                user: "rem",
+                kind: "subscription",
+                windows: [{ name: "Requests", used: 70, left: 30 }],
+              },
+            ],
+          }) + "\n__HM_HTTP_STATUS__:200",
+        };
+      }
+      return { code: 0, stdout: "{}\n__HM_HTTP_STATUS__:200" };
+    },
+  });
+
+  const o = m.make({ loaded: true, offline: "", masked: false, quotaOpen: true, configReady: true });
+  targetPanel = o;
+  // 1) 403 on POST /quotas/refresh (read-only Bearer key) falls back to GET /quotas
+  await o.fetchQuotas(m.cx, { refresh: true });
+  assert.ok(urls[0].includes("/v1/magpie/quotas/refresh"), "refresh tries POST /v1/magpie/quotas/refresh first");
+  assert.ok(urls[1].includes("/v1/magpie/quotas"), "falls back to GET /v1/magpie/quotas on 403");
+  assert.equal(o._quotaRefreshUnsupported, true, "remembers unsupported/403 refresh endpoint");
+
+  // 2) 200 on POST /quotas/refresh ({object:"list", data:[...]}) and empty {object:"list", data:[]} both chain GET /quotas?kept=1
+  urls.length = 0;
+  o._quotaRefreshUnsupported = false;
+  refreshStatus = 200;
+  await o.fetchQuotas(m.cx, { refresh: true });
+  assert.ok(urls[0].includes("/v1/magpie/quotas/refresh") && urls[1].includes("/v1/magpie/quotas?kept=1"), "200 POST {object:list} chains GET /quotas?kept=1");
+  assert.ok(o.quotas.deepseek, "apikey account absent from SubscriptionQuota refresh is preserved via ?kept=1");
+  urls.length = 0;
+  refreshEmptyData = true;
+  await o.fetchQuotas(m.cx, { refresh: true });
+  assert.ok(urls[0].includes("/v1/magpie/quotas/refresh") && urls[1].includes("/v1/magpie/quotas?kept=1"), "API-key-only {object:list, data:[]} refresh still chains ?kept=1");
+  refreshEmptyData = false;
+
+  // 2b) Forced refresh waits behind in-flight silent poll, and concurrent silent poll inside 800ms hold never deadlocks quotaBusy
+  urls.length = 0;
+  const silentGate = Promise.withResolvers();
+  parkSilentGate = silentGate;
+  const silentP = o.fetchQuotas(m.cx, { silent: true });
+  const forcedP = o.fetchQuotas(m.cx, { refresh: true });
+  silentGate.resolve();
+  await Promise.all([silentP, forcedP]);
+  assert.ok(urls.some((u) => u.includes("/v1/magpie/quotas/refresh")), "refresh:true waits for silent poll and still runs POST /quotas/refresh");
+
+  let releaseSleep = null;
+  const origSleep = m.cx.sleep;
+  m.cx.sleep = () => new Promise((res) => { releaseSleep = res; });
+  const uiFetchP = o.fetchQuotas(m.cx);
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(o.quotaBusy, true, "UI fetch holds quotaBusy during 800ms window");
+  await o.fetchQuotas(m.cx, { silent: true });
+  assert.ok(typeof releaseSleep === "function", "800ms spinner sleep armed");
+  releaseSleep();
+  await uiFetchP;
+  m.cx.sleep = origSleep;
+  assert.equal(o.quotaBusy, false, "concurrent silent poll never strands quotaBusy=true");
+
+  // 3) Cross-gateway targetEpoch switch mid-POST never issues follow-up GET against new gateway
+  urls.length = 0;
+  refreshStatus = 403;
+  triggerEpochSwitchOnRefresh = true;
+  await o.fetchQuotas(m.cx, { refresh: true });
+  assert.equal(urls.length, 1, "epoch change mid-refresh aborts stale fallback GET");
+  assert.equal(o._quotaRefreshUnsupported, false, "stale refresh error does not mutate new epoch state");
+  triggerEpochSwitchOnRefresh = false;
+  o.baseUrl = "http://127.0.0.1:3425";
+
+  // 4) Pure-aside exhausted account + windowless 401 sibling is NEVER dropped to green Ready
+  const edgeGrouped = o.groupQuotaEntries([
+    { provider: "edge", user: "a", windows: [{ name: "Chat", used: 100, remaining: 0, aside: true }] },
+    { provider: "edge", user: "b", error: "401 Unauthorized", windows: [] },
+  ]);
+  assert.equal(o.tightestQuotaLeft(edgeGrouped.edge), 0, "pure-aside 0% + 401 error sibling stays 0% Exhausted");
+
+  const acct = o.quotas.copilot.accounts[0];
+  assert.equal(acct.left, 0, "aside Chat window at 100% never masks primary Premium exhaustion (0% left)");
+  assert.ok(Date.parse(acct.windows[0].resetsAt) > nowMs, "resetsIn field converts cleanly into valid resetsAt ISO timestamp");
+
+  o.expandedProviders.add("copilot");
+  const tree = o.render(m.cx);
+  assert.ok(find(tree, "quota-acct-meta-copilot-u:octo"), "account metadata line renders when unmasked");
+  assert.ok(find(tree, "quota-resets-copilot-u:octo"), "resets micro-badge renders when unmasked");
+  assert.match(texts(find(tree, "quota-prov-hdr-deepseek")).join(" "), /\$17\.00/, "Shown reveals apikey balance");
+
+  o.quotaOpen = false;
+  o.hoveredQuotaProv = "copilot";
+  const hoverTxt = texts(find(o.render(m.cx), "quota-hover-card")).join(" ");
+  assert.match(hoverTxt, /2 reset|Renews|routed/, "hover card shows resets/renew/holds metadata");
+
+  o.masked = true;
+  o.quotaOpen = true;
+  const maskedTree = o.render(m.cx);
+  assert.equal(find(maskedTree, "quota-resets-copilot-u:octo"), null, "resets badge hides in Masked mode");
+  const maskedDsHdr = texts(find(maskedTree, "quota-prov-hdr-deepseek")).join(" ");
+  assert.doesNotMatch(maskedDsHdr, /\$17\.00/, "Masked hides apikey dollar balance");
+  assert.match(maskedDsHdr, /Ready/, "Masked windowless balance account shows Ready");
+
+  await o.fetchQuotaHistory(m.cx);
+  assert.equal(o.quotaTrendByProv, undefined, "dead quotaTrendByProv state removed");
+  assert.ok(urls.some((u) => u.includes("/v1/magpie/quotas/history")), "fetchQuotaHistory queries /v1/magpie/quotas/history");
+  const hist = o.quotaHistory.get("copilot") || [];
+  assert.ok(hist.length >= 3, `expected >= 3 RFC3339 multi-account history buckets, got ${hist.length}`);
+  assert.ok(hist.slice(0, 3).every((pt) => pt.left >= 60 && pt.left <= 80), "pure-aside 100% history sibling skipped when primary window exists");
+  assert.ok((o.quotaHistory.get("remote-magpie/cursor") || []).length >= 2, "remote-magpie/* history key preserved verbatim");
+  const burn = o.burnRateOf("copilot");
+  assert.ok(burn && burn.pctPerHr > 0, "seeded RFC3339 history feeds burnRateOf directly");
+  o.close();
 });

@@ -206,6 +206,27 @@ test("diagnostic redaction covers Go dial/x509 errors, quoted and JSON credentia
     assert.equal(planTierSpec(plan, true).tier, tier, plan);
   }
   assert.equal(planTierSpec("claude_max", true).label, "Claude Max");
+  const freeSpec = planTierSpec("Free plan", true);
+  assert.deepEqual(
+    { tier: freeSpec.tier, isBasic: freeSpec.isBasic, corner: freeSpec.corner, label: freeSpec.label },
+    { tier: "basic", isBasic: true, corner: "FREE", label: "Free Plan" },
+  );
+  for (const [plan, corner] of [
+    ["Free", "FREE"],
+    ["Free trial", "TRIAL"],
+    ["Go", "GO"],
+    ["Go plan", "GO"],
+    ["Student", "EDU"],
+    ["Hobby", "HOBBY"],
+    ["maximum", ""],
+    ["Custom Long Plan Name", ""],
+    ["1234", ""],
+  ]) {
+    const spec = planTierSpec(plan, true);
+    assert.equal(spec.tier, "basic", plan);
+    assert.equal(spec.isBasic, true, plan);
+    assert.equal(spec.corner, corner, plan);
+  }
 });
 
 test("the demo stage draws, top to bottom", async () => {
@@ -497,7 +518,7 @@ test("the three refresh semantics stay isolated: sync, quota and version never c
   assert.deepEqual(texts(quotaBtn), ["mods/routing/icons/refresh.svg"]);
   assert.equal(quotaBtn.__node.args.tooltip, "Refresh quotas");
   await clickAndRun(quotaBtn);
-  assert.deepEqual(requests, ["/v1/magpie/quotas"]);
+  assert.deepEqual(requests, ["/v1/magpie/quotas/refresh", "/v1/magpie/quotas"]);
   assert.ok(o.quotasAt > 1, "quota refresh updates its timestamp");
   assert.equal(checked, 0, "clicking quota-refresh never triggers a version check");
   const icon = (name) => readFileSync(new URL(`../mods/routing/icons/${name}.svg`, import.meta.url), "utf8");
@@ -766,7 +787,7 @@ test("the demo stage shows the current quota designs", async () => {
   assert.ok(q.includes("Claude 76% · 88% 2 Accounts"), q);
   assert.ok(q.includes("OpenAI Codex 18%"), q);
   assert.ok(q.includes("Cursor Exhausted"), q);
-  assert.ok(q.includes("DeepSeek $48.20"), q);
+  assert.ok(q.includes("DeepSeek Ready") && !q.includes("$48.20"), q);
   assert.ok(q.includes("Google AI Studio Ready"), q);
   assert.ok(!q.includes("Max Plan") && !q.includes("Pro Plan"), q);
 
@@ -2618,6 +2639,7 @@ test("Plan tier & API badges use colored text in neutral boxes and bind to unmas
     tries: [
       { id: "codex-team", name: "ChatGPT", done: true, status: 429, ms: 300 },
       { id: "codex-pro", name: "ChatGPT", done: true, status: 200, ms: 900 },
+      { id: "free-acct", name: "WorkBuddy", done: true, status: 200, ms: 400 },
     ],
   });
   o.expandedRouteId = 901;
@@ -2629,10 +2651,12 @@ test("Plan tier & API badges use colored text in neutral boxes and bind to unmas
   const maskedTree = o.render(m.cx);
   assert.equal(find(maskedTree, "acct-plan-codex-pro"), null);
   assert.equal(find(maskedTree, "acct-plan-kimi"), null);
+  assert.equal(find(maskedTree, "acct-plan-free-acct"), null);
   assert.equal(find(maskedTree, "quota-plan-badge-prov-claude"), null);
   assert.equal(find(maskedTree, "quota-plan-badge-prov-kimi"), null);
   assert.equal(find(maskedTree, "quota-plan-badge-acct-codex-u:a@pro.example"), null);
   assert.equal(find(maskedTree, "detail-try-plan-901-0"), null);
+  assert.equal(find(maskedTree, "detail-try-plan-901-2"), null);
   o.hoveredAcct = "codex-pro";
   o.notifyAll(m.cx);
   assert.equal(find(o.render(m.cx), "acct-hover-plan"), null);
@@ -2643,12 +2667,13 @@ test("Plan tier & API badges use colored text in neutral boxes and bind to unmas
   o.notifyAll(m.cx);
   const tree = o.render(m.cx);
 
-  // Stage corner pips appear on paid/API seats, never on Free plan, keeping neutral gray box + colored ink
+  // Stage corner pips appear on paid/API seats and compact basic tiers (neutral muted box + regular weight)
   const proPip = find(tree, "acct-plan-codex-pro");
   assert.deepEqual(texts(proPip), ["PRO"]);
   assert.equal(proPip.__node.args.text_color, "#434e9e");
   assert.equal(proPip.__node.args.bg, "#f5f6f8");
   assert.equal(proPip.__node.args.border_color, "#d2d6de");
+  assert.ok(proPip.__node.methods.has("font_medium"), "paid corner pip keeps medium weight");
   assert.deepEqual(texts(find(tree, "acct-plan-claude-max")), ["MAX"]);
   assert.equal(find(tree, "acct-plan-claude-max").__node.args.text_color, "#9a5812");
   assert.deepEqual(texts(find(tree, "acct-plan-codex-team")), ["TEAM"]);
@@ -2657,7 +2682,13 @@ test("Plan tier & API badges use colored text in neutral boxes and bind to unmas
   assert.equal(find(tree, "acct-plan-plus-acct").__node.args.text_color, "#1e5f8a");
   assert.deepEqual(texts(find(tree, "acct-plan-kimi")), ["API"]);
   assert.equal(find(tree, "acct-plan-kimi").__node.args.text_color, "#475569");
-  assert.equal(find(tree, "acct-plan-free-acct"), null, "Free plan does not add stage corner pip clutter");
+  const freePip = find(tree, "acct-plan-free-acct");
+  assert.ok(freePip, "Free plan shows a restrained corner pip");
+  assert.deepEqual(texts(freePip), ["FREE"]);
+  assert.equal(freePip.__node.args.text_color, "#525866");
+  assert.equal(freePip.__node.args.bg, "#f8f9fb");
+  assert.equal(freePip.__node.args.border_color, "#e5e7ec");
+  assert.ok(!freePip.__node.methods.has("font_medium"), "basic corner pip stays regular weight");
   assert.deepEqual(texts(find(tree, "acct-pill-codex-pro")), ["ChatGPT", "gpt-6.2-astra"]);
 
   // Quota badges render neutral gray boxes with distinct semantic text ink + API for Kimi
@@ -2673,11 +2704,14 @@ test("Plan tier & API badges use colored text in neutral boxes and bind to unmas
   // Request detail upstream try rows render mini plan badges
   const try0Badge = find(tree, "detail-try-plan-901-0");
   const try1Badge = find(tree, "detail-try-plan-901-1");
-  assert.ok(try0Badge && try1Badge, "detail try rows render plan badges");
+  const try2Badge = find(tree, "detail-try-plan-901-2");
+  assert.ok(try0Badge && try1Badge && try2Badge, "detail try rows render plan badges");
   assert.deepEqual(texts(try0Badge), ["Team"]);
   assert.equal(try0Badge.__node.args.text_color, "#1b6b63");
   assert.deepEqual(texts(try1Badge), ["Pro"]);
   assert.equal(try1Badge.__node.args.text_color, "#434e9e");
+  assert.deepEqual(texts(try2Badge), ["Free Plan"]);
+  assert.equal(try2Badge.__node.args.text_color, "#525866");
 
   // Stage hover card shows styled #acct-hover-plan when unmasked
   o.hoveredAcct = "codex-pro";
@@ -2698,12 +2732,25 @@ test("Plan tier & API badges use colored text in neutral boxes and bind to unmas
     { key: "codex-pro", name: "ChatGPT", provider: "codex", plan: "pro", model: "gpt-6.2" },
     { key: "claude-max", name: "Claude", provider: "claude", plan: "Max 20x", model: "opus" },
     { key: "kimi", name: "Kimi Code", provider: "kimi", kind: "provider", plan: "", model: "k3.1-pro" },
+    { key: "free-acct", name: "WorkBuddy", provider: "workbuddy", plan: "Free plan", model: "wb-1" },
+    { key: "go-acct", name: "CommandCode", provider: "commandcode", plan: "Go", model: "cc-1" },
+    { key: "long-basic", name: "Custom", provider: "custom", plan: "Custom Long Plan Name", model: "c-1" },
   ];
   oDark.notifyAll(mDark.cx);
   const darkTree = oDark.render(mDark.cx);
   assert.equal(find(darkTree, "acct-plan-codex-pro").__node.args.text_color, "#9da8f2");
   assert.equal(find(darkTree, "acct-plan-claude-max").__node.args.text_color, "#e2a84b");
   assert.equal(find(darkTree, "acct-plan-kimi").__node.args.text_color, "#cbd5e1");
+  const darkFreePip = find(darkTree, "acct-plan-free-acct");
+  assert.ok(darkFreePip, "dark theme renders restrained FREE corner pip");
+  assert.deepEqual(texts(darkFreePip), ["FREE"]);
+  assert.equal(darkFreePip.__node.args.text_color, "#9ca3af");
+  assert.equal(darkFreePip.__node.args.bg, "#1b1e25");
+  assert.equal(darkFreePip.__node.args.border_color, "#282c35");
+  assert.ok(!darkFreePip.__node.methods.has("font_medium"), "dark basic corner pip stays regular weight");
+  assert.deepEqual(texts(find(darkTree, "acct-plan-go-acct")), ["GO"]);
+  assert.equal(find(darkTree, "acct-plan-go-acct").__node.args.text_color, "#9ca3af");
+  assert.equal(find(darkTree, "acct-plan-long-basic"), null, "verbose unknown basic plan omits corner pip");
 
 });
 
@@ -3640,5 +3687,668 @@ test("hardening v0.16.15: escaped JSON/header/query/DB-URL redaction, model-pref
   const menuTxt = texts(find(tree, "agent-menu-popover")).join(" ");
   assert.doesNotMatch(`${pillTip} ${notesTxt} ${menuTxt}`, /mybox/);
   assert.match(menuTxt, /\[redacted-host\]/);
+});
+
+test("P0 requests: computeTimingPhases ignores reasoning token counts, usage[] populates in/reason, and failed routes show error/routing/folder/candidates with Masked redaction", async () => {
+  const m = await loadMod({ home: ROOT });
+  const phases = m.exports.computeTimingPhases({ done: true, ms: 1200, ttft: 300, reasoning: 450 });
+  assert.equal(phases.some((p) => p.label === "Think"), false, "r.reasoning token count never fakes Think duration without firstReasoning");
+  const phasesWithTs = m.exports.computeTimingPhases({ done: true, ms: 1200, ttft: 300, firstReasoning: 500, firstText: 900 });
+  const thinkPhase = phasesWithTs.find((p) => p.label === "Think");
+  assert.equal(thinkPhase?.ms, 400, "firstReasoning..firstText measures real Think time");
+
+  const totals = m.exports.routeUsageTotals({
+    usage: [
+      { in: 1200, out: 150, reasoning: 80, cache_read: 400 },
+      { in: 300, out: 50, reasoning: 20, cache_write: 100 },
+    ],
+  });
+  assert.deepEqual(totals, { input: 1500, output: 200, reasoning: 100, cacheRead: 400, cacheWrite: 100 });
+
+  const o = m.make({ loaded: true, offline: "", masked: false, baseUrl: "http://127.0.0.1:3425" });
+  o.gatewayApiKey = ("s" + "k-secret-token-999");
+  const r = {
+    id: 901,
+    agent: "codex",
+    model: "openai/gpt-5",
+    provider: "openai",
+    done: true,
+    status: 502,
+    error: "upstream Bearer " + "sk" + "-secret-token-999 rejected at /Users/alice/secret",
+    folder: "/Users/alice/projects/my-app",
+    group: { ref: "prod", routing: "round-robin" },
+    order: [
+      { provider: "openai", alias: "Primary", plan: "pro" },
+      { provider: "openai", user: "backup@example.com", plan: "team" },
+    ],
+    usage: [{ in: 2400, out: 120, reasoning: 320 }],
+    tries: [{ id: "openai", model: "openai/gpt-5", status: 502, fail: "bad_gateway", error: "502 bad gateway" }],
+  };
+  o.routes.set(r.id, r);
+  o.expandedRouteId = r.id;
+  o.recompute();
+
+  const tree = o.render(m.cx);
+  const allTxt = texts(tree).join(" | ");
+  assert.match(allTxt, /in 2k/, "usage[] in tokens render");
+  assert.match(allTxt, /reason 320/, "usage[] reasoning tokens render");
+  assert.ok(find(tree, `detail-error-${r.id}`), "error box renders for failed route");
+  assert.ok(find(tree, `detail-routing-${r.id}`), "routing strategy tag renders");
+  assert.ok(find(tree, `detail-folder-${r.id}`), "unmasked detail shows folder tag");
+  assert.ok(find(tree, `detail-order-${r.id}`), "routing candidates render");
+
+  // Copy line contains Error text in unmasked mode
+  const detailTree = find(tree, `req-detail-${r.id}`);
+  const copyBtn = find(detailTree, `detail-copy-${r.id}`);
+  assert.ok(copyBtn, "copy button exists");
+  copyBtn.__node.args.on_click({ stop_propagation() {} }, m.cx);
+  assert.match(String(m.cx.clipboard || ""), /Error:/, "copied detail includes Error line");
+
+  // Filter by folder tag then switch to Masked mode
+  find(tree, `detail-folder-${r.id}`).__node.args.on_click({ stop_propagation() {} }, m.cx);
+  assert.equal(o.selectedTag, "folder:/users/alice/projects/my-app");
+  o.masked = true;
+  const folderChipTxt = texts(find(o.render(m.cx), "requests-filters")).join(" ");
+  assert.doesNotMatch(folderChipTxt, /my-app/, "Masked folder filter chip does not leak project name");
+  assert.match(folderChipTxt, /\bfolder\b/, "Masked folder filter chip degrades to generic label");
+  o.selectedTag = null;
+  const maskedTree = o.render(m.cx);
+  assert.equal(find(maskedTree, `detail-folder-${r.id}`), null, "folder tag hides under Masked");
+  const maskedErrText = texts(find(maskedTree, `detail-error-${r.id}`)).join(" ");
+  assert.doesNotMatch(maskedErrText, new RegExp("s" + "k-secret-token-999|/Users/alice"), "Masked redacts API key and home path in detail error");
+  o.close();
+});
+
+test("P1/P3 usage popover: footer toggle, period/tab switch, rate stripping, Masked close, and 5m historical cooldown", async () => {
+  const requested = [];
+  let fakeNow = 1700000000000;
+  const RealNow = Date.now;
+  Date.now = () => fakeNow;
+  const m = await loadMod({
+    exec: async (_bin, args = []) => {
+      const url = args.at(-1) || "";
+      requested.push(url);
+      const u = new URL(url);
+      const period = u.searchParams.get("period") || "today";
+      return {
+        code: 0,
+        stdout: JSON.stringify({
+          period,
+          calls: period === "7d" ? 420 : 12,
+          input: 10000,
+          output: 2000,
+          cache_read: 3000,
+          cache_write: 500,
+          cost: period === "7d" ? 12.5 : 0.45,
+          reasoning: 600,
+          errors: 2,
+          retried: 1,
+          canceled: 0,
+          timed: 10,
+          ttft_ms: 4200,
+          decode_ms: 8000,
+          decode_out: 400,
+          rates: [1, 2, 3, 4],
+          series: [
+            { label: "09:00", calls: 4, tokens: 5000, cost: 0.15, errors: 0 },
+            { label: "10:00", calls: 8, tokens: 10500, cost: 0.30, errors: 1 },
+          ],
+          by_model: [{ id: "gpt-5", model: "openai/gpt-5", provider: "openai", calls: 12, input: 10000, output: 2000, cost: 0.45 }],
+          by_agent: [{ id: "codex", calls: 12, input: 10000, output: 2000, cost: 0.45 }],
+          by_account: [
+            { id: "work", name: "work@example.com", provider: "codex", calls: 8, input: 8000, output: 1500, cost: 0.35 },
+            { id: "ds-key", name: "", provider: "deepseek", calls: 4, input: 2000, output: 500, cost: 0.10 },
+          ],
+          providerKeys: [
+            { id: "codex#", provider: "codex", providerKeyId: "", providerKeyName: "", requests: 8, tokens: 9500, cost: 0.35 },
+            { provider: "openrouter", providerKeyId: "pk-or", providerKeyName: "OR Key", requests: 5, tokens: 3000, cost: 0.20 },
+            { provider: "anthropic", providerKeyId: "a1b2c3d4e5", providerKeyName: "", requests: 3, tokens: 1200, cost: 0.08 },
+            { provider: "groq", providerKeyId: "1111111111", requests: 2, tokens: 800, cost: 0.04 },
+            { provider: "groq", providerKeyId: "2222222222", providerKeyName: "", requests: 1, tokens: 400, cost: 0.02 },
+          ],
+        }) + "\n__HM_HTTP_STATUS__:200",
+      };
+    },
+  });
+  try {
+    const o = m.make({ loaded: true, offline: "", masked: false, configReady: true });
+    const usageRes = await o.fetchTodayUsage(m.cx);
+    assert.ok(usageRes);
+    assert.deepEqual(
+      Object.keys(o.todayUsage).sort(),
+      ["cacheRead", "cacheWrite", "calls", "cost", "dayKey", "fetchedAt", "input", "output", "totalTokens"],
+      "todayUsage keeps exact 9-key shape",
+    );
+    assert.equal(o.usageDetailByPeriod.today.rates, undefined, "bulky rates histogram is dropped");
+    assert.equal(
+      o.usageDetailByPeriod.today.accounts.filter((r) => r.provider === "codex").length,
+      1,
+      "unattributed codex# shadow bucket is skipped when codex exists in by_account",
+    );
+
+    // Click #footer-usage-tokens -> opens #usage-popover
+    const tree1 = o.render(m.cx);
+    find(tree1, "footer-usage-tokens").__node.args.on_click({}, { ...m.cx, stop_propagation() {} });
+    assert.equal(o.usagePopoverOpen, true, "clicking footer-usage-tokens opens usage popover");
+
+    const pop1 = find(o.render(m.cx), "usage-popover");
+    assert.ok(pop1, "usage-popover renders when open and unmasked");
+    assert.ok(find(pop1, "usage-popover-summary"), "summary card renders");
+    assert.ok(find(pop1, "usage-popover-series"), "mini series chart renders");
+
+    // Switch tab to Agents then Accounts (unnamed API-key account shows single provider label)
+    find(pop1, "usage-tab-agents").__node.args.on_click({}, { ...m.cx, stop_propagation() {} });
+    assert.equal(o.usagePopoverTab, "agents");
+    assert.ok(find(o.render(m.cx), "usage-row-agents-0"), "agent breakdown row renders");
+    find(o.render(m.cx), "usage-tab-accounts").__node.args.on_click({}, { ...m.cx, stop_propagation() {} });
+    assert.equal(o.usagePopoverTab, "accounts");
+    const renderedAccounts = o.render(m.cx);
+    const acctRow1Txt = texts(find(renderedAccounts, "usage-row-accounts-1")).join(" ");
+    assert.match(acctRow1Txt, /OR Key/i, "providerKeys merge into usage Accounts tab");
+    const acctRow2Txt = texts(find(renderedAccounts, "usage-row-accounts-2")).join(" ");
+    assert.match(acctRow2Txt, /deepseek/i);
+    assert.doesNotMatch(acctRow2Txt, /deepseek.*deepseek|unknown/i, "unnamed API-key row shows clean provider title once");
+    const acctRow3Txt = texts(find(renderedAccounts, "usage-row-accounts-3")).join(" ");
+    assert.match(acctRow3Txt, /anthropic/i);
+    assert.doesNotMatch(acctRow3Txt, /a1b2c3d4e5/i, "single unnamed providerKey hides 10-char hash fingerprint");
+    const acctRow4Txt = texts(find(renderedAccounts, "usage-row-accounts-4")).join(" ");
+    const acctRow5Txt = texts(find(renderedAccounts, "usage-row-accounts-5")).join(" ");
+    assert.match(`${acctRow4Txt} ${acctRow5Txt}`, /1111111111.*2222222222/, "multiple unnamed keys for same provider retain providerKeyId to distinguish rows");
+
+    // Switch period to 7d inside popover
+    find(o.render(m.cx), "usage-pop-period-7d").__node.args.on_click({}, { ...m.cx, stop_propagation() {} });
+    for (const fn of m.cx.spawns.splice(0)) await fn(m.cx);
+    await o.usageInFlight;
+    assert.equal(o.usagePeriod, "7d");
+    assert.ok(requested.some((u) => u.includes("period=7d")));
+
+    // Non-forced 7d refetch within 5m cooldown is skipped (P3)
+    const countBefore = requested.length;
+    fakeNow += 60 * 1000;
+    o.usageLastAttemptAt = 0;
+    assert.equal(o.fetchUsage(m.cx, "7d"), null, "7d skips non-forced refetch inside 5m cooldown");
+    assert.equal(requested.length, countBefore);
+
+    // Toggle Masked -> popover must hide and state closes cleanly
+    await o.toggleMasked(m.cx);
+    assert.equal(o.usagePopoverOpen, false, "toggleMasked closes usage popover");
+    assert.equal(find(o.render(m.cx), "usage-popover"), null, "usage popover never renders when masked");
+    o.close();
+  } finally {
+    Date.now = RealNow;
+  }
+});
+
+test("P1/P2 controls: gateway Bearer auth (-K file & HTTPS), agent search & model tier CLI, profiles popover, and concurrency", async () => {
+  const execCalls = [];
+  let liveModelTier = "fast";
+  let concActivePayload = [{ id: "r1" }, { id: "r2" }];
+  const m = await loadMod({
+    exec: async (bin, args = []) => {
+      execCalls.push([bin, ...args]);
+      const joined = args.join(" ");
+      if (joined.includes("/v1/models")) {
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            data: [
+              { id: "openai/gpt-5", supported_reasoning_levels: ["low", "medium", "high"], service_tiers: [{ id: "priority", description: "Fast" }, { id: "ultrafast", description: "Ultra" }] },
+              { id: "openai/gpt-4.1", service_tiers: ["priority"] },
+            ],
+          }),
+        };
+      }
+      if (joined.includes("/v1/magpie/agent-models")) {
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            agents: { codex: { model: "openai/gpt-5", effort: "high" } },
+          }),
+        };
+      }
+      if (joined.includes("/v1/magpie/concurrency")) {
+        return {
+          code: 0,
+          stdout: JSON.stringify({ active: concActivePayload, waiting: 1, tools: 3 }) + "\n__HM_HTTP_STATUS__:200",
+        };
+      }
+      if (joined.includes("'profiles'") || joined === "profiles") {
+        return { code: 0, stdout: "✓ work  codex:pro, claude:team\n  personal  codex:free\n  bad;name  unsafe\n" };
+      }
+      if (joined.includes("'use'") || joined.startsWith("use ")) {
+        return { code: 0, stdout: "switched\n" };
+      }
+      if ((joined.includes("'model'") && joined.includes("'tier'")) || joined.includes("model tier ")) {
+        if (joined.includes("ultrafast")) {
+          liveModelTier = "ultrafast";
+          return { code: 0, stdout: "openai/gpt-5: ultrafast\n" };
+        }
+        if (joined.includes("'usual'") || /\busual\b/.test(joined)) {
+          liveModelTier = "usual";
+          return { code: 0, stdout: "openai/gpt-5: usual\n" };
+        }
+        return { code: 0, stdout: `openai/gpt-5: ${liveModelTier}\n` };
+      }
+      if (joined.includes("'models'") || joined.startsWith("models ")) {
+        return {
+          code: 0,
+          stdout: [
+            "  openai/gpt-5  GPT-5  low/medium/high",
+            "  openai/gpt-4.1  GPT-4.1",
+            "  openai/gpt-4.1-mini  GPT-4.1 Mini",
+            "  openai/o3  o3  low/medium/high",
+            "  openai/o4-mini  o4 Mini",
+            "  anthropic/claude-sonnet-4  Claude Sonnet 4",
+            "  anthropic/claude-opus-4  Claude Opus 4",
+          ].join("\n"),
+        };
+      }
+      if (joined.includes("'codex'")) {
+        return { code: 0, stdout: "  Codex  openai/gpt-5  · effort high\n" };
+      }
+      if (joined.includes("/v1/magpie/trace")) {
+        return { code: 0, stdout: JSON.stringify({ object: "trace", serves: "app", seq: 1, totals: { requests: 0 }, routes: [] }) + "\n__HM_HTTP_STATUS__:200" };
+      }
+      return { code: 0, stdout: "{}\n__HM_HTTP_STATUS__:200" };
+    },
+  });
+
+  // normalizeGatewayApiKey & parseMagpieProfiles (upstream ✓ / no profiles yet)
+  const sampleTok = "tok-123";
+  assert.equal(m.exports.normalizeGatewayApiKey(`  Bearer ${sampleTok} `).key, sampleTok);
+  assert.equal(m.exports.normalizeGatewayApiKey(`  ${sampleTok} `).key, sampleTok);
+  assert.equal(m.exports.normalizeGatewayApiKey("bad\nkey").ok, false);
+  assert.equal(m.exports.normalizeGatewayApiKey("non-ascii-密钥").ok, false);
+  assert.equal(m.exports.normalizeGatewayApiKey("x".repeat(513)).ok, false);
+  assert.deepEqual(m.exports.parseMagpieProfiles("no profiles yet · magpie save work\n"), []);
+  const parsedProfs = m.exports.parseMagpieProfiles("\x1b[32m✓\x1b[0m work  codex:pro\n  play  claude:free");
+  assert.deepEqual(parsedProfs, [
+    { name: "work", active: true, summary: "codex:pro" },
+    { name: "play", active: false, summary: "claude:free" },
+  ]);
+
+  const o = m.make({ loaded: true, offline: "", masked: false, configReady: true, baseUrl: "http://127.0.0.1:3425" });
+  // Profiles menu: unsafe profile token disabled, Masked hides profile names
+  o.openProfileMenu(m.cx);
+  await m.cx.spawns.pop()(m.cx);
+  const profPop = find(o.render(m.cx), "profile-menu-popover");
+  assert.ok(profPop, "profile-menu-popover renders");
+  const unsafeRow = find(profPop, "pick-profile-bad;name");
+  assert.ok(unsafeRow && !unsafeRow.__node.args.on_click, "unsafe profile name row is disabled without on_click");
+  o.masked = true;
+  const maskedProfTxt = texts(find(o.render(m.cx), "profile-menu-popover")).join(" ");
+  assert.doesNotMatch(maskedProfTxt, /\bwork\b|\bpersonal\b/, "Masked hides raw profile names");
+  assert.match(maskedProfTxt, /Profile 1/, "Masked renders generic Profile N labels");
+  o.masked = false;
+  await o.applyProfile("personal", m.cx);
+  assert.ok(execCalls.some((c) => { const s = c.join(" "); return s.includes("'use' 'personal'") || s.includes("use personal"); }));
+  o.closeMenus(m.cx);
+
+  // Agent menu search + real `magpie model tier` query & update
+  await o.openAgentMenu("codex", 0, m.cx);
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(o.agentMenu.currentFast, "on", "openAgentMenu syncs live `fast` tier from `magpie model tier`");
+  const agentPop = find(o.render(m.cx), "agent-menu-popover");
+  assert.ok(find(agentPop, "agent-fast-row"), "Model Speed row renders when service_tiers present");
+  assert.ok(texts(find(agentPop, "agent-fast-row")).join(" ").includes("Model Speed"));
+  assert.ok(find(agentPop, "agent-model-search"), "model search renders when > 6 models");
+  o._agentSearchQuery = "claude-opus";
+  const filteredTexts = texts(find(o.render(m.cx), "agent-menu-popover")).join(" ");
+  assert.match(filteredTexts, /claude-opus-4/);
+  assert.doesNotMatch(filteredTexts, /gpt-4\.1-mini/);
+  await o.setAgentFast("codex", "openai/gpt-5", "ultra", m.cx);
+  assert.ok(execCalls.some((c) => {
+    const s = c.join(" ");
+    return (s.includes("'model'") && s.includes("'tier'") && s.includes("'openai/gpt-5'") && s.includes("'ultrafast'"))
+      || s.includes("model tier openai/gpt-5 ultrafast");
+  }), "setAgentFast invokes `magpie model tier <provider/model> ultrafast`");
+  o.closeMenus(m.cx);
+  await o.openAgentMenu("codex", 0, m.cx);
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(o.agentMenu.currentFast, "ultra", "reopening menu preserves live ultrafast tier");
+  o.closeMenus(m.cx);
+
+  // Concurrency endpoint array `active` + force refresh when dropping to 0
+  const conc1 = await o.fetchConcurrency(m.cx);
+  assert.equal(conc1.active, 2, "fetchConcurrency counts array `active` entries");
+  assert.ok(find(o.render(m.cx), "req-concurrency-chip"), "concurrency chip renders when waiting/tools > 0");
+  o.masked = true;
+  assert.equal(find(o.render(m.cx), "req-concurrency-chip"), null, "concurrency chip hides under Masked");
+  o.masked = false;
+  concActivePayload = [];
+  const conc2 = await o.fetchConcurrency(m.cx, { force: true });
+  assert.equal(conc2.active, 0, "force fetchConcurrency bypasses 10s throttle on active drop-to-zero");
+
+  // Gateway Bearer auth via `-K .gw-auth.curl`, masked input, remote HTTPS enforcement & empty-key clear
+  o.gatewayApiKey = "tok-auth-42";
+  const authArgs = await o.prepareCurlAuthArgs();
+  assert.equal(authArgs[0], "-K", "curl auth uses -K config file instead of -H argv");
+  assert.ok(!authArgs.join(" ").includes("tok-auth-42"), "Bearer token never appears in curl argv");
+  o.toggleGatewayMenu(m.cx);
+  o.openAddGatewayForm(m.cx);
+  o.setAddGatewayMode("url", m.cx);
+  assert.ok(find(o.render(m.cx), "gw-apikey-input-wrap"), "Direct URL mode shows API key input");
+  o._gwUrlInput.set_value("http://10.0.0.9:3425");
+  o._gwApiKeyInput.set_value("tok-remote-99");
+  o._gwNameInput.set_value("Lab");
+  await o.submitAddGateway(m.cx);
+  assert.match(o.addGatewayError, /https:\/\//i, "remote http:// with Bearer key is rejected");
+  o._gwUrlInput.set_value("https://10.0.0.9:3425");
+  await o.submitAddGateway(m.cx);
+  assert.equal(o.addGatewayError, "");
+  assert.equal(o.gatewayApiKey, "tok-remote-99", "HTTPS remote gateway adopts submitted apiKey");
+  const backupRaw = String(m.store.getItem("routing.gateways") || "");
+  assert.ok(backupRaw.includes("10.0.0.9") && !backupRaw.includes("tok-remote-99"), "localStorage gateway backup strips plaintext apiKey");
+  o.gatewayServes = "app";
+  o.toggleGatewayMenu(m.cx);
+  const gwListTree = find(o.render(m.cx), "gateway-menu-list");
+  assert.ok(find(gwListTree, "gateway-key-badge-url-10.0.0.9-3425") || texts(gwListTree).some((s) => /key/i.test(s)), "gateway list shows KEY badge");
+  assert.ok(texts(gwListTree).some((s) => s.includes("app")), "active gateway item displays serves mode");
+  // Re-submitting same URL with empty key clears saved apiKey
+  o.openAddGatewayForm(m.cx);
+  o.setAddGatewayMode("url", m.cx);
+  o._gwUrlInput.set_value("https://10.0.0.9:3425");
+  o._gwApiKeyInput.set_value("");
+  o._gwNameInput.set_value("Lab");
+  await o.submitAddGateway(m.cx);
+  assert.equal(o.gatewayApiKey, "", "empty API key submission deletes existing key on same URL");
+  o.close();
+});
+
+test("trace 403 snapshot-only route-events, Base-36 IDs, HH:MM:SS, per-gw .gw-auth & in-flight close wipe, Masked privacy, and ms/epoch guards", async () => {
+  let wbExit = 0;
+  let wbThrow = false;
+  let snapStatus = 200;
+  let snapPayload = {
+    cursor: "1700000000:5",
+    active: 3,
+    routes: [
+      {
+        id: "a",
+        time: "14:20:00",
+        agent: "codex",
+        provider: "openai",
+        model: "openai/gpt-5",
+        attempt: 1,
+        phase: "responding",
+        status: 200,
+      },
+      {
+        id: "10",
+        time: "14:20:03",
+        agent: "codex",
+        provider: "openai",
+        model: "openai/gpt-5",
+        attempt: 1,
+        phase: "attempt_done",
+        failed: true,
+        status: 502,
+      },
+      {
+        id: "1a",
+        time: "14:20:04",
+        agent: "codex",
+        provider: "anthropic",
+        model: "anthropic/claude-sonnet-4",
+        attempt: 1,
+        phase: "responding",
+        status: 200,
+      },
+    ],
+  };
+  const seenUrls = [];
+  const m = await loadMod({
+    exec: async (_bin, args = []) => {
+      const joined = args.join(" ");
+      const lastArg = args.at(-1) || "";
+      if (lastArg.startsWith("http")) seenUrls.push(lastArg);
+      if (joined.includes("/v1/magpie/trace")) {
+        return { code: 0, stdout: '{"error":"gateway_key_read_only"}\n__HM_HTTP_STATUS__:403' };
+      }
+      if (joined.includes("/v1/magpie/route-events?after=")) {
+        throw new Error("unexpected one-shot curl to infinite SSE /v1/magpie/route-events?after=");
+      }
+      if (joined.includes("/v1/magpie/route-events/snapshot")) {
+        if (snapStatus !== 200) {
+          return { code: 0, stdout: `{"error":"forbidden"}\n__HM_HTTP_STATUS__:${snapStatus}` };
+        }
+        return { code: 0, stdout: JSON.stringify(snapPayload) + "\n__HM_HTTP_STATUS__:200" };
+      }
+      if (joined.includes("checkin")) {
+        if (wbThrow) throw new Error("bridge disconnected");
+        return wbExit === 0
+          ? { code: 0, stdout: "Checked in user alice@corp.internal (+100 credits)\n" }
+          : { code: 1, stderr: "Failed at internal-gw.corp:8443 with tok-10.0.0.5-tail\n" };
+      }
+      return { code: 0, stdout: "{}\n__HM_HTTP_STATUS__:200" };
+    },
+  });
+
+  // extraRedact priority before IP split + bare hostname:port (including underscore & alphanumeric TLD)
+  const customTok = "tok-10.0.0.5-tail";
+  const redacted = m.exports.redactDiagnosticText(`auth ${customTok} via api_v2.corp2:8443 and 127.0.0.1:3425`, [], customTok);
+  assert.doesNotMatch(redacted, /10\.0\.0\.5|-tail|api_v2\.corp2/, "extraRedact runs before IP regex and redacts api_v2.corp2:8443");
+  assert.match(redacted, /\[redacted-host\]:8443/, "underscore/alphanumeric host:port redacts to [redacted-host]:port");
+  assert.match(redacted, /127\.0\.0\.1:3425/, "loopback IPv4:port preserved");
+
+  // fmtMsValue & computeTimingPhases numeric bounds + HH:MM:SS timestamp normalization
+  assert.equal(m.exports.fmtMsValue(""), "—");
+  assert.equal(m.exports.fmtMsValue("   "), "—");
+  assert.equal(m.exports.fmtMsValue(true), "—");
+  assert.equal(m.exports.fmtMsValue(-1), "—");
+  assert.equal(m.exports.fmtMsValue(Infinity), "—");
+  assert.deepEqual(m.exports.computeTimingPhases({ done: true, ms: Infinity, ttft: 100 }), []);
+  assert.deepEqual(m.exports.computeTimingPhases({ done: true, ms: 500, ttft: -1 }), []);
+  assert.equal(m.exports.fmtRouteTime("14:20:00"), "14:20:00", "HH:MM:SS formats cleanly without NaN");
+  const refNow = new Date();
+  refNow.setHours(14, 20, 5, 0);
+  assert.ok(m.exports.elapsedSinceIso(refNow.getTime(), "14:20:00") >= 5000, "elapsedSinceIso computes non-zero elapsed from HH:MM:SS");
+
+  // planTierSpec ordering & placeholder nulling
+  assert.equal(m.exports.planTierSpec("Pay-as-you-go")?.tier, "api", "Pay-as-you-go classifies as API before go");
+  assert.equal(m.exports.planTierSpec("Scale")?.corner, "SCALE");
+  assert.equal(m.exports.planTierSpec("VIP")?.corner, "VIP");
+  assert.equal(m.exports.planTierSpec("none"), null);
+  assert.equal(m.exports.planTierSpec("oauth"), null);
+  assert.equal(m.exports.planTierSpec("Custom Workspace")?.isBasic, true);
+
+  // computeTimingPhases pure-reasoning turn + numeric timestamps + routeUsageTotals max
+  const phases = m.exports.computeTimingPhases({
+    done: true,
+    ms: 2000,
+    time: 1700000000000,
+    firstReasoning: 1700000000200,
+    doneAt: 1700000001800,
+    reasoning: 300,
+    ttft: 200,
+  });
+  const thinkPhase = phases.find((p) => p.label === "Think");
+  const streamPhase = phases.find((p) => p.label === "Stream");
+  assert.ok(thinkPhase?.ms === 1600 && streamPhase?.ms === 200, "pure-reasoning turn computes Think and Stream phases from numeric timestamps");
+  const uMax = m.exports.routeUsageTotals({
+    in: 500,
+    out: 100,
+    usage: [{ in: 200, out: 40 }],
+  });
+  assert.equal(uMax.input, 500, "routeUsageTotals takes max of top-level vs incomplete usage[] sum");
+
+  // If BOTH /trace and /route-events/snapshot return 403, traceRestricted stays false
+  snapStatus = 403;
+  const oDenied = m.make({ loaded: false, offline: "", masked: true, configReady: true, baseUrl: "https://gw.example.com", gatewayApiKey: customTok });
+  await oDenied.refreshAll(m.cx);
+  assert.equal(oDenied.traceRestricted, false, "traceRestricted stays false when snapshot also returns 403");
+  assert.equal(find(oDenied.render(m.cx), "trace-restricted-note"), null);
+  oDenied.close();
+  snapStatus = 200;
+
+  // 1) Frame 1 (/trace 403 -> /route-events/snapshot 200): Base-36 "a", "10" (attempt_done), "1a" stay in-flight
+  m.notes.length = 0;
+  const o = m.make({
+    loaded: false,
+    offline: "",
+    masked: true,
+    configReady: true,
+    activeGatewayId: "url-gw1",
+    gateways: [
+      { id: "local", kind: "local", name: "Localhost", remote: null, baseUrl: "http://127.0.0.1:3425" },
+      { id: "url-gw1", kind: "url", name: "alice@gw.corp.internal", remote: null, baseUrl: "https://gw.example.com", explicitBaseUrl: true, apiKey: customTok },
+    ],
+    baseUrl: "https://gw.example.com",
+    explicitBaseUrl: true,
+    gatewayApiKey: customTok,
+  });
+  await o.refreshAll(m.cx);
+  assert.equal(o.offline, "", "HTTP 403 on /trace does not mark panel offline");
+  assert.equal(o.traceRestricted, true, "traceRestricted activates after snapshot 200");
+  const routeA1 = o.routes.get("a");
+  assert.ok(routeA1 && routeA1.done === false, "phase 'responding' with status 200 stays in-flight (done: false)");
+  assert.equal(routeA1.firstReasoning, undefined, "no fake client Date.now() firstReasoning synthesized");
+  const route10 = o.routes.get("10");
+  assert.ok(route10 && route10.done === false, "phase 'attempt_done' with failed:true stays in-flight for fallback");
+  assert.equal(route10.tries?.[0]?.status, 502, "attempt_done records failed try status");
+  assert.equal(m.notes.length, 0, "attempt_done never triggers premature route error alert");
+  assert.ok(find(o.render(m.cx), "trace-restricted-note"), "trace-restricted-note banner renders");
+
+  // Masked mode never leaks custom gateway name on active OR non-active gateway items (RF-03)
+  assert.doesNotMatch(o.safeHeaderTargetLabel(), /alice|gw\.corp\.internal/, "Masked safeHeaderTargetLabel scrubs email/domain custom gw.name");
+  assert.doesNotMatch(o.gatewayToggleSpec({ W: 360 }).shortLabel, /alice|gw\.corp\.internal/, "Masked gatewayToggleSpec scrubs custom gw.name");
+  assert.equal(o.gatewayItemDisplay(o.gateways[1]).title, "Remote URL", "Masked gatewayItemDisplay replaces email/domain gw.name with Remote URL");
+  const oLocalMenu = m.make({ loaded: true, offline: "", masked: true, configReady: true, activeGatewayId: "local", baseUrl: "http://127.0.0.1:3425", gatewayApiKey: "" });
+  assert.equal(
+    oLocalMenu.gatewayItemDisplay({ id: "url-lan", kind: "url", name: "omarchy-gw", baseUrl: "https://omarchy-gw:8443", apiKey: "tok-lan" }).title,
+    "Remote URL",
+    "non-active gateway item redacts custom name matching its own baseUrl host while Localhost is active",
+  );
+  assert.equal(
+    oLocalMenu.gatewayItemDisplay({ id: "url-key", kind: "url", name: "Key tok-lan", baseUrl: "https://10.0.0.8:8443", apiKey: "tok-lan" }).title,
+    "Remote URL",
+    "non-active gateway item redacts custom name containing its own apiKey while Localhost is active",
+  );
+  oLocalMenu.close();
+
+  // 2) Frame 2 (/v1/magpie/route-events/snapshot with routes: []): vanished active routes retire to done:true in recent, sorted "1a", "10", "a"
+  snapPayload = { cursor: "1700000000:9", active: 0, routes: [] };
+  await o.refreshAll(m.cx);
+  assert.equal(seenUrls.some((u) => u.includes("/v1/magpie/route-events?after=")), false, "never polls infinite SSE /route-events?after=");
+  assert.equal(o.routes.get("a")?.done, true, "vanished route 'a' auto-retires to done:true");
+  assert.equal(o.routes.get("10")?.done, true, "vanished route '10' auto-retires to done:true");
+  assert.equal(o.routes.get("1a")?.done, true, "vanished route '1a' auto-retires to done:true");
+  assert.deepEqual(
+    o.derivedViews().recentAll.map((r) => r.id),
+    ["1a", "10", "a"],
+    "retired snapshot routes stay in recent ordered newest-first ('1a', '10', 'a')",
+  );
+
+  // Base-36 ID ordering across > 40 routes: "1a" (46) > "10" (36) > "z" (35) > "a" (10) > "1" (1)
+  for (let n = 1; n <= 44; n++) {
+    const bid = n.toString(36);
+    if (!o.routes.has(bid)) {
+      o.routes.set(bid, { id: bid, time: routeA1.time, agent: "codex", provider: "openai", model: "openai/gpt-5", done: true, status: 200, ms: 100, tries: [{ id: "openai", provider: "openai", done: true, status: 200 }] });
+    }
+  }
+  const views = o.derivedViews();
+  assert.equal(views.sortedRoutes[0].id, "1a", "Base-36 '1a' sorts newest ahead of '10' and 'z'");
+  assert.ok(views.recentAll.some((r) => r.id === "10"), "Base-36 '10' (36) is retained in top-40 recentAll");
+  assert.equal(o.agentHoverInfo({ id: "codex" })?.routeTxt.includes("claude-sonnet-4"), true, "agentHoverInfo picks latest Base-36 route '1a'");
+
+  // 3) Frame 3 (/v1/magpie/route-events/snapshot with new epoch cursor): gateway restart clears stale routes
+  snapPayload = { cursor: "1700000999:1", active: 0, routes: [] };
+  await o.refreshAll(m.cx);
+  assert.equal(o.routes.size, 0, "gateway epoch change in cursor clears stale routes");
+
+  // 4) 100% cache-hit row + empty/negative ttft never renders 'TTFT ms' or 'TTFT -1ms'
+  o.routes.set("cache-100", {
+    id: "cache-100",
+    time: "14:21:00",
+    agent: "codex",
+    provider: "openai",
+    model: "openai/gpt-5",
+    done: true,
+    failed: false,
+    ms: 500,
+    ttft: "",
+    usage: [{ in: 0, cache_read: 4000, out: 120 }],
+    tries: [{ provider: "openai", status: 200, done: true, ms: 500 }],
+  });
+  o.expandedRouteId = "cache-100";
+  o.recompute();
+  const rowTxt = texts(find(o.render(m.cx), "req-detail-cache-100")).join(" ");
+  assert.match(rowTxt, /cached 4(?:\.0)?k/i, "100% cache-hit row displays cached token count");
+  assert.doesNotMatch(rowTxt, /TTFT\s*(?:ms|—|-1)/i, "blank ttft omits TTFT metric cleanly");
+
+  // 5) Per-gateway .gw-auth-<id>.curl isolation, pending _curlAuthChain race, in-flight close() wipe & startup residual wipe
+  const fsMod = await import("node:fs");
+  const pathMod = await import("node:path");
+  const a1 = await o.prepareCurlAuthArgs("tok-gw-one", "url-gw1");
+  const a2 = await o.prepareCurlAuthArgs("tok-gw-two", "url-gw2");
+  assert.notEqual(a1[1], a2[1], "distinct gateways use isolated .gw-auth-<id>.curl files");
+  // Fire clearCurlAuthFile WITHOUT awaiting, then immediately re-stage same key: must wait for wipe and re-write
+  const wipeP = o.clearCurlAuthFile({ gwId: "url-gw1" });
+  const restaged = await o.prepareCurlAuthArgs("tok-gw-one", "url-gw1");
+  await wipeP;
+  assert.match(fsMod.readFileSync(restaged[1], "utf8"), /tok-gw-one/, "prepareCurlAuthArgs awaits pending wipe before staging");
+
+  // RF-02: close() called while initial .gw-auth-<id>.curl write is still in-flight (_curlAuthPending > 0) wipes disk file cleanly
+  const realWrite = m.env.writeTextFile;
+  let notifyDispatched = () => {};
+  const writeDispatched = new Promise((res) => { notifyDispatched = res; });
+  let releaseWrite = () => {};
+  const holdWrite = new Promise((res) => { releaseWrite = res; });
+  m.env.writeTextFile = async (p, text, expected) => {
+    const res = await realWrite(p, text, expected);
+    if (p.endsWith(".gw-auth-url-inflight.curl") && text.includes("tok-inflight-close")) {
+      notifyDispatched();
+      await holdWrite;
+    }
+    return res;
+  };
+  try {
+    const oInflight = m.make({ loaded: true, offline: "", masked: true, configReady: true, activeGatewayId: "url-inflight", baseUrl: "https://gw.example.com", gatewayApiKey: "tok-inflight-close" });
+    const inflightPath = pathMod.join(m.env.home, "mods/routing/.gw-auth-url-inflight.curl");
+    const inflightStage = oInflight.prepareCurlAuthArgs("tok-inflight-close", "url-inflight");
+    await writeDispatched;
+    assert.ok((oInflight._curlAuthPending || 0) > 0, "_curlAuthPending > 0 while initial write is mid-flight");
+    oInflight.close();
+    releaseWrite();
+    await inflightStage.catch(() => {});
+    await oInflight._curlAuthChain;
+    assert.equal(fsMod.readFileSync(inflightPath, "utf8"), "", "close() during in-flight initial write appends wipe onto _curlAuthChain");
+  } finally {
+    m.env.writeTextFile = realWrite;
+  }
+
+  // Pre-seed leftover crash tokens on disk and verify initTarget wipes them on startup
+  const legacyAuthFile = pathMod.join(m.env.home, "mods/routing/.gw-auth.curl");
+  const staleLocalFile = pathMod.join(m.env.home, "mods/routing/.gw-auth-local.curl");
+  fsMod.mkdirSync(pathMod.dirname(legacyAuthFile), { recursive: true });
+  fsMod.writeFileSync(legacyAuthFile, 'header = "Authorization: Bearer tok-crash-leftover"\n', "utf8");
+  fsMod.writeFileSync(staleLocalFile, 'header = "Authorization: Bearer tok-local-leftover"\n', "utf8");
+  const oBoot = m.make({ masked: true });
+  await oBoot.initTarget(m.cx);
+  await oBoot._curlAuthChain;
+  assert.equal(fsMod.readFileSync(legacyAuthFile, "utf8"), "", "initTarget wipes legacy .gw-auth.curl leftover");
+  assert.equal(fsMod.readFileSync(staleLocalFile, "utf8"), "", "initTarget wipes keyless gateway .gw-auth-local.curl leftover");
+  oBoot.close();
+
+  // 6) WorkBuddy check-in Masked privacy + CLI startEpoch/_cliActionSeq guard on epoch switch
+  const oLocal = m.make({ loaded: true, offline: "", masked: true, configReady: true, baseUrl: "http://127.0.0.1:3425", gatewayApiKey: customTok });
+  m.notes.length = 0;
+  await oLocal.runWorkbuddyCheckin(m.cx);
+  assert.equal(m.notes.at(-1)?.body, "WorkBuddy check-in complete", "Masked WorkBuddy success uses fixed safe body");
+  wbExit = 1;
+  await oLocal.runWorkbuddyCheckin(m.cx);
+  assert.doesNotMatch(String(m.notes.at(-1)?.body || ""), /internal-gw\.corp|10\.0\.0\.5|-tail/, "Masked WorkBuddy error redacts host and gatewayApiKey");
+  wbThrow = true;
+  m.notes.length = 0;
+  const origRun = oLocal.runMagpieCli.bind(oLocal);
+  oLocal.runMagpieCli = async (...a) => {
+    oLocal.switchTarget("http://127.0.0.1:4425", m.cx);
+    oLocal._quotaActionBusy = "switch:codex";
+    return origRun(...a);
+  };
+  await oLocal.runWorkbuddyCheckin(m.cx);
+  assert.equal(m.notes.length, 0, "throwing CLI action from old epoch suppresses stale error toast");
+  assert.equal(oLocal._quotaActionBusy, "switch:codex", "old epoch finally never unlocks new epoch _quotaActionBusy");
+  oLocal.close();
   o.close();
 });

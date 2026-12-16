@@ -5,7 +5,7 @@ import {
   PAD, ROW_H, MAX_AGENTS, MAX_ACCOUNTS, PNG_ICONS, MONO_SVGS,
   provLabel, resolveIconName, iconNamed, agentLabel, resolveCliAgent,
   shortModelName, hueOf, easeIO, rgba, isLightTheme, resolveEffectivePlan, planTierSpec,
-  FALLBACK_AGENT_KEY, safeProviderName, redactDisplayText, nonLoopbackGatewayHost,
+  FALLBACK_AGENT_KEY, safeProviderName, redactDisplayText, nonLoopbackGatewayHost, routeOrderKey,
 } from "./utils.js";
 import { extraRedactHosts } from "./requests.js";
 
@@ -71,7 +71,7 @@ const easeIO3 = (k) => (k < 0.5 ? 4 * k * k * k : 1 - Math.pow(-2 * k + 2, 3) / 
 
 export const stageMethods = {
   recompute() {
-    const all = [...this.routes.values()].sort((a, b) => b.id - a.id);
+    const all = [...this.routes.values()].sort((a, b) => routeOrderKey(b) - routeOrderKey(a));
     /** @param {any} r */
     const isLive = (r) => {
       if (!r.done) return true;
@@ -178,7 +178,7 @@ export const stageMethods = {
       const rawModel = shortModelName(a?.model, a?.provider || a?.key, a?.name);
       // Masked mode: the pill's model text is display text, so a private host
       // it may carry is redacted here exactly as the hover card does.
-      const model = this.masked ? redactDisplayText(rawModel, extraRedactHosts(this, a)) : rawModel;
+      const model = this.masked ? redactDisplayText(rawModel, extraRedactHosts(this, a), this.gatewayApiKey || null) : rawModel;
       const name = this.seatDisplayName(a);
       const nameW = this.estTextW(name, 11, true);
       const modelW = model ? this.estTextW(model, 9.5, false) : 0;
@@ -237,7 +237,7 @@ export const stageMethods = {
     const normalized = label.trim().toLowerCase();
     const who = provLabel(seat?.who).trim().toLowerCase();
     const fallback = seat?.nameIsIdentity ? String(seat.name || "").trim().toLowerCase() : "";
-    if (safeProviderName(provider, label, true, extraRedactHosts(this, seat || { provider })) !== label || normalized === who || normalized === fallback) return "";
+    if (safeProviderName(provider, label, true, extraRedactHosts(this, seat || { provider }), this.gatewayApiKey || null) !== label || normalized === who || normalized === fallback) return "";
     return label;
   },
 
@@ -246,7 +246,7 @@ export const stageMethods = {
     if (!this.masked) return name;
     const who = provLabel(seat?.who).trim().toLowerCase();
     const identity = seat?.nameIsIdentity || (!seat?.name && Boolean(seat?.key)) || (who && name.trim().toLowerCase() === who);
-    return identity || safeProviderName(provider, name, true, extraRedactHosts(this, seat || { provider })) !== name
+    return identity || safeProviderName(provider, name, true, extraRedactHosts(this, seat || { provider }), this.gatewayApiKey || null) !== name
       ? (this.seatProviderLabel(provider, seat) || "Provider") : name;
   },
 
@@ -319,7 +319,7 @@ export const stageMethods = {
       // A custom kind is display text: under Masked mode it may carry a
       // private hostname, so it goes through the display redaction.
       if (this.masked && !knownKind) {
-        kindTxt = redactDisplayText(rawKind, extraRedactHosts(this, a));
+        kindTxt = redactDisplayText(rawKind, extraRedactHosts(this, a), this.gatewayApiKey || null);
       }
       if (
         kindTxt.toLowerCase() === safeName.toLowerCase() ||
@@ -348,7 +348,7 @@ export const stageMethods = {
     }
 
     const model = String(a.model || "").trim();
-    const rawModel = this.masked ? redactDisplayText(model, extraRedactHosts(this, a)) : model;
+    const rawModel = this.masked ? redactDisplayText(model, extraRedactHosts(this, a), this.gatewayApiKey || null) : model;
 
     let activeCount = 0, recentCount = 0, errCount = 0;
     for (const r of this.routes.values()) {
@@ -367,7 +367,7 @@ export const stageMethods = {
     const statsTxt = statParts.join(" · ");
 
     let quotaBadge = null;
-    if (qAcct?.balance) {
+    if (qAcct?.balance && !this.masked) {
       quotaBadge = { text: String(qAcct.balance), color: pal?.ok || "#16a34a" };
     } else if (typeof qAcct?.left === "number" && Number.isFinite(qAcct.left)) {
       const pct = Math.max(0, Math.round(qAcct.left));
@@ -375,6 +375,8 @@ export const stageMethods = {
         text: pct <= 0 ? "Exhausted" : `${pct}% left`,
         color: pct < 10 ? (pal?.err || "#dc2626") : pct < 30 ? (pal?.warn || "#d97706") : (pal?.ok || "#16a34a"),
       };
+    } else if (qAcct?.balance && this.masked) {
+      quotaBadge = { text: "Ready", color: pal?.ok || "#16a34a" };
     }
 
     return {
@@ -394,11 +396,11 @@ export const stageMethods = {
       if ((r.agent || FALLBACK_AGENT_KEY) !== a.id) continue;
       if (!r.done) {
         activeCount++;
-        if (!latestActive || r.id > latestActive.id) latestActive = r;
+        if (!latestActive || routeOrderKey(r) > routeOrderKey(latestActive)) latestActive = r;
       } else {
         recentCount++;
         if (r.status && r.status >= 400) errCount++;
-        if (!latestDone || r.id > latestDone.id) latestDone = r;
+        if (!latestDone || routeOrderKey(r) > routeOrderKey(latestDone)) latestDone = r;
       }
     }
     const latestRoute = latestActive || latestDone;
@@ -410,7 +412,7 @@ export const stageMethods = {
       const seatRow = onStage || (lastTry ? this.seatEntry(latestRoute, lastTry) : null);
       const safeSeatName = this.seatDisplayName(seatRow, seatRow?.provider || latestRoute.provider);
       const rawModel = String(latestRoute.served || latestRoute.model || seatRow?.model || "").trim();
-      const model = this.masked ? redactDisplayText(rawModel, extraRedactHosts(this, latestRoute)) : rawModel;
+      const model = this.masked ? redactDisplayText(rawModel, extraRedactHosts(this, latestRoute), this.gatewayApiKey || null) : rawModel;
       routeTxt = [safeSeatName, model].filter(Boolean).join(" · ");
     }
     const statParts = [];
@@ -447,11 +449,12 @@ export const stageMethods = {
     // so a target switch that keeps the same accounts array must not reuse it.
     const gwHost = this.masked ? String(nonLoopbackGatewayHost(this.effectiveGatewayBaseUrl?.() || this.baseUrl) || "") : "";
     const remoteHost = this.masked ? String(this.remote || "") : "";
+    const redactKey = this.masked ? String(this.gatewayApiKey || "") : "";
     const memo = this._geoCache;
     if (memo && memo.W === W && memo.agents === agents && memo.accounts === accounts
       && memo.agentsN === agents.length && memo.accountsN === accounts.length
       && memo.masked === this.masked && memo.cliWritable === cliWritable
-      && memo.gwHost === gwHost && memo.remoteHost === remoteHost) {
+      && memo.gwHost === gwHost && memo.remoteHost === remoteHost && memo.redactKey === redactKey) {
       return memo.g;
     }
     const n = Math.max(1, agents.length, accounts.length);
@@ -480,7 +483,7 @@ export const stageMethods = {
     };
     this._geoCache = {
       W, agents, accounts, agentsN: agents.length, accountsN: accounts.length,
-      masked: this.masked, cliWritable, gwHost, remoteHost, g,
+      masked: this.masked, cliWritable, gwHost, remoteHost, redactKey, g,
     };
     return g;
   },
@@ -1483,11 +1486,11 @@ export const stageMethods = {
             .truncate()
             .child(modelTxt))));
 
-      // Clutter-free top-right corner tier pip: unmasked mode only, paid/API non-basic tiers,
+      // Clutter-free top-right corner tier pip: unmasked mode only, known/short tiers,
       // floating over the top-right pill border with 0px internal width impact.
       const rawSeatPlan = !this.masked ? this.resolveSeatPlan(a) : "";
       const cornerSpec = rawSeatPlan ? planTierSpec(rawSeatPlan, pal.light) : null;
-      if (cornerSpec && !cornerSpec.isBasic && cornerSpec.corner && pillW >= 84) {
+      if (cornerSpec && cornerSpec.corner && pillW >= 84) {
         const pipW = Math.ceil(cornerSpec.corner.length * 4.3) + 6;
         const pipLeft = Math.round(b.x1 + shake(a.key) + pillW - pipW - 4);
         const pipTop = j === 0 ? (b.cy - 15.5) : (b.cy - 14.6);
@@ -1495,7 +1498,8 @@ export const stageMethods = {
           .h(8.5).px(2.5).rounded(2.5).items_center().justify_center()
           .bg(/** @type {import("gpui-kit").Color} */ (cornerSpec.cornerBg))
           .border(1).border_color(/** @type {import("gpui-kit").Color} */ (cornerSpec.cornerBorder))
-          .text_size(6).font_medium()
+          .text_size(6)
+          .when(!cornerSpec.isBasic, el => el.font_medium())
           .text_color(/** @type {import("gpui-kit").Color} */ (cornerSpec.color))
           .whitespace_nowrap()
           // The pip floats beside its pill, so it dims with the pill it belongs to.

@@ -526,6 +526,25 @@ export function createLocalGateway() {
   return { id: "local", kind: "local", name: "Localhost", remote: /** @type {string | null} */ (null), baseUrl: DEFAULT_BASE_URL, explicitBaseUrl: false };
 }
 
+/**
+ * Validate and normalize an optional Gateway API key (Bearer token).
+ * Empty/blank strings clear the key cleanly; strips an optional leading `Bearer `.
+ * @param {unknown} raw
+ * @returns {{ ok: boolean, key: string, error: string }}
+ */
+export function normalizeGatewayApiKey(raw) {
+  if (raw === undefined || raw === null) return { ok: true, key: "", error: "" };
+  if (typeof raw !== "string") return { ok: false, key: "", error: "Gateway key must be text." };
+  let s = raw.trim();
+  if (/^bearer\s+/i.test(s)) s = s.replace(/^bearer\s+/i, "").trim();
+  if (!s) return { ok: true, key: "", error: "" };
+  if (s.length > 512) return { ok: false, key: "", error: "Gateway key is too long." };
+  if (/[^\x21-\x7e]/.test(s)) {
+    return { ok: false, key: "", error: "Gateway key must contain printable ASCII characters without spaces." };
+  }
+  return { ok: true, key: s, error: "" };
+}
+
 /** @param {unknown} baseUrl */
 export function nonLoopbackGatewayHost(baseUrl) {
   const p = parseDirectGatewayUrl(baseUrl);
@@ -631,6 +650,8 @@ function normalizeGatewayArrayEntry(item, seenIds, allocId) {
     }
     return { skip: true, invalid: false, gw: null };
   }
+  const kv = normalizeGatewayApiKey(item.apiKey);
+  if (!kv.ok) return { skip: true, invalid: true, gw: null };
   const rawName = typeof item.name === "string" ? item.name.trim().slice(0, 64) : "";
   if (item.kind === "remote" || (!item.kind && hasItemRemote)) {
     const hv = validateHerdrHost(item.remote);
@@ -650,22 +671,25 @@ function normalizeGatewayArrayEntry(item, seenIds, allocId) {
         const uv = parseDirectGatewayUrl(baseUrl);
         const id = isSafeGatewayId(item.id) && !seenIds.has(item.id) ? item.id : allocId("url", `${uv.host}-${uv.port || uv.scheme}`);
         seenIds.add(id);
-        return { skip: false, invalid: false, gw: { id, kind: "url", name: customName, remote: null, baseUrl: uv.baseUrl, explicitBaseUrl: true } };
+        return { skip: false, invalid: false, gw: { id, kind: "url", name: customName, remote: null, baseUrl: uv.baseUrl, explicitBaseUrl: true, ...(kv.key ? { apiKey: kv.key } : {}) } };
       }
       return { skip: true, invalid: false, gw: null };
     }
     const id = isSafeGatewayId(item.id) && !seenIds.has(item.id) ? item.id : allocId("remote", hv.host);
     seenIds.add(id);
-    return { skip: false, invalid: false, gw: { id, kind: "remote", name: customName, remote: hv.host, baseUrl, explicitBaseUrl } };
+    return { skip: false, invalid: false, gw: { id, kind: "remote", name: customName, remote: hv.host, baseUrl, explicitBaseUrl, ...(kv.key ? { apiKey: kv.key } : {}) } };
   }
   if (item.kind === "url" || (!item.kind && item.baseUrl !== undefined && item.baseUrl !== null)) {
     if (hasItemRemote) return { skip: true, invalid: true, gw: null };
     const uv = parseDirectGatewayUrl(item.baseUrl);
     if (!uv.ok) return { skip: true, invalid: true, gw: null };
+    if (kv.key && !uv.isLoopback && uv.scheme !== "https") {
+      return { skip: true, invalid: true, gw: null };
+    }
     if (uv.isDefaultLocal) return { skip: true, invalid: false, gw: null };
     const id = isSafeGatewayId(item.id) && !seenIds.has(item.id) ? item.id : allocId("url", `${uv.host}-${uv.port || uv.scheme}`);
     seenIds.add(id);
-    return { skip: false, invalid: false, gw: { id, kind: "url", name: rawName, remote: null, baseUrl: uv.baseUrl, explicitBaseUrl: true } };
+    return { skip: false, invalid: false, gw: { id, kind: "url", name: rawName, remote: null, baseUrl: uv.baseUrl, explicitBaseUrl: true, ...(kv.key ? { apiKey: kv.key } : {}) } };
   }
   return { skip: true, invalid: true, gw: null };
 }
@@ -930,9 +954,17 @@ function redactEscapedJsonValues(str) {
 /**
  * @param {unknown} raw
  * @param {unknown} [extraHost]
+ * @param {unknown} [extraRedact]
  */
-export function redactDiagnosticText(raw, extraHost = "") {
+export function redactDiagnosticText(raw, extraHost = "", extraRedact = null) {
   let out = String(raw ?? "");
+  if (!out) return out;
+  const extraList = Array.isArray(extraRedact) ? extraRedact : (extraRedact ? [extraRedact] : []);
+  for (const item of extraList) {
+    const tok = String(item ?? "").trim();
+    if (tok.length < 4) continue;
+    if (out.includes(tok)) out = out.split(tok).join("[redacted]");
+  }
   if (out.includes("://")) {
     out = out.replace(/(:\/\/)[^/\s?#"'<>),;]+@/g, "$1***@");
   }
@@ -995,6 +1027,15 @@ export function redactDiagnosticText(raw, extraHost = "") {
   }
   if (out.includes(".")) {
     out = out.replace(/\b(?!127\.0\.0\.1\b)(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\b/g, "[redacted-host]");
+  }
+  if (out.includes(".") && out.includes(":")) {
+    out = out.replace(/(?<![A-Za-z0-9._-])(?:[A-Za-z0-9_](?:[A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?\.)+[A-Za-z0-9_][A-Za-z0-9_-]{1,23}:(\d{2,5})\b/g, (full, portStr) => {
+      const p = Number(portStr);
+      if (!(p >= 1 && p <= 65535)) return full;
+      const hostPart = full.slice(0, full.lastIndexOf(":"));
+      if (!/[A-Za-z]/.test(hostPart) || /^localhost$/i.test(hostPart)) return full;
+      return `[redacted-host]:${portStr}`;
+    });
   }
   if (/\s/.test(out)) {
     out = out
@@ -1078,9 +1119,10 @@ function bareHostIsPrivate(token) {
  * unchanged.
  * @param {unknown} raw
  * @param {unknown} [extraHost]
+ * @param {unknown} [extraRedact]
  */
-export function redactDisplayText(raw, extraHost = "") {
-  const diag = redactDiagnosticText(raw, extraHost);
+export function redactDisplayText(raw, extraHost = "", extraRedact = null) {
+  const diag = redactDiagnosticText(raw, extraHost, extraRedact);
   return diag.includes(".")
     ? diag.replace(BARE_HOST_TOKEN_RE, (token) => bareHostIsPrivate(token) ? "[redacted-host]" : token)
     : diag;
@@ -1452,10 +1494,10 @@ const PUBLIC_PROVIDER_LABELS = new Set([
  * @param {boolean} [masked]
  * @param {unknown} [extraHost]
  */
-export const safeProviderName = (id, name, masked = false, extraHost = "") => {
+export const safeProviderName = (id, name, masked = false, extraHost = "", extraRedact = null) => {
   const label = provLabel(name || id);
   if (!masked || PUBLIC_PROVIDER_LABELS.has(label.trim().toLowerCase())) return label;
-  return (label.includes("@") || label.includes("://") || redactDisplayText(label, extraHost) !== label) ? "Provider" : label;
+  return (label.includes("@") || label.includes("://") || redactDisplayText(label, extraHost, extraRedact) !== label) ? "Provider" : label;
 };
 
 const TITLE_MEMO = new LruMap(512);
@@ -1649,37 +1691,124 @@ export const parseAgentModels = (stdout) => {
 };
 
 /**
+ * Parse `magpie profiles` CLI output into `[{ name, active, summary }]`.
+ * Matches upstream `"✓ <name>  <summary>"`, `"  <name>  <summary>"`, and `"* <name>  <summary>"`.
+ * @param {any} stdout
+ */
+export const parseMagpieProfiles = (stdout) => {
+  const out = [];
+  const seen = new Set();
+  for (const raw of stripAnsi(stdout).split(/\r?\n/)) {
+    const line = raw.trimEnd();
+    if (!line || /^\s*$/.test(line)) continue;
+    const trimmed = line.trim();
+    if (/^(?:magpie:|!|20\d\d\/|no\s+profiles\s+yet\b|no\s+profiles?\b|profiles?\s*:)/i.test(trimmed)) continue;
+    let m = /^\s*(?:([✓✔*])\s+)?([^\s:]+)(?:\s{2,}(.+))?$/.exec(line);
+    if (!m && !trimmed.includes("·")) {
+      m = /^\s*(?:([✓✔*])\s+)?([^\s:]+):\s+(.+)$/.exec(line);
+    }
+    if (!m) continue;
+    const name = m[2];
+    if (!name || seen.has(name)) continue;
+    seen.add(name);
+    out.push({
+      name,
+      active: Boolean(m[1]),
+      summary: (m[3] || "").trim(),
+    });
+  }
+  return out;
+};
+
+/**
+ * Parse `magpie model tier <provider/model>` stdout (`openai/gpt-5: ultrafast`) into `"off"` | `"on"` | `"ultra"` | `""`.
+ * @param {any} stdout
+ * @returns {"off" | "on" | "ultra" | ""}
+ */
+export const parseModelTier = (stdout) => {
+  for (const raw of stripAnsi(stdout).split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line) continue;
+    const m = /(?:^|:\s*)(usual|normal|off|fast|priority|on|ultrafast|ultra)\s*$/i.exec(line);
+    if (!m) continue;
+    const v = m[1].toLowerCase();
+    if (v === "ultrafast" || v === "ultra") return "ultra";
+    if (v === "fast" || v === "priority" || v === "on") return "on";
+    return "off";
+  }
+  return "";
+};
+
+/**
+ * @param {any} v
+ * @returns {number | null}
+ */
+function parseTimingStampMs(v) {
+  if (v == null) return null;
+  if (typeof v === "number") {
+    if (!Number.isFinite(v)) return null;
+    return (v >= 1e9 && v < 1e11) ? v * 1000 : v;
+  }
+  const s = String(v).trim();
+  if (!s) return null;
+  if (/^-?\d+(?:\.\d+)?$/.test(s)) {
+    const n = Number(s);
+    if (!Number.isFinite(n)) return null;
+    return (n >= 1e9 && n < 1e11) ? n * 1000 : n;
+  }
+  const t = Date.parse(s);
+  return Number.isFinite(t) ? t : null;
+}
+
+/**
  * @param {any} r
  * @param {boolean} [isLight]
  */
 export const computeTimingPhases = (r, isLight = false) => {
-  if (!r?.done || !(r.ms > 0)) return [];
-  const total = Math.round(r.ms);
+  if (!r?.done || typeof r.ms === "boolean") return [];
+  const rawTotal = Number(r.ms);
+  if (!Number.isFinite(rawTotal) || !(rawTotal > 0)) return [];
+  const total = Math.round(rawTotal);
+  if (!Number.isFinite(total) || total <= 0) return [];
   const tr = r.tries?.[r.tries.length - 1];
-  const mask = Math.max(0, Math.round(r.masking || 0));
+  const rawMask = Number(r.masking || 0);
+  const mask = Number.isFinite(rawMask) ? Math.max(0, Math.round(rawMask)) : 0;
   const netObj = tr?.net;
   const tlsAndConn = netObj ? ((netObj.pool || ((netObj.dns || 0) + (netObj.connect || 0) + (netObj.tls || 0))) + (netObj.send || 0) + (netObj.wait || 0)) : 0;
-  let net = Math.max(0, Math.round(tlsAndConn));
-  let think = (r.firstReasoning != null && r.firstText != null && r.firstText > r.firstReasoning)
-    ? Math.round(r.firstText - r.firstReasoning)
-    : Math.max(0, Math.round(r.reasoning || 0));
-  let stream = r.flow > 0 ? Math.round(r.flow) : 0;
-  if (!net && !think && !stream && r.ttft != null) {
-    net = Math.max(0, Math.round(r.ttft - mask));
-    stream = Math.max(0, Math.round(total - r.ttft));
-  } else if (!stream && r.ttft != null && total > r.ttft + think) {
-    stream = Math.max(0, Math.round(total - r.ttft - think));
+  let net = Number.isFinite(tlsAndConn) ? Math.max(0, Math.round(tlsAndConn)) : 0;
+  const frMs = parseTimingStampMs(r.firstReasoning);
+  const ftMs = parseTimingStampMs(r.firstText);
+  let think = 0;
+  if (frMs != null && ftMs != null && ftMs > frMs) {
+    think = Math.min(total, Math.round(ftMs - frMs));
+  } else if (frMs != null && ftMs == null && Number(r.reasoning) > 0) {
+    const startMs = parseTimingStampMs(r.time);
+    const doneAtMs = parseTimingStampMs(r.doneAt)
+      ?? (frMs >= 1e11 ? (startMs != null && startMs >= 1e11 ? startMs + total : null) : total);
+    if (doneAtMs != null && Number.isFinite(doneAtMs) && doneAtMs > frMs) {
+      think = Math.min(total, Math.max(0, Math.round(doneAtMs - frMs)));
+    }
+  }
+  const rawFlow = Number(r.flow);
+  let stream = (Number.isFinite(rawFlow) && rawFlow > 0) ? Math.round(rawFlow) : 0;
+  const ttftRaw = (r.ttft != null && r.ttft !== "" && typeof r.ttft !== "boolean") ? Number(r.ttft) : NaN;
+  const ttftNum = (Number.isFinite(ttftRaw) && ttftRaw >= 0) ? ttftRaw : null;
+  if (!netObj && ttftNum != null) {
+    net = Math.max(0, Math.round(ttftNum - mask));
+  }
+  if (!stream && ttftNum != null && total > ttftNum + think) {
+    stream = Math.max(0, Math.round(total - ttftNum - think));
   }
   /** @type {Array<{ label: string, ms: number, color: import("gpui-kit").Color }>} */
   const raw = /** @type {any} */ ([
-    mask >= 20 ? { label: "Mask", ms: mask, color: isLight ? "#94a3b8" : "#475569" } : null,
-    net >= 20 ? { label: "Net", ms: net, color: "#64748b" } : null,
-    think >= 20 ? { label: "Think", ms: think, color: "#60a5fa" } : null,
-    stream >= 20 ? { label: "Stream", ms: stream, color: isLight ? "#2563eb" : "#3b82f6" } : null,
+    Number.isFinite(mask) && mask >= 20 ? { label: "Mask", ms: mask, color: isLight ? "#94a3b8" : "#475569" } : null,
+    Number.isFinite(net) && net >= 20 ? { label: "Net", ms: net, color: "#64748b" } : null,
+    Number.isFinite(think) && think >= 20 ? { label: "Think", ms: think, color: "#60a5fa" } : null,
+    Number.isFinite(stream) && stream >= 20 ? { label: "Stream", ms: stream, color: isLight ? "#2563eb" : "#3b82f6" } : null,
   ].filter(Boolean));
   if (!raw.length) return [];
   const sum = raw.reduce((s, p) => s + p.ms, 0);
-  if (sum <= 0) return [];
+  if (!Number.isFinite(sum) || sum <= 0) return [];
   return raw;
 };
 
@@ -2079,7 +2208,28 @@ export function matchesRouteTag(r, tag) {
   if (ns === "masked") {
     return Number(r?.masked?.n || 0) > 0;
   }
+  if (ns === "folder") {
+    const f = String(r?.folder || "").trim().toLowerCase();
+    return Boolean(f) && f === val;
+  }
+  if (ns === "routing") {
+    const rt = String(r?.group?.routing || "").trim().toLowerCase();
+    return Boolean(rt) && rt === val;
+  }
   return true;
+}
+
+/**
+ * Compact workspace folder badge label (keeps at most the trailing 2 path segments).
+ * @param {any} folder
+ * @returns {string}
+ */
+export function routeFolderLabel(folder) {
+  const norm = String(folder || "").trim().replace(/\\+/g, "/").replace(/\/+$/, "");
+  if (!norm) return "";
+  const segs = norm.split("/").filter(Boolean);
+  if (!segs.length) return norm;
+  return segs.length >= 2 ? `${segs[segs.length - 2]}/${segs[segs.length - 1]}` : segs[0];
 }
 
 /**
@@ -2120,6 +2270,8 @@ export function formatRouteTagLabel(tag) {
   if (ns === "effort") return `effort ${val}`;
   if (ns === "tier") return val === "fast" ? "Fast" : val;
   if (ns === "masked") return "masked";
+  if (ns === "folder") return routeFolderLabel(raw.slice(idx + 1).trim()) || val;
+  if (ns === "routing") return `route ${val}`;
   return "";
 }
 
@@ -2134,10 +2286,13 @@ export function fmtTokValue(n) {
 
 /** @param {any} ms */
 export function fmtMsValue(ms) {
-  if (ms == null || !Number.isFinite(Number(ms))) return "—";
-  if (ms >= 59950) return `${(ms / 60000).toFixed(1)}m`;
-  if (ms >= 1000) return `${(ms / 1000).toFixed(1)}s`;
-  return `${ms}ms`;
+  if (ms == null || typeof ms === "boolean") return "—";
+  if (typeof ms === "string" && !ms.trim()) return "—";
+  const n = Number(ms);
+  if (!Number.isFinite(n) || n < 0) return "—";
+  if (n >= 59950) return `${(n / 60000).toFixed(1)}m`;
+  if (n >= 1000) return `${(n / 1000).toFixed(1)}s`;
+  return `${n}ms`;
 }
 
 /** @param {number} ms */
@@ -2160,9 +2315,35 @@ export function toksPerSValue(r) {
 }
 
 /** @param {any} r */
+export function routeUsageTotals(r) {
+  let sumIn = 0, sumOut = 0, sumReason = 0, cacheRead = 0, cacheWrite = 0;
+  const usageList = Array.isArray(r?.usage) ? r.usage : (r?.usage && typeof r.usage === "object" ? [r.usage] : []);
+  for (const u of usageList) {
+    if (!u || typeof u !== "object") continue;
+    if (Number.isFinite(u.in) && u.in > 0) sumIn += u.in;
+    if (Number.isFinite(u.out) && u.out > 0) sumOut += u.out;
+    if (Number.isFinite(u.reasoning) && u.reasoning > 0) sumReason += u.reasoning;
+    if (Number.isFinite(u.cache_read) && u.cache_read > 0) cacheRead += u.cache_read;
+    if (Number.isFinite(u.cache_write) && u.cache_write > 0) cacheWrite += u.cache_write;
+  }
+  const topIn = Number.isFinite(r?.in) && r.in > 0 ? r.in : 0;
+  const topOut = Number.isFinite(r?.out) && r.out > 0 ? r.out : 0;
+  const topReason = Number.isFinite(r?.reasoning) && r.reasoning > 0 ? r.reasoning : 0;
+  const topCached = Number.isFinite(r?.cached) && r.cached > 0 ? r.cached : 0;
+  return {
+    input: Math.max(sumIn, topIn),
+    output: Math.max(sumOut, topOut),
+    reasoning: Math.max(sumReason, topReason),
+    cacheRead: Math.max(cacheRead, topCached),
+    cacheWrite,
+  };
+}
+
+/** @param {any} r */
 export function cacheHitValue(r) {
   let prompt = 0, read = 0;
-  for (const u of r?.usage || []) {
+  const usageList = Array.isArray(r?.usage) ? r.usage : (r?.usage && typeof r.usage === "object" ? [r.usage] : []);
+  for (const u of usageList) {
     if (!u || u.cache_unknown) continue;
     const uIn = Number.isFinite(u.in) && u.in > 0 ? u.in : 0;
     const uRead = Number.isFinite(u.cache_read) && u.cache_read > 0 ? u.cache_read : 0;
@@ -2175,25 +2356,97 @@ export function cacheHitValue(r) {
 }
 
 /**
- * Format an ISO timestamp safely as HH:MM:SS, returning "" for invalid timestamps.
+ * Normalize a route timestamp (ISO string, epoch sec/ms, or local `"HH:MM:SS"`) into a valid ISO string.
+ * When `"HH:MM:SS"` lands more than 60s ahead of `nowMs`, steps back one local calendar day.
+ * @param {any} rawTime
+ * @param {number} [nowMs]
+ * @returns {string}
+ */
+export function normalizeRouteTimestamp(rawTime, nowMs = Date.now()) {
+  if (rawTime == null || rawTime === "" || typeof rawTime === "boolean") return "";
+  if (typeof rawTime === "number") {
+    if (!Number.isFinite(rawTime)) return "";
+    const d = new Date(rawTime >= 1e9 && rawTime < 1e11 ? rawTime * 1000 : rawTime);
+    return Number.isFinite(d.getTime()) ? d.toISOString() : "";
+  }
+  const s = String(rawTime).trim();
+  if (!s) return "";
+  if (/^-?\d+(?:\.\d+)?$/.test(s)) {
+    const n = Number(s);
+    if (!Number.isFinite(n)) return "";
+    const d = new Date(n >= 1e9 && n < 1e11 ? n * 1000 : n);
+    return Number.isFinite(d.getTime()) ? d.toISOString() : "";
+  }
+  const hm = /^(\d{1,2}):(\d{2}):(\d{2})(?:\.(\d{1,3}))?$/.exec(s);
+  if (hm) {
+    const hh = Number(hm[1]), mm = Number(hm[2]), ss = Number(hm[3]);
+    const msPart = hm[4] ? Number(hm[4].padEnd(3, "0")) : 0;
+    if (hh >= 0 && hh <= 23 && mm >= 0 && mm <= 59 && ss >= 0 && ss <= 59) {
+      const ref = Number.isFinite(nowMs) ? nowMs : Date.now();
+      const d = new Date(ref);
+      d.setHours(hh, mm, ss, msPart);
+      if (d.getTime() > ref + 60_000) d.setDate(d.getDate() - 1);
+      return Number.isFinite(d.getTime()) ? d.toISOString() : "";
+    }
+  }
+  const ts = Date.parse(s);
+  return Number.isFinite(ts) ? new Date(ts).toISOString() : "";
+}
+
+/**
+ * Monotonic numeric ordering key for route objects or route IDs (supports numeric IDs and Base-36 IDs like `"1"`, `"a"`, `"10"`, `"1a"`).
+ * @param {any} r
+ * @returns {number}
+ */
+export function routeOrderKey(r) {
+  if (r && typeof r === "object") {
+    if (typeof r._order === "number" && Number.isFinite(r._order)) return r._order;
+    return routeOrderKey(r.id);
+  }
+  if (typeof r === "number" && Number.isFinite(r)) return r;
+  const s = String(r ?? "").trim();
+  if (!s) return 0;
+  if (/^[0-9a-z]+$/i.test(s) && s.length <= 10) {
+    const b36 = parseInt(s, 36);
+    if (Number.isFinite(b36)) return b36;
+  }
+  const tail = /(\d+)$/.exec(s);
+  if (tail) {
+    const tn = Number(tail[1]);
+    if (Number.isFinite(tn)) return tn;
+  }
+  return 0;
+}
+
+/**
+ * Format an ISO or `"HH:MM:SS"` timestamp safely as HH:MM:SS, returning "" for invalid timestamps.
  * @param {any} iso
  * @returns {string}
  */
 export function fmtRouteTime(iso) {
   if (!iso) return "";
-  const d = new Date(iso);
-  if (!Number.isFinite(d.getTime())) return "";
+  let d = new Date(iso);
+  if (!Number.isFinite(d.getTime())) {
+    const norm = normalizeRouteTimestamp(iso);
+    if (!norm) return "";
+    d = new Date(norm);
+    if (!Number.isFinite(d.getTime())) return "";
+  }
   return [d.getHours(), d.getMinutes(), d.getSeconds()].map(n => String(n).padStart(2, "0")).join(":");
 }
 
 /**
- * Compute non-negative elapsed milliseconds from an ISO timestamp safely.
+ * Compute non-negative elapsed milliseconds from an ISO or `"HH:MM:SS"` timestamp safely.
  * @param {number} now
  * @param {any} iso
  * @returns {number}
  */
 export function elapsedSinceIso(now, iso) {
-  const ts = iso ? Date.parse(iso) : NaN;
+  let ts = iso ? Date.parse(iso) : NaN;
+  if (!Number.isFinite(ts) && iso) {
+    const norm = normalizeRouteTimestamp(iso, now);
+    ts = norm ? Date.parse(norm) : NaN;
+  }
   if (!Number.isFinite(ts)) return 0;
   return Math.max(0, now - ts);
 }
@@ -2278,14 +2531,22 @@ export function planTierSpec(plan, light = false) {
   const raw = String(plan || "").trim();
   if (!raw) return null;
   const lc = raw.toLowerCase().replace(/_+/g, " ");
-  const label = lc === "api"
-    ? "API"
+  const core = lc.replace(/\s+(?:plan|tier)$/, "").trim();
+  if (!core || /^(?:none|null|undefined|unset|unknown|n\/a|na|error|err|oauth|-+|—+)$/i.test(core)) {
+    return null;
+  }
+  const label = (lc === "api" || lc === "payg")
+    ? lc.toUpperCase()
     : raw.replace(/_+/g, " ").replace(/\b([a-z])([a-z]*)\b/g, (_, ch, rest) => ch.toUpperCase() + rest);
   const box = light
     ? { bg: "#f3f4f6", border: "#d8dce3", cornerBg: "#f5f6f8", cornerBorder: "#d2d6de" }
     : { bg: "#21252e", border: "#323844", cornerBg: "#21252e", cornerBorder: "#343a46" };
   if (/(?:^|[^a-z])(max(?:\s*\d+x)?|ultra(?:\s*\d+x)?)(?:$|[^a-z])/.test(lc)) {
     const corner = /(?:^|[^a-z])ultra(?:\s*\d+x)?(?:$|[^a-z])/.test(lc) ? "ULTRA" : "MAX";
+    return { label, corner, tier: "max", isBasic: false, bold: true, color: light ? "#9a5812" : "#e2a84b", ...box };
+  }
+  if (/\b(scale|vip)\b/.test(lc)) {
+    const corner = /\bvip\b/.test(lc) ? "VIP" : "SCALE";
     return { label, corner, tier: "max", isBasic: false, bold: true, color: light ? "#9a5812" : "#e2a84b", ...box };
   }
   if (/\bpro\b/.test(lc)) {
@@ -2298,14 +2559,25 @@ export function planTierSpec(plan, light = false) {
   if (/\bplus\b/.test(lc)) {
     return { label, corner: "PLUS", tier: "plus", isBasic: false, bold: false, color: light ? "#1e5f8a" : "#70b5e6", ...box };
   }
-  if (/^api(\b|\s)/.test(lc)) {
+  if (/\b(api|payg|pay[- ]as[- ]you[- ]go)\b/.test(lc)) {
     return { label, corner: "API", tier: "api", isBasic: false, bold: false, color: light ? "#475569" : "#cbd5e1", ...box };
   }
+  // Basic/non-premium tiers stay visually quiet (neutral muted ink + softer box)
+  // while providing a compact uppercase corner tag ONLY for explicitly whitelisted
+  // basic tiers. Unrecognized custom plans leave `corner` empty.
+  const corner = /\btrial\b/.test(core) ? "TRIAL"
+    : /\bfree\b/.test(core) ? "FREE"
+    : /\b(student|edu|education)\b/.test(core) ? "EDU"
+    : /^(?:chatgpt\s+)?go$/.test(core) ? "GO"
+    : /\blite\b/.test(core) ? "LITE"
+    : /\bhobby\b/.test(core) ? "HOBBY"
+    : /\bstarter\b/.test(core) ? "START"
+    : "";
   // Basic tier ink is darkened/lightened for > 6:1 contrast on its own box
   // (#525866 on #f8f9fb light, #9ca3af on #1b1e25 dark).
   return light
-    ? { label, corner: "", tier: "basic", isBasic: true, bold: false, color: "#525866", bg: "#f8f9fb", border: "#e5e7ec", cornerBg: "#f8f9fb", cornerBorder: "#e5e7ec" }
-    : { label, corner: "", tier: "basic", isBasic: true, bold: false, color: "#9ca3af", bg: "#1b1e25", border: "#282c35", cornerBg: "#1b1e25", cornerBorder: "#282c35" };
+    ? { label, corner, tier: "basic", isBasic: true, bold: false, color: "#525866", bg: "#f8f9fb", border: "#e5e7ec", cornerBg: "#f8f9fb", cornerBorder: "#e5e7ec" }
+    : { label, corner, tier: "basic", isBasic: true, bold: false, color: "#9ca3af", bg: "#1b1e25", border: "#282c35", cornerBg: "#1b1e25", cornerBorder: "#282c35" };
 }
 
 /**
@@ -2384,6 +2656,20 @@ export function fmtIntCommas(n) {
 export function usageDayKey(dt = new Date()) {
   const d = dt instanceof Date ? dt : new Date();
   return `${d.getFullYear()}-${d.getMonth() + 1}-${d.getDate()}`;
+}
+
+const SHORT_MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+/**
+ * Pure QuickJS short month/day date formatter (`"Jan 2"`), or `""` for invalid dates.
+ * @param {any} iso
+ */
+export function fmtShortDate(iso) {
+  if (!iso) return "";
+  const ts = Date.parse(String(iso));
+  if (!Number.isFinite(ts)) return "";
+  const d = new Date(ts);
+  return `${SHORT_MONTHS[d.getMonth()]} ${d.getDate()}`;
 }
 
 /**

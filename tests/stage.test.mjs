@@ -1991,8 +1991,11 @@ test("quota burn-rate calculation and proactive error/quota alert cooldowns beha
     assert.equal(find(hoverTree, "quota-chip-codex").__node.args.tooltip, undefined, "summary chip avoids duplicate native tooltip over #quota-hover-card");
     const hoverCard = find(hoverTree, "quota-hover-card");
     assert.notEqual(hoverCard, null);
-    assert.match(texts(hoverCard).join(" "), /62500 credits/);
+    assert.doesNotMatch(texts(hoverCard).join(" "), /62500 credits/, "Masked hover card hides account balance");
     assert.match(texts(hoverCard).join(" "), /~36%\/h/);
+    o.masked = false;
+    assert.match(texts(find(o.render(m.cx), "quota-hover-card")).join(" "), /62500 credits/, "Shown hover card reveals account balance");
+    o.masked = true;
 
     // Expanded quota view hides hover card and renders inline burn-rate badge on provider header
     o.quotaOpen = true;
@@ -10108,6 +10111,9 @@ test("pack 2 UX polish: agent ⋯ left-click opens menu, Add Gateway Tab/Shift+T
   o.setAddGatewayMode("url", m.cx);
   assert.equal(o._gwFocusedField, "url");
   sendKey("gw-url-input-wrap", { keystroke: "tab" });
+  assert.equal(o._gwFocusedField, "apiKey");
+  assert.equal(o._gwApiKeyInput.is_focused(), true);
+  sendKey("gw-apikey-input-wrap", { keystroke: "tab" });
   assert.equal(o._gwFocusedField, "name");
   sendKey("gw-name-input-wrap", { keystroke: "tab" });
   assert.equal(o._gwFocusedField, "url");

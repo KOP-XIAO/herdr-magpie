@@ -8,6 +8,7 @@ import {
   routeAffinityTag,
   fmtRouteTime, elapsedSinceIso, redactDiagnosticText, nonLoopbackGatewayHost, nonLoopbackProviderHost,
   KIND_SHORT_LABELS, planTierSpec, renderPlanBadge, FALLBACK_AGENT_KEY, redactDisplayText,
+  routeUsageTotals, routeFolderLabel,
 } from "./utils.js";
 
 const LIVE_ROW_GAP = 5;
@@ -111,7 +112,8 @@ function buildRouteDisplayFields(app, r, acctRow) {
   const agent = r.agent || "?";
   const agentDisp = agentLabel(agent);
   const hosts = app.masked ? extraRedactHosts(app, r) : [];
-  const displayText = (text) => app.masked ? redactDisplayText(text, hosts) : text;
+  const redactKey = app.masked ? (app.gatewayApiKey || null) : null;
+  const displayText = (text) => app.masked ? redactDisplayText(text, hosts, redactKey) : text;
   const rawGroup = r.group?.ref || r.group?.id || "";
   const group = displayText(rawGroup);
   const seat = acctRow || app.seatEntry(r, r.tries?.at(-1));
@@ -144,14 +146,31 @@ function buildRouteDisplayFields(app, r, acctRow) {
   // are left alone, so the row-cache key stays stable.
   const kindChipRaw = rawKindKey(r);
   const maskedKindLabel = (app.masked && src.kindLabel && kindChipRaw && !kindHasShortLabel(kindChipRaw))
-    ? redactDisplayText(kindChipRaw, extraRedactHosts(app, r))
+    ? redactDisplayText(kindChipRaw, extraRedactHosts(app, r), redactKey)
     : "";
+  const uTot = routeUsageTotals(r);
+  const inMetric = uTot.input > 0
+    ? `in ${app.fmtTok(uTot.input)}`
+    : (uTot.cacheRead > 0 ? `cached ${app.fmtTok(uTot.cacheRead)}` : null);
+  const validTtft = r.ttft != null && r.ttft !== "" && typeof r.ttft !== "boolean"
+    && Number.isFinite(Number(r.ttft)) && Number(r.ttft) >= 0;
   const metrics = [
-    r.ttft != null ? `TTFT ${app.fmtMs(r.ttft)}` : null,
-    r.in ? `in ${app.fmtTok(r.in)}` : null,
-    r.out ? `out ${app.fmtTok(r.out)}` : null,
+    validTtft ? `TTFT ${app.fmtMs(Number(r.ttft))}` : null,
+    inMetric,
+    uTot.output ? `out ${app.fmtTok(uTot.output)}` : null,
+    uTot.reasoning ? `reason ${app.fmtTok(uTot.reasoning)}` : null,
     cacheHit != null ? `cache hit ${cacheHit}%` : null,
   ].filter(Boolean).join(" · ");
+  let rawError = String(r.error || "").trim();
+  if (!rawError && Array.isArray(r.tries)) {
+    for (let i = r.tries.length - 1; i >= 0; i--) {
+      const te = String(r.tries[i]?.error || "").trim();
+      if (te) { rawError = te; break; }
+    }
+  }
+  const errorText = rawError
+    ? (app.masked ? redactDiagnosticText(rawError, hosts, app.gatewayApiKey || null) : rawError)
+    : "";
   const ruleIntent = r.rule?.classified?.intent ? String(r.rule.classified.intent).trim() : "";
   const ruleNum = (r.rule && r.rule.n != null && r.rule.n !== "" && Number.isFinite(Number(r.rule.n)))
     ? Number(r.rule.n)
@@ -165,7 +184,7 @@ function buildRouteDisplayFields(app, r, acctRow) {
     : `${retry}${app.fmtTok(r.tokens)} tok · ${app.fmtMs(r.ms)}${tps && tps !== "—" ? ` · ${tps}` : ""}${cacheHit != null ? ` · ${cacheHit}% cached` : ""}`;
   return {
     agent, agentDisp, group, acct, model, cleanModel, badgeRaw, time, tries, retry,
-    src, failed, shown, modelLabel, metrics, detailRuleText, detailRuleTooltip, statDone,
+    src, failed, shown, modelLabel, metrics, errorText, rawError, detailRuleText, detailRuleTooltip, statDone,
     maskedKindLabel,
   };
 }
@@ -240,6 +259,7 @@ function formatRouteDiagnostic(app, r, state, phases) {
     lines.push(`Timing: ${phases.map((p) => `${p.label} ${app.fmtMs(p.ms)}`).join(", ")} (total ${app.fmtMs(Math.round(r.ms || 0))})`);
   }
   if (detailRuleText) lines.push(detailRuleText);
+  if (state.rawError) lines.push(`Error: ${state.rawError}`);
   if (src.rawId) {
     const srcKind = src.isSession ? "session" : "conv";
     lines.push(app.masked ? `Source: ${srcKind}` : `Source: ${srcKind} ${src.rawId}`);
@@ -258,7 +278,7 @@ function formatRouteDiagnostic(app, r, state, phases) {
   if (!app.masked) return text;
   // Diagnostic (not display) redaction: the summary carries durations like "6.4s"
   // that the bare-domain display pass would mistake for hosts.
-  return redactDiagnosticText(text, extraRedactHosts(app, r));
+  return redactDiagnosticText(text, extraRedactHosts(app, r), app.gatewayApiKey || null);
 }
 
 /**
@@ -277,13 +297,15 @@ function formatRouteDiagnostic(app, r, state, phases) {
  *   stat: string,
  *   modelLabel: string,
  *   metrics: string,
+ *   errorText?: string,
+ *   rawError?: string,
  *   detailRuleText: string,
  *   detailRuleTooltip: string,
  *   fromChild?: boolean,
  * }} state
  */
 function renderExpandedDetail(app, r, state) {
-  const { t, pal, sf, rowInnerW, src, modelLabel, metrics, detailRuleText, detailRuleTooltip, fromChild = false } = state;
+  const { t, pal, sf, rowInnerW, src, modelLabel, metrics, errorText = "", detailRuleText, detailRuleTooltip, fromChild = false } = state;
   const detailBarW = Math.max(120, Math.round(rowInnerW - 22));
   const tf = typeof app.timeFontSpec === "function" ? app.timeFontSpec() : { family: "JetBrains Mono", size: 9.5 };
   const copied = app._copiedRouteId === r.id;
@@ -356,7 +378,7 @@ function renderExpandedDetail(app, r, state) {
     const affCol = r.affinity.kept ? pal.ok : pal.warn;
     const affText = r.affinity.kept
       ? `Affinity kept${r.affinity.cacheRead > 0 ? ` (${app.fmtTok(r.affinity.cacheRead)})` : ""}`
-      : `Affinity: ${app.masked ? redactDisplayText(affWhyRaw || "rerouted", extraRedactHosts(app, r)) : (affWhyRaw || "rerouted")}`;
+      : `Affinity: ${app.masked ? redactDisplayText(affWhyRaw || "rerouted", extraRedactHosts(app, r), app.gatewayApiKey || null) : (affWhyRaw || "rerouted")}`;
     const affExplain = r.affinity.kept
       ? `Sticky seat preserved for prompt cache${r.affinity.cacheRead > 0 ? ` (${app.fmtTok(r.affinity.cacheRead)} read)` : ""}`
       : (affWhy === "first"
@@ -365,7 +387,7 @@ function renderExpandedDetail(app, r, state) {
     // Masked: custom why/effort/kind text is diagnostic, so it goes through the
     // same redaction as every other diagnostic string; the filter key keeps the
     // raw value for exact matching.
-    const affExplainTxt = app.masked ? redactDisplayText(affExplain, extraRedactHosts(app, r)) : affExplain;
+    const affExplainTxt = app.masked ? redactDisplayText(affExplain, extraRedactHosts(app, r), app.gatewayApiKey || null) : affExplain;
     const affTip = `${affExplainTxt} (${affSel ? "click to clear filter" : "click to filter"})`;
     bList.push(div().id(`detail-affinity-${r.id}`).px(5).py(1).rounded(4).text_size(8.5).cursor_pointer()
       .bg(affSel ? rgba(affCol, pal.light ? 0.16 : 0.22) : sf.innerChipBg)
@@ -415,7 +437,7 @@ function renderExpandedDetail(app, r, state) {
     const effNorm = normEffortKey(r.effort);
     const effTag = `effort:${effNorm}`;
     const effSel = app.selectedTag === effTag;
-    const effRaw = app.masked ? redactDisplayText(String(r.effort), extraRedactHosts(app, r)) : String(r.effort);
+    const effRaw = app.masked ? redactDisplayText(String(r.effort), extraRedactHosts(app, r), app.gatewayApiKey || null) : String(r.effort);
     const effTip = `Reasoning effort: ${effRaw} (${effSel ? "click to clear filter" : "click to filter"})`;
     bList.push(div().id(`detail-effort-${r.id}`).px(5).py(1).rounded(4).text_size(8.5).cursor_pointer()
       .bg(rgba(eff.color, effSel ? (pal.light ? 0.18 : 0.26) : (pal.light ? 0.08 : 0.14)))
@@ -469,11 +491,11 @@ function renderExpandedDetail(app, r, state) {
     });
     // Masked: kind text on chips and tooltips goes through redaction like every
     // other diagnostic string; the `kind:<raw>` filter key stays exact.
-    const kindDescTxt = app.masked && kindDesc ? redactDisplayText(kindDesc, extraRedactHosts(app, r)) : kindDesc;
+    const kindDescTxt = app.masked && kindDesc ? redactDisplayText(kindDesc, extraRedactHosts(app, r), app.gatewayApiKey || null) : kindDesc;
     // The raw key keeps its original case, so the username-path redaction (which
     // is case-sensitive) sees the text as written; only the filter key and the
     // description lookup use the normalised one.
-    const kindRawTxt = app.masked ? redactDisplayText(rawKindKey(r), extraRedactHosts(app, r)) : rawKindKey(r);
+    const kindRawTxt = app.masked ? redactDisplayText(rawKindKey(r), extraRedactHosts(app, r), app.gatewayApiKey || null) : rawKindKey(r);
     const kindTip = `${kindDescTxt ? `${kindDescTxt} [${kindRawTxt}]` : `Kind: ${kindRawTxt}`} (${kindSel ? "click to clear filter" : "click to filter"})`;
     if (src.kindLabel) {
       /** @type {import("gpui-kit").Color} */
@@ -532,6 +554,50 @@ function renderExpandedDetail(app, r, state) {
       .child(div().w(3).h(9).rounded(2).bg(srcCol).flex_none())
       .child(srcTxt));
   }
+  const rawRouting = String(r.group?.routing || "").trim();
+  if (rawRouting) {
+    const rtNorm = rawRouting.toLowerCase();
+    const rtTag = `routing:${rtNorm}`;
+    const rtSel = app.selectedTag === rtTag;
+    const routingShown = app.masked ? redactDisplayText(rawRouting, extraRedactHosts(app, r), app.gatewayApiKey || null) : rawRouting;
+    bList.push(div().id(`detail-routing-${r.id}`).px(5).py(1).rounded(4).text_size(8.5).cursor_pointer()
+      .bg(rtSel ? rgba(t.accent, pal.light ? 0.16 : 0.22) : sf.innerChipBg)
+      .border(1).border_color(rtSel ? rgba(t.accent, 0.80) : t.border)
+      .text_color(rtSel ? t.accent : t.muted)
+      .when(rtSel, el => el.font_semibold())
+      .hover(s => s.opacity(0.85))
+      .tooltip(`Group routing policy: ${routingShown} (${rtSel ? "click to clear filter" : "click to filter"})`)
+      .on_click((_e, cx2) => {
+        cx2.stop_propagation();
+        app.toggleTagFilter(rtTag, cx2, {
+          rawLabel: `route ${rawRouting}`,
+          redactHosts: extraRedactHosts(app, r),
+        }, fromChild);
+      })
+      .child(`route: ${routingShown}`));
+  }
+  const rawFolder = !app.masked ? String(r.folder || "").trim() : "";
+  if (rawFolder) {
+    const fLabel = routeFolderLabel(rawFolder);
+    const fTag = `folder:${rawFolder.toLowerCase()}`;
+    const fSel = app.selectedTag === fTag;
+    bList.push(div().id(`detail-folder-${r.id}`).px(5).py(1).rounded(4).text_size(8.5).cursor_pointer()
+      .max_w(120).truncate()
+      .bg(fSel ? rgba(t.accent, pal.light ? 0.16 : 0.22) : sf.innerChipBg)
+      .border(1).border_color(fSel ? rgba(t.accent, 0.80) : t.border)
+      .text_color(fSel ? t.accent : t.muted)
+      .when(fSel, el => el.font_semibold())
+      .hover(s => s.opacity(0.85))
+      .tooltip(`${rawFolder} (${fSel ? "click to clear filter" : "click to filter"})`)
+      .on_click((_e, cx2) => {
+        cx2.stop_propagation();
+        app.toggleTagFilter(fTag, cx2, {
+          rawLabel: fLabel,
+          redactHosts: extraRedactHosts(app, r),
+        }, fromChild);
+      })
+      .child(fLabel));
+  }
 
   const diagBadges = bList.length ? h_flex().gap(4).items_center().flex_wrap().pt(1).children(bList) : null;
   const tryRows = (r.tries || []).map((/** @type {any} */ tr, /** @type {number} */ idx) => {
@@ -544,11 +610,21 @@ function renderExpandedDetail(app, r, state) {
       ? String(tr?.plan || entry?.plan || app.resolveSeatPlan?.(tSeat || entry) || "").trim()
       : "";
     const tryPlanSpec = rawTryPlan ? planTierSpec(rawTryPlan, pal.light) : null;
-    const showTryPlan = Boolean(tryPlanSpec && !tryPlanSpec.isBasic && tryPlanSpec.label.toLowerCase() !== tName.toLowerCase());
+    const showTryPlan = Boolean(tryPlanSpec && tryPlanSpec.corner && tryPlanSpec.label.toLowerCase() !== tName.toLowerCase());
     const tFail = tr.done && tr.status && tr.status >= 400;
     const tCol = !tr.done ? pal.pulse : tFail ? pal.err : pal.okDot;
-    const tStat = !tr.done ? "active" : `${tr.status || "ok"}${tr.ms ? ` · ${app.fmtMs(tr.ms)}` : ""}`;
+    const rawTryFail = String(tr.fail || "").trim();
+    const safeTryFail = (app.masked && rawTryFail)
+      ? redactDiagnosticText(rawTryFail, extraRedactHosts(app, r), app.gatewayApiKey || null)
+      : rawTryFail;
+    const failSuffix = (tFail && safeTryFail && rawTryFail !== "other") ? ` · ${safeTryFail}` : "";
+    const rawTryErr = String(tr.error || "").trim();
+    const tryTip = rawTryErr
+      ? (app.masked ? redactDiagnosticText(rawTryErr, extraRedactHosts(app, r), app.gatewayApiKey || null) : rawTryErr)
+      : (safeTryFail || "");
+    const tStat = !tr.done ? "active" : `${tr.status || "ok"}${tr.ms ? ` · ${app.fmtMs(tr.ms)}` : ""}${failSuffix}`;
     return h_flex().gap(5).items_center().text_size(9.5).min_w(0)
+      .when(Boolean(tryTip), el => el.tooltip(tryTip))
       .child(div().text_color(t.dim).flex_none().font_family(tf.family).child(`#${idx + 1}`))
       .child(div().size(4).rounded(2).bg(tCol).flex_none())
       .child(div().text_color(t.foreground).truncate().min_w(0).when(!showTryPlan, el => el.flex_1()).child(tName))
@@ -557,11 +633,31 @@ function renderExpandedDetail(app, r, state) {
         .child(div().flex_1().min_w(4)))
       .child(div().text_color(tFail ? pal.err : t.dim).flex_none().font_family(tf.family).child(tStat));
   });
-  const diagFooter = (diagBadges || tryRows.length)
+  const orderBlock = (Array.isArray(r.order) && r.order.length > 1)
+    ? v_flex().id(`detail-order-${r.id}`).gap(2).pt(3).border_t(1).border_color(t.border)
+      .child(div().text_size(8.5).font_semibold().text_color(t.dim).child("Routing candidates"))
+      .children(r.order.slice(0, 4).map((/** @type {any} */ ord, /** @type {number} */ oIdx) => {
+        const oSeat = app.seatEntry(r, ord);
+        const oName = oSeat
+          ? app.seatDisplayName(oSeat)
+          : app.seatDisplayName(ord, provLabel(ord.name || ord.provider || ord.id || "?"));
+        const usedPct = Number.isFinite(ord.used) ? `${Math.round(ord.used)}% used` : "";
+        const winLbl = ord.usedWindow ? `(${String(ord.usedWindow)})` : "";
+        const paceTxt = Number.isFinite(ord.pace) && ord.pace > 0 ? `${Number(ord.pace).toFixed(2)}x` : "";
+        const infoTxt = [usedPct && winLbl ? `${usedPct} ${winLbl}` : usedPct, paceTxt].filter(Boolean).join(" · ")
+          || (ord.known === false ? "quota unknown" : "");
+        return h_flex().gap(5).items_center().text_size(8.5).min_w(0)
+          .child(div().text_color(t.dim).flex_none().font_family(tf.family).child(`#${oIdx + 1}`))
+          .child(div().text_color(oIdx === 0 ? t.foreground : t.muted).truncate().flex_1().min_w(0).child(oName))
+          .when(Boolean(infoTxt), el => el.child(div().text_color(t.dim).flex_none().font_family(tf.family).child(infoTxt)));
+      }))
+    : null;
+  const diagFooter = (diagBadges || tryRows.length || orderBlock)
     ? v_flex().gap(3)
       .when(Boolean(ctxBlock || timingBlock), el => el.mt(2).pt(5).border_t(1).border_color(t.border))
       .when(Boolean(diagBadges), el => el.child(diagBadges))
       .children(tryRows)
+      .when(Boolean(orderBlock), el => el.child(orderBlock))
     : null;
 
   return v_flex().id(`req-detail-${r.id}`).mt(5).px(8).py(6).gap(3).rounded(6).min_w(0).overflow_hidden()
@@ -620,6 +716,10 @@ function renderExpandedDetail(app, r, state) {
         })
         .child(copied ? "Copied" : "Copy")))
     .when(Boolean(metrics), el => el.child(div().id(`detail-metrics-${r.id}`).font_family(tf.family).text_size(9.5).text_color(t.dim).min_w(0).truncate().child(metrics)))
+    .when(Boolean(errorText), el => el.child(div().id(`detail-error-${r.id}`).px(6).py(4).rounded(4)
+      .bg(rgba(pal.err, pal.light ? 0.08 : 0.14)).border(1).border_color(rgba(pal.err, pal.light ? 0.28 : 0.38))
+      .text_size(8.5).line_height(1.3).text_color(pal.err).tooltip(errorText)
+      .child(errorText.length > 220 ? `${errorText.slice(0, 219)}\u2026` : errorText)))
     .when(Boolean(detailRuleText), el => el.child(div().id(`detail-rule-${r.id}`).text_size(8.5).text_color(t.dim).min_w(0).truncate()
       .when(Boolean(detailRuleTooltip), rEl => rEl.tooltip(detailRuleTooltip))
       .child(detailRuleText)))
@@ -644,6 +744,7 @@ export const requestMethods = {
     // masked kind label) go through it, so a gateway switch that keeps the same
     // route object must invalidate the cache key and repaint at once.
     const redactHostsKey = masked ? extraRedactHosts(this, r).join("\0") : "";
+    const redactKey = masked ? String(this.gatewayApiKey || "") : "";
     const hasAcctRow = Boolean(acctRow);
     const acctKey = acctRow?.key;
     const acctName = acctRow?.name;
@@ -659,6 +760,7 @@ export const requestMethods = {
       && hit.gW === gW
       && hit.masked === masked
       && hit.redactHostsKey === redactHostsKey
+      && hit.redactKey === redactKey
       && hit.srcBar === showRowSourceBar
       && hit.selectedSource === this.selectedSource
       && hit.selectedTag === this.selectedTag
@@ -688,6 +790,10 @@ export const requestMethods = {
       && hit.routeGroup === r.group
       && hit.routeTries === r.tries
       && hit.usage === r.usage
+      && hit.reasoning === r.reasoning
+      && hit.error === r.error
+      && hit.folder === r.folder
+      && hit.routing === r.group?.routing
       && hit.rule === r.rule
       && hit.ruleN === r.rule?.n
       && hit.ruleIntent === r.rule?.classified?.intent
@@ -738,7 +844,7 @@ export const requestMethods = {
       : `${base.src.isSession ? "Session" : "Conv"}: ${base.src.rawId} (${srcFilteredRow ? "click to clear filter" : "click to filter"})`;
 
     const out2 = {
-      rowInnerW, gW, masked, redactHostsKey, srcBar: showRowSourceBar, expanded,
+      rowInnerW, gW, masked, redactHostsKey, redactKey, srcBar: showRowSourceBar, expanded,
       acctRow, hasAcctRow, acctKey, acctName, acctWho, acctModel, acctProvider, acctNameIsId,
       selectedSource: this.selectedSource,
       selectedTag: this.selectedTag,
@@ -748,6 +854,7 @@ export const requestMethods = {
       agent: base.agent, routeAgent: r.agent,
       provider: r.provider, routeModel: r.model, served: r.served,
       routeGroup: r.group, routeTries: r.tries, usage: r.usage,
+      reasoning: r.reasoning, error: r.error, folder: r.folder, routing: r.group?.routing,
       rule: r.rule, ruleN: r.rule?.n, ruleIntent: r.rule?.classified?.intent,
       srcSession: r.session, srcConv: r.conv, srcKind: r.kind, srcTier: r.tier,
       srcTurn: r.affinity?.turn, affinity: r.affinity, effort: r.effort, maskedN: r.masked?.n,
@@ -760,7 +867,7 @@ export const requestMethods = {
       agentDisp: base.agentDisp, group: base.group, acct: base.acct, model: base.model,
       cleanModel: base.cleanModel, badgeRaw: base.badgeRaw, time: base.time, tries: base.tries,
       retry: base.retry, src: base.src, failed: base.failed, stat: base.statDone, shown: base.shown,
-      modelLabel: base.modelLabel, metrics: base.metrics,
+      modelLabel: base.modelLabel, metrics: base.metrics, errorText: base.errorText, rawError: base.rawError,
       detailRuleText: base.detailRuleText, detailRuleTooltip: base.detailRuleTooltip, plW,
       agentTxt: hdr.agentTxt, acctTxt: hdr.acctTxt, badgeTxt: hdr.badgeTxt,
       shownDoneTxt, rowSrcTip, srcFilteredRow, showSrcBar,
@@ -806,6 +913,8 @@ export const requestMethods = {
     const dotColor = !r.done ? pal.pulse : failed ? pal.err : pal.okDot;
     const modelLabel = doneModel ? doneModel.modelLabel : liveBase.modelLabel;
     const metrics = doneModel ? doneModel.metrics : liveBase.metrics;
+    const errorText = doneModel ? doneModel.errorText : liveBase.errorText;
+    const rawError = doneModel ? doneModel.rawError : liveBase.rawError;
     const detailRuleText = doneModel ? doneModel.detailRuleText : liveBase.detailRuleText;
     const detailRuleTooltip = doneModel ? doneModel.detailRuleTooltip : liveBase.detailRuleTooltip;
 
@@ -813,7 +922,7 @@ export const requestMethods = {
       ? renderExpandedDetail(this, r, {
         t, pal, sf, rowInnerW, src, agent, fromChild,
         acct: doneModel ? doneModel.acct : liveBase.acct,
-        time, stat, modelLabel, metrics, detailRuleText, detailRuleTooltip,
+        time, stat, modelLabel, metrics, errorText, rawError, detailRuleText, detailRuleTooltip,
       })
       : null;
 
@@ -848,7 +957,7 @@ export const requestMethods = {
       // from the redacted display label the chip actually draws.
       const kindRaw = rawKindKey(r);
       kindChipLabel = (this.masked && src.kindLabel && kindRaw && !kindHasShortLabel(kindRaw))
-        ? redactDisplayText(kindRaw, extraRedactHosts(this, r))
+        ? redactDisplayText(kindRaw, extraRedactHosts(this, r), this.gatewayApiKey || null)
         : src.kindLabel;
       const kindChipW = kindChipLabel ? Math.min(kindMaxW, this.estTextW(kindChipLabel, 8.5, true) + 11) : 0;
       const srcTagW = (!showSrcBar && !kindChipLabel) ? 0
@@ -942,10 +1051,10 @@ export const requestMethods = {
           const kindTag = `kind:${src.kind}`;
           const kindFiltered = this.selectedTag === kindTag;
           const kindDesc = describeRouteKind(src.kind);
-          const kindDescTxt = this.masked && kindDesc ? redactDisplayText(kindDesc, extraRedactHosts(this, r)) : kindDesc;
+          const kindDescTxt = this.masked && kindDesc ? redactDisplayText(kindDesc, extraRedactHosts(this, r), this.gatewayApiKey || null) : kindDesc;
           // The chip body draws the redacted display label, matching the width
           // budget and the tooltip; the filter key stays the raw one.
-          const kindRawTxt = this.masked ? redactDisplayText(rawKindKey(r), extraRedactHosts(this, r)) : rawKindKey(r);
+          const kindRawTxt = this.masked ? redactDisplayText(rawKindKey(r), extraRedactHosts(this, r), this.gatewayApiKey || null) : rawKindKey(r);
           const kindTip = `${kindDescTxt ? `${kindDescTxt} [${kindRawTxt}]` : `Kind: ${kindRawTxt}`} (${kindFiltered ? "click to clear filter" : "click to filter"})`;
           return el.child(
             div().id(`req-kind-${r.id}`).px(4.5).py(0.5).rounded(3.5).text_size(8.5).font_medium().flex_none()

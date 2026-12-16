@@ -7,6 +7,32 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 The `Magpie` layout, the `routing` mod and the `tabs-routing` mod are released
 together at one version.
 
+## [0.17.0] - 2026-12-16
+
+### Added
+
+- **Interactive usage breakdown popover (`mods/routing/popovers.js`, `mods/routing/quota.js`, `mods/routing/main.js`)**: clicking the footer token/spend readout in `Shown` mode opens `#usage-popover` with period switching (`1d` / `7d` / `30d` / `All`), a 24-bucket mini activity chart, error/retry counters, and top **Models**, **Agents**, and **Accounts** rankings (supporting `by_model`/`by_agent`/`by_account`, `models`/`agents`/`accounts`, and `providerKeys` payloads, skipping unattributed `<provider>#` shadow buckets on hybrid subscription providers, hiding 10-character key fingerprints on single unnamed keys while disambiguating multiple unnamed keys per provider, and applying a 5-minute historical refetch cooldown).
+- **Gateway Bearer auth, `serves` badge, profile switcher, model search & speed tiers, quota actions, and request diagnostics (`mods/routing/gateway.js`, `mods/routing/popovers.js`, `mods/routing/quota.js`, `mods/routing/requests.js`, `mods/routing/utils.js`)**:
+  - **Direct URL Bearer authentication**: optional Bearer token configuration for `Direct URL` targets with `KEY` and `serves` mode indicators in the gateway menu, plus automatic fallback from local-only `/v1/magpie/trace` (`HTTP 403`) to `/v1/magpie/route-events/snapshot` (`#trace-restricted-note`, supporting Base-36 route IDs, `"HH:MM:SS"` timestamps, all six upstream phases, cursor epoch reset detection, and snapshot disappearance retirement) so remote and read-only connections keep live route activity, quotas, concurrency, and usage online.
+  - **Quick Switch model filter, speed tiers & Magpie profiles**: inline search filter when an agent exposes more than six models, model speed tier selector (`Normal` / `Fast` / `Ultra` backed by `magpie model tier <provider/model> <usual|fast|ultrafast>` with live tier sync on menu open), and a gateway-menu profile switcher (`magpie profiles` / `magpie use`).
+  - **Expanded request diagnostics & concurrency readout**: prompt composition and timing phase bars (`Mask` / `Net` / `Think` / `Stream`, including numeric epoch timestamps and pure-reasoning turns), `cached <N>` readout on 100% prompt-cache hits, per-try failure reasons, routing candidates, clickable `folder:` filter tags, one-click detail copy, and an unmasked queue/tool concurrency chip from `/v1/magpie/concurrency` (supporting both array and numeric `active` payloads, with forced refresh when active routes drop to zero).
+  - **Quota metadata, history seeding & CLI account actions**: `POST /v1/magpie/quotas/refresh` with automatic `GET /v1/magpie/quotas?kept=1` follow-up on `PeerCards` replies and `[403, 404, 405, 501]` `GET` fallback, `aside: true` secondary window isolation across single- and multi-account summaries, reset-count/renewal/routed-hold metadata, 60-minute burn-rate seeding from `/v1/magpie/quotas/history` (RFC3339 and numeric timestamps with multi-account anti-sawtooth bucketing), and local/remote CLI account switch and WorkBuddy check-in controls.
+  - Thanks to @KOP-XIAO for [PR #21](https://github.com/dorokuma/herdr-magpie/pull/21).
+
+### Changed
+
+- Synced `README.md` and `README.zh-CN.md` with the interactive usage breakdown popover, model speed tiers and profile switching, `Direct URL` HTTPS Bearer authentication and route-snapshot fallback, and quota account actions.
+- Silent background `pollQuota` rounds now pass `{ silent: true }` to skip the 800ms header spinner and redundant unchanged repaints.
+
+### Fixed
+
+- Aligned upstream Magpie CLI and HTTP contracts: `parseMagpieProfiles` now parses `"✓ <name>  <summary>"` and ignores `"no profiles yet"` banners while disabling unsafe CLI profile tokens in `#profile-menu-popover`; `planTierSpec` classifies `Pay-as-you-go` / `PAYG` as `API` ahead of `Go`, adds `Scale` / `VIP` corner badges, and ignores placeholder plan strings (`none`, `null`, `unset`, `error`, `oauth`); and `routeUsageTotals` reconciles partial `usage[]` arrays against top-level totals via `Math.max`.
+
+### Security
+
+- Eliminated plaintext gateway Bearer tokens from `curl` `argv` and `localStorage`: `prepareCurlAuthArgs` stages per-gateway credentials in `mods/routing/.gw-auth-<id>.curl` via `-K` (synchronizing in-flight `_curlAuthChain` writes and wiping stale or legacy `.gw-auth*.curl` files on startup, keyless/remote switch, gateway deletion, or `close()`), `saveGatewaysBackup` strips `apiKey` before writing `localStorage`, `_gwApiKeyInput` enables password masking, non-loopback `Direct URL` targets with a Bearer token enforce `https://`, submitting an empty key on an existing URL clears `apiKey`, and `fetchQuotas` snapshots `targetEpoch` / `baseUrl` / `apiKey` across every `await` to prevent cross-gateway credential or state leaks.
+- Closed remaining `Masked`-mode leaks: `redactDiagnosticText` applies `extraRedact` (`gatewayApiKey`) literal scrubbing before IP/token splitting and redacts bare `hostname:port` endpoints (including underscore/alphanumeric internal hostnames), propagates `gatewayApiKey` across display/error redactors and row/stage/quota memo keys, hides account dollar balances (`balance`) alongside spend/plan badges, and masks custom non-local gateway labels, profile names (`Profile N`), `hc` quick-add machine chips (`+ Host N`), dotted/email remote hosts (`Remote Host`), per-try failure suffixes/tooltips, and WorkBuddy check-in toasts.
+
 ## [0.16.18] - 2026-12-16
 
 ### Fixed
