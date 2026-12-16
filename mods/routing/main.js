@@ -241,7 +241,10 @@ export default class Routing extends View {
     this._quotaHistoryUnsupported = false;
     this._quotaHistoryInFlight = null;
     this._quotaHistoryAt = 0;
-    this.quotaTrendByProv = null;
+    this.traceRestricted = false;
+    this._modelTierCache = new Map();
+    this._curlAuthWrittenKey = null;
+    this._curlAuthChain = null;
     this._concurrency = null;
     this._concurrencyAt = 0;
     this._concurrencyInFlight = null;
@@ -658,6 +661,10 @@ export default class Routing extends View {
   }
 
   close() {
+    const hadCurlAuth = Boolean(this._curlAuthWrittenKey);
+    if (hadCurlAuth) {
+      try { void this.clearCurlAuthFile?.({ allowClosed: true }); } catch (_) {}
+    }
     this._closed = true;
     this._bootPollingRequested = false;
     this._livePolling = false;
@@ -667,11 +674,14 @@ export default class Routing extends View {
     this._agentMenuCache?.clear();
     this._agentMenuFailAt?.clear();
     this._agentMenuInflight?.clear();
+    this._modelTierCache?.clear();
     this.pollEpoch = (this.pollEpoch || 0) + 1;
     this.quotaPollEpoch = (this.quotaPollEpoch || 0) + 1;
     this.usagePopoverOpen = false;
     this.profileMenuOpen = false;
+    this.traceRestricted = false;
     this._agentSearchQuery = "";
+    this._concurrency = null;
     this._concurrencyInFlight = null;
     this._quotaHistoryInFlight = null;
     this.resetUsage();
@@ -1791,7 +1801,7 @@ export default class Routing extends View {
       }
     }
     const filterLabelShown = (this.masked && filterLabel && !this.selectedAgent && !this.selectedAcct)
-      ? (String(this.selectedTag || "").startsWith("folder:") ? "folder" : redactDisplayText(filterLabel, filterRedactHosts))
+      ? (String(this.selectedTag || "").startsWith("folder:") ? "folder" : redactDisplayText(filterLabel, filterRedactHosts, this.gatewayApiKey || null))
       : filterLabel;
     const sourceOnlyFilter = !this.selectedAgent && !this.selectedAcct && !this.selectedTag && Boolean(this.selectedSource);
     const hasFilter = Boolean(filterLabel) || sourceOnlyFilter;
@@ -2230,6 +2240,11 @@ export default class Routing extends View {
                 }))
               .child(this.renderMaskedToggle(t, sf));
           })())
+          .when(Boolean(this.traceRestricted), el2 => el2.child(
+            div().id("trace-restricted-note").mx(12).mb(2).px(7).py(2.5).rounded(5)
+              .bg(sf.chipBg).border(1).border_color(t.border)
+              .text_size(9).text_color(t.dim).truncate()
+              .child("Live trace is local-only · showing route activity snapshot")))
           .child(list)
           .child(this.renderFooter(t, pal, sf, panelW))))
       .when(showBrandNotes, el => el.child(this.renderBrandNotesCard(t, g, this.brandHasUpdate(), bare, sf)))

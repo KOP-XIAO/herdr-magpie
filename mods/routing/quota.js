@@ -30,6 +30,45 @@ const USAGE_ATTEMPT_MIN_MS = 15000;
 const USAGE_UNSUPPORTED_BACKOFF_MS = 300000;
 const USAGE_FETCH_RACE_MS = 20000;
 const USAGE_UNSUPPORTED_STATUSES = [404, 405, 501];
+const QUOTA_REFRESH_FALLBACK_STATUSES = [403, 404, 405, 501];
+const HISTORY_BUCKET_MS = 5 * 60 * 1000;
+const HISTORY_HOLD_MAX_MS = 15 * 60 * 1000;
+
+/**
+ * Parse a quota history point timestamp (RFC3339 string or Unix sec/ms) into epoch ms.
+ * @param {any} rawAt
+ * @returns {number}
+ */
+function parseHistoryTimestamp(rawAt) {
+  if (rawAt == null) return NaN;
+  if (typeof rawAt === "number") {
+    if (!Number.isFinite(rawAt) || rawAt <= 0) return NaN;
+    return rawAt < 1e11 ? Math.round(rawAt * 1000) : Math.round(rawAt);
+  }
+  const s = String(rawAt).trim();
+  if (!s) return NaN;
+  if (/^\d+(?:\.\d+)?$/.test(s)) {
+    const n = Number(s);
+    if (!Number.isFinite(n) || n <= 0) return NaN;
+    return n < 1e11 ? Math.round(n * 1000) : Math.round(n);
+  }
+  const parsed = Date.parse(s);
+  return Number.isFinite(parsed) ? parsed : NaN;
+}
+
+/**
+ * Filter out pure-`aside` accounts when at least one sibling account carries primary quota windows.
+ * @param {any[]} accts
+ */
+function primaryQuotaAccounts(accts) {
+  if (!Array.isArray(accts) || accts.length <= 1) return accts || [];
+  const hasPrimary = (/** @type {any} */ a) => {
+    const wins = (a?.windows || []).filter((/** @type {any} */ w) => !w?.text);
+    return !wins.length || wins.some((/** @type {any} */ w) => !w?.aside);
+  };
+  const filtered = accts.filter(hasPrimary);
+  return filtered.length ? filtered : accts;
+}
 
 /**
  * Format an unexpected quotaPanel render error safely under `masked`.
@@ -43,7 +82,7 @@ function formatQuotaPanelError(app, e) {
     nonLoopbackGatewayHost(app.effectiveGatewayBaseUrl?.() || app.baseUrl),
     app.remote,
   ];
-  return redactDiagnosticText(rawMsg, extraHost);
+  return redactDiagnosticText(rawMsg, extraHost, app.gatewayApiKey || null);
 }
 
 /**
@@ -233,7 +272,7 @@ export const quotaMethods = {
     if (!alias) return "";
     if (!this.masked) return alias;
     if (alias.includes("@")) return "";
-    if (alias.includes("://") || redactDisplayText(alias, gatewayRedactHosts(this)) !== alias) return "";
+    if (alias.includes("://") || redactDisplayText(alias, gatewayRedactHosts(this), this.gatewayApiKey || null) !== alias) return "";
     if (alias.toLowerCase() === String(q?.user || "").trim().toLowerCase()) return "";
     return alias;
   },
@@ -351,9 +390,9 @@ export const quotaMethods = {
     const provider = String(p?.provider || p?.id || "unknown");
     const baseProvider = provider.replace(/^remote-magpie\//, "");
     const windows = (p?.windows || []).map((/** @type {any} */ w) => {
-      // resetsIn counts seconds from now: only a finite number is a time, so a
-      // bad value can neither throw (Invalid Date) nor invent a "resets now".
-      const resetsIn = finiteOrNull(w.resetsIn);
+      // resetsIn / resetSecs counts seconds from now: only a finite number is a
+      // time, so a bad value can neither throw (Invalid Date) nor invent a "resets now".
+      const resetsIn = finiteOrNull(w.resetsIn ?? w.resetSecs);
       const resetsDate = resetsIn != null ? new Date(now + resetsIn * 1000) : null;
       const resetsFromIn = resetsDate && Number.isFinite(resetsDate.getTime()) ? resetsDate.toISOString() : "";
       const hObj = (w.holds && typeof w.holds === "object")
@@ -381,25 +420,26 @@ export const quotaMethods = {
         holdsWhy: String(w.holdsWhy || ""),
       };
     });
-    const totalExact = windows.find((/** @type {any} */ w) => w.name === "Total" && !w.text);
-    const totalCredits = windows.find((/** @type {any} */ w) => /^total\s+credits$/i.test(w.name) && !w.text);
+    const totalExact = windows.find((/** @type {any} */ w) => !w.aside && w.name === "Total" && !w.text);
+    const totalCredits = windows.find((/** @type {any} */ w) => !w.aside && /^total\s+credits$/i.test(w.name) && !w.text);
     const total = totalExact || totalCredits;
     const groups = new Map();
     for (const w of windows) {
-      if (w.name === "Total" || w.text) continue;
+      if ((!w.aside && w.name === "Total") || w.text) continue;
       const cleanName = w.pool ? w.name : w.name.replace(/\s*\((high|medium|low)\)|-tiered$/i, "");
+      const flags = `|${w.aside ? 1 : 0}|${w.unlimited ? 1 : 0}`;
       let key;
       if (w.pool) {
-        key = `pool:${w.pool}|${w.resetsAt || cleanName}`;
+        key = `pool:${w.pool}|${w.resetsAt || cleanName}${flags}`;
       } else if (w.amount != null || w.limit != null || w.unit) {
-        key = `meter:${cleanName.toLowerCase()}`;
+        key = `meter:${cleanName.toLowerCase()}${flags}`;
       } else if (cleanName.includes("·")) {
         const prefix = cleanName.split("·")[0].trim().toLowerCase();
-        key = `group:${prefix}|${w.resetsAt || cleanName}`;
+        key = `group:${prefix}|${w.resetsAt || cleanName}${flags}`;
       } else {
         const pctLeft = this.winLeft(w);
         const pctKey = pctLeft == null ? "u" : Math.round(pctLeft * 10);
-        key = w.resetsAt ? `at:${w.resetsAt}|${pctKey}` : `no:${cleanName}`;
+        key = (w.resetsAt ? `at:${w.resetsAt}|${pctKey}` : `no:${cleanName}`) + flags;
       }
       const cur = groups.get(key);
       if (!cur) { groups.set(key, { ...w, name: cleanName }); continue; }
@@ -410,7 +450,7 @@ export const quotaMethods = {
       shown = shown.filter((w) => /grok/i.test(w.name));
     }
     const hadText = Boolean(p?.hadText) || windows.some((/** @type {any} */ w) => w.text);
-    const nonTotal = shown.filter((w) => !/^total\s+credits$/i.test(w.name));
+    const nonTotal = shown.filter((w) => w.aside || !/^total\s+credits$/i.test(w.name));
     // Secondary `aside` unlimited meters (e.g. Copilot Chat/Completions) must
     // not mask exhaustion on the account's primary quota windows.
     const primary = nonTotal.filter((w) => !w.aside);
@@ -534,6 +574,7 @@ export const quotaMethods = {
     const quotaHistVer = this.quotaHistory?._ver ?? 0;
     const redactHosts = this.masked ? gatewayRedactHosts(this) : [];
     const redactHostsKey = this.masked ? redactHosts.join("\0") : "";
+    const redactKey = this.masked ? String(this.gatewayApiKey || "") : "";
     const memo = this._quotaModelCache;
     if (memo
       && memo.h1 === sig.h1
@@ -543,6 +584,7 @@ export const quotaMethods = {
       && now >= memo.builtAt && now <= memo.nextHistoryExpiry
       && memo.masked === this.masked
       && memo.redactHostsKey === redactHostsKey
+      && memo.redactKey === redactKey
       && memo.light === pal.light
       && memo.muted === t?.muted
       && memo.dim === t?.dim
@@ -569,7 +611,8 @@ export const quotaMethods = {
       : /^total\s+credits$/i.test(name) ? 2 : -1;
     /** @param {any} group */
     const summarizeGroup = (group) => {
-      const accts = group.accounts || [];
+      const allAccts = group.accounts || [];
+      const accts = primaryQuotaAccounts(allAccts);
       const best = new Map();
       const oneEach = accts.every((/** @type {any} */ a) => (a.allow || []).length <= 1);
       for (const a of accts) for (const h of a.allow || []) {
@@ -585,16 +628,16 @@ export const quotaMethods = {
         if (better) best.set(label, h);
       }
       const allow = [...best.values()];
-      const bestBalance = allow.length ? "" : (accts.find((/** @type {any} */ a) => a.balance)?.balance || "");
-      const allErr = !allow.length && !bestBalance && accts.length > 0 && accts.every((/** @type {any} */ a) => Boolean(a.error));
-      return { allow, bestBalance, allErr, count: accts.length };
+      const bestBalance = allow.length ? "" : (allAccts.find((/** @type {any} */ a) => a.balance)?.balance || "");
+      const allErr = !allow.length && !bestBalance && allAccts.length > 0 && allAccts.every((/** @type {any} */ a) => Boolean(a.error));
+      return { allow, bestBalance, allErr, count: allAccts.length };
     };
     /**
      * @param {string} id
      * @param {string} [name]
      */
     const shortName = (id, name) => {
-      const base = safeProviderName(id, name, this.masked, redactHosts);
+      const base = safeProviderName(id, name, this.masked, redactHosts, redactKey || null);
       const clean = base
         .replace(/\s*·\s*Remote magpie$/i, "")
         .replace(/\s*\((China|International)\)$/i, "")
@@ -716,7 +759,7 @@ export const quotaMethods = {
       return {
         id, group, rawAccounts, accounts,
         acctKeys: accounts.map((/** @type {any} */ a) => a.key),
-        name: safeProviderName(id, group.name, this.masked, redactHosts),
+        name: safeProviderName(id, group.name, this.masked, redactHosts, redactKey || null),
         shortName: shortName(id, group.name),
         count: accounts.length,
         summary,
@@ -804,6 +847,7 @@ export const quotaMethods = {
       quotaHistory: this.quotaHistory,
       masked: this.masked,
       redactHostsKey,
+      redactKey,
       light: pal.light,
       muted: t?.muted,
       dim: t?.dim,
@@ -1028,38 +1072,60 @@ export const quotaMethods = {
   async fetchQuotas(cx, opts = null) {
     if (this._closed || this.demo || this.configError || !parseDirectGatewayUrl(this.baseUrl).ok) return;
     if (this.quotaInFlight) return this.quotaInFlight;
+    const startEpoch = this.targetEpoch;
+    const startBaseUrl = this.baseUrl;
+    const startApiKey = this.remote ? "" : this.gatewayApiKey;
+    const startExecOpts = this.execOpts(25000);
     const wantRefresh = Boolean(opts?.refresh) && !this._quotaRefreshUnsupported;
+    const silent = Boolean(opts?.silent) && !wantRefresh;
     const mySeq = ++this.quotaFetchSeq;
-    this.quotaBusy = true;
     const startedVisible = this.isPanelVisible();
-    if (startedVisible) {
-      try { cx?.notify?.(); } catch (_) {}
+    if (!silent) {
+      this.quotaBusy = true;
+      if (startedVisible) {
+        try { cx?.notify?.(); } catch (_) {}
+      }
     }
     const t0 = Date.now();
     this.quotaInFlight = (async () => {
       try {
-        const authArgs = this.curlAuthArgs?.() || [];
+        const maybeAuth = this.prepareCurlAuthArgs ? this.prepareCurlAuthArgs(startApiKey) : [];
+        const authArgs = Array.isArray(maybeAuth) ? maybeAuth : await maybeAuth;
+        if (this._closed || mySeq !== this.quotaFetchSeq || startEpoch !== this.targetEpoch) return;
         const fetchQuotaUrl = async (url, isRefreshPost) => {
           const r = await this.raceWithTimeout(cx, exec(
             "curl",
             ["-g", "--proto", "=http,https", "-sS", ...authArgs, ...(isRefreshPost ? ["-X", "POST"] : []), "--max-time", "20", "-w", `${CURL_STATUS_MARKER}%{http_code}`, "--", url],
-            this.execOpts(25000),
+            startExecOpts,
           ), 30000, "quota fetch");
-          if (this._closed) return null;
+          if (this._closed || mySeq !== this.quotaFetchSeq || startEpoch !== this.targetEpoch) return null;
           return parseCurlJsonResponse(r);
         };
         let d = null;
         if (wantRefresh) {
           try {
-            d = await fetchQuotaUrl(`${this.baseUrl}/v1/magpie/quotas/refresh`, true);
-            if (!this._closed && !Array.isArray(d?.data)) {
+            const postRes = await fetchQuotaUrl(`${startBaseUrl}/v1/magpie/quotas/refresh`, true);
+            if (this._closed || mySeq !== this.quotaFetchSeq || startEpoch !== this.targetEpoch) return;
+            if (!Array.isArray(postRes?.data)) {
               this._quotaRefreshUnsupported = true;
-              d = null;
+            } else {
+              // Upstream POST /quotas/refresh returns PeerCards (no object:"list" / kind),
+              // omitting API-key and disabled accounts; read ?kept=1 to preserve full []Quota.
+              const isPeerCards = postRes.data.length > 0
+                && postRes?.object !== "list"
+                && postRes.data.every((/** @type {any} */ x) => !x?.kind);
+              if (isPeerCards) {
+                const keptRes = await fetchQuotaUrl(`${startBaseUrl}/v1/magpie/quotas?kept=1`, false).catch(() => null);
+                if (this._closed || mySeq !== this.quotaFetchSeq || startEpoch !== this.targetEpoch) return;
+                d = Array.isArray(keptRes?.data) ? keptRes : postRes;
+              } else {
+                d = postRes;
+              }
             }
           } catch (err) {
-            if (this._closed) return;
+            if (this._closed || mySeq !== this.quotaFetchSeq || startEpoch !== this.targetEpoch) return;
             const st = Number(/** @type {any} */ (err)?.httpStatus);
-            if (USAGE_UNSUPPORTED_STATUSES.includes(st)) {
+            if (QUOTA_REFRESH_FALLBACK_STATUSES.includes(st)) {
               this._quotaRefreshUnsupported = true;
               d = null;
             } else {
@@ -1067,15 +1133,16 @@ export const quotaMethods = {
             }
           }
         }
-        if (!d && !this._closed) {
-          d = await fetchQuotaUrl(`${this.baseUrl}/v1/magpie/quotas`, false);
+        if (!d && !this._closed && mySeq === this.quotaFetchSeq && startEpoch === this.targetEpoch) {
+          d = await fetchQuotaUrl(`${startBaseUrl}/v1/magpie/quotas`, false);
         }
-        if (this._closed) return;
-        if (mySeq !== this.quotaFetchSeq) return;
+        if (this._closed || mySeq !== this.quotaFetchSeq || startEpoch !== this.targetEpoch) return;
         if (!Array.isArray(d?.data)) {
           throw new Error(d?.error?.message || "invalid quota payload");
         }
         const qNow = Date.now();
+        const hadQuotasAt = this.quotasAt > 0;
+        const sigBefore = hashQuotaInputs(this.quotas, this.providerOrder, this.accountOrder);
         const iconsVerBefore = this.providerIcons?._hmVer ?? 0;
         const plansSig = (/** @type {any} */ q) => Object.keys(q || {}).sort().map((p) => {
           const accts = Array.isArray(q[p]?.accounts) ? q[p].accounts : (Array.isArray(q[p]) ? q[p] : []);
@@ -1085,14 +1152,17 @@ export const quotaMethods = {
         this.quotas = this.groupQuotaEntries(d.data, qNow);
         this.quotasAt = qNow;
         this.recordQuotaTelemetry(qNow);
+        const sigAfter = hashQuotaInputs(this.quotas, this.providerOrder, this.accountOrder);
+        const quotasChanged = !hadQuotasAt || sigAfter.h1 !== sigBefore.h1 || sigAfter.h2 !== sigBefore.h2;
         const iconsChanged = (this.providerIcons?._hmVer ?? 0) !== iconsVerBefore;
         const plansChanged = plansSig(this.quotas) !== plansBefore;
         if (this.isPanelVisible()) {
-          if ((iconsChanged || plansChanged) && this.notifyAll) this.notifyAll(cx);
-          else {
+          if ((iconsChanged || plansChanged) && this.notifyAll) {
+            this.notifyAll(cx);
+          } else if (!silent || quotasChanged) {
             try { cx?.notify?.(); } catch (_) {}
           }
-        } else {
+        } else if (quotasChanged || iconsChanged || plansChanged || !silent) {
           this._stageDirtyOnShow = true;
         }
       } finally {
@@ -1101,6 +1171,7 @@ export const quotaMethods = {
         }
       }
     })().finally(async () => {
+      if (silent) return;
       try {
         const held = Date.now() - t0;
         if (!this._closed && mySeq === this.quotaFetchSeq && held < 800 && cx?.sleep && this.isPanelVisible()) {
@@ -1211,6 +1282,9 @@ export const quotaMethods = {
     // Its host exec may still finish, but its reply and finally are obsolete.
     const mySeq = ++this.usageFetchSeq;
     const startEpoch = this.targetEpoch;
+    const startBaseUrl = this.baseUrl;
+    const startApiKey = this.remote ? "" : this.gatewayApiKey;
+    const startExecOpts = this.execOpts(15000);
     const entry = { seq: mySeq, targetEpoch: startEpoch, reqDayKey, period, active: true, promise: null };
     // The new probe is the only committable generation. Parked probes of other
     // periods stay referenced for later reuse but can no longer commit.
@@ -1222,13 +1296,15 @@ export const quotaMethods = {
     this.usageInFlightPeriod = period;
     const myProbe = (async () => {
       try {
-        const usageUrl = `${this.baseUrl}/v1/magpie/usage?period=${encodeURIComponent(period)}`;
-        const authArgs = this.curlAuthArgs?.() || [];
+        const usageUrl = `${startBaseUrl}/v1/magpie/usage?period=${encodeURIComponent(period)}`;
+        const maybeAuth = this.prepareCurlAuthArgs ? this.prepareCurlAuthArgs(startApiKey) : [];
+        const authArgs = Array.isArray(maybeAuth) ? maybeAuth : await maybeAuth;
+        if (!canCommit()) return null;
         // A host exec that never settles must not pin usageInFlight forever.
         const r = await this.raceWithTimeout(cx, exec(
           "curl",
           ["-g", "--proto", "=http,https", "-sS", ...authArgs, "--max-time", "12", "-w", `${CURL_STATUS_MARKER}%{http_code}`, "--", usageUrl],
-          this.execOpts(15000),
+          startExecOpts,
         ), USAGE_FETCH_RACE_MS, "usage fetch");
         if (!canCommit()) return null;
         const d = parseCurlJsonResponse(r);
@@ -1262,16 +1338,19 @@ export const quotaMethods = {
           .map((x) => {
             const rIn = safeNum(x.input), rOut = safeNum(x.output), rCr = safeNum(x.cache_read), rCw = safeNum(x.cache_write);
             const rTok = rIn + rOut + rCr + rCw;
-            const idStr = String(x.id || x.account || x.model || x.provider || "");
+            const acctField = String(x.name ?? x.account ?? "").trim();
+            const provStr = String(x.provider || "").trim();
+            const idStr = String(x.id || acctField || x.model || provStr || "");
             const rawName = kind === "models"
-              ? String(x.model || idStr)
+              ? String(x.model || x.name || idStr)
               : kind === "accounts"
-                ? String(x.account || x.provider || idStr)
-                : String(idStr);
+                ? String(acctField || provStr || idStr)
+                : String(x.agent || x.name || idStr);
             return {
               id: idStr,
               name: rawName,
-              provider: String(x.provider || ""),
+              account: acctField,
+              provider: provStr,
               calls: safeNum(x.calls),
               errors: safeNum(x.errors),
               input: rIn,
@@ -1297,13 +1376,15 @@ export const quotaMethods = {
           sessionCount: safeNum(d.sessionCount),
           avgTtftMs: timed > 0 && ttftMs > 0 ? Math.round(ttftMs / timed) : null,
           avgTokPerS: decMs > 0 && decOut > 0 ? Math.round(decOut / (decMs / 1000)) : null,
-          models: mapRows(d.models, "models"),
-          agents: mapRows(d.agents, "agents"),
-          accounts: mapRows(d.accounts, "accounts"),
+          models: mapRows(d.by_model || d.models, "models"),
+          agents: mapRows(d.by_agent || d.agents, "agents"),
+          accounts: mapRows(d.by_account || d.accounts, "accounts"),
           series: rawSeries.map((s) => ({
             label: String(s?.label || ""),
             calls: safeNum(s?.calls),
-            tokens: safeNum(s?.input) + safeNum(s?.output) + safeNum(s?.cache_read) + safeNum(s?.cache_write),
+            tokens: (typeof s?.tokens === "number" && Number.isFinite(s.tokens) && s.tokens >= 0)
+              ? s.tokens
+              : safeNum(s?.input) + safeNum(s?.output) + safeNum(s?.cache_read) + safeNum(s?.cache_write),
             cost: safeNum(s?.cost),
             errors: safeNum(s?.errors),
           })),
@@ -1394,7 +1475,7 @@ export const quotaMethods = {
           continue;
         }
         const fetchEpoch = this.targetEpoch;
-        try { await this.fetchQuotas(cx); } catch (_) { /* keep the last numbers */ }
+        try { await this.fetchQuotas(cx, { silent: true }); } catch (_) { /* keep the last numbers */ }
         if (this._closed || myQuotaEpoch !== this.quotaPollEpoch) return;
         if (this.targetEpoch !== fetchEpoch) continue;
         const histNow = Date.now();
@@ -1445,7 +1526,7 @@ export const quotaMethods = {
   },
 
   tightestQuotaLeft(group) {
-    const accts = group?.accounts || [];
+    const accts = primaryQuotaAccounts(group?.accounts || []);
     if (!accts.length) return null;
     const oneEach = accts.every((/** @type {any} */ a) => (a.allow || []).length <= 1);
     const bestByPool = new Map();
@@ -1494,49 +1575,106 @@ export const quotaMethods = {
       return null;
     }
     const startEpoch = this.targetEpoch;
+    const startBaseUrl = this.baseUrl;
+    const startApiKey = this.remote ? "" : this.gatewayApiKey;
+    const startExecOpts = this.execOpts(20000);
     const p = (async () => {
       try {
-        const url = `${this.baseUrl}/v1/magpie/quotas/history`;
-        const authArgs = this.curlAuthArgs?.() || [];
+        const url = `${startBaseUrl}/v1/magpie/quotas/history`;
+        const maybeAuth = this.prepareCurlAuthArgs ? this.prepareCurlAuthArgs(startApiKey) : [];
+        const authArgs = Array.isArray(maybeAuth) ? maybeAuth : await maybeAuth;
+        if (this._closed || startEpoch !== this.targetEpoch) return null;
         const r = await this.raceWithTimeout(cx, exec(
           "curl",
           ["-g", "--proto", "=http,https", "-sS", ...authArgs, "--max-time", "15", "-w", `${CURL_STATUS_MARKER}%{http_code}`, "--", url],
-          this.execOpts(20000),
+          startExecOpts,
         ), 22000, "quota history fetch");
         if (this._closed || startEpoch !== this.targetEpoch) return null;
         const d = parseCurlJsonResponse(r);
         if (!Array.isArray(d?.data)) return null;
-        this._quotaHistoryAt = Date.now();
-        const cutoff = now - 60 * 60 * 1000;
-        const trendMap = new Map();
-        const seededByProv = new Map();
+        const fetchNow = Date.now();
+        this._quotaHistoryAt = fetchNow;
+        const cutoff = fetchNow - 60 * 60 * 1000;
+        /** @type {Map<string, Array<{ buckets: Map<number, number>, raw: Array<{ ts: number, left: number }> }>>} */
+        const acctsByProv = new Map();
         for (const item of d.data) {
           const prov = String(item?.provider || "").replace(/^remote-magpie\//, "").trim();
           if (!prov || !Array.isArray(item?.lines) || !item.lines.length) continue;
-          const line = item.lines.find((/** @type {any} */ ln) => /7\s*d|week/i.test(String(ln?.name || ""))) || item.lines[0];
-          const pts = Array.isArray(line?.points) ? line.points : [];
-          if (!pts.length) continue;
-          const normPts = [];
-          for (const pt of pts) {
-            const ts = pt?.at ? Date.parse(String(pt.at)) : NaN;
-            const left = finiteOrNull(pt?.left);
-            if (!Number.isFinite(ts) || left == null) continue;
-            normPts.push({ ts, left: Math.max(0, Math.min(100, left)) });
+          const nonAsideLines = item.lines.filter((/** @type {any} */ ln) => !ln?.aside);
+          const candidateLines = nonAsideLines.length ? nonAsideLines : item.lines;
+          const buckets = new Map();
+          const rawPts = [];
+          for (const ln of candidateLines) {
+            const pts = Array.isArray(ln?.points) ? ln.points : [];
+            for (const pt of pts) {
+              const rawTs = parseHistoryTimestamp(pt?.at);
+              const left = finiteOrNull(pt?.left);
+              if (!Number.isFinite(rawTs) || left == null) continue;
+              if (rawTs < cutoff || rawTs > fetchNow + 5000) continue;
+              const ts = Math.min(rawTs, fetchNow);
+              const clamped = Math.max(0, Math.min(100, left));
+              rawPts.push({ ts, left: clamped });
+              const b = Math.floor(ts / HISTORY_BUCKET_MS) * HISTORY_BUCKET_MS;
+              const prevB = buckets.get(b);
+              if (prevB === undefined || clamped < prevB) buckets.set(b, clamped);
+            }
           }
-          if (!normPts.length) continue;
-          if (!trendMap.has(prov)) trendMap.set(prov, normPts.slice(-12));
-          if (!seededByProv.has(prov)) seededByProv.set(prov, []);
-          const bucket = seededByProv.get(prov);
-          for (const pt of normPts) {
-            if (pt.ts >= cutoff && pt.ts <= now) bucket.push(pt);
-          }
+          if (!buckets.size) continue;
+          rawPts.sort((a, b) => a.ts - b.ts);
+          if (!acctsByProv.has(prov)) acctsByProv.set(prov, []);
+          acctsByProv.get(prov).push({ buckets, raw: rawPts });
         }
-        this.quotaTrendByProv = trendMap;
         let seededAny = false;
-        for (const [prov, histPts] of seededByProv) {
+        for (const [prov, acctSeries] of acctsByProv) {
+          /** @type {Array<{ ts: number, left: number }>} */
+          let histPts = [];
+          if (acctSeries.length === 1) {
+            const only = acctSeries[0];
+            if (only.buckets.size >= 2) {
+              histPts = [...only.buckets.entries()]
+                .sort((a, b) => a[0] - b[0])
+                .map(([ts, left]) => ({ ts: Math.min(fetchNow, ts), left }));
+            } else {
+              histPts = only.raw;
+            }
+          } else {
+            const allBucketKeys = new Set();
+            for (const s of acctSeries) {
+              for (const b of s.buckets.keys()) allBucketKeys.add(b);
+            }
+            const sortedBuckets = [...allBucketKeys].sort((a, b) => a - b);
+            const perAcctSorted = acctSeries.map((s) => [...s.buckets.entries()].sort((a, b) => a[0] - b[0]));
+            for (const b of sortedBuckets) {
+              let complete = true;
+              let maxLeft = -Infinity;
+              for (const entries of perAcctSorted) {
+                let val = null;
+                for (let i = entries.length - 1; i >= 0; i--) {
+                  if (entries[i][0] <= b && (b - entries[i][0]) <= HISTORY_HOLD_MAX_MS) {
+                    val = entries[i][1];
+                    break;
+                  }
+                }
+                if (val === null && entries.length && entries[0][0] > b && (entries[0][0] - b) <= HISTORY_BUCKET_MS) {
+                  val = entries[0][1];
+                }
+                if (val === null) {
+                  complete = false;
+                  break;
+                }
+                if (val > maxLeft) maxLeft = val;
+              }
+              if (complete && Number.isFinite(maxLeft)) {
+                histPts.push({ ts: Math.min(fetchNow, b), left: maxLeft });
+              }
+            }
+          }
           if (histPts.length < 2) continue;
-          const existing = (this.quotaHistory.get(prov) || []).filter((/** @type {any} */ pt) => pt.ts >= cutoff && pt.ts <= now);
-          const merged = [...histPts, ...existing].sort((a, b) => a.ts - b.ts);
+          const existing = (this.quotaHistory.get(prov) || []).filter((/** @type {any} */ pt) => pt.ts >= cutoff && pt.ts <= fetchNow);
+          const merged = existing.length
+            ? [...histPts.filter((pt) => pt.ts < existing[0].ts - 30000), ...existing]
+            : histPts;
+          merged.sort((a, b) => a.ts - b.ts);
           const deduped = [];
           for (const pt of merged) {
             const prev = deduped[deduped.length - 1];
@@ -1544,7 +1682,7 @@ export const quotaMethods = {
             deduped.push(pt);
           }
           if (deduped.length >= 2) {
-            this.quotaHistory.set(prov, deduped.slice(-120));
+            this.quotaHistory.set(prov, deduped.slice(-60));
             seededAny = true;
           }
         }
@@ -1583,7 +1721,7 @@ export const quotaMethods = {
       hist.push({ ts: now, left });
       if (hist.length > 120) hist = hist.slice(-120);
       this.quotaHistory.set(provId, hist);
-      const displayName = safeProviderName(provId, group.name, this.masked, this.masked ? gatewayRedactHosts(this) : "");
+      const displayName = safeProviderName(provId, group.name, this.masked, this.masked ? gatewayRedactHosts(this) : "", this.masked ? (this.gatewayApiKey || null) : null);
       this.maybeAlertQuota(provId, displayName, left, now);
     }
     const staleKeys = new Set([
@@ -1666,7 +1804,7 @@ export const quotaMethods = {
       ? provLabel(lastTry?.provider || tryMeta?.provider || "")
       : safeProvider;
     const acct = this.masked
-      ? ((safeProviderName(maskedProvider, maskedProvider, true, extraRedactHosts(this, r)) === "Provider" && maskedProvider !== "Provider")
+      ? ((safeProviderName(maskedProvider, maskedProvider, true, extraRedactHosts(this, r), this.gatewayApiKey || null) === "Provider" && maskedProvider !== "Provider")
           ? "provider"
           : (maskedProvider || "provider"))
       : (acctRow?.name || seat?.name || safeProvider || "provider");
@@ -1681,7 +1819,7 @@ export const quotaMethods = {
       level: "error",
       timeout: 6000,
       body: this.masked
-        ? redactDisplayText(errBody, [nonLoopbackGatewayHost(this.effectiveGatewayBaseUrl?.() || this.baseUrl), this.remote])
+        ? redactDisplayText(errBody, [nonLoopbackGatewayHost(this.effectiveGatewayBaseUrl?.() || this.baseUrl), this.remote], this.gatewayApiKey || null)
         : errBody,
     });
   },

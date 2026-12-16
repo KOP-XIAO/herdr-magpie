@@ -178,7 +178,7 @@ export const stageMethods = {
       const rawModel = shortModelName(a?.model, a?.provider || a?.key, a?.name);
       // Masked mode: the pill's model text is display text, so a private host
       // it may carry is redacted here exactly as the hover card does.
-      const model = this.masked ? redactDisplayText(rawModel, extraRedactHosts(this, a)) : rawModel;
+      const model = this.masked ? redactDisplayText(rawModel, extraRedactHosts(this, a), this.gatewayApiKey || null) : rawModel;
       const name = this.seatDisplayName(a);
       const nameW = this.estTextW(name, 11, true);
       const modelW = model ? this.estTextW(model, 9.5, false) : 0;
@@ -237,7 +237,7 @@ export const stageMethods = {
     const normalized = label.trim().toLowerCase();
     const who = provLabel(seat?.who).trim().toLowerCase();
     const fallback = seat?.nameIsIdentity ? String(seat.name || "").trim().toLowerCase() : "";
-    if (safeProviderName(provider, label, true, extraRedactHosts(this, seat || { provider })) !== label || normalized === who || normalized === fallback) return "";
+    if (safeProviderName(provider, label, true, extraRedactHosts(this, seat || { provider }), this.gatewayApiKey || null) !== label || normalized === who || normalized === fallback) return "";
     return label;
   },
 
@@ -246,7 +246,7 @@ export const stageMethods = {
     if (!this.masked) return name;
     const who = provLabel(seat?.who).trim().toLowerCase();
     const identity = seat?.nameIsIdentity || (!seat?.name && Boolean(seat?.key)) || (who && name.trim().toLowerCase() === who);
-    return identity || safeProviderName(provider, name, true, extraRedactHosts(this, seat || { provider })) !== name
+    return identity || safeProviderName(provider, name, true, extraRedactHosts(this, seat || { provider }), this.gatewayApiKey || null) !== name
       ? (this.seatProviderLabel(provider, seat) || "Provider") : name;
   },
 
@@ -319,7 +319,7 @@ export const stageMethods = {
       // A custom kind is display text: under Masked mode it may carry a
       // private hostname, so it goes through the display redaction.
       if (this.masked && !knownKind) {
-        kindTxt = redactDisplayText(rawKind, extraRedactHosts(this, a));
+        kindTxt = redactDisplayText(rawKind, extraRedactHosts(this, a), this.gatewayApiKey || null);
       }
       if (
         kindTxt.toLowerCase() === safeName.toLowerCase() ||
@@ -348,7 +348,7 @@ export const stageMethods = {
     }
 
     const model = String(a.model || "").trim();
-    const rawModel = this.masked ? redactDisplayText(model, extraRedactHosts(this, a)) : model;
+    const rawModel = this.masked ? redactDisplayText(model, extraRedactHosts(this, a), this.gatewayApiKey || null) : model;
 
     let activeCount = 0, recentCount = 0, errCount = 0;
     for (const r of this.routes.values()) {
@@ -410,7 +410,7 @@ export const stageMethods = {
       const seatRow = onStage || (lastTry ? this.seatEntry(latestRoute, lastTry) : null);
       const safeSeatName = this.seatDisplayName(seatRow, seatRow?.provider || latestRoute.provider);
       const rawModel = String(latestRoute.served || latestRoute.model || seatRow?.model || "").trim();
-      const model = this.masked ? redactDisplayText(rawModel, extraRedactHosts(this, latestRoute)) : rawModel;
+      const model = this.masked ? redactDisplayText(rawModel, extraRedactHosts(this, latestRoute), this.gatewayApiKey || null) : rawModel;
       routeTxt = [safeSeatName, model].filter(Boolean).join(" · ");
     }
     const statParts = [];
@@ -447,11 +447,12 @@ export const stageMethods = {
     // so a target switch that keeps the same accounts array must not reuse it.
     const gwHost = this.masked ? String(nonLoopbackGatewayHost(this.effectiveGatewayBaseUrl?.() || this.baseUrl) || "") : "";
     const remoteHost = this.masked ? String(this.remote || "") : "";
+    const redactKey = this.masked ? String(this.gatewayApiKey || "") : "";
     const memo = this._geoCache;
     if (memo && memo.W === W && memo.agents === agents && memo.accounts === accounts
       && memo.agentsN === agents.length && memo.accountsN === accounts.length
       && memo.masked === this.masked && memo.cliWritable === cliWritable
-      && memo.gwHost === gwHost && memo.remoteHost === remoteHost) {
+      && memo.gwHost === gwHost && memo.remoteHost === remoteHost && memo.redactKey === redactKey) {
       return memo.g;
     }
     const n = Math.max(1, agents.length, accounts.length);
@@ -480,7 +481,7 @@ export const stageMethods = {
     };
     this._geoCache = {
       W, agents, accounts, agentsN: agents.length, accountsN: accounts.length,
-      masked: this.masked, cliWritable, gwHost, remoteHost, g,
+      masked: this.masked, cliWritable, gwHost, remoteHost, redactKey, g,
     };
     return g;
   },

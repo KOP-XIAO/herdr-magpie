@@ -1371,28 +1371,25 @@ test("hardening v0.16.15: malformed resetsAt filtering, multi-user anonymous bal
   p.close();
 });
 
-test("P0/P1 quota: aside window exclusion, POST /quotas/refresh with 404 fallback, resets/meta badges, and quota history", async () => {
+test("P0/P1 quota: aside window exclusion, POST /quotas/refresh 403/200+?kept=1 & epoch guard, resets/meta badges, and RFC3339 multi-account history", async () => {
   const urls = [];
+  let refreshStatus = 403;
+  let triggerEpochSwitchOnRefresh = false;
+  let targetPanel = null;
+  const nowMs = Date.now();
+  const isoAt = (offsetMs) => new Date(nowMs + offsetMs).toISOString();
   const m = await loadMod({
     exec: async (_bin, args = []) => {
       const url = args.at(-1) || "";
       urls.push(url);
       if (url.includes("/v1/magpie/quotas/refresh")) {
-        return { code: 0, stdout: '{"error":"not found"}\n__HM_HTTP_STATUS__:404' };
-      }
-      if (url.includes("/v1/magpie/quotas/history")) {
-        return {
-          code: 0,
-          stdout: JSON.stringify({
-            data: [{
-              provider: "copilot",
-              user: "octo",
-              lines: [{ name: "Premium requests", points: [{ at: Date.now() - 3600000, left: 60 }, { at: Date.now(), left: 40 }] }],
-            }],
-          }) + "\n__HM_HTTP_STATUS__:200",
-        };
-      }
-      if (url.includes("/v1/magpie/quotas")) {
+        if (triggerEpochSwitchOnRefresh && targetPanel) {
+          targetPanel.targetEpoch += 1;
+          targetPanel.baseUrl = "https://other-gw.example.com";
+        }
+        if (refreshStatus !== 200) {
+          return { code: 0, stdout: `{"error":"forbidden"}\n__HM_HTTP_STATUS__:${refreshStatus}` };
+        }
         return {
           code: 0,
           stdout: JSON.stringify({
@@ -1400,14 +1397,67 @@ test("P0/P1 quota: aside window exclusion, POST /quotas/refresh with 404 fallbac
               provider: "copilot",
               user: "octo",
               plan: "pro",
-              resets: { count: 2, until: "2026-12-31T00:00:00Z" },
-              until: "2027-01-15T00:00:00Z",
-              renew: "auto",
-              windows: [
-                { name: "Premium requests", used: 100, left: 0, display: "300 / 300 req", holds: { cost: 4.5, tokens: 12000, routed: { calls: 9 } } },
-                { name: "Chat requests", used: 0, left: 100, aside: true, display: "Unlimited" },
-              ],
+              windows: [{ name: "Premium requests", used: 100, left: 0, resetsIn: 1800 }],
             }],
+          }) + "\n__HM_HTTP_STATUS__:200",
+        };
+      }
+      if (url.includes("/v1/magpie/quotas/history")) {
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            data: [
+              {
+                provider: "copilot",
+                user: "octo",
+                lines: [{
+                  name: "Premium requests",
+                  points: [
+                    { at: isoAt(-30 * 60_000), left: 0 },
+                    { at: isoAt(-15 * 60_000), left: 0 },
+                    { at: isoAt(-2 * 60_000), left: 0 },
+                  ],
+                }],
+              },
+              {
+                provider: "copilot",
+                user: "backup",
+                lines: [{
+                  name: "Premium requests",
+                  points: [
+                    { at: isoAt(-29 * 60_000), left: 80 },
+                    { at: isoAt(-14 * 60_000), left: 70 },
+                    { at: isoAt(-1 * 60_000), left: 60 },
+                  ],
+                }],
+              },
+            ],
+          }) + "\n__HM_HTTP_STATUS__:200",
+        };
+      }
+      if (url.includes("/v1/magpie/quotas")) {
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            data: [
+              {
+                provider: "copilot",
+                user: "octo",
+                plan: "pro",
+                resets: { count: 2, until: "2026-12-31T00:00:00Z" },
+                until: "2027-01-15T00:00:00Z",
+                renew: "auto",
+                windows: [
+                  { name: "Premium requests", used: 100, left: 0, resetsIn: 1800, display: "300 / 300 req", holds: { cost: 4.5, tokens: 12000, routed: { calls: 9 } } },
+                  { name: "Chat requests", used: 0, left: 100, aside: true, display: "Unlimited" },
+                ],
+              },
+              {
+                provider: "deepseek",
+                kind: "apikey",
+                windows: [{ name: "Balance", left: 85, display: "$17.00" }],
+              },
+            ],
           }) + "\n__HM_HTTP_STATUS__:200",
         };
       }
@@ -1416,13 +1466,34 @@ test("P0/P1 quota: aside window exclusion, POST /quotas/refresh with 404 fallbac
   });
 
   const o = m.make({ loaded: true, offline: "", masked: false, quotaOpen: true, configReady: true });
+  targetPanel = o;
+  // 1) 403 on POST /quotas/refresh (read-only Bearer key) falls back to GET /quotas
   await o.fetchQuotas(m.cx, { refresh: true });
   assert.ok(urls[0].includes("/v1/magpie/quotas/refresh"), "refresh tries POST /v1/magpie/quotas/refresh first");
-  assert.ok(urls[1].includes("/v1/magpie/quotas"), "falls back to GET /v1/magpie/quotas on 404");
-  assert.equal(o._quotaRefreshUnsupported, true, "remembers unsupported refresh endpoint");
+  assert.ok(urls[1].includes("/v1/magpie/quotas"), "falls back to GET /v1/magpie/quotas on 403");
+  assert.equal(o._quotaRefreshUnsupported, true, "remembers unsupported/403 refresh endpoint");
+
+  // 2) 200 on POST /quotas/refresh follows up with GET /quotas?kept=1 to retain apikey accounts
+  urls.length = 0;
+  o._quotaRefreshUnsupported = false;
+  refreshStatus = 200;
+  await o.fetchQuotas(m.cx, { refresh: true });
+  assert.ok(urls[0].includes("/v1/magpie/quotas/refresh") && urls[1].includes("/v1/magpie/quotas?kept=1"), "200 POST /quotas/refresh chains GET /quotas?kept=1");
+  assert.ok(o.quotas.deepseek, "apikey account absent from PeerCards is preserved via ?kept=1");
+
+  // 3) Cross-gateway targetEpoch switch mid-POST never issues follow-up GET against new gateway
+  urls.length = 0;
+  refreshStatus = 403;
+  triggerEpochSwitchOnRefresh = true;
+  await o.fetchQuotas(m.cx, { refresh: true });
+  assert.equal(urls.length, 1, "epoch change mid-refresh aborts stale fallback GET");
+  assert.equal(o._quotaRefreshUnsupported, false, "stale refresh error does not mutate new epoch state");
+  triggerEpochSwitchOnRefresh = false;
+  o.baseUrl = "http://127.0.0.1:3425";
 
   const acct = o.quotas.copilot.accounts[0];
   assert.equal(acct.left, 0, "aside Chat window at 100% never masks primary Premium exhaustion (0% left)");
+  assert.ok(Date.parse(acct.windows[0].resetsAt) > nowMs, "resetsIn field converts cleanly into valid resetsAt ISO timestamp");
 
   o.expandedProviders.add("copilot");
   const tree = o.render(m.cx);
@@ -1438,7 +1509,12 @@ test("P0/P1 quota: aside window exclusion, POST /quotas/refresh with 404 fallbac
   assert.equal(find(o.render(m.cx), "quota-resets-copilot-u:octo"), null, "resets badge hides in Masked mode");
 
   await o.fetchQuotaHistory(m.cx);
+  assert.equal(o.quotaTrendByProv, undefined, "dead quotaTrendByProv state removed");
   assert.ok(urls.some((u) => u.includes("/v1/magpie/quotas/history")), "fetchQuotaHistory queries /v1/magpie/quotas/history");
-  assert.ok(o.quotaTrendByProv?.get?.("copilot")?.length > 0 || o.quotaHistory.get("copilot")?.length > 0, "quotaHistory seeded from history endpoint");
+  const hist = o.quotaHistory.get("copilot") || [];
+  assert.ok(hist.length >= 3, `expected >= 3 RFC3339 multi-account history buckets, got ${hist.length}`);
+  assert.ok(hist.slice(0, 3).every((pt) => pt.left >= 60), "multi-account history aggregates via max without 0%->80% false sawtooth");
+  const burn = o.burnRateOf("copilot");
+  assert.ok(burn && burn.pctPerHr > 0, "seeded RFC3339 history feeds burnRateOf directly");
   o.close();
 });

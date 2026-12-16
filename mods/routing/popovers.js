@@ -7,7 +7,7 @@ import {
   redactDiagnosticText, redactDisplayText, nonLoopbackGatewayHost, safeProviderName, iconNamed, iconEl, hueOf, rgba,
   isLightTheme, statusPalette, surfaceTokens, effortTone, resolveEffectivePlan, planTierSpec, renderPlanBadge,
   USAGE_PERIODS, USAGE_PERIOD_DISPLAY, fmtUsageTok, fmtUsageCost, fmtIntCommas, usageDayKey,
-  fmtShortDate, fmtMsValue, provLabel,
+  fmtShortDate, fmtMsValue, provLabel, isSafeCliToken,
 } from "./utils.js";
 import { computeBurnRate, validResetsAt } from "./quota.js";
 import { gatewayRedactHosts } from "./requests.js";
@@ -269,7 +269,7 @@ export const popoverMethods = {
     const { label, tooltip, interactive, opacity } = this.brandCapsuleState(hasUpdate);
     const intent = hasUpdate ? "install" : "check";
     const safeErr = this.updateError
-      ? (this.masked ? redactDiagnosticText(this.updateError, gatewayRedactHosts(this)) : this.updateError).slice(0, 160)
+      ? (this.masked ? redactDiagnosticText(this.updateError, gatewayRedactHosts(this), this.gatewayApiKey || null) : this.updateError).slice(0, 160)
       : "";
     return this.brandVersionNode("brand-pill", opacity).px(6).rounded_full()
       .text_size(10.5).font_semibold()
@@ -291,7 +291,7 @@ export const popoverMethods = {
   renderBrandNotesCard(t, g, hasUpdate, bare, sf) {
     const headerTop = bare ? 6 : HEADER_TOP;
     const safeErr = this.updateError
-      ? (this.masked ? redactDiagnosticText(this.updateError, gatewayRedactHosts(this)) : this.updateError).slice(0, 160)
+      ? (this.masked ? redactDiagnosticText(this.updateError, gatewayRedactHosts(this), this.gatewayApiKey || null) : this.updateError).slice(0, 160)
       : "";
     const items = (this.relNotes.items || []).slice(0, RELEASE_NOTES_BULLETS);
     const notesRows = items.map((it) => {
@@ -345,8 +345,14 @@ export const popoverMethods = {
     const eff = this.effectiveGatewayBaseUrl();
     const activeGw = (this.gateways || []).find((x) => x.id === this.activeGatewayId) || null;
     if (this.remote) {
+      const remHost = (this.masked && (String(this.remote).includes(".") || String(this.remote).includes("@")))
+        ? "Remote Host"
+        : String(this.remote);
       if (this.masked && eff && !isLoopbackOrigin(eff)) {
-        return `${this.remote} · ${urlSchemeOf(eff)}://•••`;
+        return `${remHost} · ${urlSchemeOf(eff)}://•••`;
+      }
+      if (this.masked && remHost === "Remote Host") {
+        return `${remHost} · ${(eff || DEFAULT_BASE_URL).replace(/^https?:\/\//i, "")}`;
       }
       return String(this.remoteLabel || `${this.remote} · ${(eff || DEFAULT_BASE_URL).replace(/^https?:\/\//i, "")}`);
     }
@@ -377,14 +383,17 @@ export const popoverMethods = {
     if (this.remote) {
       const rawCustomName = activeGw?.kind === "remote" ? String(activeGw.name || "").trim() : "";
       const customName = isAutoRemoteLabel(rawCustomName, this.remote) ? "" : rawCustomName;
+      const remHost = (this.masked && (String(this.remote).includes(".") || String(this.remote).includes("@")))
+        ? "Remote Host"
+        : String(this.remote);
       const addrSummary = (this.masked && eff && !isLoopbackOrigin(eff))
         ? `${urlSchemeOf(eff)}://•••`
         : (eff || DEFAULT_BASE_URL).replace(/^https?:\/\//i, "");
-      const hostSummary = `${this.remote} · ${addrSummary}`;
+      const hostSummary = `${remHost} · ${addrSummary}`;
       return {
         compact,
         isDefaultLocal: false,
-        shortLabel: customName || String(this.remote),
+        shortLabel: customName || remHost,
         tooltip: `${customName ? `${customName} (${hostSummary})` : hostSummary} · Switch gateway`,
       };
     }
@@ -431,8 +440,10 @@ export const popoverMethods = {
         : eff.replace(/^https?:\/\//i, "");
       const rawName = String(gw.name || "").trim();
       const customName = isAutoRemoteLabel(rawName, gw.remote) ? "" : rawName;
-      const title = customName || gw.remote;
-      const subtitle = (customName && customName !== gw.remote)
+      const hideRem = Boolean(this.masked && (String(gw.remote || "").includes(".") || String(gw.remote || "").includes("@")));
+      const remDisp = hideRem ? "Remote Host" : gw.remote;
+      const title = customName || remDisp;
+      const subtitle = (!hideRem && customName && customName !== gw.remote)
         ? `hc · ${gw.remote} · ${addrTxt}`
         : `hc · ${addrTxt}`;
       return { title, subtitle };
@@ -496,13 +507,15 @@ export const popoverMethods = {
         : (m.currentEffort ? ["low", "medium", "high", "xhigh", "max"] : []);
       const serviceTiers = Array.isArray(activeModel?.serviceTiers) ? activeModel.serviceTiers : [];
       const curFast = String(m.currentFast || "").trim().toLowerCase();
-      const showFastRow = !m.loading && Boolean(m.currentModel) && (serviceTiers.length > 0 || Boolean(curFast));
-      const fastModes = [{ id: "off", label: "Normal" }];
+      const tierModelId = String(activeModel?.id || m.currentModel || "").trim();
+      const canSetModelTier = Boolean(tierModelId && tierModelId.includes("/") && isSafeCliToken(tierModelId));
+      const showFastRow = !m.loading && canSetModelTier && (serviceTiers.length > 0 || curFast === "on" || curFast === "ultra");
+      const fastModes = [{ id: "off", label: "Normal", cli: "usual" }];
       if (serviceTiers.some((/** @type {any} */ st) => st.id === "on") || !serviceTiers.length) {
-        fastModes.push({ id: "on", label: "Fast" });
+        fastModes.push({ id: "on", label: "Fast", cli: "fast" });
       }
       if (serviceTiers.some((/** @type {any} */ st) => st.id === "ultra") || curFast === "ultra") {
-        fastModes.push({ id: "ultra", label: "Ultra" });
+        fastModes.push({ id: "ultra", label: "Ultra", cli: "ultrafast" });
       }
       const searchQuery = String(this._agentSearchQuery || "").trim().toLowerCase();
       const showSearchBox = !m.loading && (models.length > 6 || Boolean(searchQuery));
@@ -548,7 +561,7 @@ export const popoverMethods = {
             .child("×")))
         .when(m.loading, el => el.child(div().text_size(9.5).text_color(t.dim).py(4).child("Loading agent config…")))
         .when(Boolean(m.error), el => el.child(div().text_size(9.5).text_color(pal.err)
-          .child(this.masked ? redactDiagnosticText(m.error, gwHosts) : m.error)))
+          .child(this.masked ? redactDiagnosticText(m.error, gwHosts, this.gatewayApiKey || null) : m.error)))
         .when(!m.loading && efforts.length > 0, el => el
           .child(v_flex().gap(3)
             .child(div().text_size(9).text_color(t.dim).child("Effort"))
@@ -566,26 +579,31 @@ export const popoverMethods = {
                     .on_click((_, cx2) => { cx2.stop_propagation(); this.spawnAction(cx2, (/** @type {any} */ cx3) => this.setAgentEffort(m.agent, eff, cx3)); }))
                   .child(eff);
               })))))
-        .when(showFastRow, el => el
-          .child(v_flex().id("agent-fast-row").gap(3)
-            .child(div().text_size(9).text_color(t.dim).child("Speed"))
+        .when(showFastRow, el => {
+          const safeTierModel = this.masked ? redactDisplayText(tierModelId, gwHosts, this.gatewayApiKey || null) : tierModelId;
+          return el.child(v_flex().id("agent-fast-row").gap(3)
+            .child(h_flex().items_center().justify_between().gap(4)
+              .child(div().text_size(9).text_color(t.dim).child("Model Speed"))
+              .child(div().text_size(8.5).text_color(t.dim).truncate().max_w(168).child(safeTierModel)))
             .child(h_flex().gap(4).items_center().flex_wrap()
               .children(fastModes.map((fm) => {
-                const active = fm.id === "off" ? !curFast : curFast === fm.id;
+                const active = fm.id === "off" ? (!curFast || curFast === "off") : curFast === fm.id;
                 const fCol = fm.id === "ultra" ? (pal.light ? "#b45309" : "#f59e0b") : (pal.light ? "#0891b2" : "#22d3ee");
                 return div().id(`agent-fast-${fm.id}`).px(6).py(2).rounded(4).text_size(9.5)
                   .bg(active ? (fm.id === "off" ? t.selected : rgba(fCol, pal.light ? 0.14 : 0.22)) : sf.popWellBg)
                   .border(1).border_color(active ? (fm.id === "off" ? t.accent : fCol) : t.border)
                   .text_color(active ? (fm.id === "off" ? t.foreground : fCol) : t.muted)
+                  .tooltip(`Set model tier (${fm.cli}) for ${safeTierModel}`)
                   .when(active, s => s.font_semibold())
                   .when(isBusy, s => s.opacity(0.55))
                   .when(!isBusy, s => s.cursor_pointer().hover(h => h.bg(t.hover).text_color(t.foreground))
                     .on_click((_, cx2) => {
                       cx2.stop_propagation();
-                      this.spawnAction(cx2, (/** @type {any} */ cx3) => this.setAgentFast(m.agent, m.currentModel, fm.id, cx3));
+                      this.spawnAction(cx2, (/** @type {any} */ cx3) => this.setAgentFast(m.agent, tierModelId, fm.id, cx3));
                     }))
                   .child(fm.label);
-              })))))
+              }))));
+        })
         .when(showSearchBox, el => el
           .child(h_flex().id("agent-model-search").w_full().min_w(0).h(24).px(7).rounded(5).items_center().overflow_hidden()
             .bg(sf.popWellBg).border(1).border_color(searchQuery ? t.accent : t.border)
@@ -621,8 +639,8 @@ export const popoverMethods = {
                 const slash = typeof mod.id === "string" ? mod.id.indexOf("/") : -1;
                 const fallbackLabel = slash > 0 ? shortModelName(mod.id, mod.id.slice(0, slash)) : (mod.id || "");
                 // A custom relay/provider model can embed a private host.
-                const modLabel = this.masked ? redactDisplayText(mod.label || fallbackLabel, gwHosts) : (mod.label || fallbackLabel);
-                const modIdTxt = this.masked ? redactDisplayText(mod.id, gwHosts) : mod.id;
+                const modLabel = this.masked ? redactDisplayText(mod.label || fallbackLabel, gwHosts, this.gatewayApiKey || null) : (mod.label || fallbackLabel);
+                const modIdTxt = this.masked ? redactDisplayText(mod.id, gwHosts, this.gatewayApiKey || null) : mod.id;
                 return h_flex().id(`pick-model-${mod.id}`).flex_none().px(6).py(4).gap(6).rounded(5).items_center()
                   .bg(isCur ? t.selected : sf.popWellBg)
                   .border(1).border_color(isCur ? t.accent : t.border)
@@ -764,7 +782,7 @@ export const popoverMethods = {
           v_flex().flex_none().gap(3).pt(2)
             .child(div().text_size(8.5).text_color(t.dim).child("Herdr machines"))
             .child(h_flex().gap(4).items_center().flex_wrap()
-              .children(quickMachines.slice(0, 6).map((mName) =>
+              .children(quickMachines.slice(0, 6).map((mName, idx) =>
                 div().id(`quick-add-machine-${mName}`).px(6).py(2).rounded(4).text_size(9).flex_none()
                   .max_w(Math.max(80, popW - 20)).truncate()
                   .bg(sf.popWellBg).border(1).border_color(t.border).text_color(t.muted)
@@ -773,7 +791,7 @@ export const popoverMethods = {
                     cx2.stop_propagation();
                     this.spawnAction(cx2, (/** @type {any} */ cx3) => this.quickAddMachine(mName, cx3));
                   })
-                  .child(`+ ${mName}`))))))
+                  .child(this.masked ? `+ Host ${idx + 1}` : `+ ${mName}`))))))
         .when(addOpen, el => {
           /**
            * @param {string} label
@@ -937,7 +955,7 @@ export const popoverMethods = {
           .p(8).gap(6).rounded(8).bg(sf.popBg).border(1).border_color(t.border)
           .child(h_flex().items_center().gap(6)
             .child(iconEl(provId, 13, t.muted, this.providerIcons))
-            .child(div().text_size(11).font_semibold().truncate().flex_1().min_w(0).child(safeProviderName(provId, group.name, this.masked, this.masked ? gatewayRedactHosts(this) : "")))
+            .child(div().text_size(11).font_semibold().truncate().flex_1().min_w(0).child(safeProviderName(provId, group.name, this.masked, this.masked ? gatewayRedactHosts(this) : "", this.masked ? (this.gatewayApiKey || null) : null)))
             .when(accts.length > 1, (el) => el.child(h_flex().items_center().justify_center().flex_none()
               .px(4).py(0.5).rounded(4).bg(sf.popWellBg).border(1).border_color(t.border)
               .text_size(8.5).text_color(t.dim).whitespace_nowrap().child(`x${accts.length}`)))
@@ -1079,20 +1097,25 @@ export const popoverMethods = {
           div().text_size(9.5).text_color(t.dim).py(4).child("No saved profiles yet (run `magpie save <name>`).")))
         .when(!this.profileMenuLoading && list.length > 0, el => el.child(
           v_flex().id("profile-menu-list").gap(4)
-            .children(list.map((/** @type {any} */ prof) => h_flex().id(`pick-profile-${prof.name}`).flex_none().px(6).py(5).gap(6).rounded(5).items_center()
-              .bg(prof.active ? t.selected : sf.popWellBg)
-              .border(1).border_color(prof.active ? t.accent : t.border)
-              .when(Boolean(busyProf), b => b.opacity(0.55))
-              .when(!busyProf, b => b.cursor_pointer().hover(s => s.bg(t.hover))
-                .on_click((_, cx2) => {
-                  cx2.stop_propagation();
-                  this.spawnAction(cx2, (/** @type {any} */ cx3) => this.applyProfile(prof.name, cx3));
-                }))
-              .child(v_flex().flex_1().min_w(0).gap(1)
-                .child(h_flex().items_center().gap(5).min_w(0)
-                  .child(div().text_size(10).font_semibold().text_color(prof.active ? t.foreground : t.muted).truncate().child(prof.name))
-                  .when(Boolean(prof.active), p => p.child(div().text_size(8.5).text_color(t.accent).flex_none().child("active"))))
-                .when(!this.masked && Boolean(prof.summary), p => p.child(div().text_size(8.5).text_color(t.dim).truncate().child(prof.summary)))))))));
+            .children(list.map((/** @type {any} */ prof, /** @type {number} */ idx) => {
+              const safeTok = isSafeCliToken(prof.name);
+              const dispProfName = this.masked ? `Profile ${idx + 1}` : prof.name;
+              return h_flex().id(`pick-profile-${prof.name}`).flex_none().px(6).py(5).gap(6).rounded(5).items_center()
+                .bg(prof.active ? t.selected : sf.popWellBg)
+                .border(1).border_color(prof.active ? t.accent : t.border)
+                .when(!safeTok, b => b.opacity(0.45).tooltip("Profile name contains unsupported CLI characters"))
+                .when(safeTok && Boolean(busyProf), b => b.opacity(0.55))
+                .when(safeTok && !busyProf, b => b.cursor_pointer().hover(s => s.bg(t.hover))
+                  .on_click((_, cx2) => {
+                    cx2.stop_propagation();
+                    this.spawnAction(cx2, (/** @type {any} */ cx3) => this.applyProfile(prof.name, cx3));
+                  }))
+                .child(v_flex().flex_1().min_w(0).gap(1)
+                  .child(h_flex().items_center().gap(5).min_w(0)
+                    .child(div().text_size(10).font_semibold().text_color(prof.active ? t.foreground : t.muted).truncate().child(dispProfName))
+                    .when(Boolean(prof.active), p => p.child(div().text_size(8.5).text_color(t.accent).flex_none().child("active"))))
+                  .when(!this.masked && Boolean(prof.summary), p => p.child(div().text_size(8.5).text_color(t.dim).truncate().child(prof.summary))));
+            })))));
     }
     if (showUsagePopover) {
       const panelW = this.viewportWidth?.() || (g.W + 34);
@@ -1190,11 +1213,16 @@ export const popoverMethods = {
             .when(!rows.length, rEl => rEl.child(div().text_size(9).text_color(t.dim).py(3).child("No breakdown available.")))
             .children(rows.map((/** @type {any} */ row, /** @type {number} */ rIdx) => {
               const rawName = String(row.name || row.id || "?");
+              const pLbl = row.provider ? provLabel(row.provider) : "";
+              const acctName = String(row.account ?? "").trim();
+              const sameAsProv = !acctName
+                || (row.provider && acctName.toLowerCase() === String(row.provider).trim().toLowerCase())
+                || (pLbl && acctName.toLowerCase() === pLbl.trim().toLowerCase());
               const dispName = tab === "agents"
                 ? agentLabel(rawName)
                 : tab === "models"
                   ? shortModelName(rawName, row.provider)
-                  : (row.provider ? `${provLabel(row.provider)} · ${rawName}` : rawName);
+                  : (pLbl ? (sameAsProv ? pLbl : `${pLbl} · ${acctName}`) : (acctName || rawName));
               const val = row.cost || row.tokens || row.calls || 0;
               const pct = maxRowMetric > 0 ? Math.max(4, Math.min(100, Math.round((val / maxRowMetric) * 100))) : 0;
               const trackW = Math.max(40, popW - 36);

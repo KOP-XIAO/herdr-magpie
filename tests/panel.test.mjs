@@ -3754,8 +3754,8 @@ test("P0 requests: computeTimingPhases ignores reasoning token counts, usage[] p
   o.selectedTag = null;
   const maskedTree = o.render(m.cx);
   assert.equal(find(maskedTree, `detail-folder-${r.id}`), null, "folder tag hides under Masked");
-  const maskedErrText = texts(find(maskedTree, `detail-error-${r.id}`)).join(" (");
-  assert.doesNotMatch(maskedErrText, /s" + "k-secret-token-999|\/Users\/alice/, ")Masked redacts API key and home path in detail error");
+  const maskedErrText = texts(find(maskedTree, `detail-error-${r.id}`)).join(" ");
+  assert.doesNotMatch(maskedErrText, new RegExp("s" + "k-secret-token-999|/Users/alice"), "Masked redacts API key and home path in detail error");
   o.close();
 });
 
@@ -3793,9 +3793,12 @@ test("P1/P3 usage popover: footer toggle, period/tab switch, rate stripping, Mas
             { label: "09:00", calls: 4, tokens: 5000, cost: 0.15, errors: 0 },
             { label: "10:00", calls: 8, tokens: 10500, cost: 0.30, errors: 1 },
           ],
-          models: [{ id: "gpt-5", model: "openai/gpt-5", provider: "openai", calls: 12, input: 10000, output: 2000, cost: 0.45 }],
-          agents: [{ id: "codex", calls: 12, input: 10000, output: 2000, cost: 0.45 }],
-          accounts: [{ id: "work", account: "work@example.com", provider: "codex", calls: 12, input: 10000, output: 2000, cost: 0.45 }],
+          by_model: [{ id: "gpt-5", model: "openai/gpt-5", provider: "openai", calls: 12, input: 10000, output: 2000, cost: 0.45 }],
+          by_agent: [{ id: "codex", calls: 12, input: 10000, output: 2000, cost: 0.45 }],
+          by_account: [
+            { id: "work", name: "work@example.com", provider: "codex", calls: 8, input: 8000, output: 1500, cost: 0.35 },
+            { id: "ds-key", name: "", provider: "deepseek", calls: 4, input: 2000, output: 500, cost: 0.10 },
+          ],
         }) + "\n__HM_HTTP_STATUS__:200",
       };
     },
@@ -3821,10 +3824,15 @@ test("P1/P3 usage popover: footer toggle, period/tab switch, rate stripping, Mas
     assert.ok(find(pop1, "usage-popover-summary"), "summary card renders");
     assert.ok(find(pop1, "usage-popover-series"), "mini series chart renders");
 
-    // Switch tab to Agents then Accounts
+    // Switch tab to Agents then Accounts (unnamed API-key account shows single provider label)
     find(pop1, "usage-tab-agents").__node.args.on_click({}, { ...m.cx, stop_propagation() {} });
     assert.equal(o.usagePopoverTab, "agents");
     assert.ok(find(o.render(m.cx), "usage-row-agents-0"), "agent breakdown row renders");
+    find(o.render(m.cx), "usage-tab-accounts").__node.args.on_click({}, { ...m.cx, stop_propagation() {} });
+    assert.equal(o.usagePopoverTab, "accounts");
+    const acctRow1Txt = texts(find(o.render(m.cx), "usage-row-accounts-1")).join(" ");
+    assert.match(acctRow1Txt, /deepseek/i);
+    assert.doesNotMatch(acctRow1Txt, /deepseek.*deepseek|unknown/i, "unnamed API-key row shows clean provider title once");
 
     // Switch period to 7d inside popover
     find(o.render(m.cx), "usage-pop-period-7d").__node.args.on_click({}, { ...m.cx, stop_propagation() {} });
@@ -3850,8 +3858,10 @@ test("P1/P3 usage popover: footer toggle, period/tab switch, rate stripping, Mas
   }
 });
 
-test("P1/P2 controls: gateway Bearer auth, serves subtitle, agent search & fast tier, profiles popover, and concurrency chip", async () => {
+test("P1/P2 controls: gateway Bearer auth (-K file & HTTPS), agent search & model tier CLI, profiles popover, and concurrency", async () => {
   const execCalls = [];
+  let liveModelTier = "fast";
+  let concActivePayload = [{ id: "r1" }, { id: "r2" }];
   const m = await loadMod({
     exec: async (bin, args = []) => {
       execCalls.push([bin, ...args]);
@@ -3861,7 +3871,7 @@ test("P1/P2 controls: gateway Bearer auth, serves subtitle, agent search & fast 
           code: 0,
           stdout: JSON.stringify({
             data: [
-              { id: "openai/gpt-5", reasoning_efforts: ["low", "medium", "high"], service_tiers: [{ id: "priority", description: "Fast" }, { id: "ultrafast", description: "Ultra" }] },
+              { id: "openai/gpt-5", supported_reasoning_levels: ["low", "medium", "high"], service_tiers: [{ id: "priority", description: "Fast" }, { id: "ultrafast", description: "Ultra" }] },
               { id: "openai/gpt-4.1", service_tiers: ["priority"] },
             ],
           }),
@@ -3871,18 +3881,32 @@ test("P1/P2 controls: gateway Bearer auth, serves subtitle, agent search & fast 
         return {
           code: 0,
           stdout: JSON.stringify({
-            agents: { codex: { model: "openai/gpt-5", effort: "high", fast: "off" } },
+            agents: { codex: { model: "openai/gpt-5", effort: "high" } },
           }),
         };
       }
+      if (joined.includes("/v1/magpie/concurrency")) {
+        return {
+          code: 0,
+          stdout: JSON.stringify({ active: concActivePayload, waiting: 1, tools: 3 }) + "\n__HM_HTTP_STATUS__:200",
+        };
+      }
       if (joined.includes("'profiles'") || joined === "profiles") {
-        return { code: 0, stdout: "* work   codex:pro, claude:team\n  personal   codex:free\n" };
+        return { code: 0, stdout: "✓ work  codex:pro, claude:team\n  personal  codex:free\n  bad;name  unsafe\n" };
       }
       if (joined.includes("'use'") || joined.startsWith("use ")) {
         return { code: 0, stdout: "switched\n" };
       }
-      if (joined.includes("'fast'") || joined.includes(" fast ")) {
-        return { code: 0, stdout: "fast updated\n" };
+      if ((joined.includes("'model'") && joined.includes("'tier'")) || joined.includes("model tier ")) {
+        if (joined.includes("ultrafast")) {
+          liveModelTier = "ultrafast";
+          return { code: 0, stdout: "openai/gpt-5: ultrafast\n" };
+        }
+        if (joined.includes("'usual'") || /\busual\b/.test(joined)) {
+          liveModelTier = "usual";
+          return { code: 0, stdout: "openai/gpt-5: usual\n" };
+        }
+        return { code: 0, stdout: `openai/gpt-5: ${liveModelTier}\n` };
       }
       if (joined.includes("'models'") || joined.startsWith("models ")) {
         return {
@@ -3908,50 +3932,77 @@ test("P1/P2 controls: gateway Bearer auth, serves subtitle, agent search & fast 
     },
   });
 
-  // normalizeGatewayApiKey & parseMagpieProfiles
-  assert.equal(m.exports.normalizeGatewayApiKey("  Bearer sk-123 ").key, "sk-123");
-  assert.equal(m.exports.normalizeGatewayApiKey("  sk-123 ").key, "sk-123");
+  // normalizeGatewayApiKey & parseMagpieProfiles (upstream ✓ / no profiles yet)
+  const sampleTok = "tok-123";
+  assert.equal(m.exports.normalizeGatewayApiKey(`  Bearer ${sampleTok} `).key, sampleTok);
+  assert.equal(m.exports.normalizeGatewayApiKey(`  ${sampleTok} `).key, sampleTok);
   assert.equal(m.exports.normalizeGatewayApiKey("bad\nkey").ok, false);
-  const parsedProfs = m.exports.parseMagpieProfiles("* work   codex:pro\n  play   claude:free");
+  assert.equal(m.exports.normalizeGatewayApiKey("non-ascii-密钥").ok, false);
+  assert.equal(m.exports.normalizeGatewayApiKey("x".repeat(513)).ok, false);
+  assert.deepEqual(m.exports.parseMagpieProfiles("no profiles yet · magpie save work\n"), []);
+  const parsedProfs = m.exports.parseMagpieProfiles("\x1b[32m✓\x1b[0m work  codex:pro\n  play  claude:free");
   assert.deepEqual(parsedProfs, [
     { name: "work", active: true, summary: "codex:pro" },
     { name: "play", active: false, summary: "claude:free" },
   ]);
 
   const o = m.make({ loaded: true, offline: "", masked: false, configReady: true, baseUrl: "http://127.0.0.1:3425" });
-  // Profiles menu (local writable CLI)
-  await o.openProfileMenu(m.cx);
+  // Profiles menu: unsafe profile token disabled, Masked hides profile names
+  o.openProfileMenu(m.cx);
+  await m.cx.spawns.pop()(m.cx);
   const profPop = find(o.render(m.cx), "profile-menu-popover");
   assert.ok(profPop, "profile-menu-popover renders");
+  const unsafeRow = find(profPop, "pick-profile-bad;name");
+  assert.ok(unsafeRow && !unsafeRow.__node.args.on_click, "unsafe profile name row is disabled without on_click");
+  o.masked = true;
+  const maskedProfTxt = texts(find(o.render(m.cx), "profile-menu-popover")).join(" ");
+  assert.doesNotMatch(maskedProfTxt, /\bwork\b|\bpersonal\b/, "Masked hides raw profile names");
+  assert.match(maskedProfTxt, /Profile 1/, "Masked renders generic Profile N labels");
+  o.masked = false;
   await o.applyProfile("personal", m.cx);
   assert.ok(execCalls.some((c) => { const s = c.join(" "); return s.includes("'use' 'personal'") || s.includes("use personal"); }));
   o.closeMenus(m.cx);
 
-  // Agent menu search + fast tier (local writable CLI)
+  // Agent menu search + real `magpie model tier` query & update
   await o.openAgentMenu("codex", 0, m.cx);
-  await new Promise((r) => setTimeout(r, 0));
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(o.agentMenu.currentFast, "on", "openAgentMenu syncs live `fast` tier from `magpie model tier`");
   const agentPop = find(o.render(m.cx), "agent-menu-popover");
-  assert.ok(find(agentPop, "agent-fast-row"), "Fast/Ultra tier row renders when service_tiers present");
+  assert.ok(find(agentPop, "agent-fast-row"), "Model Speed row renders when service_tiers present");
+  assert.ok(texts(find(agentPop, "agent-fast-row")).join(" ").includes("Model Speed"));
   assert.ok(find(agentPop, "agent-model-search"), "model search renders when > 6 models");
   o._agentSearchQuery = "claude-opus";
   const filteredTexts = texts(find(o.render(m.cx), "agent-menu-popover")).join(" ");
   assert.match(filteredTexts, /claude-opus-4/);
   assert.doesNotMatch(filteredTexts, /gpt-4\.1-mini/);
   await o.setAgentFast("codex", "openai/gpt-5", "ultra", m.cx);
-  assert.ok(execCalls.some((c) => { const s = c.join(" "); return s.includes("'codex' 'fast'") || s.includes("codex fast openai/gpt-5 ultra"); }));
+  assert.ok(execCalls.some((c) => {
+    const s = c.join(" ");
+    return (s.includes("'model'") && s.includes("'tier'") && s.includes("'openai/gpt-5'") && s.includes("'ultrafast'"))
+      || s.includes("model tier openai/gpt-5 ultrafast");
+  }), "setAgentFast invokes `magpie model tier <provider/model> ultrafast`");
+  o.closeMenus(m.cx);
+  await o.openAgentMenu("codex", 0, m.cx);
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(o.agentMenu.currentFast, "ultra", "reopening menu preserves live ultrafast tier");
   o.closeMenus(m.cx);
 
-  // Concurrency chip (#req-concurrency-chip) only when !masked and waiting/tools > 0
-  o._concurrency = { active: 2, waiting: 1, tools: 3 };
+  // Concurrency endpoint array `active` + force refresh when dropping to 0
+  const conc1 = await o.fetchConcurrency(m.cx);
+  assert.equal(conc1.active, 2, "fetchConcurrency counts array `active` entries");
   assert.ok(find(o.render(m.cx), "req-concurrency-chip"), "concurrency chip renders when waiting/tools > 0");
-  assert.match(texts(find(o.render(m.cx), "req-concurrency-chip")).join(" "), /1 queue/);
   o.masked = true;
   assert.equal(find(o.render(m.cx), "req-concurrency-chip"), null, "concurrency chip hides under Masked");
   o.masked = false;
+  concActivePayload = [];
+  const conc2 = await o.fetchConcurrency(m.cx, { force: true });
+  assert.equal(conc2.active, 0, "force fetchConcurrency bypasses 10s throttle on active drop-to-zero");
 
-  // Gateway Bearer auth + Direct URL form + serves subtitle
-  o.gatewayApiKey = "sk-auth-42";
-  assert.deepEqual(o.curlAuthArgs(), ["-H", "Authorization: Bearer sk-auth-42"]);
+  // Gateway Bearer auth via `-K .gw-auth.curl`, masked input, remote HTTPS enforcement & empty-key clear
+  o.gatewayApiKey = "tok-auth-42";
+  const authArgs = await o.prepareCurlAuthArgs();
+  assert.equal(authArgs[0], "-K", "curl auth uses -K config file instead of -H argv");
+  assert.ok(!authArgs.join(" ").includes("tok-auth-42"), "Bearer token never appears in curl argv");
   o.toggleGatewayMenu(m.cx);
   o.openAddGatewayForm(m.cx);
   o.setAddGatewayMode("url", m.cx);
@@ -3960,11 +4011,145 @@ test("P1/P2 controls: gateway Bearer auth, serves subtitle, agent search & fast 
   o._gwApiKeyInput.set_value("tok-remote-99");
   o._gwNameInput.set_value("Lab");
   await o.submitAddGateway(m.cx);
-  assert.equal(o.gatewayApiKey, "tok-remote-99", "active gateway adopts submitted apiKey");
+  assert.match(o.addGatewayError, /https:\/\//i, "remote http:// with Bearer key is rejected");
+  o._gwUrlInput.set_value("https://10.0.0.9:3425");
+  await o.submitAddGateway(m.cx);
+  assert.equal(o.addGatewayError, "");
+  assert.equal(o.gatewayApiKey, "tok-remote-99", "HTTPS remote gateway adopts submitted apiKey");
+  const backupRaw = String(m.store.getItem("routing.gateways") || "");
+  assert.ok(backupRaw.includes("10.0.0.9") && !backupRaw.includes("tok-remote-99"), "localStorage gateway backup strips plaintext apiKey");
   o.gatewayServes = "app";
   o.toggleGatewayMenu(m.cx);
   const gwListTree = find(o.render(m.cx), "gateway-menu-list");
   assert.ok(find(gwListTree, "gateway-key-badge-url-10.0.0.9-3425") || texts(gwListTree).some((s) => /key/i.test(s)), "gateway list shows KEY badge");
   assert.ok(texts(gwListTree).some((s) => s.includes("app")), "active gateway item displays serves mode");
+  // Re-submitting same URL with empty key clears saved apiKey
+  o.openAddGatewayForm(m.cx);
+  o.setAddGatewayMode("url", m.cx);
+  o._gwUrlInput.set_value("https://10.0.0.9:3425");
+  o._gwApiKeyInput.set_value("");
+  o._gwNameInput.set_value("Lab");
+  await o.submitAddGateway(m.cx);
+  assert.equal(o.gatewayApiKey, "", "empty API key submission deletes existing key on same URL");
+  o.close();
+});
+
+test("trace 403 route-events/snapshot fallback, Masked extraRedact & WorkBuddy privacy, planTierSpec, and pure-reasoning/cached metrics", async () => {
+  let wbExit = 0;
+  const m = await loadMod({
+    exec: async (_bin, args = []) => {
+      const joined = args.join(" ");
+      if (joined.includes("/v1/magpie/trace")) {
+        return { code: 0, stdout: '{"error":"gateway_key_read_only"}\n__HM_HTTP_STATUS__:403' };
+      }
+      if (joined.includes("/v1/magpie/route-events/snapshot")) {
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            cursor: 9,
+            active: 0,
+            routes: [{
+              id: "snap-1",
+              time: "14:20:00",
+              agent: "codex",
+              provider: "openai",
+              model: "openai/gpt-5",
+              attempt: 1,
+              phase: "done",
+              status: 200,
+              failed: false,
+              ms: 920,
+              ttft_ms: 140,
+            }],
+          }) + "\n__HM_HTTP_STATUS__:200",
+        };
+      }
+      if (joined.includes("checkin")) {
+        return wbExit === 0
+          ? { code: 0, stdout: "Checked in user alice@corp.internal (+100 credits)\n" }
+          : { code: 1, stderr: "Failed at internal-gw.corp:8443 with tok-10.0.0.5-tail\n" };
+      }
+      return { code: 0, stdout: "{}\n__HM_HTTP_STATUS__:200" };
+    },
+  });
+
+  // extraRedact priority before IP split + bare hostname:port redaction
+  const customTok = "tok-10.0.0.5-tail";
+  const redacted = m.exports.redactDiagnosticText(`auth ${customTok} via edge-node.corp:8443`, [], customTok);
+  assert.doesNotMatch(redacted, /10\.0\.0\.5|-tail|edge-node\.corp/, "extraRedact runs before IP regex and redacts bare hostname before :port");
+  assert.match(redacted, /\[redacted-host\]:8443/, "bare hostname:port redacts hostname to [redacted-host]:port");
+
+  // planTierSpec ordering & placeholder nulling
+  assert.equal(m.exports.planTierSpec("Pay-as-you-go")?.tier, "api", "Pay-as-you-go classifies as API before go");
+  assert.equal(m.exports.planTierSpec("Scale")?.corner, "SCALE");
+  assert.equal(m.exports.planTierSpec("VIP")?.corner, "VIP");
+  assert.equal(m.exports.planTierSpec("none"), null);
+  assert.equal(m.exports.planTierSpec("oauth"), null);
+  assert.equal(m.exports.planTierSpec("Custom Workspace")?.isBasic, true);
+
+  // computeTimingPhases pure-reasoning turn + numeric timestamps + routeUsageTotals max
+  const phases = m.exports.computeTimingPhases({
+    done: true,
+    ms: 2000,
+    time: 1700000000000,
+    firstReasoning: 1700000000200,
+    doneAt: 1700000001800,
+    reasoning: 300,
+    ttft: 200,
+  });
+  const thinkPhase = phases.find((p) => p.label === "Think");
+  const streamPhase = phases.find((p) => p.label === "Stream");
+  assert.ok(thinkPhase?.ms === 1600 && streamPhase?.ms === 200, "pure-reasoning turn computes Think and Stream phases from numeric timestamps");
+  const uMax = m.exports.routeUsageTotals({
+    in: 500,
+    out: 100,
+    usage: [{ in: 200, out: 40 }],
+  });
+  assert.equal(uMax.input, 500, "routeUsageTotals takes max of top-level vs incomplete usage[] sum");
+
+  // Remote Direct URL with HTTP 403 on /trace falls back to /route-events/snapshot without going offline
+  const o = m.make({
+    loaded: false,
+    offline: "",
+    masked: true,
+    configReady: true,
+    baseUrl: "https://gw.example.com",
+    gatewayApiKey: customTok,
+  });
+  await o.refreshAll(m.cx);
+  assert.equal(o.offline, "", "HTTP 403 on /trace does not mark panel offline");
+  assert.equal(o.traceRestricted, true, "traceRestricted activates on /trace 403");
+  assert.ok(o.routes.has("snap-1"), "route-events/snapshot populates routes");
+  const tree = o.render(m.cx);
+  assert.ok(find(tree, "trace-restricted-note"), "trace-restricted-note banner renders");
+
+  // 100% cache-hit completed row displays `cached <N>` instead of blank cache metric in expanded detail
+  o.routes.set("cache-100", {
+    id: "cache-100",
+    time: "14:21:00",
+    agent: "codex",
+    provider: "openai",
+    model: "openai/gpt-5",
+    done: true,
+    failed: false,
+    ms: 500,
+    ttft: 100,
+    usage: [{ in: 0, cache_read: 4000, out: 120 }],
+    tries: [{ provider: "openai", status: 200, done: true, ms: 500, ttft: 100 }],
+  });
+  o.expandedRouteId = "cache-100";
+  o.recompute();
+  const rowTxt = texts(find(o.render(m.cx), "req-detail-cache-100")).join(" ");
+  assert.match(rowTxt, /cached 4(?:\.0)?k/i, "100% cache-hit row displays cached token count");
+
+  // WorkBuddy check-in under Masked on local target
+  const oLocal = m.make({ loaded: true, offline: "", masked: true, configReady: true, baseUrl: "http://127.0.0.1:3425", gatewayApiKey: customTok });
+  m.notes.length = 0;
+  await oLocal.runWorkbuddyCheckin(m.cx);
+  assert.equal(m.notes.at(-1)?.body, "WorkBuddy check-in complete", "Masked WorkBuddy success uses fixed safe body");
+  wbExit = 1;
+  await oLocal.runWorkbuddyCheckin(m.cx);
+  assert.doesNotMatch(String(m.notes.at(-1)?.body || ""), /internal-gw\.corp|10\.0\.0\.5|-tail/, "Masked WorkBuddy error redacts host and gatewayApiKey");
+  oLocal.close();
   o.close();
 });

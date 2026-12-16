@@ -25,11 +25,11 @@
   <img src="preview.png" width="100%" alt="herdr-magpie preview" />
 </div>
 
-`herdr-magpie` 为 Herdr 提供原生 GPUI 侧栏面板与专属 `Magpie` 布局，方便你在终端工作区内实时查看模型请求路由、多账号剩余配额与失败重试记录。
+`herdr-magpie` 为 Herdr 提供原生 GPUI 侧栏面板与专属 `Magpie` 布局，方便你在终端工作区内实时查看模型请求路由、管理多账号剩余配额并排查重试详情。
 
 ## 快速开始
 
-运行环境需安装 [Herdr](https://herdr.dev) 0.1.19 及以上版本，并连接本机 `127.0.0.1:3425` 或经 `herdr-core` 接入的远端 Magpie 网关；也可以开启下方的离线演示模式直接预览界面。
+运行环境需安装 [Herdr](https://herdr.dev) 0.1.19 及以上版本，并连接本机 `127.0.0.1:3425`、经 `herdr-core` 接入的远端主机或 HTTPS 网关地址；也可以开启下方的离线演示模式直接预览界面。
 
 ### 1. 安装
 
@@ -56,11 +56,11 @@ irm https://dorokuma.github.io/hm.ps1 | iex
 
 ## 核心功能
 
-- **实时路由拓扑**：直观展示请求从客户端发往上游账号的全过程。请求转发时脉冲沿曲线滑向目标账号，流式生成期间连线保持呼吸高亮；若上游报错，故障节点会闪烁红光并自动切往下一备选账号，响应结束后脉冲原路返回。
-- **快捷切换模型与推理强度**：右键支持 CLI 配置的左侧客户端胶囊（或点击 `⋯`），即可在面板内直接切换该客户端的模型与推理强度。仅适用于 **Localhost** 与 **Herdr Host**（经 `herdr-core` 连接远端主机）下使用默认 `3425` 端口或由 `gateway.json` 自动发现端口、且目标机装有 `magpie` CLI 的实例，不支持 `Direct URL` 或手动指定自定义端口的实例。
-- **多账号配额监控**：内置 236 个客户端与供应商图标，通过绿、金、红三色进度条展示剩余配额。折叠时显示双周期百分比摘要（如 `71% · 96%`），展开可查看单账号明细，并支持拖拽排序。
-- **请求追踪与隐私脱敏**：请求列表表头统计 `active`、`recent` 与 `err` 请求数（点击 `active` 或 `err` 可按状态筛选），单条请求行展示耗时、提示词缓存命中率与扣除首字延迟后的 `tok/s` 速度。展开任意请求行可查看每次重试的 HTTP 状态码，点击节点胶囊、行内标签或会话色条即可过滤列表；切换 `Masked` / `Shown` 模式可自动隐藏账号名、自定义标签与非本机地址，方便截图分享。该选择会在刷新与更新后保留，全新安装默认为 `Masked`。
-- **用量页脚与套餐标记**：页脚常驻展示当前会话调用数，并在 `Shown` 模式下展示 `1d` / `7d` / `30d` / `All` 的 Token 数与花费（数据来自网关的 `/v1/magpie/usage`，悬停可查看该周期调用数与缓存明细；`Masked` 模式下隐藏用量与花费）。在 `Shown` 模式下，Pro、Team 等付费套餐与 API Key 账号（`API`）会在节点胶囊、配额行与请求详情中显示小徽标。
+- **实时路由拓扑**：直观展示请求从客户端发往上游账号的全过程。请求转发时脉冲沿曲线滑向目标账号，流式生成期间保持高亮；若上游报错，故障节点会闪烁红光并自动切往下一备选账号。
+- **快捷切换模型、速度档位与配置方案**：右键支持 CLI 配置的左侧客户端胶囊（或点击 `⋯`），即可搜索过滤模型、切换当前模型与推理强度，或在支持服务档位的模型上调整速度档位（`Normal`、`Fast`、`Ultra`，对应 `magpie model tier`）。顶栏还支持查看与切换已保存的 Magpie 配置方案（`magpie profiles` / `magpie use`）。CLI 操作仅适用于 **Localhost** 与 **Herdr Host**（经 `herdr-core` 连接远端主机）下使用默认 `3425` 端口或由 `gateway.json` 自动发现端口、且目标机装有 `magpie` CLI 的实例，不支持 `Direct URL` 或手动指定自定义端口的实例。
+- **多账号配额监控**：内置 236 个客户端与供应商图标，通过绿、金、红三色进度条展示剩余配额。折叠时显示双周期百分比摘要（如 `71% · 96%`），结合 `/v1/magpie/quotas/history` 估算配额消耗速率，支持拖拽排序，并在支持 CLI 控制时提供一键轮换账号与 WorkBuddy 每日签到；附属 `aside` 窗口独立展示，避免掩盖主配额耗尽状态。
+- **请求追踪与隐私脱敏**：列表表头支持按 `active` 或 `err` 筛选，并在 `Shown` 模式下显示排队与工具并发数；单行展示耗时、提示词缓存命中与扣除首字延迟后的 `tok/s` 速度。展开任意请求行可查看提示词构成与阶段耗时条、每次重试的状态码与报错、候选路由、可点击过滤的项目目录标签以及一键复制详情。切换 `Masked` / `Shown` 模式可自动隐藏账号名、自定义诊断文本、配置方案名与非本机地址，该选择会在刷新与更新后保留，全新安装默认为 `Masked`。
+- **用量页脚、明细弹窗与套餐标记**：页脚常驻展示当前会话调用数，并在 `Shown` 模式下展示 `1d` / `7d` / `30d` / `All` 的 Token 数与花费；点击页脚读数可展开近期趋势柱状图以及热门模型、客户端与账号排行弹窗（`Masked` 模式下自动隐藏用量、花费与套餐徽标）。在 `Shown` 模式下，Pro、Team、Ultra、Scale、VIP 等付费套餐与 API Key 账号（`API`）会显示紧凑徽标。
 - **按 Space 记忆的 Sheet 布局**：配套 `Magpie` 布局按 Space 独立记住侧栏开关与宽度，支持折叠为窄轨并自动适配窄窗口。插件基于纯 QuickJS ESM 运行，无需安装 `node_modules`。
 
 ### 连线动效主题
@@ -68,7 +68,7 @@ irm https://dorokuma.github.io/hm.ps1 | iex
 鼠标悬停在拓扑卡片右下角即可实时切换 3 套连线动效（保存在 Herdr 本地存储中，也可在 `config.json` 中通过 `"stageStyle"` 固定）：
 
 - **`Minimal`（默认）**：简洁呼吸曲线，空闲状态下无持续帧定时器开销。
-- **`Stream`**：光纤流光脉冲沿活跃路由曲线定向滑行。
+- **`Stream`**：纤细流光灯丝与微粒火花沿活跃路由曲线滑行。
 - **`Magpie`**：微缩喜鹊动画衔载请求数据包沿曲线往返飞行。
 
 ## 配置说明
@@ -76,10 +76,10 @@ irm https://dorokuma.github.io/hm.ps1 | iex
 点击面板顶栏右上角的网关下拉菜单（离线状态下也可打开），即可添加或切换网关目标：
 
 - **Localhost**（`127.0.0.1:3425`，默认）：连接本机 Magpie 网关，并从 Magpie 配置目录（优先 `$XDG_CONFIG_HOME/magpie`，未设置时 macOS/Linux 默认为 `~/.config/magpie`，Windows 默认为 `%USERPROFILE%\.config\magpie`）自动读取 `gateway.json` 中的自定义端口与 `providers.json` 中的自定义供应商图标。
-- **Herdr Host**（`herdr-core` 远端主机）：经 `herdr-core` 转发网关流量、配额查询与远端 CLI 模型切换，无需开放公网或局域网 `3425` 端口。菜单会自动列出 `hc machine ls` 中的主机供一键添加；未填端口时同样自动发现远端 `gateway.json` 端口，同一台主机运行多个实例时可填写自定义端口或 URL。
-- **Direct URL**（`http://` 或 `https://` 直连）：直接连接局域网或安全隧道地址，开启 `Masked` 模式后会自动脱敏非回环域名与 IP。
+- **Herdr Host**（`herdr-core` 远端主机）：经 `herdr-core` 转发网关流量、配额查询与远端 CLI 操作，无需开放公网或局域网 `3425` 端口。菜单会自动列出 `hc machine ls` 中的主机供一键添加；未填端口时同样自动发现远端 `gateway.json` 端口，同一台主机运行多个实例时可填写自定义端口或 URL。
+- **Direct URL**（本机支持 `http://`，远端携带密钥时要求 `https://`）：直接连接局域网或安全隧道地址，可选填写网关 Bearer Key（保存在 `config.json` 中；对同一地址留空重新提交即可清除已保存密钥）。当远端或只读密钥访问 `/v1/magpie/trace` 返回 `HTTP 403` 时，面板会自动切换为轮询 `/v1/magpie/route-events/snapshot`，同时保持配额与用量正常更新。
 
-网关目标的增删与切换会自动写回 `~/.config/herdr-app/mods/routing/config.json`（Windows 为 `%USERPROFILE%\.config\herdr-app\mods\routing\config.json`），而动效风格、配额折叠与排序以及通知静音状态保存在 Herdr 本地存储中。你也可以参考 `config.example.json` 手动编辑 `config.json`：
+网关目标的增删与切换会自动写回 `~/.config/herdr-app/mods/routing/config.json`（Windows 为 `%USERPROFILE%\.config\herdr-app\mods\routing\config.json`），动效风格、配额折叠与排序以及通知静音状态保存在 Herdr 本地存储中。你也可以参考 `mods/routing/config.example.json` 手动编辑 `config.json`：
 
 ```json
 {
@@ -103,7 +103,7 @@ irm https://dorokuma.github.io/hm.ps1 | iex
 }
 ```
 
-- `stageStyle`（可选）：连线动效主题，支持 `"minimal"`（默认）、`"stream"` 或 `"magpie"`。若在 `config.json` 中显式配置该字段，每次启动都会固定使用该值，覆盖面板内上次切换的记忆。
+- `stageStyle`（可选）：连线动效主题，支持 `"minimal"`（默认）、`"stream"` 或 `"magpie"`。在 `config.json` 中显式设置后，每次启动都会固定使用该值，覆盖面板内上次切换的记忆。
 - `backgroundPolling`：面板隐藏时的后台轮询范围，可选 `"all"`（默认）、`"quota"` 或 `"off"`。仅在 Herdr 窗口可见且底栏通知 `Alerts` 开启时才在面板隐藏期间轮询，切为 `Muted` 时自动暂停。
 - **Windows 编码提示**：Windows PowerShell 5.1 的 `Set-Content -Encoding UTF8` 会写入 BOM 头导致 JSON 解析失败。请使用无 BOM UTF-8 编辑器修改文件，或通过 `[IO.File]::WriteAllText($path, $json, (New-Object Text.UTF8Encoding $false))` 初始化新文件。
 

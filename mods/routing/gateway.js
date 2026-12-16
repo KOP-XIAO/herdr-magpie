@@ -4,9 +4,9 @@ import {
   DEFAULT_BASE_URL, STAGE_STYLES, BACKGROUND_POLL_MODES, CURL_STATUS_MARKER, HTTP_REASONS,
   VersionedIconMap, parseGatewayInfo, loopbackBaseAliases, isDefaultLocalLoopback, isLoopbackOrigin,
   validateHerdrHost, parseDirectGatewayUrl, parseRemoteGatewayEndpoint, createLocalGateway, nonLoopbackGatewayHost,
-  parseHcMachines, normalizeGatewaysConfig, parseCurlJsonResponse, normalizeGatewayApiKey, parseMagpieProfiles,
+  parseHcMachines, normalizeGatewaysConfig, parseCurlJsonResponse, normalizeGatewayApiKey, parseMagpieProfiles, parseModelTier,
   redactDiagnosticText, redactDisplayText, resolveCliAgent, agentLabel, shortModelName, stripAnsi, shellQuote,
-  isSafeCliToken, parseAgentStatus, parseAgentModels, hueOf, titleCase,
+  isSafeCliToken, parseAgentStatus, parseAgentModels, hueOf, titleCase, provLabel,
 } from "./utils.js";
 
 const GATEWAYS_STORAGE_KEY = "routing.gateways";
@@ -21,8 +21,71 @@ export const gatewayMethods = {
     return this.remote ? { on: this.remote, timeout } : { timeout };
   },
 
-  curlAuthArgs() {
-    return this.gatewayApiKey ? ["-H", `Authorization: Bearer ${this.gatewayApiKey}`] : [];
+  clearCurlAuthFile({ allowClosed = false } = {}) {
+    if (!allowClosed && (this._closed || this.demo || checking?.())) return Promise.resolve(false);
+    const authPath = `${appHome()}/mods/routing/.gw-auth.curl`;
+    const task = (this._curlAuthChain || Promise.resolve()).catch(() => {}).then(async () => {
+      if (!allowClosed && this._closed) return false;
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const snap = await this._readRawFileSnapshot(authPath);
+        if (snap.status === "missing" || (snap.status === "ok" && snap.raw === "")) {
+          this._curlAuthWrittenKey = "";
+          return true;
+        }
+        if (snap.status === "error") return false;
+        try {
+          await writeTextFile(authPath, "", snap.raw);
+          this._curlAuthWrittenKey = "";
+          return true;
+        } catch (_) {
+          // Retry with fresh CAS snapshot
+        }
+      }
+      return false;
+    });
+    this._curlAuthChain = task;
+    return task;
+  },
+
+  prepareCurlAuthArgs(rawKey = this.gatewayApiKey) {
+    const key = this.remote ? "" : String(rawKey || "").trim();
+    if (!key) {
+      if (this._curlAuthWrittenKey) {
+        void this.clearCurlAuthFile();
+      }
+      return [];
+    }
+    if (this.demo || checking?.()) return [];
+    const authPath = `${appHome()}/mods/routing/.gw-auth.curl`;
+    if (this._curlAuthWrittenKey === key) return ["-K", authPath];
+    const escKey = key.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+    const nextText = `header = "Authorization: Bearer ${escKey}"\n`;
+    const task = (this._curlAuthChain || Promise.resolve()).catch(() => {}).then(async () => {
+      if (this._closed) return false;
+      if (this._curlAuthWrittenKey === key) return true;
+      for (let attempt = 0; attempt < 3; attempt++) {
+        if (this._closed) return false;
+        const snap = await this._readRawFileSnapshot(authPath);
+        if (snap.status === "error") return false;
+        if (snap.status === "ok" && snap.raw === nextText) {
+          this._curlAuthWrittenKey = key;
+          return true;
+        }
+        try {
+          await writeTextFile(authPath, nextText, snap.raw);
+          this._curlAuthWrittenKey = key;
+          return true;
+        } catch (_) {
+          // Retry with fresh CAS snapshot
+        }
+      }
+      return false;
+    });
+    this._curlAuthChain = task;
+    return task.then((ok) => {
+      if (!ok) throw new Error("Failed to stage gateway auth config");
+      return ["-K", authPath];
+    });
   },
 
   markPollActivity() {
@@ -152,8 +215,8 @@ export const gatewayMethods = {
       if (typeof localStorage === "undefined") return;
       const custom = (this.gateways || []).filter((g) => g && g.id !== "local" && g.kind !== "local").map((g) => (
         g.kind === "remote"
-          ? { id: g.id, kind: "remote", ...(g.name ? { name: g.name } : {}), remote: g.remote, ...(g.explicitBaseUrl && g.baseUrl ? { baseUrl: g.baseUrl, explicitBaseUrl: true } : {}), ...(g.apiKey ? { apiKey: g.apiKey } : {}) }
-          : { id: g.id, kind: "url", ...(g.name ? { name: g.name } : {}), baseUrl: g.baseUrl || DEFAULT_BASE_URL, ...(g.apiKey ? { apiKey: g.apiKey } : {}) }
+          ? { id: g.id, kind: "remote", ...(g.name ? { name: g.name } : {}), remote: g.remote, ...(g.explicitBaseUrl && g.baseUrl ? { baseUrl: g.baseUrl, explicitBaseUrl: true } : {}) }
+          : { id: g.id, kind: "url", ...(g.name ? { name: g.name } : {}), baseUrl: g.baseUrl || DEFAULT_BASE_URL }
       ));
       const activeId = custom.some((g) => g.id === this.activeGatewayId) ? this.activeGatewayId : "local";
       localStorage.setItem(GATEWAYS_STORAGE_KEY, JSON.stringify({ activeGateway: activeId, gateways: custom }));
@@ -455,6 +518,19 @@ export const gatewayMethods = {
     this.selectedTag = null;
     this.selectedTagMeta = null;
     this.usagePeriod = "today";
+    this.traceRestricted = false;
+    this.profiles = [];
+    this.profileMenuBusy = "";
+    this.profileMenuLoading = false;
+    this.profileMenuError = "";
+    this._quotaActionBusy = "";
+    this.usagePopoverOpen = false;
+    this.profileMenuOpen = false;
+    this._agentSearchQuery = "";
+    this._modelTierCache?.clear();
+    this._concurrency = null;
+    this._concurrencyAt = 0;
+    this._concurrencyInFlight = null;
     this.resetUsage();
     const now = Date.now();
     let d = null;
@@ -681,7 +757,21 @@ export const gatewayMethods = {
     this._quotaHistoryUnsupported = false;
     this._quotaHistoryInFlight = null;
     this._quotaHistoryAt = 0;
-    this.quotaTrendByProv = null;
+    this._quotaActionBusy = "";
+    this.traceRestricted = false;
+    this.profiles = [];
+    this.profileMenuBusy = "";
+    this.profileMenuLoading = false;
+    this.profileMenuError = "";
+    this.usagePopoverOpen = false;
+    this.profileMenuOpen = false;
+    this._agentSearchQuery = "";
+    this._modelTierCache?.clear();
+    try { this._agentSearchInput?.blur?.(); } catch (_) {}
+    try { this._agentSearchInput?.set_value?.("", cx); } catch (_) {}
+    if (!this.gatewayApiKey || this.remote) {
+      void this.clearCurlAuthFile?.();
+    }
     this.gatewayServes = "";
     this._concurrency = null;
     this._concurrencyAt = 0;
@@ -822,6 +912,7 @@ export const gatewayMethods = {
     const panelVisible = this.isPanelVisible();
     if (!panelVisible) this.retireHiddenFlights();
     this.trimRoutes(d.ids);
+    this.traceRestricted = false;
     this.loaded = true;
     this.failCount = 0;
     this.traceOkSeq += 1;
@@ -867,7 +958,201 @@ export const gatewayMethods = {
       if (!hasActive) {
         for (const r of this.routes.values()) { if (!r.done) { hasActive = true; break; } }
       }
-      if (hasActive || (this._concurrency?.waiting > 0) || (this._concurrency?.tools > 0)) {
+      const hadConcActive = (this._concurrency?.active || 0) > 0;
+      if (hadConcActive && !hasActive) {
+        const concP = this.fetchConcurrency?.(cx, { force: true });
+        if (concP && typeof concP.catch === "function") concP.catch(() => {});
+      } else if (hasActive || (this._concurrency?.waiting > 0) || (this._concurrency?.tools > 0)) {
+        const concP = this.fetchConcurrency?.(cx);
+        if (concP && typeof concP.catch === "function") concP.catch(() => {});
+      }
+    }
+    return true;
+  },
+
+  _normalizeRouteEvent(ev, prev, activeIdSet) {
+    const id = Number.isFinite(Number(ev?.id)) ? Number(ev.id) : ev?.id;
+    if (id == null || id === "") return null;
+    const rawTime = ev?.time;
+    let timeIso = prev?.time || "";
+    if (rawTime != null && rawTime !== "") {
+      if (typeof rawTime === "number" && Number.isFinite(rawTime)) {
+        const d = new Date(rawTime < 1e11 ? rawTime * 1000 : rawTime);
+        if (Number.isFinite(d.getTime())) timeIso = d.toISOString();
+      } else {
+        const s = String(rawTime).trim();
+        const ts = Date.parse(s);
+        timeIso = Number.isFinite(ts) ? new Date(ts).toISOString() : s;
+      }
+    }
+    if (!timeIso) timeIso = new Date().toISOString();
+    const ph = String(ev?.phase || "").trim().toLowerCase();
+    const inActiveSet = activeIdSet ? activeIdSet.has(id) : false;
+    const activePhase = ph === "start" || ph === "started" || ph === "waiting"
+      || ph === "connecting" || ph === "routing" || ph === "thinking"
+      || ph === "streaming" || ph === "retry" || ph === "active" || ph === "inflight" || ph === "in_flight";
+    const isDone = typeof ev?.done === "boolean"
+      ? ev.done
+      : (!inActiveSet && !activePhase && (
+          ph === "done" || ph === "complete" || ph === "completed" || ph === "finished"
+          || ph === "canceled" || ph === "cancelled" || ph === "error" || ph === "failed"
+          || Boolean(ev?.failed) || Number(ev?.status) >= 200 || (Number(ev?.ms) > 0 && !ph)
+        ));
+    const failed = Boolean(ev?.failed) || (Number(ev?.status) >= 400);
+    const status = Number.isFinite(Number(ev?.status)) && Number(ev.status) > 0
+      ? Number(ev.status)
+      : (failed ? 502 : (isDone ? 200 : 0));
+    const ms = Number.isFinite(Number(ev?.ms)) && Number(ev.ms) >= 0 ? Number(ev.ms) : (prev?.ms ?? 0);
+    const ttftCand = ev?.ttft != null ? Number(ev.ttft) : (ev?.ttft_ms != null ? Number(ev.ttft_ms) : NaN);
+    const ttft = Number.isFinite(ttftCand) && ttftCand >= 0 ? ttftCand : (prev?.ttft ?? null);
+    const prov = String(ev?.provider || prev?.provider || "provider").trim() || "provider";
+    const mod = String(ev?.model || prev?.model || "").trim();
+    const agent = String(ev?.agent || prev?.agent || "").trim();
+    const attemptCount = Number.isFinite(Number(ev?.attempt)) && Number(ev.attempt) >= 1
+      ? Math.min(8, Math.round(Number(ev.attempt)))
+      : (ev?.fallback ? 2 : 1);
+    let tries = Array.isArray(ev?.tries) && ev.tries.length ? ev.tries : null;
+    if (!tries) {
+      tries = [];
+      for (let i = 0; i < attemptCount - 1; i++) {
+        const prevTry = prev?.tries?.[i];
+        tries.push(prevTry && prevTry.done ? prevTry : {
+          id: prov,
+          provider: prov,
+          name: provLabel(prov),
+          model: mod,
+          done: true,
+          status: 502,
+          fail: "fallback",
+        });
+      }
+      tries.push({
+        id: prov,
+        provider: prov,
+        name: provLabel(prov),
+        model: mod,
+        done: isDone,
+        status,
+        ...(isDone && ms > 0 ? { ms } : {}),
+        ...(failed ? { fail: ph && ph !== "done" ? ph : "failed" } : {}),
+      });
+    }
+    const stampNow = Date.now();
+    return {
+      ...(prev || {}),
+      id,
+      time: timeIso,
+      agent,
+      provider: prov,
+      model: mod,
+      phase: ph,
+      done: isDone,
+      status,
+      ms,
+      ...(ttft != null ? { ttft } : {}),
+      ...(ph === "thinking" && !prev?.firstReasoning ? { firstReasoning: stampNow } : {}),
+      ...(ph === "streaming" && !prev?.firstText ? { firstText: stampNow } : {}),
+      fallback: Boolean(ev?.fallback || attemptCount > 1),
+      tries,
+    };
+  },
+
+  applyRouteEventsSnapshot(d, cx, opts = {}) {
+    if (this._closed) return false;
+    const { sentGen = this.traceGen, fromPoll = false } = opts;
+    if (sentGen !== this.traceGen) return false;
+    if (!d || typeof d !== "object" || Array.isArray(d)) {
+      throw new Error("Invalid route-events snapshot");
+    }
+    const prevRestricted = this.traceRestricted;
+    const cursorBefore = this._routeEventsCursor;
+    const routesBefore = this.routes.size;
+    const flightsBefore = this.flights.size;
+    const first = !this.loaded;
+    const activeIdSet = new Set();
+    if (Array.isArray(d.active)) {
+      for (const a of d.active) {
+        const aid = typeof a === "object" && a ? a.id : a;
+        const normAid = Number.isFinite(Number(aid)) ? Number(aid) : aid;
+        if (normAid != null && normAid !== "") activeIdSet.add(normAid);
+      }
+    }
+    const toStart = [];
+    let stateChanged = !prevRestricted || d.cursor !== cursorBefore;
+    const rawRoutes = Array.isArray(d.routes) ? d.routes : [];
+    for (const ev of rawRoutes) {
+      const id = Number.isFinite(Number(ev?.id)) ? Number(ev.id) : ev?.id;
+      if (id == null || id === "") continue;
+      const prev = this.routes.get(id);
+      const mapped = this._normalizeRouteEvent(ev, prev, activeIdSet.size ? activeIdSet : null);
+      if (!mapped) continue;
+      if (!mapped.done) activeIdSet.add(mapped.id);
+      const changed = !prev || prev.done !== mapped.done || prev.status !== mapped.status
+        || prev.ms !== mapped.ms || prev.phase !== mapped.phase || (prev.tries?.length || 0) !== (mapped.tries?.length || 0);
+      if (changed) stateChanged = true;
+      this.routes.set(mapped.id, mapped);
+      if (!prev && (!first || !mapped.done)) toStart.push(mapped);
+      if (mapped.done && mapped.status >= 400) {
+        if (first) this.notifiedErrors.add(mapped.id);
+        else if (!prev?.done) this.maybeAlertError(mapped);
+      }
+    }
+    this._routeEventsCursor = d.cursor ?? null;
+    const panelVisible = this.isPanelVisible();
+    if (!panelVisible) this.retireHiddenFlights();
+    this.trimRoutes([...activeIdSet]);
+    let reqCount = 0, rerouted = 0, errors = 0;
+    for (const r of this.routes.values()) {
+      reqCount++;
+      if ((r.tries?.length || 0) > 1 || r.fallback) rerouted++;
+      if (r.done && r.status >= 400) errors++;
+    }
+    this.totals = {
+      requests: Math.max(Number(d?.totals?.requests) || 0, reqCount),
+      rerouted: Math.max(Number(d?.totals?.rerouted) || 0, rerouted),
+      errors: Math.max(Number(d?.totals?.errors) || 0, errors),
+    };
+    this.traceRestricted = true;
+    this.loaded = true;
+    this.failCount = 0;
+    this.traceOkSeq += 1;
+    const reconnected = Boolean(this.offline);
+    if (reconnected && fromPoll) this.maybeCheckUpdate(cx, "online");
+    this._offlineFault = null;
+    this.offline = "";
+    this.startGatewayError = null;
+    this.recompute();
+    for (const r of toStart) {
+      if (this.routes.has(r.id) && (panelVisible || !r.done)) this.start(r);
+    }
+    const snapshotMoved = stateChanged || this.routes.size !== routesBefore
+      || this.flights.size !== flightsBefore || toStart.length > 0;
+    if (reconnected || snapshotMoved) {
+      this._stageRenderError = null;
+      this._requestsRenderError = null;
+    }
+    if (panelVisible) {
+      if (reconnected || snapshotMoved || first) this.notifyAll(cx);
+    } else if (reconnected || snapshotMoved) {
+      this._stageDirtyOnShow = true;
+    }
+    if (panelVisible && this.needsFrameLoop?.()) {
+      this.ensureFrameTimer?.();
+    }
+    if (fromPoll && this._quotaPolling && (snapshotMoved || !this.usageByPeriod?.[this.usagePeriod])) {
+      const usageP = this.maybeFetchTodayUsage?.(cx);
+      if (usageP && typeof usageP.catch === "function") usageP.catch(() => {});
+    }
+    if (fromPoll && panelVisible && !this.demo && !this._concurrencyUnsupported) {
+      let hasActive = activeIdSet.size > 0 || this.flights.size > 0;
+      if (!hasActive) {
+        for (const r of this.routes.values()) { if (!r.done) { hasActive = true; break; } }
+      }
+      const hadConcActive = (this._concurrency?.active || 0) > 0;
+      if (hadConcActive && !hasActive) {
+        const concP = this.fetchConcurrency?.(cx, { force: true });
+        if (concP && typeof concP.catch === "function") concP.catch(() => {});
+      } else if (hasActive || (this._concurrency?.waiting > 0) || (this._concurrency?.tools > 0)) {
         const concP = this.fetchConcurrency?.(cx);
         if (concP && typeof concP.catch === "function") concP.catch(() => {});
       }
@@ -919,20 +1204,57 @@ export const gatewayMethods = {
           }
         let sentGen = this.traceGen;
         let sentOkSeq = this.traceOkSeq;
+        const startEpoch = this.targetEpoch;
+        const startBaseUrl = this.baseUrl;
+        const startApiKey = this.remote ? "" : this.gatewayApiKey;
+        const traceExecOpts = this.execOpts(40000);
+        const snapExecOpts = this.execOpts(15000);
         try {
           const sentAfter = this.seq;
           sentGen = this.traceGen;
           sentOkSeq = this.traceOkSeq;
-          const url = `${this.baseUrl}/v1/magpie/trace?after=${sentAfter}${this.loaded ? "&wait=1" : ""}`;
-          const r = await this.raceWithTimeout(cx, exec(
-            "curl",
-            ["-g", "--proto", "=http,https", "-sS", ...this.curlAuthArgs(), "--max-time", "35", "-w", `${CURL_STATUS_MARKER}%{http_code}`, "--", url],
-            this.execOpts(40000),
-          ), 45000, "trace poll");
-          if (this._closed || myPollEpoch !== this.pollEpoch) return;
-          this.markPollActivity();
-          const d = parseCurlJsonResponse(r);
-          this.applyTraceSnapshot(d, cx, { sentAfter, sentGen, fromPoll: true });
+          const maybeAuth = this.prepareCurlAuthArgs(startApiKey);
+          const authArgs = Array.isArray(maybeAuth) ? maybeAuth : await maybeAuth;
+          if (this._closed || myPollEpoch !== this.pollEpoch || startEpoch !== this.targetEpoch || sentGen !== this.traceGen) continue;
+          let useSnapshot = Boolean(this.traceRestricted);
+          if (!useSnapshot) {
+            const url = `${startBaseUrl}/v1/magpie/trace?after=${sentAfter}${this.loaded ? "&wait=1" : ""}`;
+            const r = await this.raceWithTimeout(cx, exec(
+              "curl",
+              ["-g", "--proto", "=http,https", "-sS", ...authArgs, "--max-time", "35", "-w", `${CURL_STATUS_MARKER}%{http_code}`, "--", url],
+              traceExecOpts,
+            ), 45000, "trace poll");
+            if (this._closed || myPollEpoch !== this.pollEpoch) return;
+            this.markPollActivity();
+            if (startEpoch !== this.targetEpoch || sentGen !== this.traceGen) continue;
+            try {
+              const d = parseCurlJsonResponse(r);
+              this.applyTraceSnapshot(d, cx, { sentAfter, sentGen, fromPoll: true });
+            } catch (traceErr) {
+              if (Number(/** @type {any} */ (traceErr)?.httpStatus) === 403) {
+                this.traceRestricted = true;
+                useSnapshot = true;
+              } else {
+                throw traceErr;
+              }
+            }
+          }
+          if (useSnapshot) {
+            const snapUrl = `${startBaseUrl}/v1/magpie/route-events/snapshot`;
+            const sr = await this.raceWithTimeout(cx, exec(
+              "curl",
+              ["-g", "--proto", "=http,https", "-sS", ...authArgs, "--max-time", "10", "-w", `${CURL_STATUS_MARKER}%{http_code}`, "--", snapUrl],
+              snapExecOpts,
+            ), 20000, "route snapshot poll");
+            if (this._closed || myPollEpoch !== this.pollEpoch) return;
+            this.markPollActivity();
+            if (startEpoch !== this.targetEpoch || sentGen !== this.traceGen) continue;
+            const snapData = parseCurlJsonResponse(sr);
+            this.applyRouteEventsSnapshot(snapData, cx, { sentGen, fromPoll: true });
+            await this.sleepWithWaiters(cx, 2500, this._backoffWaiters);
+            if (this._closed || myPollEpoch !== this.pollEpoch) return;
+            this.markPollActivity();
+          }
         } catch (e) {
           if (this._closed || myPollEpoch !== this.pollEpoch) return;
           // A timeout-triggered failure must count as poll activity too, or a
@@ -975,6 +1297,8 @@ export const gatewayMethods = {
             };
             this.resetStageTransitions();
             this.offline = this._formatTraceOffline(this._offlineFault);
+            this._concurrency = null;
+            this._concurrencyAt = 0;
             this._stageRenderError = null;
             this._requestsRenderError = null;
             this.loaded = false;
@@ -1019,22 +1343,52 @@ export const gatewayMethods = {
     if (!this._livePolling && !this._closed && !this.demo) this._ensureLiveLoops?.(cx);
     if (this.traceInFlight) return this.traceInFlight;
     const mySeq = ++this.traceRefreshSeq;
+    const startEpoch = this.targetEpoch;
+    const startBaseUrl = this.baseUrl;
+    const startApiKey = this.remote ? "" : this.gatewayApiKey;
+    const startExecOpts = this.execOpts(20000);
     this.traceBusy = true;
     try { cx?.notify?.(); } catch (_) {}
     this.traceInFlight = (async () => {
       try {
         const sentAfter = this.seq;
         const sentGen = this.traceGen;
-        const url = `${this.baseUrl}/v1/magpie/trace?after=${sentAfter}`;
-        const r = await this.raceWithTimeout(cx, exec(
-          "curl",
-          ["-g", "--proto", "=http,https", "-sS", ...this.curlAuthArgs(), "--max-time", "15", "-w", `${CURL_STATUS_MARKER}%{http_code}`, "--", url],
-          this.execOpts(20000),
-        ), 25000, "refreshAll trace"); // race 25s > execOpts 20s > curl --max-time 15s
-        if (this._closed) return;
-        const d = parseCurlJsonResponse(r);
-        if (d?.object === "trace") {
-          this.applyTraceSnapshot(d, cx, { sentAfter, sentGen, fromPoll: false });
+        const maybeAuth = this.prepareCurlAuthArgs(startApiKey);
+        const authArgs = Array.isArray(maybeAuth) ? maybeAuth : await maybeAuth;
+        if (this._closed || startEpoch !== this.targetEpoch || sentGen !== this.traceGen) return;
+        let useSnapshot = Boolean(this.traceRestricted);
+        if (!useSnapshot) {
+          const url = `${startBaseUrl}/v1/magpie/trace?after=${sentAfter}`;
+          const r = await this.raceWithTimeout(cx, exec(
+            "curl",
+            ["-g", "--proto", "=http,https", "-sS", ...authArgs, "--max-time", "15", "-w", `${CURL_STATUS_MARKER}%{http_code}`, "--", url],
+            startExecOpts,
+          ), 25000, "refreshAll trace"); // race 25s > execOpts 20s > curl --max-time 15s
+          if (this._closed || startEpoch !== this.targetEpoch || sentGen !== this.traceGen) return;
+          try {
+            const d = parseCurlJsonResponse(r);
+            if (d?.object === "trace") {
+              this.applyTraceSnapshot(d, cx, { sentAfter, sentGen, fromPoll: false });
+            }
+          } catch (traceErr) {
+            if (Number(/** @type {any} */ (traceErr)?.httpStatus) === 403) {
+              this.traceRestricted = true;
+              useSnapshot = true;
+            } else {
+              throw traceErr;
+            }
+          }
+        }
+        if (useSnapshot && !this._closed && startEpoch === this.targetEpoch && sentGen === this.traceGen) {
+          const snapUrl = `${startBaseUrl}/v1/magpie/route-events/snapshot`;
+          const sr = await this.raceWithTimeout(cx, exec(
+            "curl",
+            ["-g", "--proto", "=http,https", "-sS", ...authArgs, "--max-time", "10", "-w", `${CURL_STATUS_MARKER}%{http_code}`, "--", snapUrl],
+            startExecOpts,
+          ), 20000, "refreshAll snapshot");
+          if (this._closed || startEpoch !== this.targetEpoch || sentGen !== this.traceGen) return;
+          const snapData = parseCurlJsonResponse(sr);
+          this.applyRouteEventsSnapshot(snapData, cx, { sentGen, fromPoll: false });
         }
       } catch (_) { /* keep existing state */ }
       finally {
@@ -1265,9 +1619,13 @@ export const gatewayMethods = {
     /**
      * @param {string} fieldKey
      * @param {string} placeholder
+     * @param {boolean} [masked]
      */
-    const createState = (fieldKey, placeholder) => {
-      const st = InputState.new({ placeholder, value: "" });
+    const createState = (fieldKey, placeholder, masked = false) => {
+      const st = InputState.new(masked ? { placeholder, value: "", masked: true } : { placeholder, value: "" });
+      if (masked) {
+        try { st.set_masked?.(true); } catch (_) {}
+      }
       st.on("focus", (_ev, cx2) => {
         if (this._closed) return;
         if (this._gwFocusedField !== fieldKey) {
@@ -1296,7 +1654,7 @@ export const gatewayMethods = {
     if (!this._gwHostInput) this._gwHostInput = createState("host", "e.g. columbus");
     if (!this._gwRemotePortInput) this._gwRemotePortInput = createState("remotePort", "Port or URL (auto)");
     if (!this._gwUrlInput) this._gwUrlInput = createState("url", "http://10.0.0.5:3425");
-    if (!this._gwApiKeyInput) this._gwApiKeyInput = createState("apiKey", "Optional Bearer key");
+    if (!this._gwApiKeyInput) this._gwApiKeyInput = createState("apiKey", "Optional Bearer key", true);
     if (!this._gwNameInput) this._gwNameInput = createState("name", "Display label");
     return true;
   },
@@ -1806,6 +2164,7 @@ export const gatewayMethods = {
       if (hit) {
         if (customName) hit.name = customName;
         if (kv.key) hit.apiKey = kv.key;
+        else delete hit.apiKey;
         return hit;
       }
       hit = {
@@ -1826,6 +2185,11 @@ export const gatewayMethods = {
       const parsed = parseDirectGatewayUrl(rawUrl);
       if (!parsed.ok) {
         this.addGatewayError = parsed.error;
+        try { cx?.notify?.(); } catch (_) {}
+        return false;
+      }
+      if (kv.key && !parsed.isLoopback && parsed.scheme !== "https") {
+        this.addGatewayError = "Bearer key requires https:// for remote URLs (http:// is allowed on localhost only)";
         try { cx?.notify?.(); } catch (_) {}
         return false;
       }
@@ -2246,15 +2610,39 @@ export const gatewayMethods = {
 
   async _curlJson(url, maxTime = 4, timeout = 5000) {
     try {
+      const startEpoch = this.targetEpoch;
+      const startApiKey = this.remote ? "" : this.gatewayApiKey;
+      const startExecOpts = this.execOpts(timeout);
+      const maybeAuth = this.prepareCurlAuthArgs(startApiKey);
+      const authArgs = Array.isArray(maybeAuth) ? maybeAuth : await maybeAuth;
+      if (this._closed || startEpoch !== this.targetEpoch) return null;
       const r = await exec(
         "curl",
-        ["-g", "--proto", "=http,https", "--proto-redir", "=http,https", "-sS", ...this.curlAuthArgs(), "--max-time", String(maxTime), "--", url],
-        this.execOpts(timeout),
+        ["-g", "--proto", "=http,https", "--proto-redir", "=http,https", "-sS", ...authArgs, "--max-time", String(maxTime), "--", url],
+        startExecOpts,
       );
-      if (r?.code !== 0 || !r?.stdout) return null;
+      if (this._closed || startEpoch !== this.targetEpoch || r?.code !== 0 || !r?.stdout) return null;
       return JSON.parse(String(r.stdout));
     } catch (_) {
       return null;
+    }
+  },
+
+  async queryModelTier(modelId, expectedEpoch = this.targetEpoch) {
+    if (this._closed || this.demo || !this.cliControlState().targetOk) return "";
+    const m = String(modelId || "").trim();
+    if (!m || !m.includes("/") || !isSafeCliToken(m)) return "";
+    try {
+      const r = await this.runMagpieCli(["model", "tier", m], 8000);
+      if (this._closed || this.targetEpoch !== expectedEpoch || r?.code !== 0) return "";
+      const tier = parseModelTier(r.stdout || "");
+      if (tier) {
+        if (!this._modelTierCache) this._modelTierCache = new Map();
+        this._modelTierCache.set(`${expectedEpoch}:${m}`, tier);
+      }
+      return tier;
+    } catch (_) {
+      return "";
     }
   },
 
@@ -2272,11 +2660,7 @@ export const gatewayMethods = {
     const currentModel = typeof rawModel === "string" ? rawModel.trim().replace(/^magpie\//, "") : "";
     const rawEffort = agentModelsJson?.agents?.[cliAgent]?.effort;
     const currentEffort = typeof rawEffort === "string" ? rawEffort.trim().toLowerCase() : "";
-    const rawFast = agentModelsJson?.agents?.[cliAgent]?.fast;
-    const rawFastLc = typeof rawFast === "string" ? rawFast.trim().toLowerCase() : (rawFast === true ? "on" : "");
-    const currentFast = (rawFastLc === "ultra" || rawFastLc === "ultrafast")
-      ? "ultra"
-      : ((rawFastLc === "on" || rawFastLc === "priority" || rawFastLc === "fast") ? "on" : "");
+    const currentFast = currentModel ? (this._modelTierCache?.get(`${this.targetEpoch}:${currentModel}`) || "") : "";
     const rawData = Array.isArray(modelsJson?.data) ? modelsJson.data : [];
     const normEfforts = (arr) => {
       if (!Array.isArray(arr)) return [];
@@ -2466,12 +2850,24 @@ export const gatewayMethods = {
     const cliAgent = resolveCliAgent(agentId);
     if (!cliAgent) return;
     this.cancelAgentMenuPrefetch();
-    const key = `${this.targetEpoch}:${cliAgent}`;
+    const startEpoch = this.targetEpoch;
+    const key = `${startEpoch}:${cliAgent}`;
     const cached = this._agentMenuCache.get(key);
     const now = Date.now();
     const isFresh = Boolean(cached && now >= cached.fetchedAt && (now - cached.fetchedAt) < AGENT_MENU_FRESH_MS);
     const gen = ++this.agentMenuGen;
     const startWriteSeq = this.agentWriteDoneSeq.get(cliAgent) || 0;
+    const lookupCachedTier = (modId, mods) => {
+      if (!modId) return "";
+      const direct = this._modelTierCache?.get(`${startEpoch}:${modId}`);
+      if (direct) return direct === "off" ? "" : direct;
+      const hit = (mods || []).find((m) => m?.id && (m.id === modId || shortModelName(m.id, cliAgent, agentId) === modId));
+      if (hit?.id) {
+        const mapped = this._modelTierCache?.get(`${startEpoch}:${hit.id}`);
+        if (mapped) return mapped === "off" ? "" : mapped;
+      }
+      return "";
+    };
     this.gatewayMenuOpen = false;
     this.addGatewayOpen = false;
     this.addGatewayError = "";
@@ -2484,6 +2880,9 @@ export const gatewayMethods = {
     this.hoveredQuotaProv = null;
     this.hoveredAcct = null;
     this.hoveredAgent = null;
+    const initModel = cached ? cached.currentModel : "";
+    const initModels = cached ? cached.models : [];
+    const initFast = cached ? (cached.currentFast || lookupCachedTier(initModel, initModels)) : "";
     this.agentMenu = {
       agent: agentId,
       cliAgent,
@@ -2492,14 +2891,36 @@ export const gatewayMethods = {
       loading: !cached,
       busy: this.agentWrites.get(cliAgent)?.op || "",
       error: "",
-      currentModel: cached ? cached.currentModel : "",
+      currentModel: initModel,
       currentEffort: cached ? cached.currentEffort : "",
-      currentFast: cached ? (cached.currentFast || "") : "",
-      models: cached ? cached.models : [],
+      currentFast: initFast,
+      models: initModels,
     };
     const notifyMenu = () => {
       if (this._closed) return;
       this.notifyRootAndStage(cx);
+    };
+    const maybeSyncModelTier = (curModel, mods) => {
+      if (this._closed || !curModel || this.targetEpoch !== startEpoch || !this.cliControlState().targetOk) return;
+      const activeMod = (mods || []).find((m) => m?.id === curModel || shortModelName(m?.id, cliAgent, agentId) === curModel);
+      const resolvedId = activeMod?.id || (curModel.includes("/") ? curModel : "");
+      if (!resolvedId || !resolvedId.includes("/") || !isSafeCliToken(resolvedId)) return;
+      const cachedFast = this._modelTierCache?.get(`${startEpoch}:${resolvedId}`);
+      if (!activeMod?.serviceTiers?.length && cachedFast !== "on" && cachedFast !== "ultra") return;
+      void this.queryModelTier(resolvedId, startEpoch).then((liveTier) => {
+        if (!liveTier || this._closed || this.targetEpoch !== startEpoch) return;
+        const nextFast = liveTier === "off" ? "" : liveTier;
+        const cachedEntry = this._agentMenuCache.get(key);
+        if (cachedEntry && (cachedEntry.currentModel === curModel || cachedEntry.currentModel === resolvedId)) {
+          cachedEntry.currentFast = nextFast;
+        }
+        if (this.agentMenu && this.agentMenu.gen === gen && (this.agentMenu.currentModel === curModel || this.agentMenu.currentModel === resolvedId)) {
+          if (this.agentMenu.currentFast !== nextFast) {
+            this.agentMenu = { ...this.agentMenu, currentFast: nextFast };
+            notifyMenu();
+          }
+        }
+      });
     };
     notifyMenu();
     const focusMenu = () => {
@@ -2517,7 +2938,10 @@ export const gatewayMethods = {
         } catch (_) {}
       }
     }
-    if (isFresh) return;
+    if (isFresh) {
+      maybeSyncModelTier(this.agentMenu.currentModel, this.agentMenu.models);
+      return;
+    }
     let fastApplied = false;
     let fastSnapshot = null;
     const cliPromise = this.fetchAgentMenuData(cliAgent);
@@ -2537,10 +2961,11 @@ export const gatewayMethods = {
             busy: this.agentWrites.get(cliAgent)?.op || "",
             currentModel: fast.currentModel || this.agentMenu.currentModel,
             currentEffort: fast.currentEffort || this.agentMenu.currentEffort,
-            currentFast: fast.currentFast || this.agentMenu.currentFast || "",
+            currentFast: (fast.currentFast === "off" ? "" : fast.currentFast) || this.agentMenu.currentFast || "",
             models: fast.models,
           };
           notifyMenu();
+          maybeSyncModelTier(this.agentMenu.currentModel, this.agentMenu.models);
         } else {
           const tierMap = new Map();
           for (const tm of fast.models || []) {
@@ -2553,7 +2978,8 @@ export const gatewayMethods = {
             merged = true;
             return { ...mod, serviceTiers: st };
           });
-          const nextFast = (!wroteDuringLoad && !this.agentMenu.currentFast && fast.currentFast) ? fast.currentFast : this.agentMenu.currentFast;
+          const normFast = fast.currentFast === "off" ? "" : fast.currentFast;
+          const nextFast = (!wroteDuringLoad && !this.agentMenu.currentFast && normFast) ? normFast : this.agentMenu.currentFast;
           if (merged || nextFast !== this.agentMenu.currentFast) {
             this.agentMenu = {
               ...this.agentMenu,
@@ -2567,6 +2993,7 @@ export const gatewayMethods = {
             }
             notifyMenu();
           }
+          maybeSyncModelTier(this.agentMenu.currentModel, this.agentMenu.models);
         }
       }).catch(() => {});
     }
@@ -2608,13 +3035,19 @@ export const gatewayMethods = {
       const curEffort = wroteDuringLoad
         ? (this.agentMenu.currentEffort || fresh.currentEffort)
         : (fresh.currentEffort || (fastApplied && fresh.statusOk === false ? this.agentMenu.currentEffort : ""));
-      const curFast = fastSnapshot?.currentFast || this.agentMenu.currentFast || "";
+      const snapFast = fastSnapshot?.currentFast === "off" ? "" : (fastSnapshot?.currentFast || "");
+      const curFast = snapFast || lookupCachedTier(curModel, models) || this.agentMenu.currentFast || "";
       if (models.length > 6) this.ensureAgentSearchInput();
       const errMsg = cached
         ? this.agentMenu.error
         : (this.agentMenu.error || ((partialFailure && fastApplied)
           ? "CLI sync unavailable; showing gateway models."
           : ((!curModel && !models.length) ? "No CLI config or models found for this agent." : "")));
+      const cachedEntry = this._agentMenuCache.get(key);
+      if (cachedEntry && this.targetEpoch === startEpoch) {
+        cachedEntry.models = models;
+        cachedEntry.currentFast = curFast;
+      }
       this.agentMenu = {
         ...this.agentMenu,
         loading: false,
@@ -2625,6 +3058,7 @@ export const gatewayMethods = {
         models,
         error: errMsg,
       };
+      maybeSyncModelTier(curModel, models);
     } catch (e) {
       if (this._closed || !this.agentMenu || this.agentMenu.gen !== gen) return;
       if (cached || (!fastApplied && !this.agentMenu.loading)) return;
@@ -2684,11 +3118,17 @@ export const gatewayMethods = {
         this._agentMenuInflight?.delete(cacheKey);
         this._agentMenuFailAt?.delete(cacheKey);
         const cached = this._agentMenuCache.get(cacheKey);
+        const knownModels = cached?.models || this.agentMenu?.models || [];
+        const matchedMod = knownModels.find((m) => m?.id === resolvedModel || shortModelName(m?.id, cliAgent, agentId) === resolvedModel);
+        const fullModelId = matchedMod?.id || (resolvedModel.includes("/") ? resolvedModel : modelId);
+        const rawCachedTier = fullModelId ? (this._modelTierCache?.get(`${startEpoch}:${fullModelId}`) || "") : "";
+        const nextFast = rawCachedTier === "off" ? "" : rawCachedTier;
         if (cached) {
           this._agentMenuCache.set(cacheKey, {
             ...cached,
             currentModel: resolvedModel,
             currentEffort: resolvedEffort || cached.currentEffort,
+            currentFast: nextFast,
           });
         }
         if (this.agentMenu?.cliAgent === cliAgent) {
@@ -2696,10 +3136,23 @@ export const gatewayMethods = {
             ...this.agentMenu,
             currentModel: resolvedModel,
             currentEffort: resolvedEffort || this.agentMenu.currentEffort,
+            currentFast: nextFast,
           };
         }
+        if (matchedMod?.serviceTiers?.length && fullModelId.includes("/") && isSafeCliToken(fullModelId) && this.cliControlState().targetOk) {
+          void this.queryModelTier(fullModelId, startEpoch).then((liveTier) => {
+            if (!liveTier || this._closed || this.targetEpoch !== startEpoch) return;
+            const syncedFast = liveTier === "off" ? "" : liveTier;
+            const curCached = this._agentMenuCache.get(cacheKey);
+            if (curCached && curCached.currentModel === resolvedModel) curCached.currentFast = syncedFast;
+            if (this.agentMenu?.cliAgent === cliAgent && this.agentMenu.currentModel === resolvedModel) {
+              this.agentMenu = { ...this.agentMenu, currentFast: syncedFast };
+              try { cx?.notify?.(); } catch (_) {}
+            }
+          });
+        }
         notify({ title: agentLabel(agentId), level: "success", timeout: 3500,
-          body: `Model → ${this.masked ? redactDisplayText(modelId, [nonLoopbackGatewayHost(this.effectiveGatewayBaseUrl?.() || this.baseUrl), this.remote]) : modelId}` });
+          body: `Model → ${this.masked ? redactDisplayText(modelId, [nonLoopbackGatewayHost(this.effectiveGatewayBaseUrl?.() || this.baseUrl), this.remote], this.gatewayApiKey || null) : modelId}` });
       } else {
         const msg = this.masked
           ? `Failed to switch model${r?.code != null ? ` (exit ${r.code})` : ""}`
@@ -2781,11 +3234,12 @@ export const gatewayMethods = {
   },
 
   async setAgentFast(agentId, modelId, mode, cx) {
-    if (this._closed || !isSafeCliToken(modelId) || !["off", "on", "ultra"].includes(mode)) return;
+    if (this._closed || typeof modelId !== "string" || !modelId.includes("/") || !isSafeCliToken(modelId) || !["off", "on", "ultra"].includes(mode)) return;
     if (!this.cliControlState().writable) return;
     const cliAgent = resolveCliAgent(agentId);
     if (!cliAgent || this.agentWrites.has(cliAgent)) return;
     const startEpoch = this.targetEpoch;
+    const cliTier = mode === "ultra" ? "ultrafast" : (mode === "on" ? "fast" : "usual");
     const op = `fast:${mode}`;
     const seq = ++this.agentWriteSeq;
     this.agentWrites.set(cliAgent, { op, seq });
@@ -2796,10 +3250,12 @@ export const gatewayMethods = {
       if (!this._closed) {
         try { cx?.notify?.(); } catch (_) {}
       }
-      const r = await this.runMagpieCli([cliAgent, "fast", modelId, mode], 12000);
+      const r = await this.runMagpieCli(["model", "tier", modelId, cliTier], 12000);
       if (this._closed || this.targetEpoch !== startEpoch) return;
       if (r?.code === 0) {
         this.agentWriteDoneSeq.set(cliAgent, seq);
+        if (!this._modelTierCache) this._modelTierCache = new Map();
+        this._modelTierCache.set(`${startEpoch}:${modelId}`, mode);
         const nextFast = mode === "off" ? "" : mode;
         const cacheKey = `${startEpoch}:${cliAgent}`;
         const cached = this._agentMenuCache.get(cacheKey);
@@ -2809,18 +3265,19 @@ export const gatewayMethods = {
         if (this.agentMenu?.cliAgent === cliAgent) {
           this.agentMenu = { ...this.agentMenu, currentFast: nextFast };
         }
-        notify({ title: agentLabel(agentId), level: "success", timeout: 3000, body: `Speed → ${mode}` });
+        const modeLabel = mode === "ultra" ? "Ultra" : (mode === "on" ? "Fast" : "Normal");
+        notify({ title: agentLabel(agentId), level: "success", timeout: 3000, body: `Speed → ${modeLabel}` });
       } else {
         const msg = this.masked
-          ? `Failed to set fast mode${r?.code != null ? ` (exit ${r.code})` : ""}`
-          : stripAnsi(r?.stderr || r?.stdout || "failed").trim().split(/\r?\n/).pop() || "Failed to set fast mode";
+          ? `Failed to set model speed${r?.code != null ? ` (exit ${r.code})` : ""}`
+          : stripAnsi(r?.stderr || r?.stdout || "failed").trim().split(/\r?\n/).pop() || "Failed to set model speed";
         if (this.agentMenu?.cliAgent === cliAgent) {
           this.agentMenu = { ...this.agentMenu, error: msg };
         }
       }
     } catch (e) {
       if (!this._closed && this.targetEpoch === startEpoch && this.agentMenu?.cliAgent === cliAgent) {
-        this.agentMenu = { ...this.agentMenu, error: this.masked ? "Failed to set fast mode" : String(/** @type {any} */ (e)?.message || e) };
+        this.agentMenu = { ...this.agentMenu, error: this.masked ? "Failed to set model speed" : String(/** @type {any} */ (e)?.message || e) };
       }
     } finally {
       if (this.agentWrites.get(cliAgent)?.seq === seq) this.agentWrites.delete(cliAgent);
@@ -2838,23 +3295,32 @@ export const gatewayMethods = {
     const startEpoch = this.targetEpoch;
     this._quotaActionBusy = "checkin";
     try { cx?.notify?.(); } catch (_) {}
+    const redactBody = (s) => redactDiagnosticText(
+      String(s || ""),
+      [nonLoopbackGatewayHost(this.effectiveGatewayBaseUrl?.() || this.baseUrl), this.remote],
+      this.gatewayApiKey || null,
+    ).slice(0, 140);
     try {
       const r = await this.runMagpieCli(["accounts", "checkin"], 15000);
       if (this._closed || this.targetEpoch !== startEpoch) return false;
       if (r?.code === 0) {
-        const line = stripAnsi(r?.stdout || "").trim().split(/\r?\n/).filter(Boolean).pop() || "WorkBuddy check-in complete";
-        notify({ title: "WorkBuddy", level: "success", timeout: 4000, body: line.slice(0, 140) });
+        const rawLine = stripAnsi(r?.stdout || "").trim().split(/\r?\n/).filter(Boolean).pop() || "WorkBuddy check-in complete";
+        const body = this.masked ? "WorkBuddy check-in complete" : rawLine.slice(0, 140);
+        notify({ title: "WorkBuddy", level: "success", timeout: 4000, body });
         await this.fetchQuotas?.(cx, { refresh: true }).catch(() => {});
         return true;
       }
+      const rawErr = stripAnsi(r?.stderr || r?.stdout || "Check-in failed").trim().split(/\r?\n/).pop() || "Check-in failed";
       const err = this.masked
-        ? `Check-in failed${r?.code != null ? ` (exit ${r.code})` : ""}`
-        : (stripAnsi(r?.stderr || r?.stdout || "Check-in failed").trim().split(/\r?\n/).pop() || "Check-in failed");
-      notify({ title: "WorkBuddy", level: "error", timeout: 5000, body: err.slice(0, 140) });
+        ? (redactBody(rawErr) || `Check-in failed${r?.code != null ? ` (exit ${r.code})` : ""}`)
+        : rawErr.slice(0, 140);
+      notify({ title: "WorkBuddy", level: "error", timeout: 5000, body: err });
       return false;
     } catch (e) {
       if (!this._closed) {
-        notify({ title: "WorkBuddy", level: "error", timeout: 5000, body: this.masked ? "Check-in failed" : String(/** @type {any} */ (e)?.message || e).slice(0, 140) });
+        const rawErr = String(/** @type {any} */ (e)?.message || e);
+        const err = this.masked ? (redactBody(rawErr) || "Check-in failed") : rawErr.slice(0, 140);
+        notify({ title: "WorkBuddy", level: "error", timeout: 5000, body: err });
       }
       return false;
     } finally {
@@ -2896,37 +3362,55 @@ export const gatewayMethods = {
     }
   },
 
-  async fetchConcurrency(cx) {
-    if (this._closed || this.demo || this.configError || this._concurrencyUnsupported || !parseDirectGatewayUrl(this.baseUrl).ok) return null;
-    if (this._concurrencyInFlight) return this._concurrencyInFlight;
+  async fetchConcurrency(cx, { force = false } = {}) {
+    if (this._closed || this.demo || this.configError || this._concurrencyUnsupported) return null;
+    const parsedBase = parseDirectGatewayUrl(this.baseUrl);
+    if (!parsedBase.ok) return null;
+    if (this._concurrencyInFlight) {
+      if (!force) return this._concurrencyInFlight;
+      try { await this._concurrencyInFlight; } catch (_) {}
+      if (this._closed || this.demo || this.configError || this._concurrencyUnsupported) return null;
+    }
     const now = Date.now();
-    if (this._concurrencyAt && now >= this._concurrencyAt && (now - this._concurrencyAt) < 10000) return null;
+    if (!force && this._concurrencyAt && now >= this._concurrencyAt && (now - this._concurrencyAt) < 10000) return null;
     const startEpoch = this.targetEpoch;
+    const startBaseUrl = parsedBase.baseUrl;
+    const startApiKey = this.remote ? "" : this.gatewayApiKey;
+    const startExecOpts = this.execOpts(8000);
     const p = (async () => {
       try {
-        const url = `${this.baseUrl}/v1/magpie/concurrency`;
+        const maybeAuth = this.prepareCurlAuthArgs(startApiKey);
+        const authArgs = Array.isArray(maybeAuth) ? maybeAuth : await maybeAuth;
+        if (this._closed || startEpoch !== this.targetEpoch) return null;
+        const url = `${startBaseUrl}/v1/magpie/concurrency`;
         const r = await this.raceWithTimeout(cx, exec(
           "curl",
-          ["-g", "--proto", "=http,https", "-sS", ...this.curlAuthArgs(), "--max-time", "5", "-w", `${CURL_STATUS_MARKER}%{http_code}`, "--", url],
-          this.execOpts(8000),
+          ["-g", "--proto", "=http,https", "--proto-redir", "=http,https", "-sS", ...authArgs, "--max-time", "5", "-w", `${CURL_STATUS_MARKER}%{http_code}`, "--", url],
+          startExecOpts,
         ), 10000, "concurrency fetch");
         if (this._closed || startEpoch !== this.targetEpoch) return null;
         const d = parseCurlJsonResponse(r);
         this._concurrencyAt = Date.now();
+        const prevA = this._concurrency?.active || 0;
         const prevW = this._concurrency?.waiting || 0;
         const prevT = this._concurrency?.tools || 0;
-        const active = Number.isFinite(d?.active) ? Math.max(0, Math.round(d.active)) : 0;
-        const waiting = Number.isFinite(d?.waiting) ? Math.max(0, Math.round(d.waiting)) : 0;
-        const tools = Number.isFinite(d?.tools) ? Math.max(0, Math.round(d.tools)) : 0;
-        const requests = Number.isFinite(d?.requests) ? Math.max(0, Math.round(d.requests)) : 0;
+        const countField = (v) => Array.isArray(v) ? v.length : (Number.isFinite(v) ? Math.max(0, Math.round(v)) : null);
+        const rawRequests = countField(d?.requests);
+        const rawActive = countField(d?.active);
+        const active = rawActive != null ? rawActive : (rawRequests != null ? rawRequests : 0);
+        const waiting = countField(d?.waiting) ?? 0;
+        const tools = countField(d?.tools) ?? 0;
+        const requests = rawRequests != null ? rawRequests : active;
         this._concurrency = { active, waiting, tools, requests };
-        if ((waiting !== prevW || tools !== prevT) && this.isPanelVisible?.()) {
+        if ((active !== prevA || waiting !== prevW || tools !== prevT) && this.isPanelVisible?.()) {
           this.notifyRoot?.(cx);
         }
         return this._concurrency;
       } catch (err) {
-        const st = Number(/** @type {any} */ (err)?.httpStatus);
-        if ([404, 405, 501].includes(st)) this._concurrencyUnsupported = true;
+        if (startEpoch === this.targetEpoch) {
+          const st = Number(/** @type {any} */ (err)?.httpStatus);
+          if ([404, 405, 501].includes(st)) this._concurrencyUnsupported = true;
+        }
         return null;
       } finally {
         if (this._concurrencyInFlight === p) this._concurrencyInFlight = null;
@@ -2946,6 +3430,7 @@ export const gatewayMethods = {
       const r = await this.runMagpieCli(["profiles"], 10000);
       if (this._closed || this.targetEpoch !== startEpoch) return [];
       if (r?.code !== 0) {
+        this.profiles = [];
         this.profileMenuError = this.masked
           ? `Failed to list profiles${r?.code != null ? ` (exit ${r.code})` : ""}`
           : (stripAnsi(r?.stderr || r?.stdout || "Failed to list profiles").trim().split(/\r?\n/).pop() || "Failed to list profiles");
@@ -2955,6 +3440,7 @@ export const gatewayMethods = {
       return this.profiles;
     } catch (e) {
       if (!this._closed && this.targetEpoch === startEpoch) {
+        this.profiles = [];
         this.profileMenuError = this.masked ? "Failed to list profiles" : String(/** @type {any} */ (e)?.message || e).slice(0, 140);
       }
       return [];
@@ -2995,6 +3481,10 @@ export const gatewayMethods = {
       if (this._closed || this.targetEpoch !== startEpoch) return false;
       if (r?.code === 0) {
         this._agentMenuCache?.clear();
+        this._modelTierCache?.clear();
+        this.resetUsage?.();
+        this._quotaHistoryAt = 0;
+        this.profiles = (this.profiles || []).map((p) => ({ ...p, active: p?.name === name }));
         this.profileMenuOpen = false;
         notify({ title: "Magpie Profile", level: "success", timeout: 3500, body: this.masked ? "Profile switched" : `Switched → ${name}` });
         await this.refreshAll?.(cx).catch(() => {});

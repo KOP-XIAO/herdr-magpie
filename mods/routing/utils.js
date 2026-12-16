@@ -539,8 +539,8 @@ export function normalizeGatewayApiKey(raw) {
   if (/^bearer\s+/i.test(s)) s = s.replace(/^bearer\s+/i, "").trim();
   if (!s) return { ok: true, key: "", error: "" };
   if (s.length > 512) return { ok: false, key: "", error: "Gateway key is too long." };
-  if (/[\x00-\x20\x7f]/.test(s)) {
-    return { ok: false, key: "", error: "Gateway key cannot contain spaces or control characters." };
+  if (/[^\x21-\x7e]/.test(s)) {
+    return { ok: false, key: "", error: "Gateway key must contain printable ASCII characters without spaces." };
   }
   return { ok: true, key: s, error: "" };
 }
@@ -683,6 +683,9 @@ function normalizeGatewayArrayEntry(item, seenIds, allocId) {
     if (hasItemRemote) return { skip: true, invalid: true, gw: null };
     const uv = parseDirectGatewayUrl(item.baseUrl);
     if (!uv.ok) return { skip: true, invalid: true, gw: null };
+    if (kv.key && !uv.isLoopback && uv.scheme !== "https") {
+      return { skip: true, invalid: true, gw: null };
+    }
     if (uv.isDefaultLocal) return { skip: true, invalid: false, gw: null };
     const id = isSafeGatewayId(item.id) && !seenIds.has(item.id) ? item.id : allocId("url", `${uv.host}-${uv.port || uv.scheme}`);
     seenIds.add(id);
@@ -951,10 +954,17 @@ function redactEscapedJsonValues(str) {
 /**
  * @param {unknown} raw
  * @param {unknown} [extraHost]
- * @param {unknown} [extraSecret]
+ * @param {unknown} [extraRedact]
  */
 export function redactDiagnosticText(raw, extraHost = "", extraRedact = null) {
   let out = String(raw ?? "");
+  if (!out) return out;
+  const extraList = Array.isArray(extraRedact) ? extraRedact : (extraRedact ? [extraRedact] : []);
+  for (const item of extraList) {
+    const tok = String(item ?? "").trim();
+    if (tok.length < 4) continue;
+    if (out.includes(tok)) out = out.split(tok).join("[redacted]");
+  }
   if (out.includes("://")) {
     out = out.replace(/(:\/\/)[^/\s?#"'<>),;]+@/g, "$1***@");
   }
@@ -1018,6 +1028,14 @@ export function redactDiagnosticText(raw, extraHost = "", extraRedact = null) {
   if (out.includes(".")) {
     out = out.replace(/\b(?!127\.0\.0\.1\b)(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\b/g, "[redacted-host]");
   }
+  if (out.includes(".") && out.includes(":")) {
+    out = out.replace(/\b(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,24}:(\d{2,5})\b/gi, (full, portStr) => {
+      const p = Number(portStr);
+      if (!(p >= 1 && p <= 65535)) return full;
+      const hostPart = full.slice(0, full.lastIndexOf(":"));
+      return /^localhost$/i.test(hostPart) ? full : `[redacted-host]:${portStr}`;
+    });
+  }
   if (/\s/.test(out)) {
     out = out
       .replace(/\b(Could not resolve(?:\s+(?:host|proxy))?:\s+)(['"]?)(?!127\.0\.0\.1\b|localhost\b|(?:\[::1\]|::1)(?![0-9a-fA-F:])|\[redacted)(?:\[[0-9a-fA-F:%._-]+\]|[A-Za-z0-9.*_-]+)\2/gi, "$1[redacted-host]")
@@ -1067,12 +1085,6 @@ export function redactDiagnosticText(raw, extraHost = "", extraRedact = null) {
       }
     }
   }
-  const extraItems = Array.isArray(extraRedact) ? extraRedact : (extraRedact ? [extraRedact] : []);
-  for (const sec of secrets) {
-    const rawSec = String(sec ?? "").trim();
-    if (rawSec.length < 4) continue;
-    out = out.split(rawSec).join("[redacted]");
-  }
   return out;
 }
 
@@ -1106,9 +1118,10 @@ function bareHostIsPrivate(token) {
  * unchanged.
  * @param {unknown} raw
  * @param {unknown} [extraHost]
+ * @param {unknown} [extraRedact]
  */
-export function redactDisplayText(raw, extraHost = "") {
-  const diag = redactDiagnosticText(raw, extraHost);
+export function redactDisplayText(raw, extraHost = "", extraRedact = null) {
+  const diag = redactDiagnosticText(raw, extraHost, extraRedact);
   return diag.includes(".")
     ? diag.replace(BARE_HOST_TOKEN_RE, (token) => bareHostIsPrivate(token) ? "[redacted-host]" : token)
     : diag;
@@ -1480,10 +1493,10 @@ const PUBLIC_PROVIDER_LABELS = new Set([
  * @param {boolean} [masked]
  * @param {unknown} [extraHost]
  */
-export const safeProviderName = (id, name, masked = false, extraHost = "") => {
+export const safeProviderName = (id, name, masked = false, extraHost = "", extraRedact = null) => {
   const label = provLabel(name || id);
   if (!masked || PUBLIC_PROVIDER_LABELS.has(label.trim().toLowerCase())) return label;
-  return (label.includes("@") || label.includes("://") || redactDisplayText(label, extraHost) !== label) ? "Provider" : label;
+  return (label.includes("@") || label.includes("://") || redactDisplayText(label, extraHost, extraRedact) !== label) ? "Provider" : label;
 };
 
 const TITLE_MEMO = new LruMap(512);
@@ -1678,16 +1691,21 @@ export const parseAgentModels = (stdout) => {
 
 /**
  * Parse `magpie profiles` CLI output into `[{ name, active, summary }]`.
+ * Matches upstream `"✓ <name>  <summary>"`, `"  <name>  <summary>"`, and `"* <name>  <summary>"`.
  * @param {any} stdout
  */
 export const parseMagpieProfiles = (stdout) => {
   const out = [];
   const seen = new Set();
   for (const raw of stripAnsi(stdout).split(/\r?\n/)) {
-    if (!raw || /^\s*$/.test(raw)) continue;
-    const trimmed = raw.trim();
-    if (/^(?:magpie:|no\s+profiles?\b|profiles?\s*:)/i.test(trimmed)) continue;
-    const m = /^\s*(\*\s+)?([^\s:]+)(?:\s{2,}(.+))?$/.exec(raw);
+    const line = raw.trimEnd();
+    if (!line || /^\s*$/.test(line)) continue;
+    const trimmed = line.trim();
+    if (/^(?:magpie:|!|20\d\d\/|no\s+profiles\s+yet\b|no\s+profiles?\b|profiles?\s*:)/i.test(trimmed)) continue;
+    let m = /^\s*(?:([✓✔*])\s+)?([^\s:]+)(?:\s{2,}(.+))?$/.exec(line);
+    if (!m && !trimmed.includes("·")) {
+      m = /^\s*(?:([✓✔*])\s+)?([^\s:]+):\s+(.+)$/.exec(line);
+    }
     if (!m) continue;
     const name = m[2];
     if (!name || seen.has(name)) continue;
@@ -1702,6 +1720,46 @@ export const parseMagpieProfiles = (stdout) => {
 };
 
 /**
+ * Parse `magpie model tier <provider/model>` stdout (`openai/gpt-5: ultrafast`) into `"off"` | `"on"` | `"ultra"` | `""`.
+ * @param {any} stdout
+ * @returns {"off" | "on" | "ultra" | ""}
+ */
+export const parseModelTier = (stdout) => {
+  for (const raw of stripAnsi(stdout).split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line) continue;
+    const m = /(?:^|:\s*)(usual|normal|off|fast|priority|on|ultrafast|ultra)\s*$/i.exec(line);
+    if (!m) continue;
+    const v = m[1].toLowerCase();
+    if (v === "ultrafast" || v === "ultra") return "ultra";
+    if (v === "fast" || v === "priority" || v === "on") return "on";
+    return "off";
+  }
+  return "";
+};
+
+/**
+ * @param {any} v
+ * @returns {number | null}
+ */
+function parseTimingStampMs(v) {
+  if (v == null) return null;
+  if (typeof v === "number") {
+    if (!Number.isFinite(v)) return null;
+    return (v >= 1e9 && v < 1e11) ? v * 1000 : v;
+  }
+  const s = String(v).trim();
+  if (!s) return null;
+  if (/^-?\d+(?:\.\d+)?$/.test(s)) {
+    const n = Number(s);
+    if (!Number.isFinite(n)) return null;
+    return (n >= 1e9 && n < 1e11) ? n * 1000 : n;
+  }
+  const t = Date.parse(s);
+  return Number.isFinite(t) ? t : null;
+}
+
+/**
  * @param {any} r
  * @param {boolean} [isLight]
  */
@@ -1713,16 +1771,27 @@ export const computeTimingPhases = (r, isLight = false) => {
   const netObj = tr?.net;
   const tlsAndConn = netObj ? ((netObj.pool || ((netObj.dns || 0) + (netObj.connect || 0) + (netObj.tls || 0))) + (netObj.send || 0) + (netObj.wait || 0)) : 0;
   let net = Math.max(0, Math.round(tlsAndConn));
-  // Only derive Think duration from real reasoning-to-text timestamps: `r.reasoning` is a token count, never ms.
-  let think = (r.firstReasoning != null && r.firstText != null && r.firstText > r.firstReasoning)
-    ? Math.round(r.firstText - r.firstReasoning)
-    : 0;
+  const frMs = parseTimingStampMs(r.firstReasoning);
+  const ftMs = parseTimingStampMs(r.firstText);
+  let think = 0;
+  if (frMs != null && ftMs != null && ftMs > frMs) {
+    think = Math.min(total, Math.round(ftMs - frMs));
+  } else if (frMs != null && ftMs == null && Number(r.reasoning) > 0) {
+    const startMs = parseTimingStampMs(r.time);
+    const doneAtMs = parseTimingStampMs(r.doneAt)
+      ?? (frMs >= 1e11 ? (startMs != null && startMs >= 1e11 ? startMs + total : null) : total);
+    if (doneAtMs != null && doneAtMs > frMs) {
+      think = Math.min(total, Math.max(0, Math.round(doneAtMs - frMs)));
+    }
+  }
   let stream = r.flow > 0 ? Math.round(r.flow) : 0;
-  if (!net && !think && !stream && r.ttft != null) {
-    net = Math.max(0, Math.round(r.ttft - mask));
-    stream = Math.max(0, Math.round(total - r.ttft));
-  } else if (!stream && r.ttft != null && total > r.ttft + think) {
-    stream = Math.max(0, Math.round(total - r.ttft - think));
+  const ttftRaw = (r.ttft != null && r.ttft !== "") ? Number(r.ttft) : NaN;
+  const ttftNum = Number.isFinite(ttftRaw) ? ttftRaw : null;
+  if (!netObj && ttftNum != null) {
+    net = Math.max(0, Math.round(ttftNum - mask));
+  }
+  if (!stream && ttftNum != null && total > ttftNum + think) {
+    stream = Math.max(0, Math.round(total - ttftNum - think));
   }
   /** @type {Array<{ label: string, ms: number, color: import("gpui-kit").Color }>} */
   const raw = /** @type {any} */ ([
@@ -2238,25 +2307,34 @@ export function toksPerSValue(r) {
 
 /** @param {any} r */
 export function routeUsageTotals(r) {
-  let input = 0, output = 0, reasoning = 0, cacheRead = 0, cacheWrite = 0;
-  for (const u of r?.usage || []) {
+  let sumIn = 0, sumOut = 0, sumReason = 0, cacheRead = 0, cacheWrite = 0;
+  const usageList = Array.isArray(r?.usage) ? r.usage : (r?.usage && typeof r.usage === "object" ? [r.usage] : []);
+  for (const u of usageList) {
     if (!u || typeof u !== "object") continue;
-    if (Number.isFinite(u.in) && u.in > 0) input += u.in;
-    if (Number.isFinite(u.out) && u.out > 0) output += u.out;
-    if (Number.isFinite(u.reasoning) && u.reasoning > 0) reasoning += u.reasoning;
+    if (Number.isFinite(u.in) && u.in > 0) sumIn += u.in;
+    if (Number.isFinite(u.out) && u.out > 0) sumOut += u.out;
+    if (Number.isFinite(u.reasoning) && u.reasoning > 0) sumReason += u.reasoning;
     if (Number.isFinite(u.cache_read) && u.cache_read > 0) cacheRead += u.cache_read;
     if (Number.isFinite(u.cache_write) && u.cache_write > 0) cacheWrite += u.cache_write;
   }
-  if (!input && Number.isFinite(r?.in) && r.in > 0) input = r.in;
-  if (!output && Number.isFinite(r?.out) && r.out > 0) output = r.out;
-  if (!reasoning && Number.isFinite(r?.reasoning) && r.reasoning > 0) reasoning = r.reasoning;
-  return { input, output, reasoning, cacheRead, cacheWrite };
+  const topIn = Number.isFinite(r?.in) && r.in > 0 ? r.in : 0;
+  const topOut = Number.isFinite(r?.out) && r.out > 0 ? r.out : 0;
+  const topReason = Number.isFinite(r?.reasoning) && r.reasoning > 0 ? r.reasoning : 0;
+  const topCached = Number.isFinite(r?.cached) && r.cached > 0 ? r.cached : 0;
+  return {
+    input: Math.max(sumIn, topIn),
+    output: Math.max(sumOut, topOut),
+    reasoning: Math.max(sumReason, topReason),
+    cacheRead: Math.max(cacheRead, topCached),
+    cacheWrite,
+  };
 }
 
 /** @param {any} r */
 export function cacheHitValue(r) {
   let prompt = 0, read = 0;
-  for (const u of r?.usage || []) {
+  const usageList = Array.isArray(r?.usage) ? r.usage : (r?.usage && typeof r.usage === "object" ? [r.usage] : []);
+  for (const u of usageList) {
     if (!u || u.cache_unknown) continue;
     const uIn = Number.isFinite(u.in) && u.in > 0 ? u.in : 0;
     const uRead = Number.isFinite(u.cache_read) && u.cache_read > 0 ? u.cache_read : 0;
@@ -2372,14 +2450,22 @@ export function planTierSpec(plan, light = false) {
   const raw = String(plan || "").trim();
   if (!raw) return null;
   const lc = raw.toLowerCase().replace(/_+/g, " ");
-  const label = lc === "api"
-    ? "API"
+  const core = lc.replace(/\s+(?:plan|tier)$/, "").trim();
+  if (!core || /^(?:none|null|undefined|unset|unknown|n\/a|na|error|err|oauth|-+|—+)$/i.test(core)) {
+    return null;
+  }
+  const label = (lc === "api" || lc === "payg")
+    ? lc.toUpperCase()
     : raw.replace(/_+/g, " ").replace(/\b([a-z])([a-z]*)\b/g, (_, ch, rest) => ch.toUpperCase() + rest);
   const box = light
     ? { bg: "#f3f4f6", border: "#d8dce3", cornerBg: "#f5f6f8", cornerBorder: "#d2d6de" }
     : { bg: "#21252e", border: "#323844", cornerBg: "#21252e", cornerBorder: "#343a46" };
   if (/(?:^|[^a-z])(max(?:\s*\d+x)?|ultra(?:\s*\d+x)?)(?:$|[^a-z])/.test(lc)) {
     const corner = /(?:^|[^a-z])ultra(?:\s*\d+x)?(?:$|[^a-z])/.test(lc) ? "ULTRA" : "MAX";
+    return { label, corner, tier: "max", isBasic: false, bold: true, color: light ? "#9a5812" : "#e2a84b", ...box };
+  }
+  if (/\b(scale|vip)\b/.test(lc)) {
+    const corner = /\bvip\b/.test(lc) ? "VIP" : "SCALE";
     return { label, corner, tier: "max", isBasic: false, bold: true, color: light ? "#9a5812" : "#e2a84b", ...box };
   }
   if (/\bpro\b/.test(lc)) {
@@ -2392,19 +2478,19 @@ export function planTierSpec(plan, light = false) {
   if (/\bplus\b/.test(lc)) {
     return { label, corner: "PLUS", tier: "plus", isBasic: false, bold: false, color: light ? "#1e5f8a" : "#70b5e6", ...box };
   }
-  if (/^api(\b|\s)/.test(lc)) {
+  if (/\b(api|payg|pay[- ]as[- ]you[- ]go)\b/.test(lc)) {
     return { label, corner: "API", tier: "api", isBasic: false, bold: false, color: light ? "#475569" : "#cbd5e1", ...box };
   }
   // Basic/non-premium tiers stay visually quiet (neutral muted ink + softer box)
-  // while still providing a compact uppercase corner tag for known or short plans
-  // (e.g. "Free plan" -> "FREE", "Go" -> "GO", "Student" -> "EDU", "Trial" -> "TRIAL").
-  // Longer/unrecognized custom plans leave `corner` empty so narrow pills never overflow.
-  const core = lc.replace(/\s+(?:plan|tier)$/, "").trim();
-  const corner = /\btrial\b/.test(lc) ? "TRIAL"
-    : /\bfree\b/.test(lc) ? "FREE"
-    : /\b(student|edu|education)\b/.test(lc) ? "EDU"
-    : /\bgo\b/.test(lc) ? "GO"
-    : /^(?=.*[a-z])[a-z0-9+]{2,5}$/.test(core) ? core.toUpperCase()
+  // while providing a compact uppercase corner tag ONLY for explicitly whitelisted
+  // basic tiers. Unrecognized custom plans leave `corner` empty.
+  const corner = /\btrial\b/.test(core) ? "TRIAL"
+    : /\bfree\b/.test(core) ? "FREE"
+    : /\b(student|edu|education)\b/.test(core) ? "EDU"
+    : /^(?:chatgpt\s+)?go$/.test(core) ? "GO"
+    : /\blite\b/.test(core) ? "LITE"
+    : /\bhobby\b/.test(core) ? "HOBBY"
+    : /\bstarter\b/.test(core) ? "START"
     : "";
   // Basic tier ink is darkened/lightened for > 6:1 contrast on its own box
   // (#525866 on #f8f9fb light, #9ca3af on #1b1e25 dark).
