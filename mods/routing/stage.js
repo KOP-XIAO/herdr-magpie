@@ -1119,7 +1119,8 @@ export const stageMethods = {
      * @param {number} steps
      */
     const taperedRibbonPath = (poly, sTail, sHead, maxHalfW, power, steps) => {
-      if (!poly || sHead - sTail < 0.6) return null;
+      if (!poly || !Number.isFinite(sTail) || !Number.isFinite(sHead) || !Number.isFinite(maxHalfW) || maxHalfW <= 0) return null;
+      if (sHead - sTail < 2) return null;
       const n = Math.max(2, Math.round(steps));
       /** @param {number} s */
       const tangent = (s) => {
@@ -1137,21 +1138,29 @@ export const stageMethods = {
         const pt = this.pointAt(poly, s);
         const [tx, ty] = tangent(s);
         const hw = maxHalfW * Math.pow(t, power);
-        left.push([pt.x - ty * hw, pt.y + tx * hw]);
-        right.push([pt.x + ty * hw, pt.y - tx * hw]);
+        const lx = pt.x - ty * hw, ly = pt.y + tx * hw;
+        const rx = pt.x + ty * hw, ry = pt.y - tx * hw;
+        if (!Number.isFinite(lx) || !Number.isFinite(ly) || !Number.isFinite(rx) || !Number.isFinite(ry)) return null;
+        left.push([lx, ly]);
+        right.push([rx, ry]);
       }
       // The head's rounded nose: a half-turn around the head point, from the
       // left edge through the tangent direction to the right edge.
       const hp = this.pointAt(poly, sHead);
       const [htx, hty] = tangent(sHead);
+      if (!Number.isFinite(hp.x) || !Number.isFinite(hp.y) || !Number.isFinite(htx) || !Number.isFinite(hty)) return null;
       let pb = PathBuilder.fill().move_to(left[0][0], left[0][1]);
       for (let k = 1; k <= n; k++) pb = pb.line_to(left[k][0], left[k][1]);
       for (const th of [Math.PI / 3, (2 * Math.PI) / 3]) {
         const cc = Math.cos(th), ss = Math.sin(th);
-        pb = pb.line_to(hp.x + (-hty * cc + htx * ss) * maxHalfW,
-          hp.y + (htx * cc + hty * ss) * maxHalfW);
+        const nx = hp.x + (-hty * cc + htx * ss) * maxHalfW;
+        const ny = hp.y + (htx * cc + hty * ss) * maxHalfW;
+        if (!Number.isFinite(nx) || !Number.isFinite(ny)) return null;
+        pb = pb.line_to(nx, ny);
       }
-      for (let k = n; k >= 0; k--) pb = pb.line_to(right[k][0], right[k][1]);
+      // Stop at k = 1: right[0] coincides with left[0] (hw = 0 at t = 0), so
+      // close() returns cleanly to left[0] without emitting a zero-length edge.
+      for (let k = n; k >= 1; k--) pb = pb.line_to(right[k][0], right[k][1]);
       return pb.close().build();
     };
 
@@ -1263,14 +1272,17 @@ export const stageMethods = {
             }
           }
         } else {
+          const allowNativeLoop = this.isPanelVisible() && this.isWindowActive() && this.stageStyle !== "magpie";
           const glowPath = makeCurve(c, 3.5);
           children.push(div().id(`wire-glow-${w.agent}-${w.key}`).absolute().left(0).top(0).size_full()
-            .loop("opacity", { from: 0.08, to: 0.20, period: 1400 })
+            .when(allowNativeLoop, el => el.loop("opacity", { from: 0.08, to: 0.20, period: 1400 }))
+            .when(!allowNativeLoop, el => el.opacity(0.14))
             .child(window.paint_path(glowPath, color).absolute().left(0).top(0).size_full()));
 
           const corePath = makeCurve(c, strokeW);
           children.push(div().id(`wire-core-${w.agent}-${w.key}`).absolute().left(0).top(0).size_full()
-            .loop("opacity", { from: 0.58, to: 0.92, period: 1400 })
+            .when(allowNativeLoop, el => el.loop("opacity", { from: 0.58, to: 0.92, period: 1400 }))
+            .when(!allowNativeLoop, el => el.opacity(0.78))
             .child(window.paint_path(corePath, color).absolute().left(0).top(0).size_full()));
 
           if (this.stageStyle === "magpie") {
@@ -1335,8 +1347,10 @@ export const stageMethods = {
         children.push(div().id(`port-live-${p.key}`).absolute().left(p.x - 2).top(p.y - 2).size(4).rounded(2)
           .bg(p.fade < 0.999 ? rgba(p.color, p.fade) : p.color));
       } else if (p.live) {
+        const allowPortLoop = this.isPanelVisible() && this.isWindowActive() && this.stageStyle !== "magpie";
         children.push(div().id(`port-live-${p.key}`).absolute().left(p.x - 2).top(p.y - 2).size(4).rounded(2)
-          .bg(p.color).loop("opacity", { from: 0.55, to: 1.0, period: 1100 }));
+          .bg(p.color)
+          .when(allowPortLoop, el => el.loop("opacity", { from: 0.55, to: 1.0, period: 1100 })));
       } else {
         children.push(div().absolute().left(p.x - 1.75).top(p.y - 1.75).size(3.5).rounded(2)
           .bg(p.color).opacity(p.op));
@@ -1511,9 +1525,8 @@ export const stageMethods = {
     for (const b of birds) children.push(b);
     this._stageDim.prevLiveAgents = new Set(liveAgents);
     this._stageDim.prevLiveSeats = new Set(liveSeats.keys());
-    // notify() schedules a later render: completion may stop the old timer
-    // before this render registers its exit/dim. Only real transitions re-arm.
-    if (this.hasActiveStageTransitions(now) && this.isPanelVisible()) this.ensureFrameTimer?.();
+    // Never schedule host timers from inside render(): frame loop re-arming is
+    // driven asynchronously by trace updates, interaction handlers, and heartbeat.
     return children;
   },
 };

@@ -1158,7 +1158,10 @@ export const popoverMethods = {
       const detail = this.usageDetailByPeriod?.[period] || null;
       const tab = this.usagePopoverTab === "agents" || this.usagePopoverTab === "accounts" ? this.usagePopoverTab : "models";
       const rows = detail ? (detail[tab] || []) : [];
-      const maxRowMetric = rows.reduce((m, r) => Math.max(m, r.cost || r.tokens || r.calls || 0), 0);
+      const rowMetricKey = rows.length > 0 && rows.every((r) => (r.cost || 0) > 0)
+        ? "cost"
+        : rows.some((r) => (r.tokens || 0) > 0) ? "tokens" : "calls";
+      const maxRowMetric = rows.reduce((m, r) => Math.max(m, r[rowMetricKey] || 0), 0);
       const series = Array.isArray(detail?.series) ? detail.series.slice(-24) : [];
       const maxSer = series.reduce((m, s) => Math.max(m, s.tokens || s.calls || 0), 0);
       const maxH = panelH > 0 ? Math.max(120, panelH - 80) : 340;
@@ -1255,7 +1258,7 @@ export const popoverMethods = {
                 : tab === "models"
                   ? shortModelName(rawName, row.provider)
                   : (pLbl ? (sameAsProv ? pLbl : `${pLbl} · ${acctName}`) : (acctName || rawName));
-              const val = row.cost || row.tokens || row.calls || 0;
+              const val = row[rowMetricKey] || 0;
               const pct = maxRowMetric > 0 ? Math.max(4, Math.min(100, Math.round((val / maxRowMetric) * 100))) : 0;
               const trackW = Math.max(40, popW - 36);
               return v_flex().id(`usage-row-${tab}-${rIdx}`).px(6).py(4).gap(2).rounded(5)

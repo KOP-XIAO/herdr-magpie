@@ -3313,7 +3313,8 @@ test("visibility-aware frame timer and polling pause when hidden and resume imme
   assert.equal(o.quotaPaused, true, "pollQuota parks while panel is hidden with alerts off");
   assert.equal(execCalls.length, 0, "zero exec calls while paused");
 
-  // Toggling alerts on while window is visible wakes paused loops immediately (with 5m background quota interval)
+  // Toggling alerts on while window is visible (with backgroundPolling="all") wakes paused loops immediately
+  o.backgroundPolling = "all";
   const wakeTrace1 = deferred();
   const wakeQuota1 = deferred();
   onTraceWait = () => wakeTrace1.resolve();
@@ -3335,17 +3336,18 @@ test("visibility-aware frame timer and polling pause when hidden and resume imme
   assert.equal(o.pollPaused, true, "poll parks again when window becomes invisible");
   assert.equal(o.quotaPaused, true, "pollQuota parks again when window becomes invisible");
 
-  // Revealing panel in render() wakes both loops immediately (and uses normal 60s quota interval)
+  // Revealing panel wakes both loops on heartbeat without mutating host scheduling inside render()
   winVisible = true;
   layoutDoc = { id: "root", children: [{ id: "panel", hidden: false, children: [{ id: "panel-body", type: "stack", active: "routing", children: [{ id: "routing", content: { mod: "routing" } }] }] }] };
   const wakeTrace2 = deferred();
   const wakeQuota2 = deferred();
   onTraceWait = () => wakeTrace2.resolve();
   onQuotaSleep = () => wakeQuota2.resolve();
-  o.render(m.cx);
+  o._lastHiddenProbeAt = 0;
+  o.onIdleHeartbeat(m.cx);
   await Promise.all([wakeTrace2.promise, wakeQuota2.promise]);
-  assert.equal(o.pollPaused, false, "render() wakes paused poll when panel becomes visible");
-  assert.equal(quotaCount, 2, "render() wakes paused pollQuota too");
+  assert.equal(o.pollPaused, false, "heartbeat wakes paused poll when panel becomes visible");
+  assert.equal(quotaCount, 2, "heartbeat wakes paused pollQuota too");
   assert.equal(quotaSleeps.at(-1)?.ms, 60000, "restores 60s quota interval while panel is visible");
   assert.ok(traceWaitDef, "resumed trace polling after render");
 
@@ -3824,7 +3826,7 @@ test("window restore while routing tab stays hidden wakes paused background poll
     ? new Promise((res) => { quotaSleeps.push({ ms, res }); onQuotaSleep?.(); })
     : Promise.resolve());
 
-  const o = m.make({ configReady: true, offline: "" });
+  const o = m.make({ configReady: true, offline: "", backgroundPolling: "all" });
   o.alertsEnabled = true;
   const t1 = deferred(), q1 = deferred();
   onTraceWait = () => t1.resolve();
@@ -4409,7 +4411,7 @@ test("pollQuota immediately re-queries after target switch during fetch and shor
     });
   };
 
-  const o = m.make({ configReady: true, offline: "" });
+  const o = m.make({ configReady: true, offline: "", backgroundPolling: "all" });
   o.alertsEnabled = true;
   void o.pollQuota(m.cx);
   await qAEntered.promise;
@@ -4420,12 +4422,13 @@ test("pollQuota immediately re-queries after target switch during fetch and shor
   await qBEntered.promise;
   assert.equal(sleeps.length, 0, "switch during fetchQuotas skips 300s/60s sleep and queries B immediately");
 
-  // Wait for B's 300s background sleep while hidden, then reveal panel via render() -> shortens to 60s foreground sleep!
+  // Wait for B's 300s background sleep while hidden, then reveal panel via heartbeat -> shortens to 60s foreground sleep!
   await qASleepEntered.promise;
   assert.equal(sleeps.at(-1)?.ms, 300000);
   qASleepEntered = deferred();
   layoutDoc = { id: "root", children: [{ id: "panel", hidden: false, children: [{ id: "panel-body", type: "stack", active: "routing", children: [{ id: "routing", content: { mod: "routing" } }] }] }] };
-  o.render(m.cx);
+  o._lastHiddenProbeAt = 0;
+  o.onIdleHeartbeat(m.cx);
   await qASleepEntered.promise;
   assert.ok(sleeps.at(-1)?.ms <= 60000, `reveal shortens background 300s sleep to <= 60s (got ${sleeps.at(-1)?.ms})`);
 
@@ -4950,7 +4953,7 @@ test("a 300s background quota sleep still shortens when the panel was already vi
   const realNow = Date.now;
   let clock = 1700000000000;
   Date.now = () => clock;
-  const o = m.make({ configReady: true, offline: "", alertsEnabled: true });
+  const o = m.make({ configReady: true, offline: "", alertsEnabled: true, backgroundPolling: "all" });
   try {
     // The panel reported visible last time round — the exact state the
     // shortening used to miss.
@@ -6885,23 +6888,27 @@ test("P0-1 & P1-6: frame timer throttles layout() probes to VIS_POLL_MS, slows u
     // At t=1_000_033..1_000_330 (297ms span across 10 ticks) with VIS_POLL_MS=250: at most 2 probes, never 10.
     assert.ok(layoutCalls <= 2, `10 ticks over 330ms invoke layout() at most twice (got ${layoutCalls})`);
 
-    // Unfocused visible window throttles animation-only redraws to BG_FRAME (100ms).
+    // Unfocused visible window stops the 33ms frame loop entirely (Wayland lock/blur).
     winActive = false;
     o.lastSecTick = now;
     o._lastAnimDrawAt = now;
     const beforeBg = m.cx.redraws;
     now += 33;
     frameTimer.fn(m.cx);
-    assert.equal(m.cx.redraws, beforeBg, "unfocused window skips pure animation redraw within 100ms");
-    now += 70; // total +103ms >= BG_FRAME
+    assert.equal(m.cx.redraws, beforeBg, "unfocused window skips pure animation redraw and stops frame timer");
+    assert.equal(o._frameTimerActive, false, "unfocused window cancels 33ms frame loop");
+    now += 70;
     frameTimer.fn(m.cx);
-    assert.equal(m.cx.redraws, beforeBg + 1, "unfocused window redraws once BG_FRAME (100ms) elapses");
+    assert.equal(m.cx.redraws, beforeBg, "unfocused window stays paused even after 100ms");
 
-    // Clock rollback invalidates _visCache, lastSecTick, and _lastAnimDrawAt instead of stalling.
+    // Restoring focus + clock rollback invalidates _visCache, lastSecTick, and _lastAnimDrawAt instead of stalling.
+    winActive = true;
+    o.ensureFrameTimer(m.cx);
+    const activeTimer = m.cx.timers.filter((t) => t.ms === 33).at(-1);
     const callsBeforeRollback = layoutCalls;
     const redrawsBeforeRollback = m.cx.redraws;
     now -= 5000;
-    frameTimer.fn(m.cx);
+    activeTimer.fn(m.cx);
     assert.equal(layoutCalls, callsBeforeRollback + 1, "clock rollback re-probes layout() immediately");
     assert.equal(m.cx.redraws, redrawsBeforeRollback + 1, "clock rollback resets frame tick timestamps without freezing");
   } finally {
@@ -7175,8 +7182,9 @@ test("adaptive frame timer cancels when idle/hidden/demo, guards hidden start, a
   o.start({ id: 2, agent: "codex", done: false, tries: [] });
   assert.equal(o._frameTimerActive, false, "start(r) while panel is hidden does not start 33ms timer");
 
-  // Revealing the panel on heartbeat notifies immediately to repaint and restarts frame loop.
+  // Revealing the panel on heartbeat (once hidden backoff elapses) notifies immediately and restarts frame loop.
   panelVisible = true;
+  o._lastHiddenProbeAt = 0;
   const redrawsBeforeReveal = m.cx.redraws;
   idleTimer.fn(m.cx);
   assert.equal(m.cx.redraws, redrawsBeforeReveal + 1, "onIdleHeartbeat notifies immediately on hidden->visible transition");
@@ -7979,8 +7987,8 @@ test("StageView retained entity stays synchronized across hover-clear, hidden re
   assert.notEqual(find(o._stageEntity._retainedTree, "wire-glow-codex-openai"), null, "retained StageView is untouched while hidden");
   panelVisible = true;
   o._visCache.at = 0;
-  renderRoot(o);
-  m.cx.advance(0);
+  o._lastHiddenProbeAt = 0;
+  o.onIdleHeartbeat(m.cx);
   assert.equal(find(o._stageEntity._retainedTree, "wire-glow-codex-openai"), null, "re-showing panel flushes stale flight from retained StageView");
 
   // 3. fetchQuotas updates discovered providerIcons inside retained StageView.
@@ -11985,9 +11993,9 @@ test("delayed config read across a heartbeat issues zero exec until configReady"
   o.close();
 });
 
-test("renderBody deferred flush forces fresh visibility and reuses notifyAll on show", async () => {
-  // A switchable layout: the panel can be hidden between render() and the 0ms
-  // flush, which is what a page switch away looks like to the deferred timer.
+test("renderBody stays pure and onIdleHeartbeat handles visibility-checked notifyAll on show", async () => {
+  // A switchable layout: render() must never schedule host timers; instead
+  // onIdleHeartbeat owns visibility checks and flushing _stageDirtyOnShow.
   let panelHidden = false;
   const layout = () => ({ id: "root", children: [{ id: "routing", hidden: panelHidden, content: { mod: "routing" } }] });
   const m = await loadMod({
@@ -11995,37 +12003,37 @@ test("renderBody deferred flush forces fresh visibility and reuses notifyAll on 
     layout,
     window: () => ({ platform: "linux", visible: true }),
   });
-  // A retained StageView entity so renderBody has something to flush on show.
   m.cx.new = (Cls, initProps) => {
     const view = new Cls(initProps);
     view.init?.(initProps, m.cx);
     return { view, releases: 0, release() { this.releases += 1; return true; }, set_props(p) { view.update?.(p); } };
   };
   const o = m.make({ loaded: true, offline: "", size: { width: 336, height: 600 } });
-  assert.ok(o._stageEntity || o._requestsEntity, "a retained child entity exists for the deferred flush");
+  assert.ok(o._stageEntity || o._requestsEntity, "a retained child entity exists");
   o._lastPanelVisible = false;
   o._stageDirtyOnShow = true;
-  o._visCache = { at: Date.now(), winVisible: true, panelVisible: false }; // stale cache says hidden
+  o._visCache = { at: Date.now(), winVisible: true, panelVisible: false };
   let notified = 0;
   const origNotifyAll = o.notifyAll.bind(o);
   o.notifyAll = (cx) => { notified += 1; return origNotifyAll(cx); };
+  const timersBeforeRender = m.cx.timers.length;
   const redrawsBefore = m.cx.redraws;
-  // renderBody schedules the deferred show flush even though the vis cache
-  // still claims the panel is hidden (a page switch just made it visible).
+  // renderBody must not schedule any timer.after / timer.every during render().
   o.render(m.cx);
-  // The panel is hidden again before the 0ms flush runs: the flush must re-read
-  // visibility, deliver nothing, and keep the dirty flag for the next attempt.
+  assert.equal(m.cx.timers.length, timersBeforeRender, "render() schedules zero host timers");
+  // Heartbeat while panel is hidden delivers nothing and preserves dirty flag.
   panelHidden = true;
-  m.cx.advance(1); // fire the 0ms timer; the callback receives m.cx
-  assert.equal(notified, 0, "a flush that finds the panel hidden notifies nothing");
-  assert.equal(m.cx.redraws, redrawsBefore, "no redraw reaches the host while the panel is hidden");
-  assert.equal(o._stageDirtyOnShow, true, "the undelivered flush keeps the stage dirty");
-  // Restoring visibility lets the next render's deferred flush land.
+  o._lastHiddenProbeAt = 0;
+  o.onIdleHeartbeat(m.cx);
+  assert.equal(notified, 0, "heartbeat while hidden notifies nothing");
+  assert.equal(m.cx.redraws, redrawsBefore, "no redraw reaches the host while hidden");
+  assert.equal(o._stageDirtyOnShow, true, "undelivered flush keeps the stage dirty");
+  // Restoring visibility lets heartbeat deliver notifyAll once and clear dirty flag.
   panelHidden = false;
-  o.render(m.cx);
-  m.cx.advance(1);
-  assert.equal(notified, 1, "the deferred flush goes through notifyAll exactly once");
-  assert.equal(o._stageDirtyOnShow, false, "a delivered flush clears the dirty flag");
+  o._lastHiddenProbeAt = 0;
+  o.onIdleHeartbeat(m.cx);
+  assert.equal(notified, 1, "heartbeat flush goes through notifyAll once");
+  assert.equal(o._stageDirtyOnShow, false, "delivered flush clears the dirty flag");
   o.close();
 
   // Requests double failure on show: requests child throws on both contexts,
@@ -13351,5 +13359,100 @@ test("hardening v0.16.15: null-proto KIND_LABELS, remote _geoCache key, loadDemo
     assert.deepEqual(tabsMod.runs.at(-1), ["tab.next", undefined], "wheel works immediately after NTP step-back");
   } finally {
     Date.now = realNow;
+  }
+});
+
+test("stability & CPU fixes: default backgroundPolling=off, stale route frame cap, hidden heartbeat backoff, pure stage render, idle route-events cursor, and concurrency error cooldown", async () => {
+  let layoutCalls = 0;
+  let panelHidden = true;
+  let winActive = true;
+  const execCalls = [];
+  const m = await loadMod({
+    home: ROOT,
+    window: () => ({ platform: "linux", visible: true, active: winActive }),
+    layout: () => {
+      layoutCalls += 1;
+      return { id: "root", children: [{ id: "panel", hidden: panelHidden, children: [{ id: "routing", content: { mod: "routing" } }] }] };
+    },
+    exec: async (_cmd, args = []) => {
+      execCalls.push(args.join(" "));
+      return { code: 0, stdout: "internal error\n__HM_HTTP_STATUS__:500", stderr: "" };
+    },
+  });
+  const o = m.make({ loaded: true, offline: "", configReady: true, stageStyle: "stream", size: { width: 380, height: 600 } });
+
+  // 1. Default backgroundPolling is "off": hidden panel does not poll trace even with alertsEnabled=true.
+  assert.equal(o.backgroundPolling, "off");
+  assert.equal(o.wantsTracePolling({ winVisible: true, panelVisible: false }), false);
+  assert.equal(o.wantsTracePolling({ winVisible: true, panelVisible: true }), true);
+
+  // 2. Hidden heartbeat backs off layout() FFI probes for IDLE_VIS_HIDDEN_MS (2500ms).
+  const realNow = Date.now;
+  let now = 2_000_000;
+  Date.now = () => now;
+  try {
+    layoutCalls = 0;
+    o._lastPanelVisible = null;
+    o._lastHiddenProbeAt = 0;
+    o.onIdleHeartbeat(m.cx);
+    assert.equal(layoutCalls, 1, "first hidden heartbeat probes layout()");
+    now += 500;
+    o.onIdleHeartbeat(m.cx);
+    now += 500;
+    o.onIdleHeartbeat(m.cx);
+    assert.equal(layoutCalls, 1, "hidden heartbeats within 2500ms skip layout() FFI");
+    now += 2000;
+    o.onIdleHeartbeat(m.cx);
+    assert.equal(layoutCalls, 2, "hidden heartbeat re-probes after IDLE_VIS_HIDDEN_MS elapses");
+
+    // 3. Stale unfinished routes (both numeric t0 and ISO time) past FRAME_LOOP_MAX_MS no longer pin 30 FPS.
+    panelHidden = false;
+    o._visCache.at = 0;
+    o.routes.set(99, { id: 99, agent: "claude", done: false, t0: now - 130_000, tries: [] });
+    o.routes.set(98, { id: 98, agent: "claude", done: false, time: new Date(now - 130_000).toISOString(), tries: [] });
+    assert.equal(o.needsFrameLoop(), false, "stale unfinished routes (t0 and ISO time) past 120s stop earning frames");
+    o.routes.set(100, { id: 100, agent: "claude", done: false, time: new Date(now - 5_000).toISOString(), tries: [] });
+    assert.equal(o.needsFrameLoop(), true, "fresh unfinished ISO-time route earns frames while active");
+    winActive = false;
+    assert.equal(o.needsFrameLoop(), false, "unfocused window earns zero frames");
+    winActive = true;
+
+    // 3b. When renderBody() observes panelVisible=true, onIdleHeartbeat bypasses hidden 2.5s backoff on next tick.
+    o._lastPanelVisible = false;
+    o._lastHiddenProbeAt = now - 500;
+    o._visCache = { at: now, winVisible: true, panelVisible: true };
+    const callsBeforeReveal = layoutCalls;
+    o.onIdleHeartbeat(m.cx);
+    assert.equal(layoutCalls, callsBeforeReveal + 1, "heartbeat probes immediately when renderBody observed panelVisible=true");
+
+    // 4. renderStageChildren never calls ensureFrameTimer during render().
+    let ensureCalled = 0;
+    o.ensureFrameTimer = () => { ensureCalled += 1; };
+    o._stageDim.at = now;
+    o.render(m.cx);
+    assert.equal(ensureCalled, 0, "renderStageChildren does not schedule host timers inside render()");
+
+    // 5. applyRouteEventsSnapshot with unchanged routes and bumped cursor does not trigger full notifyAll.
+    o.routes.clear();
+    o.traceRestricted = true;
+    o.loaded = true;
+    o._routeEventsCursor = "10";
+    let notifyCount = 0;
+    o.notifyAll = () => { notifyCount += 1; return true; };
+    o.applyRouteEventsSnapshot({ cursor: "11", routes: [] }, m.cx, { sentGen: o.traceGen, fromPoll: true });
+    assert.equal(notifyCount, 0, "idle cursor bump with no route deltas skips notifyAll");
+
+    // 6. fetchConcurrency error stamps _concurrencyAt so subsequent calls obey 10s cooldown.
+    o._concurrencyAt = 0;
+    execCalls.length = 0;
+    await o.fetchConcurrency(m.cx);
+    assert.equal(execCalls.length, 1, "first concurrency probe runs");
+    assert.equal(o._concurrencyAt, now, "error branch stamps _concurrencyAt for cooldown");
+    now += 2000;
+    await o.fetchConcurrency(m.cx);
+    assert.equal(execCalls.length, 1, "second concurrency probe within 10s after 500 error is throttled");
+  } finally {
+    Date.now = realNow;
+    o.close();
   }
 });

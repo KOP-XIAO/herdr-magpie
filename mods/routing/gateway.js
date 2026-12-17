@@ -25,6 +25,14 @@ export const gatewayMethods = {
   _curlAuthFilePath(gwId = this.activeGatewayId) {
     const raw = String(gwId || "default").trim();
     const safe = raw.replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 64) || "default";
+    // Store curl auth files outside mods/routing/ so periodic writes/wipes
+    // cannot trigger the host's mod-directory hot-reload watcher.
+    return `${appHome()}/data/routing/.gw-auth-${safe}.curl`;
+  },
+
+  _legacyCurlAuthFilePath(gwId = this.activeGatewayId) {
+    const raw = String(gwId || "default").trim();
+    const safe = raw.replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 64) || "default";
     return `${appHome()}/mods/routing/.gw-auth-${safe}.curl`;
   },
 
@@ -70,9 +78,14 @@ export const gatewayMethods = {
     const paths = new Set();
     if (includeLegacy || !gwId) {
       paths.add(`${appHome()}/mods/routing/.gw-auth.curl`);
+      if (gwId) paths.add(this._legacyCurlAuthFilePath(gwId));
+      else paths.add(this._legacyCurlAuthFilePath(this.activeGatewayId));
     }
     if (gwId) {
       paths.add(this._curlAuthFilePath(gwId));
+      // Always wipe the legacy mods/routing/ path for a deleted/cleared gateway
+      // so old v0.17.0 plaintext credentials cannot linger on disk.
+      paths.add(this._legacyCurlAuthFilePath(gwId));
     } else {
       paths.add(this._curlAuthFilePath(this.activeGatewayId));
       for (const p of (this._curlAuthWrittenByFile ? this._curlAuthWrittenByFile.keys() : [])) {
@@ -87,9 +100,13 @@ export const gatewayMethods = {
 
   _sweepStartupCurlAuthFiles() {
     if (this._closed || checking?.()) return Promise.resolve(false);
-    const paths = new Set([`${appHome()}/mods/routing/.gw-auth.curl`]);
+    const paths = new Set([
+      `${appHome()}/mods/routing/.gw-auth.curl`,
+      this._legacyCurlAuthFilePath(this.activeGatewayId),
+    ]);
     for (const g of (this.gateways || [])) {
       if (!g?.id) continue;
+      paths.add(this._legacyCurlAuthFilePath(g.id));
       if (this.demo || g.kind !== "url" || !String(g.apiKey || "").trim()) {
         paths.add(this._curlAuthFilePath(g.id));
       }
@@ -845,7 +862,9 @@ export const gatewayMethods = {
     this._agentSearchQuery = "";
     this._modelTierCache?.clear();
     try { this._agentSearchInput?.blur?.(); } catch (_) {}
-    try { this._agentSearchInput?.set_value?.("", cx); } catch (_) {}
+    try {
+      if (this._agentSearchInput?.value?.()) this._agentSearchInput.set_value?.("");
+    } catch (_) {}
     if (!this.gatewayApiKey || this.remote) {
       const curAuthPath = this._curlAuthFilePath?.(this.activeGatewayId);
       if (curAuthPath && this._curlAuthWrittenByFile?.get(curAuthPath)) {
@@ -1013,7 +1032,7 @@ export const gatewayMethods = {
     this.startGatewayError = null;
     this.recompute();
     for (const r of toStart) {
-      if (this.routes.has(r.id) && (panelVisible || !r.done)) this.start(r);
+      if (this.routes.has(r.id) && panelVisible) this.start(r);
     }
     const snapshotMoved = this.seq !== seqBefore
       || this.routes.size !== routesBefore || this.flights.size !== flightsBefore
@@ -1036,9 +1055,9 @@ export const gatewayMethods = {
     // Shared scheduling entry (quota.js): the unsupported-endpoint backoff,
     // the 15s per-attempt rate limit and the background mute gate all live in
     // maybeFetchTodayUsage, so both loops refresh the selected usage period.
-    // Usage only changes when traffic moved; an idle keepalive skips the curl
-    // (the quota loop still refreshes the selected period on its own cadence).
-    if (opts?.fromPoll && Number(opts?.sentAfter) > 0 && this._quotaPolling
+    // Skip hidden-panel usage curls here so background polls do not spawn extra
+    // remote execs every 15s while hidden.
+    if (opts?.fromPoll && panelVisible && Number(opts?.sentAfter) > 0 && this._quotaPolling
       && (snapshotMoved || !this.usageByPeriod?.[this.usagePeriod])) {
       const usageP = this.maybeFetchTodayUsage?.(cx);
       if (usageP && typeof usageP.catch === "function") usageP.catch(() => {});
@@ -1049,7 +1068,9 @@ export const gatewayMethods = {
         for (const r of this.routes.values()) { if (!r.done) { hasActive = true; break; } }
       }
       const hadConcActive = (this._concurrency?.active || 0) > 0;
-      if (hadConcActive && !hasActive) {
+      const nowConc = Date.now();
+      const concForceOk = !this._concurrencyAt || nowConc < this._concurrencyAt || (nowConc - this._concurrencyAt) >= 3000;
+      if (hadConcActive && !hasActive && concForceOk) {
         const concP = this.fetchConcurrency?.(cx, { force: true });
         if (concP && typeof concP.catch === "function") concP.catch(() => {});
       } else if (hasActive || (this._concurrency?.waiting > 0) || (this._concurrency?.tools > 0)) {
@@ -1211,7 +1232,7 @@ export const gatewayMethods = {
     this.startGatewayError = null;
     this.recompute();
     for (const r of toStart) {
-      if (this.routes.has(r.id) && (panelVisible || !r.done)) this.start(r);
+      if (this.routes.has(r.id) && panelVisible) this.start(r);
     }
     const snapshotMoved = stateChanged || this.routes.size !== routesBefore
       || this.flights.size !== flightsBefore || toStart.length > 0;
@@ -1227,7 +1248,7 @@ export const gatewayMethods = {
     if (panelVisible && this.needsFrameLoop?.()) {
       this.ensureFrameTimer?.();
     }
-    if (fromPoll && this._quotaPolling && (snapshotMoved || !this.usageByPeriod?.[this.usagePeriod])) {
+    if (fromPoll && panelVisible && this._quotaPolling && (snapshotMoved || !this.usageByPeriod?.[this.usagePeriod])) {
       const usageP = this.maybeFetchTodayUsage?.(cx);
       if (usageP && typeof usageP.catch === "function") usageP.catch(() => {});
     }
@@ -1237,7 +1258,9 @@ export const gatewayMethods = {
         for (const r of this.routes.values()) { if (!r.done) { hasActive = true; break; } }
       }
       const hadConcActive = (this._concurrency?.active || 0) > 0;
-      if (hadConcActive && !hasActive) {
+      const nowConc = Date.now();
+      const concForceOk = !this._concurrencyAt || nowConc < this._concurrencyAt || (nowConc - this._concurrencyAt) >= 3000;
+      if (hadConcActive && !hasActive && concForceOk) {
         const concP = this.fetchConcurrency?.(cx, { force: true });
         if (concP && typeof concP.catch === "function") concP.catch(() => {});
       } else if (hasActive || (this._concurrency?.waiting > 0) || (this._concurrency?.tools > 0)) {
@@ -1268,7 +1291,9 @@ export const gatewayMethods = {
     const nowMs = Date.now();
     const seenIds = new Set();
     const toStart = [];
-    let stateChanged = !prevRestricted || nextCursor !== cursorBefore || didReset;
+    // An idle cursor bump with unchanged routes must not force a full-tree
+    // repaint every 2.5s; only mode transitions, resets, or route deltas redraw.
+    let stateChanged = !prevRestricted || didReset;
     const rawRoutes = Array.isArray(d.routes) ? d.routes : [];
     for (const ev of rawRoutes) {
       const mapped = this._normalizeRouteEvent(ev, this.routes.get(
@@ -1417,6 +1442,7 @@ export const gatewayMethods = {
               this.applyTraceSnapshot(d, cx, { sentAfter, sentGen, fromPoll: true });
             } catch (traceErr) {
               if (Number(/** @type {any} */ (traceErr)?.httpStatus) === 403) {
+                this.traceRestricted = true;
                 useRouteEvents = true;
               } else {
                 throw traceErr;
@@ -1714,7 +1740,7 @@ export const gatewayMethods = {
     if (this.masked) {
       this.usagePopoverOpen = false;
     } else if (!this.demo && !this.offline && !this.usageByPeriod?.[this.usagePeriod]) {
-      const p = this.fetchUsage?.(cx, this.usagePeriod, { force: true });
+      const p = this.fetchUsage?.(this.rootCx(cx), this.usagePeriod, { force: true });
       if (p && typeof p.catch === "function") p.catch(() => {});
     }
     // Re-render an already-shown trace fault under the new mask in this frame.
@@ -3128,6 +3154,7 @@ export const gatewayMethods = {
       }
     }
     if (isFresh) {
+      if ((this.agentMenu.models || []).length > 6) this.ensureAgentSearchInput();
       maybeSyncModelTier(this.agentMenu.currentModel, this.agentMenu.models);
       return;
     }
@@ -3612,6 +3639,7 @@ export const gatewayMethods = {
         return this._concurrency;
       } catch (err) {
         if (startEpoch === this.targetEpoch) {
+          this._concurrencyAt = Date.now();
           const st = Number(/** @type {any} */ (err)?.httpStatus);
           if ([404, 405, 501].includes(st)) this._concurrencyUnsupported = true;
         }
@@ -3670,6 +3698,7 @@ export const gatewayMethods = {
     this.hoveredAgent = null;
     this.profileMenuOpen = true;
     this.profileMenuError = "";
+    try { this._menuFocus?.focus?.(); } catch (_) {}
     this.spawnAction(cx, (/** @type {any} */ cx3) => this.fetchProfiles(cx3));
     try { cx?.notify?.(); } catch (_) {}
   },
