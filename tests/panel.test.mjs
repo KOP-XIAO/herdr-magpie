@@ -1847,7 +1847,7 @@ test("retained RequestsView skips row rebuilds and layout() FFI on quota hover/m
   assert.equal(texts(find(o._requestsEntity.tree, "detail-copy-11")).join(""), "Copy");
 
   o.close();
-  assert.equal(released, 2);
+  assert.equal(released, 3);
 });
 
 test("request list compact kind chips, monochrome icon hue, interactive detail tag filters, and JetBrains Mono timestamp font", async () => {

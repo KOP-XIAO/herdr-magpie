@@ -40,6 +40,8 @@ import { requestMethods, gatewayRedactHosts } from "./requests.js";
 /** @type {Map<number, RoutingInstance>} */
 const STAGE_HOSTS = new Map();
 /** @type {Map<number, RoutingInstance>} */
+const STAGE_ANIM_HOSTS = new Map();
+/** @type {Map<number, RoutingInstance>} */
 const REQUESTS_HOSTS = new Map();
 let nextStageHostId = 1;
 
@@ -69,7 +71,13 @@ class StageView extends View {
       const now = Date.now();
       const animNow = host.demo ? 620 : now;
       const state = host.stageRenderState();
-      const children = host.renderStageChildren({ t, pal, sf, g, ...state, animNow, now });
+      // With a live animation layer the stage draws only the static children;
+      // the moving filaments live in StageAnimView underneath. Without it (or
+      // after it was released) this view falls back to the merged children, so
+      // one entity still paints the whole stage.
+      const children = host._stageAnimEntity
+        ? host.renderStageStaticChildren({ t, pal, sf, g, ...state, now })
+        : host.renderStageChildren({ t, pal, sf, g, ...state, animNow, now });
       host._stageRenderError = null;
       return div().relative().size_full().children(children);
     } catch (err) {
@@ -81,6 +89,66 @@ class StageView extends View {
           if (host._closed) return;
           // Any live Routing context may repaint; a stale stored root cx falls through.
           host.notifyRoot(cx2);
+        };
+        try {
+          scheduleCx?.timer?.after?.(0, retryRender, { owner: host });
+        } catch (_) {
+          try {
+            scheduleCx?.timer?.after?.(0, retryRender);
+          } catch (_) {}
+        }
+      }
+      return div().relative().size_full();
+    }
+  }
+}
+
+/**
+ * Retained animation layer so a 30 FPS stage frame repaints only the moving
+ * filaments, shuttles and ripples — the static pills, icons and port dots in
+ * StageView stay exactly as drawn. Symmetric to StageView: same props, same
+ * error boundary, same release path.
+ */
+class StageAnimView extends View {
+  /** @param {any} initProps */
+  init(initProps) {
+    this.hostId = Number(initProps?.hostId || 0);
+    this.bare = Boolean(initProps?.bare);
+  }
+
+  /** @param {any} nextProps */
+  update(nextProps) {
+    if (nextProps?.hostId != null) this.hostId = Number(nextProps.hostId);
+    if (typeof nextProps?.bare === "boolean") this.bare = nextProps.bare;
+  }
+
+  render() {
+    const host = STAGE_ANIM_HOSTS.get(this.hostId);
+    if (!host || host._closed || host.offline) return div().relative().size_full();
+    try {
+      const t = /** @type {Record<string, import("gpui-kit").Color>} */ (theme());
+      const pal = statusPalette(t);
+      const g = host.geometry();
+      const now = Date.now();
+      const animNow = host.demo ? 620 : now;
+      const state = host.stageRenderState();
+      const children = host.renderStageAnimChildren({ t, pal, g, ...state, animNow, now });
+      host._stageAnimRenderError = null;
+      return div().relative().size_full().children(children);
+    } catch (err) {
+      const hadErr = Boolean(host._stageAnimRenderError);
+      host._stageAnimRenderError = err || new Error("Stage animation render error");
+      if (!hadErr) {
+        const scheduleCx = host.rootCx();
+        const retryRender = (/** @type {any} */ cx2) => {
+          if (host._closed) return;
+          // Repaint the animation layer itself: a root-only notify never wakes
+          // a retained child. If the layer is gone for good, drop it and wake
+          // StageView so the merged children take over.
+          if (!host.notifyStageAnim(cx2)) {
+            host.releaseStageAnimEntity();
+            host.notifyStage(cx2);
+          }
         };
         try {
           scheduleCx?.timer?.after?.(0, retryRender, { owner: host });
@@ -402,6 +470,12 @@ export default class Routing extends View {
     this._acctIdxCache = null;
     this._geoCache = null;
     this._derived = null;
+    /** @type {number} bumped on every topology rebuild; drops the stage derived cache */
+    this._topoRev = 0;
+    /** @type {any} cached stage topology: wires, moving wires, live agents/seats */
+    this._stageDerived = null;
+    /** @type {any} cached per-render wire list shared by the two stage layers */
+    this._stageWires = null;
     this._rowModelCache = new WeakMap();
     this._seatMemo = new WeakMap();
     this._quotaModelCache = null;
@@ -432,6 +506,8 @@ export default class Routing extends View {
     /** @type {any} */
     this._stageEntity = null;
     /** @type {any} */
+    this._stageAnimEntity = null;
+    /** @type {any} */
     this._requestsEntity = null;
     /** @type {number} last wall-clock poll activity (0 before the first poll round) */
     this._lastPollActivityAt = 0;
@@ -443,6 +519,8 @@ export default class Routing extends View {
     this._closed = false;
     /** @type {any} */
     this._stageRenderError = null;
+    /** @type {any} */
+    this._stageAnimRenderError = null;
     /** @type {any} */
     this._requestsRenderError = null;
     this.panelHeight = 0;
@@ -468,6 +546,19 @@ export default class Routing extends View {
         this._stageEntity = null;
       }
       if (!this._stageEntity) STAGE_HOSTS.delete(this._hostId);
+
+      // Without a StageView there is no static stage to animate over: an
+      // orphaned animation layer would draw filaments on an empty panel, so
+      // it is only ever created next to a live StageView.
+      if (this._stageEntity) {
+        STAGE_ANIM_HOSTS.set(this._hostId, this);
+        try {
+          this._stageAnimEntity = newChildView(StageAnimView, { hostId: this._hostId, bare: this.bare }) || null;
+        } catch (_) {
+          this._stageAnimEntity = null;
+        }
+        if (!this._stageAnimEntity) STAGE_ANIM_HOSTS.delete(this._hostId);
+      }
 
       REQUESTS_HOSTS.set(this._hostId, this);
       try {
@@ -752,6 +843,7 @@ export default class Routing extends View {
       this._raceHandles.clear();
     }
     this.releaseStageEntity();
+    this.releaseStageAnimEntity();
     this.releaseRequestsEntity();
     // A closed panel has no parent left to retry the inline fallbacks against.
     this._stageInlinePending = false;
@@ -800,7 +892,17 @@ export default class Routing extends View {
 
   /** @param {any} [cx] */
   notifyStage(cx) {
-    if (this._closed || !this._stageEntity) return false;
+    if (this._closed) return false;
+    const ok = this._notifyStageEntity(cx);
+    // Keep the animation layer in lockstep on every topology/focus/resize/theme
+    // repaint so it never keeps drawing stale filaments over the new pills.
+    if (this._stageAnimEntity && !this.notifyStageAnim(cx)) this.releaseStageAnimEntity();
+    return ok;
+  }
+
+  /** @param {any} [cx] */
+  _notifyStageEntity(cx) {
+    if (!this._stageEntity) return false;
     const hostCx = this.rootCx(cx);
     try {
       if (typeof hostCx?.notify === "function") {
@@ -816,6 +918,34 @@ export default class Routing extends View {
       try {
         if (typeof cx.notify === "function") {
           cx.notify(this._stageEntity);
+          return true;
+        }
+      } catch (_) {}
+    }
+    return false;
+  }
+
+  /**
+   * Repaint only the retained animation layer. A pure animation frame (no
+   * topology/text change, no shake offset, no pill dim transition) wakes this
+   * child alone, so the static pills are never rebuilt at 30 FPS.
+   * @param {any} [cx]
+   */
+  notifyStageAnim(cx) {
+    if (this._closed || !this._stageAnimEntity) return false;
+    const hostCx = this.rootCx(cx);
+    try {
+      if (typeof hostCx?.notify === "function") {
+        hostCx.notify(this._stageAnimEntity);
+        return true;
+      }
+    } catch (_) {
+      // The stored root cx may be stale; fall through to the live cx.
+    }
+    if (cx && cx !== hostCx) {
+      try {
+        if (typeof cx.notify === "function") {
+          cx.notify(this._stageAnimEntity);
           return true;
         }
       } catch (_) {}
@@ -859,6 +989,26 @@ export default class Routing extends View {
     this._stageRenderError = null;
     // The inline stage only becomes visible once the parent repaints, so the
     // pending flag outlives this call and every later notify retry.
+    this._stageInlinePending = true;
+    try { if (typeof ent?.release === "function") ent.release(); } catch (_) {}
+    // Without StageView nothing paints the static layer, so an orphaned
+    // animation layer would draw filaments over an empty stage: drop it too.
+    this.releaseStageAnimEntity();
+  }
+
+  /**
+   * Symmetric to releaseStageEntity(): unregister the animation layer host and
+   * release its entity once, so close() never releases it twice and StageView
+   * immediately falls back to the merged renderStageChildren() children.
+   */
+  releaseStageAnimEntity() {
+    STAGE_ANIM_HOSTS.delete(this._hostId);
+    const ent = this._stageAnimEntity;
+    this._stageAnimEntity = null;
+    this._stageAnimRenderError = null;
+    // The inline stage (StageView's merged children, or the parent's inline
+    // stage) only becomes visible once a repaint lands, so the pending flag
+    // outlives this call and every later notify retry.
     this._stageInlinePending = true;
     try { if (typeof ent?.release === "function") ent.release(); } catch (_) {}
   }
@@ -1092,23 +1242,36 @@ export default class Routing extends View {
       } else {
         this._lastAnimDrawAt = now;
         let rootRepainted = false;
-        if (this._stageEntity) {
-          if (!this.notifyStage(cx2)) {
-            // Both contexts failed to repaint the retained stage: release it
-            // first so renderBody() falls back to inline renderStageChildren()
-            // and the stage truly animates again instead of spinning on a
-            // dead child, then wake the root view.
-            this.releaseStageEntity();
+        // A pure animation frame — no shake offset on a pill, and no wire
+        // entrance/exit or pill dim transition whose fade lives in the static
+        // layer — repaints only the animation layer. The pills, icons and port
+        // dots keep their last paint, so 30 FPS motion never rebuilds them.
+        const animOnly = Boolean(this._stageEntity && this._stageAnimEntity)
+          && this.shakes.size === 0 && !this.hasActiveStageTransitions(now);
+        if (animOnly && this.notifyStageAnim(cx2)) {
+          delivered = true;
+        } else {
+          // The animation layer could not repaint: drop it so StageView falls
+          // back to the merged children instead of freezing the motion.
+          if (animOnly) this.releaseStageAnimEntity();
+          if (this._stageEntity) {
+            if (!this.notifyStage(cx2)) {
+              // Both contexts failed to repaint the retained stage: release it
+              // first so renderBody() falls back to inline renderStageChildren()
+              // and the stage truly animates again instead of spinning on a
+              // dead child, then wake the root view.
+              this.releaseStageEntity();
+              delivered = this.notifyRoot(cx2);
+              rootRepainted = delivered;
+            } else {
+              // A child-only repaint leaves the inline requests fallback slot
+              // empty: never clear its pending flag here.
+              delivered = true;
+            }
+          } else {
             delivered = this.notifyRoot(cx2);
             rootRepainted = delivered;
-          } else {
-            // A child-only repaint leaves the inline requests fallback slot
-            // empty: never clear its pending flag here.
-            delivered = true;
           }
-        } else {
-          delivered = this.notifyRoot(cx2);
-          rootRepainted = delivered;
         }
         // A frame that reaches no context must not keep feeding the watchdog:
         // stop the loop and let the next heartbeat rebuild it with a live cx.
@@ -1246,7 +1409,14 @@ export default class Routing extends View {
           synced = true;
         } catch (_) {}
       }
-      if (!synced) this.notifyStage(cx);
+      let animSynced = false;
+      if (typeof this._stageAnimEntity?.set_props === "function") {
+        try {
+          this._stageAnimEntity.set_props({ hostId: this._hostId, bare: this.bare });
+          animSynced = true;
+        } catch (_) {}
+      }
+      if (!synced || (this._stageAnimEntity && !animSynced)) this.notifyStage(cx);
       let reqSynced = false;
       if (typeof this._requestsEntity?.set_props === "function") {
         try {
@@ -1753,36 +1923,14 @@ export default class Routing extends View {
   }
 
   stageRenderState() {
-    const views = this.derivedViews();
-    const inFlightAllUnfiltered = views.inFlightAll;
-    // Computed once per frame: the seat hue only needs the light/dark flag,
-    // and this runs inside the ~33ms render loop, so `theme()` is never called
-    // per flight or per active request.
-    const isLight = isLightTheme(theme());
-    const liveAgents = new Set(), liveSeats = new Map();
-    for (const f of this.flights.values()) {
-      if (f.state === "gone" || this.agentIndex(f.agent) < 0) continue;
-      const r = this.routes.get(f.id);
-      if (r && r.done && f.state !== "fly" && f.state !== "held" && f.state !== "waitDone") continue;
-      liveAgents.add(f.agent);
-      // A flight that just finished keeps its animation state but paints with
-      // the theme-aware hue, so the seat dot switches live with the pill.
-      if (f.seat && f.state !== "away" && this.acctIndex(f.seat) >= 0) {
-        liveSeats.set(f.seat, hueOf(f.agent, isLight));
-      }
-    }
-    for (const r of inFlightAllUnfiltered) {
-      const agent = r.agent || FALLBACK_AGENT_KEY;
-      if (this.agentIndex(agent) < 0) continue;
-      liveAgents.add(agent);
-      const key = this.seatEntry(r, r.tries?.[r.tries.length - 1])?.key;
-      if (key && this.acctIndex(key) >= 0) liveSeats.set(key, hueOf(agent, isLight));
-    }
-    const focusAgent = this.hoveredAgent || this.selectedAgent;
-    const focusAcct = this.hoveredAcct || this.selectedAcct;
-    const hovering = Boolean(focusAgent || focusAcct);
-    const hasLive = liveAgents.size > 0 && !hovering;
-    return { liveAgents, liveSeats, hasLive, hovering, focusAgent, focusAcct };
+    // Derived once and cached by stageDerived(): the seat hues only need the
+    // light/dark flag, and this runs inside the ~33ms render loop, so neither
+    // `theme()` nor the route scan is repeated per flight or per active request.
+    const d = this.stageDerived();
+    return {
+      liveAgents: d.liveAgents, liveSeats: d.liveSeats, hasLive: d.hasLive,
+      hovering: d.hovering, focusAgent: d.focusAgent, focusAcct: d.focusAcct,
+    };
   }
 
   /**
@@ -2017,6 +2165,9 @@ export default class Routing extends View {
     const stageChild = this._stageEntity
       ? this._stageEntity
       : this.renderStageChildren({ t, pal, sf, g, ...this.stageRenderState(), animNow, now });
+    // The animation layer is only mounted alongside a live StageView: without
+    // it the inline/merged stage already paints both layers itself.
+    const stageAnimChild = (this._stageEntity && this._stageAnimEntity) ? this._stageAnimEntity : null;
 
     const reqState = this.requestsFilterState(views);
     const {
@@ -2178,8 +2329,8 @@ export default class Routing extends View {
                 else cx2.notify();
               }
             })
-            .child(((el2) => (Array.isArray(stageChild) ? el2.children(stageChild) : el2.child(stageChild)))(
-              div().relative().w_full().h(g.H)
+            .child(((el2) => {
+              const stageBox = div().relative().w_full().h(g.H)
                 .id("stage").on_size_change((size, cx2) => {
                   const rawW = Number(size?.width), rawH = Number(size?.height);
                   // A transient 0x0 (or non-finite) layout pass must not overwrite
@@ -2195,8 +2346,13 @@ export default class Routing extends View {
                   this._rawStageZoom = zoom;
                   this.size = { width: w, height: h };
                   if (widthChanged) this.notifyAll(cx2);
-                })
-            ))
+                });
+              // Paint order: the absolute animation layer first (underneath),
+              // then the stage pills on top, so filaments never cover a pill
+              // and every click/hover still lands on the pill itself.
+              if (stageAnimChild) stageBox.child(div().absolute().inset_0().child(stageAnimChild));
+              return Array.isArray(stageChild) ? stageBox.children(stageChild) : stageBox.child(stageChild);
+            })())
             .when(this.stageHovered, el2 => el2.child(
               h_flex().id("stage-style-toggle").absolute().right(6).bottom(3)
                 .px(6).py(1).gap(4).rounded(5).items_center().cursor_pointer()
@@ -2301,6 +2457,7 @@ export default class Routing extends View {
     this.addGatewayError = "";
     this.blurAndClearGatewayInputs?.();
     this._stageRenderError = null;
+    this._stageAnimRenderError = null;
     this._requestsRenderError = null;
     this.clearCopiedState();
     this.stageHovered = false;
@@ -2354,8 +2511,9 @@ export default class Routing extends View {
 
   render() {
     if (this._closed) return div().size_full();
-    if (this.offline && (this._stageRenderError || this._requestsRenderError)) {
+    if (this.offline && (this._stageRenderError || this._stageAnimRenderError || this._requestsRenderError)) {
       this._stageRenderError = null;
+      this._stageAnimRenderError = null;
       this._requestsRenderError = null;
     }
     const childErr = this._stageRenderError || this._requestsRenderError;

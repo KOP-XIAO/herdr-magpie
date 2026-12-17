@@ -137,6 +137,24 @@ function pathBuilderFactory(paths) {
       if (["move_to", "line_to", "cubic_bezier_to"].includes(k2)) {
         return (...coords) => { rec.ops.push([k2, ...coords]); return builderFor(rec); };
       }
+      // One closed polygon in a single call. The host signature is
+      // add_polygon(points: ReadonlyArray<readonly [x, y]>, closed?: boolean),
+      // so a flat number[] is rejected here exactly like the real host would
+      // reject it; the validated vertex tuples are recorded for the test.
+      if (k2 === "add_polygon") {
+        return (points, closed) => {
+          if (!Array.isArray(points)) throw new TypeError("add_polygon expects an array of [x, y] tuples");
+          const verts = points.map((p, i) => {
+            if (!Array.isArray(p) || p.length !== 2
+              || typeof p[0] !== "number" || typeof p[1] !== "number") {
+              throw new TypeError(`add_polygon point ${i} is not an [x, y] coordinate tuple`);
+            }
+            return [p[0], p[1]];
+          });
+          rec.ops.push(["add_polygon", Boolean(closed), verts]);
+          return builderFor(rec);
+        };
+      }
       if (k2 === "close") return () => { rec.ops.push(["close"]); return builderFor(rec); };
       if (k2 === "build") return () => ({ __path: rec });
       return () => builderFor(rec); // style methods draw no geometry
