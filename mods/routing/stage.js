@@ -15,6 +15,10 @@ export { FALLBACK_AGENT_KEY };
 export const WIRE_ENTER_MS = 380;
 export const WIRE_EXIT_MS = 520;
 export const PILL_DIM_MS = 280;
+// Upstream hive's sky capacity (client.js ALOFT = 8): at most this many live
+// wires carry a visible magpie at once. Past it every request still flies its
+// dot the whole way; only the bird is left out of the sky.
+export const MAGPIE_ALOFT_MAX = 8;
 
 /**
  * Stage layout, flight animation physics, wire geometry, and stage element builder.
@@ -68,6 +72,17 @@ function pillTextW(s, px, bold = false) {
 
 /** Cubic ease-in-out for a filament's travel: the sparks accelerate and settle softer than easeIO. */
 const easeIO3 = (k) => (k < 0.5 ? 4 * k * k * k : 1 - Math.pow(-2 * k + 2, 3) / 2);
+
+// The flier's render box and its two clocks. The 40x30 viewBox is drawn at
+// 22 x 16.5 — the same ratio — so the beak anchors, (38.5, 16.5) facing
+// right and (1.5, 16.5) facing left, land at (21.175, 9.075) and (0.825,
+// 9.075) inside the box: the exact point the frame pins to the request dot.
+// 420ms per wingbeat cycle is the upstream clock (routing.css rtflap .42s);
+// 2400ms per out-and-back shuttle is this mod's own, now named.
+const FLYER_W = 22, FLYER_H = 16.5;
+const FLYER_BEAK_Y = 16.5 / 30 * FLYER_H;
+const MAGPIE_FLAP_MS = 420;
+const MAGPIE_SHUTTLE_MS = 2400;
 
 /**
  * Element-wise comparison of two derived-cache signatures: references for the
@@ -126,7 +141,10 @@ export const stageMethods = {
     this.accounts = this.stable(prevAccounts, accounts, "key", MAX_ACCOUNTS);
     if (this.agents !== prevAgents) this._agentIdxCache = null;
     if (this.accounts !== prevAccounts) this._acctIdxCache = null;
-    if (this.agents !== prevAgents || this.accounts !== prevAccounts) this._geoCache = null;
+    if (this.agents !== prevAgents || this.accounts !== prevAccounts) {
+      this._geoCache = null;
+      this._wireGeoCache = null;
+    }
   },
 
   stable(oldRows, freshRows, k, max) {
@@ -929,6 +947,7 @@ export const stageMethods = {
     this._pendingBirthAgents?.clear?.();
     this._stageDerived = null;
     this._stageWires = null;
+    this._wireGeoCache = null;
     this._stageDim = {
       from: 1, to: 1, at: 0, seeded: false,
       prevLiveAgents: new Set(), prevLiveSeats: new Set(),
@@ -1291,9 +1310,15 @@ export const stageMethods = {
     // High-concurrency downgrade for Micro Sparks: the more wires carry
     // particles at once, the fewer sparks each one gets. Only wires that
     // actually move (live or shaking) count — a lifted history wire is static.
-    const activeStreamCount = orderedWires.filter(
-      (/** @type {any} */ w) => w.live || w.exiting || this.shakes.has(w.key)).length;
-    const sparkCap = activeStreamCount > 8 ? 1 : activeStreamCount > 4 ? 2 : 3;
+    // Stream-only: no other style reads sparkCap, so outside stream the
+    // filter walk over the moving wires is skipped entirely.
+    const activeStreamCount = this.stageStyle === "stream"
+      ? orderedWires.filter(
+        (/** @type {any} */ w) => w.live || w.exiting || this.shakes.has(w.key)).length
+      : 0;
+    const sparkCap = this.stageStyle === "stream"
+      ? (activeStreamCount > 8 ? 1 : activeStreamCount > 4 ? 2 : 3)
+      : 0;
     /** @type {import("gpui-kit").Element[]} */
     const birds = [];
 
@@ -1317,8 +1342,41 @@ export const stageMethods = {
       return path;
     };
 
-    /** @param {any} c */
-    const getFlat = (c) => this.flatSegCached(c.seg);
+    // Per-active-wire geometry bundle: the curve, its flattened polyline and
+    // the glow/core stroke paths. A hot frame serves every owned wire from
+    // this map — no agentIndex/acctIndex/curveBetween/tessellation, no
+    // toFixed cache-key building — and rebuilds wholesale only when the
+    // geometry (W/H/agent column/pill column/style) or the wire membership
+    // moves. Rows reference the shared _flatCache/_curveCache objects plus
+    // one small curve struct, so the incremental memory is one struct per
+    // wire (at most MAX_AGENTS x MAX_ACCOUNTS rows, well under 8 KB).
+    const glowW = this.stageStyle === "stream" ? 3.0 : 3.5;
+    const needPoly = this.stageStyle !== "minimal";
+    const geoSig = `${g.W}|${g.H}|${g.agentW}|${g.acctLayout.ax}|${g.acctLayout.sx}|${this.stageStyle}`;
+    // Row indices derive from the agents/accounts arrays, so a topology shift
+    // that keeps W/H and the wire membership identical (a static row removed
+    // above an active wire) must still drop the bundle: bind it to the array
+    // identities, their lengths and the topology revision as well.
+    const topoRev = this._topoRev || 0;
+    let wireGeo = this._wireGeoCache;
+    if (!wireGeo || wireGeo.sig !== geoSig
+      || wireGeo.topoRev !== topoRev
+      || wireGeo.agents !== this.agents
+      || wireGeo.accounts !== this.accounts
+      || wireGeo.agentsN !== this.agents.length
+      || wireGeo.accountsN !== this.accounts.length) {
+      wireGeo = this._wireGeoCache = {
+        sig: geoSig, topoRev,
+        agents: this.agents, accounts: this.accounts,
+        agentsN: this.agents.length, accountsN: this.accounts.length,
+        setSig: null, rows: new Map(),
+      };
+    }
+    const setSig = orderedWires.map((/** @type {any} */ w) => `${w.agent}\u0001${w.key}`).sort().join("\u0002");
+    if (wireGeo.setSig !== setSig) {
+      wireGeo.setSig = setSig;
+      wireGeo.rows = new Map();
+    }
 
     for (const w of orderedWires) {
       const shaking = this.shakes.has(w.key);
@@ -1326,8 +1384,21 @@ export const stageMethods = {
       if (!w.live && !shaking && !w.exiting && entry?.exitSettled) continue;
       const matched = Boolean((focusAgent && w.agent === focusAgent) || (focusAcct && w.key === focusAcct));
       if (!this.wireAnimOwned(w, shaking, matched, hovering)) continue;
-      const c = this.curveBetween(this.agentIndex(w.agent), this.acctIndex(w.key), g);
-      if (!c) continue;
+      const pk = `${w.agent}\u0000${w.key}`;
+      let row = wireGeo.rows.get(pk);
+      if (!row) {
+        const fresh = this.curveBetween(this.agentIndex(w.agent), this.acctIndex(w.key), g);
+        if (!fresh) continue;
+        row = {
+          c: fresh,
+          poly: needPoly ? this.flatSegCached(fresh.seg) : null,
+          glowPath: makeCurve(fresh, glowW),
+          corePath: null,
+          coreW: -1,
+        };
+        wireGeo.rows.set(pk, row);
+      }
+      const c = row.c;
       const color = shaking ? pal.err : hueOf(w.agent, pal.light);
       const dimFactor = hovering ? (matched ? 1 : 0.16) : (hasLive && !w.live && !shaking && !w.exiting ? 0.35 : 1);
       if (entry?.birthAt > 0 && now < entry.birthAt) { entry.birthAt = 0; entry.originAt = 0; }
@@ -1336,6 +1407,17 @@ export const stageMethods = {
       const exitK = w.exiting && entry?.exitAt > 0 ? Math.pow(1 - (now - entry.exitAt) / WIRE_EXIT_MS, 2) : 1;
       const wireFade = enterK * exitK;
       const strokeW = matched ? 2 : (w.live ? 1.5 : 1.25);
+      // The bundle's stroke paths: the glow at the style's fixed width, the
+      // core at the wire's own (stream's hairline is a constant 1.0; the
+      // other styles brighten a matched track to 2). A width change rebuilds
+      // only this wire's core path — every other wire keeps its cached one.
+      const coreW = this.stageStyle === "stream" ? 1.0 : strokeW;
+      if (row.coreW !== coreW) {
+        row.corePath = makeCurve(c, coreW);
+        row.coreW = coreW;
+      }
+      const glowPath = row.glowPath;
+      const corePath = row.corePath;
 
       if (this.stageStyle === "stream") {
         /** @param {number} a */
@@ -1343,14 +1425,12 @@ export const stageMethods = {
         // Static underglow: a restrained base halo painted once. The old
         // GPUI .loop("opacity") breathing is gone — with the JS frame loop
         // driving sparks, a second animated layer would double-animate.
-        const glowPath = makeCurve(c, 3.0);
         children.push(div().id(`wire-glow-${w.agent}-${w.key}`).absolute().left(0).top(0).size_full()
           .child(window.paint_path(glowPath, rgba(color, dim(0.055))).absolute().left(0).top(0).size_full()));
 
         // The hairline track: active and plain lines sit at dim(0.24); a
         // historical wire the focus lifts brightens to dim(0.55).
         const coreAlpha = !w.live && !shaking && !w.exiting && matched ? 0.55 : 0.24;
-        const corePath = makeCurve(c, 1.0);
         children.push(div().id(`wire-core-${w.agent}-${w.key}`).absolute().left(0).top(0).size_full()
           .child(window.paint_path(corePath, rgba(color, dim(coreAlpha))).absolute().left(0).top(0).size_full()));
 
@@ -1359,7 +1439,7 @@ export const stageMethods = {
         // high-contrast head core. A static historical line keeps its lit
         // track and endpoints alone — no dynamic particles for it.
         if (w.live || shaking || w.exiting) {
-          const poly = getFlat(c);
+          const poly = row.poly;
           if (poly && poly.L > 12) {
             const idx = phaseOf(w);
             const period = 3200;
@@ -1426,24 +1506,24 @@ export const stageMethods = {
         }
       } else {
         const allowNativeLoop = this.isPanelVisible() && this.isWindowActive() && this.stageStyle !== "magpie";
-        const glowPath = makeCurve(c, 3.5);
+        // Off the native loop the glow/core alpha rides in the painted colour
+        // (rgba), not in a per-wire .opacity() layer: one fewer GPUI offscreen
+        // layer per wire per frame, at the identical final alpha.
         children.push(div().id(`wire-glow-${w.agent}-${w.key}`).absolute().left(0).top(0).size_full()
           .when(allowNativeLoop, el => el.loop("opacity", { from: 0.08, to: 0.20, period: 1400 }))
-          .when(!allowNativeLoop, el => el.opacity(0.14))
-          .child(window.paint_path(glowPath, color).absolute().left(0).top(0).size_full()));
+          .child(window.paint_path(glowPath, allowNativeLoop ? color : rgba(color, 0.14)).absolute().left(0).top(0).size_full()));
 
-        const corePath = makeCurve(c, strokeW);
         children.push(div().id(`wire-core-${w.agent}-${w.key}`).absolute().left(0).top(0).size_full()
           .when(allowNativeLoop, el => el.loop("opacity", { from: 0.58, to: 0.92, period: 1400 }))
-          .when(!allowNativeLoop, el => el.opacity(0.78))
-          .child(window.paint_path(corePath, color).absolute().left(0).top(0).size_full()));
+          .child(window.paint_path(corePath, allowNativeLoop ? color : rgba(color, 0.78)).absolute().left(0).top(0).size_full()));
 
         if (this.stageStyle === "magpie") {
-          const poly = getFlat(c);
+          const poly = row.poly;
           if (poly && poly.L > 12) {
             const idx = magpieIdx++;
-            const shuttleMs = 2400;
-            const u = ((animNow + idx * 1180) % shuttleMs) / shuttleMs;
+            // Non-negative modulo on both clocks: a rolled-back wall clock
+            // never feeds a negative phase into easeIO/pointAt.
+            const u = ((((animNow + idx * 1180) % MAGPIE_SHUTTLE_MS) + MAGPIE_SHUTTLE_MS) % MAGPIE_SHUTTLE_MS) / MAGPIE_SHUTTLE_MS;
             const goingLeft = u >= 0.5;
             const p = easeIO(goingLeft ? (u - 0.5) * 2 : u * 2);
             const edge = Math.min(4, poly.L * 0.10);
@@ -1454,16 +1534,26 @@ export const stageMethods = {
             const bob = Math.sin(animNow / 115 + idx * 2.1) * 1.1;
             const op = Math.min(1, Math.sin(Math.PI * p) * 3.2);
             if (op > 0.02) {
-              const BIRD = 15;
-              const birdSvg = goingLeft ? "mods/routing/icons/magpie-l.svg" : "mods/routing/icons/magpie.svg";
-              const birdLeft = pt.x - (goingLeft ? 0.5 : 14.5);
-              const birdTop = pt.y - 4.2 + bob;
+              // The dot flies the whole way; the bird rides only the first
+              // MAGPIE_ALOFT_MAX wires (upstream ALOFT = 8) — past the sky
+              // capacity the dots keep shuttling with no bird stacked on top.
+              const flapU = (((animNow % MAGPIE_FLAP_MS) + MAGPIE_FLAP_MS) % MAGPIE_FLAP_MS) / MAGPIE_FLAP_MS;
+              const flapFrame = Math.min(3, Math.floor(flapU * 4));
+              const flier = `mods/routing/icons/flier-${goingLeft ? "l" : "r"}-${flapFrame}.svg`;
+              // Beak anchor in render pixels: (38.5, 16.5) right / (1.5,
+              // 16.5) left of the 40x30 viewBox, drawn at 22 x 16.5 — pinned
+              // exactly to the request dot at (pt.x, pt.y + bob).
+              const beakX = (goingLeft ? 1.5 : 38.5) / 40 * FLYER_W;
+              const birdLeft = pt.x - beakX;
+              const birdTop = pt.y + bob - FLYER_BEAK_Y;
               birds.push(div().absolute().left(pt.x - 3.5).top(pt.y - 3.5).size(7).rounded(3.5)
-                .bg(color).opacity(0.28 * op));
+                .bg(rgba(color, 0.28 * op)));
               birds.push(div().absolute().left(pt.x - 1.75).top(pt.y - 1.75).size(3.5).rounded(1.75)
-                .bg(color).opacity(0.95 * op));
-              birds.push(svg(birdSvg).absolute().left(birdLeft).top(birdTop).size(BIRD)
-                .text_color(t.foreground).opacity(0.92 * op));
+                .bg(rgba(color, 0.95 * op)));
+              if (idx < MAGPIE_ALOFT_MAX) {
+                birds.push(svg(flier).absolute().left(birdLeft).top(birdTop).w(FLYER_W).h(FLYER_H)
+                  .text_color(rgba(t.foreground, 0.92 * op)));
+              }
             }
           }
         }
