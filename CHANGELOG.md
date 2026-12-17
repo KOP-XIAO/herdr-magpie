@@ -7,6 +7,16 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 The `Magpie` layout, the `routing` mod and the `tabs-routing` mod are released
 together at one version.
 
+## [0.17.3] - 2026-12-17
+
+### Changed
+
+- Ported the upstream Magpie routing flying-magpie silhouette (`mods/routing/icons/flier-{r,l}-{0..3}.svg`, 4-frame `420ms` flapping cycle with `evenodd` cutout belly and wing bar, beak anchored directly to the request dot, and `MAGPIE_ALOFT_MAX = 8` concurrent bird cap) into `magpie` stage mode while preserving `magpie.svg` / `magpie-l.svg` for static UI icons.
+
+### Performance
+
+- Eliminated all 5 per-wire GPUI `.opacity()` offscreen layers in `magpie` mode by baking alpha directly into `rgba()` colors on `wire-glow`, `wire-core`, and the flier elements; skipped `stream`-only `sparkCap` filtering in `magpie` mode; added `_wireGeoCache` keyed on geometry, `_topoRev`, `agents`/`accounts` identity & length, and active wire set (with local `corePath` rebuilds on hover width changes and resets on `recompute()` / `resetStageTransitions()` / `clearRenderErrorState()`); and hardened both shuttle (`2400ms`) and flap (`420ms`) phases with non-negative modulo against clock rollbacks.
+
 ## [0.17.2] - 2026-12-17
 
 ### Performance
