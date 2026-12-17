@@ -7,6 +7,21 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 The `Magpie` layout, the `routing` mod and the `tabs-routing` mod are released
 together at one version.
 
+## [0.17.1] - 2026-12-17
+
+### Fixed
+
+- Eliminated render-phase side effects from `renderBody()` / `renderStageChildren()`: `syncVisibility`, `timer.after`, and `ensureFrameTimer` moved out of rendering and are now driven uniformly by `onIdleHeartbeat`, removing a potential Wayland/GPUI `RefCell` panic; hardened `taperedRibbonPath` (skips segments shorter than `2px`, guards non-finite coordinates, and drops the zero-length closing edge at `k=0`); Wayland focus-loss and screen-lock now stop frames outright instead of idling at 10 FPS and stop the attached native `.loop("opacity")` animations; unfinished routes are capped by a 120s stale-frame-loop timeout; and converged `_pollRouteEventsFallback` idle-cursor repaints, `fetchConcurrency` error cooldown with a 3s throttle, synchronous `cx` across `await`, popover Escape focus handling, and the `#usage-popover` progress bar mixing USD with tokens.
+- The self-updater (`mods/routing/updater.js`, `mods/routing/layout-merge.js`; POSIX `python3`/`node` and Windows PowerShell 5.1 compatible) no longer overwrites `layouts/Magpie.json` whole-file: it stages the new release first, then applies a JSON-level structural merge and atomic replacement, fully preserving third-party mod injections (such as `loupe`'s `sheet.children` block, `loupe-footer-row`/`loupe-trigger` wrappers, and `link_handlers`) along with custom `options`, while static assets (`Magpie.png`/`Magpie.svg`) still overwrite normally; a corrupted old file is first backed up as `.corrupt.<ts>.bak` before a safe rollback.
+
+### Changed
+
+- Tightened the default `backgroundPolling` to `"off"` and backed hidden-state heartbeat `layout()` probing off to 2.5s (bypassing the backoff immediately when switching back to the panel), thoroughly eliminating continuous background long-polling while the panel is hidden.
+
+### Security
+
+- Moved the `.gw-auth-*.curl` temporary auth files out of the live `mods/routing/` directory into `data/routing/`, so periodic writes and wipes no longer trigger the host's mod-directory hot reload, while keeping automatic erasure of legacy `mods/routing/.gw-auth*.curl` files on startup and on per-`gwId` delete or clear-key.
+
 ## [0.17.0] - 2026-12-16
 
 ### Added
