@@ -8063,7 +8063,8 @@ test("StageView retained entity stays synchronized across hover-clear, hidden re
   assert.equal(o.brandStage, "");
   assert.equal(scrollReleased, 1);
   assert.equal(focusReleased, 1);
-  assert.equal(released, 2);
+  // StageView + StageAnimView + RequestsView, each released exactly once.
+  assert.equal(released, 3);
 });
 
 test("short viewports keep passive hover cards strictly disjoint from triggers without scroll wrappers and clamp click menus", async () => {
@@ -8332,7 +8333,8 @@ test("StageView owner timer, remote profile tooltip, tight hover bounds, steady 
   assert.ok(o._stageEntity.set_propsCalls === 1 && entRedraws === beforeUpd);
   o._stageEntity.set_props = () => { throw new Error("released"); };
   o.update({ bare: false }, m.cx);
-  assert.equal(entRedraws, beforeUpd + 1);
+  // A failed prop sync falls back to notifyStage(), which repaints both stage children.
+  assert.equal(entRedraws, beforeUpd + 2);
 
   o.agents = [1, 2, 3, 4].map((i) => ({ id: `codex-${i}`, color: "#5e95d7" }));
   o.accounts = [0, 1, 2, 3, 4].map((i) => ({ key: `acct-${i}`, name: `Acct ${i}`, provider: "openai", model: "gpt-5" }));
@@ -8359,7 +8361,8 @@ test("StageView owner timer, remote profile tooltip, tight hover bounds, steady 
   const entBeforeIcon = entRedraws;
   await o.fetchQuotas(m.cx);
   await o.fetchQuotas(m.cx);
-  assert.equal(entRedraws, entBeforeIcon + 2);
+  // The first fetchQuotas notifies both stage children plus RequestsView: 3.
+  assert.equal(entRedraws, entBeforeIcon + 3);
 
   const unhandled = [], onRej = (e) => unhandled.push(e);
   process.on("unhandledRejection", onRej);
@@ -12575,12 +12578,13 @@ test("account filter clicks retry a failed Routing wake with inline or retained 
   };
   const clickAccount = (o) => {
     const stage = o._stageEntity;
+    const stageAnim = o._stageAnimEntity;
     const requests = o._requestsEntity;
     const notifies = [];
     setParent(o, {
       notify(entity) {
         notifies.push(entity);
-        if (entity === stage || (requests && entity === requests)) return;
+        if (entity === stage || entity === stageAnim || (requests && entity === requests)) return;
         throw new Error("dead parent wake");
       },
     });
@@ -12598,8 +12602,12 @@ test("account filter clicks retry a failed Routing wake with inline or retained 
     try { pill.__node.args.on_click({ stop_propagation() {} }, childCx); }
     finally { o.notifyAll = notifyAll; }
     assert.equal(o.selectedAcct, "codex", "the real StageView click applied the account filter");
-    assert.deepEqual(notifies, requests ? [stage, requests, undefined] : [stage, undefined],
-      "the retained children were notified before the failed parent wake");
+    const expected = [stage];
+    if (stageAnim) expected.push(stageAnim);
+    if (requests) expected.push(requests);
+    expected.push(undefined);
+    assert.deepEqual(notifies, expected,
+      "the retained children (stage, its animation layer, requests) were notified before the failed parent wake");
     assert.equal(childWakes, 0, "the child's own cx never substitutes for the parent wake");
     return calls;
   };
@@ -13455,4 +13463,290 @@ test("stability & CPU fixes: default backgroundPolling=off, stale route frame ca
     Date.now = realNow;
     o.close();
   }
+});
+
+// A retained-child host: mounts StageView/StageAnimView/RequestsView through
+// cx.new and counts which child each notify actually repainted, so a test can
+// tell the animation layer apart from the static one.
+function childEntityHost(m) {
+  const ents = [];
+  const counts = { stage: 0, anim: 0, requests: 0, root: 0 };
+  m.cx.new = (Cls, initProps) => {
+    const view = new Cls(initProps);
+    view.init?.(initProps, m.cx);
+    const ent = { view, name: Cls.name, set_props(p) { view.update?.(p); }, release() { return true; } };
+    ents.push(ent);
+    return ent;
+  };
+  m.cx.notify = (target) => {
+    if (!target || !ents.includes(target)) { counts.root += 1; return; }
+    if (target.name === "StageView") counts.stage += 1;
+    else if (target.name === "StageAnimView") counts.anim += 1;
+    else counts.requests += 1;
+  };
+  return { ents, counts };
+}
+
+// Every fill path a rendered frame painted, in paint order.
+function fillPathsOf(tree) {
+  const out = [];
+  const seen = new Set();
+  const walk = (v) => {
+    if (v == null || typeof v === "string" || typeof v === "number") return;
+    if (Array.isArray(v)) { v.forEach(walk); return; }
+    const n = v.__node;
+    if (!n || seen.has(n)) return;
+    seen.add(n);
+    if (n.paintPath?.__path?.fill) out.push(n.paintPath.__path);
+    n.kids.forEach(walk);
+  };
+  walk(tree);
+  return out;
+}
+
+test("a steady 30 FPS stream frame repaints only the animation layer", async () => {
+  const m = await loadMod({ home: ROOT });
+  const host = childEntityHost(m);
+  const o = m.make({ loaded: true, offline: "", configReady: true, size: { width: 336, height: 200 }, stageStyle: "stream" });
+  assert.ok(o._stageEntity && o._stageAnimEntity, "both stage layers are retained children");
+  assert.equal(host.counts.stage + host.counts.anim, 0, "init() itself repaints nothing");
+  o.agents = [{ id: "codex", color: "#5e95d7" }];
+  o.accounts = [{ key: "openai", name: "OpenAI", provider: "openai", model: "gpt-5" }];
+  o.routes.set(1, { id: 1, agent: "codex", model: "gpt-5", done: false, bytes: 64, estTok: 4, tries: [{ id: "openai", name: "OpenAI", done: false, status: 200 }] });
+  o.recompute();
+  o._rootCx = { notify: (entity) => m.cx.notify(entity) };
+  o.isWindowActive = () => true;
+
+  // 1. Steady state: a live route, no shake offset, no pill dim transition and
+  //    no route change — the 33ms frame repaints the animation layer alone.
+  o.lastSecTick = Date.now();
+  const before = { ...host.counts };
+  o._stepFrame(m.cx);
+  assert.equal(host.counts.anim, before.anim + 1, "the animation layer repaints the frame");
+  assert.equal(host.counts.stage, before.stage, "the static layer (pills, icons, port dots) is not rebuilt");
+
+  // 2. A shake moves a pill, so the static layer must repaint too.
+  o.shakes.set("openai", Date.now());
+  o.lastSecTick = Date.now();
+  const beforeShake = { ...host.counts };
+  o._stepFrame(m.cx);
+  assert.equal(host.counts.stage, beforeShake.stage + 1, "a shake repaints the static layer");
+  assert.equal(host.counts.anim, beforeShake.anim + 1, "and the animation layer with it");
+  o.shakes.clear();
+
+  // 3. A pill idlePillOpacity transition lives in the static layer.
+  Object.assign(o._stageDim, { from: 1, to: 0.48, at: Date.now() });
+  o.lastSecTick = Date.now();
+  const beforeDim = { ...host.counts };
+  o._stepFrame(m.cx);
+  assert.equal(host.counts.stage, beforeDim.stage + 1, "a pill dim transition repaints the static layer");
+  Object.assign(o._stageDim, { from: 0.48, to: 0.48, at: 0 });
+
+  // 4. Hover and route changes are topology/focus notifications: both layers
+  //    move together so no stale filament is left over the new pills.
+  o.hoveredAgent = "codex";
+  const beforeHover = { ...host.counts };
+  o.notifyAll(m.cx);
+  assert.equal(host.counts.stage, beforeHover.stage + 1, "a hover repaints the static layer");
+  assert.equal(host.counts.anim, beforeHover.anim + 1, "and keeps the animation layer in lockstep");
+  o.hoveredAgent = null;
+  o.routes.set(2, { id: 2, agent: "codex", model: "gpt-5", done: true, status: 200, tries: [{ id: "openai", name: "OpenAI", done: true, status: 200 }] });
+  o.recompute();
+  const beforeRoute = { ...host.counts };
+  o.notifyAll(m.cx);
+  assert.equal(host.counts.stage, beforeRoute.stage + 1, "a route change repaints the static layer");
+  assert.equal(host.counts.anim, beforeRoute.anim + 1, "and the animation layer");
+
+  // 5. The two layers really split the drawing: filaments below, pills above.
+  const animTree = o._stageAnimEntity.view.render(m.cx);
+  const stageTree = o._stageEntity.view.render(m.cx);
+  assert.notEqual(find(animTree, "wire-glow-codex-openai"), null, "the live wire's track is drawn by the animation layer");
+  assert.equal(find(animTree, "agent-pill-codex"), null, "the animation layer draws no pills");
+  assert.equal(find(animTree, "port-live-s:openai"), null, "nor any port dots");
+  assert.notEqual(find(stageTree, "agent-pill-codex"), null, "the static layer draws the pills");
+  assert.notEqual(find(stageTree, "port-live-s:openai"), null, "and the port dots");
+  assert.equal(find(stageTree, "wire-glow-codex-openai"), null, "the moving wire is not drawn twice");
+  o.close();
+});
+
+test("tapered filaments build one closed add_polygon fill and keep their guards", async () => {
+  const m = await loadMod({ home: ROOT });
+  const o = m.make({ loaded: true, offline: "", size: { width: 336, height: 200 } });
+  const poly = o.flat([[10, 20, 110, 20]]);
+  assert.ok(poly && poly.L === 100, "a straight 100px polyline");
+
+  // Guards: sub-2px ribbons and any non-finite input draw nothing.
+  assert.equal(o.taperedRibbonPath(poly, 30, 31.9, 1.2, 1.8, 10), null, "a ribbon shorter than 2px is skipped");
+  assert.equal(o.taperedRibbonPath(null, 0, 40, 1.2, 1.8, 10), null, "no polyline, no ribbon");
+  assert.equal(o.taperedRibbonPath(poly, NaN, 40, 1.2, 1.8, 10), null, "a non-finite tail is rejected");
+  assert.equal(o.taperedRibbonPath(poly, 0, Infinity, 1.2, 1.8, 10), null, "a non-finite head is rejected");
+  assert.equal(o.taperedRibbonPath(poly, 0, 40, 0, 1.8, 10), null, "a zero half-width is rejected");
+  assert.equal(o.taperedRibbonPath({ xs: [0, NaN], ys: [20, 20], len: [0, 100], L: 100 }, 0, 40, 1.2, 1.8, 10), null,
+    "a polyline that answers non-finite points is rejected");
+
+  const path = o.taperedRibbonPath(poly, 10, 50, 1.2, 1.8, 10);
+  const rec = path.__path;
+  assert.equal(rec.fill, true, "the filament is a fill, not a stroke");
+  assert.equal(rec.ops.length, 1, "one add_polygon call replaces the whole move_to/line_to/close fan");
+  const [op, closed, pts] = rec.ops[0];
+  assert.equal(op, "add_polygon");
+  assert.equal(closed, true, "the polygon is closed");
+  assert.equal(pts.length, 23, "11 left samples + 2 nose points + 10 right samples = 23 vertices");
+  assert.ok(pts.every((p) => Array.isArray(p) && p.length === 2
+    && Number.isFinite(p[0]) && Number.isFinite(p[1])),
+  "every vertex is a finite [x, y] tuple, matching the host add_polygon signature");
+  assert.deepEqual(pts[0], [20, 20], "the tail tip starts at the requested distance with zero half-width");
+  assert.notDeepEqual(pts[pts.length - 1], pts[0],
+    "the last vertex never repeats the first: no zero-length closing edge");
+  const halfW = Math.max(...pts.map((p) => Math.abs(p[1] - 20)));
+  assert.ok(halfW > 1.1 && halfW <= 1.2 + 1e-9, `the head half-width stays within maxHalfW (${halfW})`);
+  assert.ok(pts[11][0] > 60 && pts[12][0] > 60, "the rounded nose reaches past the head point");
+
+  // A real stream frame paints every filament through the same path.
+  const m2 = await loadMod({ home: ROOT });
+  const o2 = m2.make({ loaded: true, offline: "", configReady: true, size: { width: 336, height: 200 }, stageStyle: "stream" });
+  o2.agents = [{ id: "codex", color: "#5e95d7" }];
+  o2.accounts = [{ key: "openai", name: "OpenAI", provider: "openai", model: "gpt-5" }];
+  o2.routes.set(1, { id: 1, agent: "codex", model: "gpt-5", done: false, bytes: 64, estTok: 4, tries: [{ id: "openai", name: "OpenAI", done: false, status: 200 }] });
+  o2.recompute();
+  const fills = fillPathsOf(o2.render(m2.cx));
+  assert.ok(fills.length >= 1, "a live stream wire paints at least one filament");
+  for (const f of fills) {
+    assert.equal(f.ops.length, 1, "each filament is a single path build");
+    assert.equal(f.ops[0][0], "add_polygon", "the frame takes the add_polygon branch");
+    assert.equal(f.ops[0][1], true, "closed");
+  }
+  o2.close();
+});
+
+test("StageAnimView degrades through its own error boundary and releases exactly once", async () => {
+  const m = await loadMod({
+    home: ROOT,
+    layout: () => ({ id: "root", children: [{ id: "routing", hidden: false, content: { mod: "routing" } }] }),
+    window: () => ({ platform: "linux", visible: true }),
+  });
+  const host = childEntityHost(m);
+  const afterOwners = [];
+  const retryFns = [];
+  const origAfter = m.cx.timer.after;
+  m.cx.timer.after = (ms, fn, opts) => { retryFns.push(fn); afterOwners.push(opts?.owner); return origAfter(ms, fn, opts); };
+  const o = m.make({ loaded: true, offline: "", configReady: true, size: { width: 336, height: 200 }, stageStyle: "stream" });
+  const anim = o._stageAnimEntity;
+  let releases = 0;
+  anim.release = () => { releases += 1; return true; };
+  o.agents = [{ id: "codex", color: "#5e95d7" }];
+  o.accounts = [{ key: "openai", name: "OpenAI", provider: "openai", model: "gpt-5" }];
+  o.routes.set(1, { id: 1, agent: "codex", model: "gpt-5", done: false, bytes: 64, tries: [{ id: "openai", name: "OpenAI", done: false, status: 200 }] });
+  o.recompute();
+
+  // 1. A throwing animation layer draws nothing, records its own error, and
+  //    arms one owner-bound retry instead of taking the stage down.
+  const origAnim = o.renderStageAnimChildren.bind(o);
+  o.renderStageAnimChildren = () => { throw new Error("anim boom"); };
+  const errTree = anim.view.render(m.cx);
+  assert.equal(errTree.__node.kids.length, 0, "a failed animation layer draws nothing");
+  assert.ok(o._stageAnimRenderError, "the animation error is recorded");
+  assert.equal(afterOwners.at(-1), o, "the retry timer is bound to root Routing");
+  afterOwners.length = 0;
+  assert.doesNotThrow(() => anim.view.render(m.cx));
+  assert.deepEqual(afterOwners, [], "a repeated failure does not re-arm the retry");
+
+  // The armed retry really repaints the animation layer: running the captured
+  // retryRender wakes StageAnimView through notifyStageAnim — a root-only
+  // notify would leave the failed child frozen forever.
+  const animBeforeRetry = host.counts.anim;
+  retryFns.at(-1)(m.cx);
+  assert.equal(host.counts.anim, animBeforeRetry + 1, "the armed retry repaints the animation layer");
+  assert.equal(releases, 0, "a repaintable layer is not released by its retry");
+
+  o.renderStageAnimChildren = origAnim;
+  assert.notEqual(find(anim.view.render(m.cx), "wire-glow-codex-openai"), null, "the recovered layer draws its wires again");
+  assert.equal(o._stageAnimRenderError, null, "a healthy render clears the recorded error");
+
+  // 2. Releasing the animation child leaves StageView painting both layers.
+  o.releaseStageAnimEntity();
+  assert.equal(o._stageAnimEntity, null, "the animation entity reference is cleared");
+  assert.equal(o._stageAnimRenderError, null, "a stale animation error is cleared");
+  assert.equal(releases, 1, "the animation entity is released exactly once");
+  assert.equal(o._stageInlinePending, true, "the inline fallback waits for a repaint");
+  const merged = o._stageEntity.view.render(m.cx);
+  assert.notEqual(find(merged, "agent-pill-codex"), null, "StageView still draws the pills");
+  assert.notEqual(find(merged, "wire-glow-codex-openai"), null, "and paints the animation layer itself");
+  o.releaseStageAnimEntity();
+  assert.equal(releases, 1, "a second release is a no-op");
+  const probe = new anim.view.constructor({ hostId: o._hostId, bare: false });
+  probe.init?.({ hostId: o._hostId, bare: false }, m.cx);
+  assert.equal(probe.render(m.cx).__node.kids.length, 0, "the released host mapping is gone");
+
+  // 2b. The same retry fired after the layer is gone takes the release
+  // fallback: notifyStageAnim fails, so it wakes StageView instead of
+  // spinning on a dead child.
+  const stageBeforeFallback = host.counts.stage;
+  retryFns.at(-1)(m.cx);
+  assert.equal(host.counts.stage, stageBeforeFallback + 1, "the fallback wakes StageView when the layer cannot repaint");
+  assert.equal(releases, 1, "the fallback never releases the dropped layer twice");
+
+  // 3. close() releases what is left exactly once each.
+  let stageReleases = 0;
+  o._stageEntity.release = () => { stageReleases += 1; return true; };
+  o.close();
+  assert.equal(stageReleases, 1, "close() releases StageView");
+  assert.equal(releases, 1, "close() never releases the dropped animation child twice");
+});
+
+test("the derived stage topology cache misses on every topology, focus, style and shake change", async () => {
+  const themeObj = { surface: "#ffffff", canvas: "#f8fafc", foreground: "#111827" };
+  const m = await loadMod({ home: ROOT, theme: themeObj });
+  const o = m.make({ loaded: true, offline: "", configReady: true, size: { width: 336, height: 200 }, stageStyle: "stream" });
+  o.agents = [{ id: "codex", color: "#5e95d7" }];
+  o.accounts = [{ key: "openai", name: "OpenAI", provider: "openai", model: "gpt-5" }];
+  o.routes.set(1, { id: 1, agent: "codex", model: "gpt-5", done: false, bytes: 64, tries: [{ id: "openai", name: "OpenAI", done: false, status: 200 }] });
+  o.recompute();
+
+  // A steady frame reuses the very same derived object, wire list and live sets.
+  let prev = o.stageDerived();
+  assert.equal(o.stageDerived(), prev, "an unchanged stage hits the cache");
+  assert.equal(o.stageRenderState().liveSeats, prev.liveSeats, "the pills read the cached live seats");
+  assert.equal(o.stageRenderState().liveAgents, prev.liveAgents, "and the cached live agents");
+  assert.equal(o.stageDerived().wires, prev.wires, "the ordered wire list is reused, not rescanned");
+  const now = Date.now();
+  const frame = o.stageWiresForRender(now, "", "");
+  assert.equal(o.stageWiresForRender(now, "", "").moving, frame.moving, "one render pass shares one wire list");
+  assert.equal(frame.moving.length, 1, "only the moving wire is animated");
+
+  /** @param {string} label @param {() => void} mutate */
+  const miss = (label, mutate) => {
+    mutate();
+    const next = o.stageDerived();
+    assert.notEqual(next, prev, label);
+    prev = next;
+    return next;
+  };
+  let d = miss("hovering an agent invalidates the cache", () => { o.hoveredAgent = "codex"; });
+  assert.equal(d.focusAgent, "codex");
+  assert.equal(d.hovering, true);
+  d = miss("clearing the hover invalidates the cache", () => { o.hoveredAgent = null; });
+  assert.equal(d.hovering, false);
+  d = miss("selecting an account invalidates the cache", () => { o.selectedAcct = "openai"; });
+  assert.equal(d.focusAcct, "openai");
+  // A focused history wire is cached for the static layer, never animated.
+  o.routes.set(2, { id: 2, agent: "codex", model: "gpt-5", done: true, status: 200, tries: [{ id: "openai", name: "OpenAI", done: true, status: 200 }] });
+  d = miss("a new route invalidates the cache", () => {});
+  assert.ok(d.wires.length >= 1, "the focused history wire is on the stage");
+  assert.equal(d.activeWires.length, 1, "only the live wire is animatable");
+  d = miss("selecting an agent invalidates the cache", () => { o.selectedAcct = null; o.selectedAgent = "codex"; });
+  assert.equal(d.focusAgent, "codex");
+  d = miss("a style switch invalidates the cache", () => { o.selectedAgent = null; o.stageStyle = "magpie"; });
+  assert.equal(d.hovering, false);
+  d = miss("a shake invalidates the cache", () => { o.shakes.set("openai", Date.now()); });
+  d = miss("an expiring shake invalidates the cache", () => { o.shakes.clear(); });
+  d = miss("a recompute invalidates the cache", () => { o.recompute(); });
+  d = miss("a theme flip invalidates the cache", () => {
+    themeObj.surface = "#111827"; themeObj.canvas = "#1f2937"; themeObj.foreground = "#f9fafb";
+  });
+  assert.equal(d.isLight, false, "the derived cache follows the dark theme");
+  // The dark hue is the theme-aware companion, not the light one.
+  const lightHue = o.stageDerived(true).liveSeats.get("openai");
+  assert.notEqual(d.liveSeats.get("openai"), lightHue, "the live seat hue is rebuilt for the new theme");
+  o.close();
 });

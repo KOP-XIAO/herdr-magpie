@@ -635,6 +635,7 @@ export const gatewayMethods = {
       const errText = redactDiagnosticText(rawErr);
       this.offline = `demo.json: ${errText.slice(0, 160)}`;
       this._stageRenderError = null;
+      this._stageAnimRenderError = null;
       this._requestsRenderError = null;
       try { cx?.notify?.(); } catch (_) {}
       return;
@@ -726,6 +727,7 @@ export const gatewayMethods = {
     this.offline = "";
     this.startGatewayError = null;
     this._stageRenderError = null;
+    this._stageAnimRenderError = null;
     this._requestsRenderError = null;
     this.notifyAll(cx);
   },
@@ -813,6 +815,7 @@ export const gatewayMethods = {
     this._offlineFault = null;
     this.offline = "Connecting to Magpie…";
     this._stageRenderError = null;
+    this._stageAnimRenderError = null;
     this._requestsRenderError = null;
     this.startGatewayError = null;
     this.providerIcons = new VersionedIconMap(this.localProviderIcons);
@@ -1039,6 +1042,7 @@ export const gatewayMethods = {
       || toStart.length > 0;
     if (reconnected || snapshotMoved) {
       this._stageRenderError = null;
+      this._stageAnimRenderError = null;
       this._requestsRenderError = null;
     }
     // A keepalive snapshot that moved nothing leaves the panel as drawn: the 1Hz
@@ -1238,6 +1242,7 @@ export const gatewayMethods = {
       || this.flights.size !== flightsBefore || toStart.length > 0;
     if (reconnected || snapshotMoved) {
       this._stageRenderError = null;
+      this._stageAnimRenderError = null;
       this._requestsRenderError = null;
     }
     if (panelVisible) {
@@ -1399,6 +1404,7 @@ export const gatewayMethods = {
             this.resetStageTransitions();
             this.offline = "Invalid gateway configuration";
             this._stageRenderError = null;
+            this._stageAnimRenderError = null;
             this._requestsRenderError = null;
             this.loaded = false;
             if (this.agentMenu) {
@@ -1509,6 +1515,7 @@ export const gatewayMethods = {
             this._concurrency = null;
             this._concurrencyAt = 0;
             this._stageRenderError = null;
+            this._stageAnimRenderError = null;
             this._requestsRenderError = null;
             this.loaded = false;
             if (this.agentMenu) {
@@ -1787,6 +1794,7 @@ export const gatewayMethods = {
         await this.loadDemo(cx3);
         if (this._closed) return;
         this._stageRenderError = null;
+        this._stageAnimRenderError = null;
         this._requestsRenderError = null;
         this.notifyAll(cx3);
       });
@@ -1798,6 +1806,7 @@ export const gatewayMethods = {
         const res = await this.retryGateway(cx3);
         if (this._closed) return;
         this._stageRenderError = null;
+        this._stageAnimRenderError = null;
         this._requestsRenderError = null;
         this.notifyAll(cx3);
         return res;
@@ -1809,6 +1818,7 @@ export const gatewayMethods = {
       await Promise.allSettled([this.refreshAll(cx3), this.fetchQuotas(cx3)]);
       if (this._closed) return;
       this._stageRenderError = null;
+      this._stageAnimRenderError = null;
       this._requestsRenderError = null;
       this.notifyAll(cx3);
     });
@@ -2547,6 +2557,7 @@ export const gatewayMethods = {
     this.resetStageTransitions();
     this.offline = "Connecting to Magpie…";
     this._stageRenderError = null;
+    this._stageAnimRenderError = null;
     this._requestsRenderError = null;
     if (!this._closed) {
       try { cx?.notify?.(); } catch (_) {}
