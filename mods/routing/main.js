@@ -2467,6 +2467,7 @@ export default class Routing extends View {
     this.resetBrandZone();
     this._derived = null;
     this._geoCache = null;
+    this._wireGeoCache = null;
     this._quotaModelCache = null;
     this._rowModelCache = new WeakMap();
     this._agentIdxCache = null;

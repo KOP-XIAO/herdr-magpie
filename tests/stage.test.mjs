@@ -11584,9 +11584,12 @@ test("DeepSeek Harness (dsh) and backfilled Magpie agent/provider icons resolve 
   // 1b. Reverse walk: every asset on disk is registered. A .png basename must be
   // in PNG_ICONS; a .svg basename must be in MONO_SVGS or be the colour source
   // draft of a same-named PNG (kept for iconNamed()), or be one of the panel's
-  // UI glyphs (bell/eye/chevron/sync/refresh/magpie-l), which are chrome, not
-  // provider icons and are never in either registry.
+  // UI glyphs (bell/eye/chevron/sync/refresh/magpie-l/the flier wingbeat frames),
+  // which are chrome, not provider icons and are never in either registry.
   const UI_GLYPH_SVGS = new Set(["bell", "bell-off", "chevron-down", "eye", "eye-off", "magpie-l", "refresh", "server", "sync", "update"]);
+  for (const side of ["r", "l"]) {
+    for (let frame = 0; frame < 4; frame++) UI_GLYPH_SVGS.add(`flier-${side}-${frame}`);
+  }
   for (const file of fs.readdirSync(iconDir)) {
     if (file.endsWith(".png")) {
       assert.ok(u.PNG_ICONS.has(file.slice(0, -4)), `unregistered PNG on disk: ${file}`);
@@ -13749,4 +13752,334 @@ test("the derived stage topology cache misses on every topology, focus, style an
   const lightHue = o.stageDerived(true).liveSeats.get("openai");
   assert.notEqual(d.liveSeats.get("openai"), lightHue, "the live seat hue is rebuilt for the new theme");
   o.close();
+});
+
+// ---------------------------------------------------------------------------
+// Magpie flier regressions: the four wingbeat frames ride the 420ms flap
+// clock and the 2400ms shuttle, the sky caps birds at MAGPIE_ALOFT_MAX (8,
+// upstream hive's ALOFT), the whole animation pass is free of .opacity()
+// layers (alpha rides in the rgba colours), a negative or rolled-back clock
+// never feeds NaN into the flight math, and the per-wire geometry bundle
+// serves hot frames from cache while resize/topology rebuild it exactly.
+// ---------------------------------------------------------------------------
+
+// The animation-layer ctx for a stage, exactly the shape StageAnimView.render()
+// hands renderStageAnimChildren().
+function magpieAnimCtx(o, animNow) {
+  return {
+    t: { foreground: "#e6e6e6" },
+    pal: { err: "#e26a6a", light: false },
+    g: o.geometry(),
+    ...o.stageRenderState(),
+    animNow,
+    now: animNow,
+  };
+}
+
+// One walk over every recorder node in a tree, each visited once.
+function eachNode(tree, visit) {
+  const seen = new Set();
+  const walk = (v) => {
+    if (v == null) return;
+    if (Array.isArray(v)) { v.forEach(walk); return; }
+    const n = v.__node;
+    if (!n || seen.has(n)) return;
+    seen.add(n);
+    visit(v, n);
+    n.kids.forEach(walk);
+  };
+  walk(tree);
+}
+
+// Every flier SVG the tree drew, as { node, path }.
+function flierNodes(tree) {
+  const out = [];
+  eachNode(tree, (v, n) => {
+    for (const k of n.kids) {
+      if (typeof k === "string" && k.startsWith("mods/routing/icons/flier-")) out.push({ node: v, path: k });
+    }
+  });
+  return out;
+}
+
+// How many .opacity() calls the tree made — the magpie animation pass must be
+// zero: every alpha rides in a painted rgba colour instead.
+function opacityCallCount(tree) {
+  let count = 0;
+  eachNode(tree, (_v, n) => { if (n.methods.has("opacity")) count++; });
+  return count;
+}
+
+// The shuttle dots by their drawn size: the 7px halo and the 3.5px core.
+function dotCounts(tree) {
+  let halo = 0, core = 0;
+  eachNode(tree, (_v, n) => {
+    if (n.args?.size === 7 && n.args?.rounded === 3.5) halo++;
+    if (n.args?.size === 3.5 && n.args?.rounded === 1.75) core++;
+  });
+  return { halo, core };
+}
+
+// The paint_path colour an id'd wire node painted.
+function wirePaintColor(tree, id) {
+  const el = find(tree, id);
+  assert.notEqual(el, null, `${id} is drawn`);
+  const paint = el.__node.kids.find((k) => k.__node?.paintColor);
+  assert.notEqual(paint, undefined, `${id} paints a path`);
+  return paint.__node.paintColor;
+}
+
+test("magpie mode flies the four flier frames on the 420ms wingbeat, turns at the 2400ms shuttle half, pins the beak to the dot, and stacks no .opacity() layer", async () => {
+  const m = await loadMod();
+  const o = m.make({ loaded: true, offline: "", size: { width: 500, height: 600 } });
+  o.stageStyle = "magpie";
+  o.agents = [{ id: "claude", color: "#d97757" }];
+  o.accounts = [{ key: "anthropic", name: "Anthropic", model: "claude-sonnet-4" }];
+  o.routes.set(1, {
+    id: 1, agent: "claude", model: "m", done: false,
+    tries: [{ id: "anthropic", name: "Anthropic", done: false }],
+  });
+  o.recompute();
+
+  const frameAt = (animNow) => {
+    const tree = o.renderStageAnimChildren(magpieAnimCtx(o, animNow));
+    return { tree, fliers: flierNodes(tree) };
+  };
+
+  // The 420ms wingbeat walks frames 0..3 rightward: the quarter-cycle points
+  // plus 106/211ms, which pin the period near 420 (a 400/430/480ms period
+  // lands a different frame there), each past the fade-in gate.
+  assert.equal(frameAt(60).fliers[0]?.path, "mods/routing/icons/flier-r-0.svg");
+  assert.equal(frameAt(106).fliers[0]?.path, "mods/routing/icons/flier-r-1.svg");
+  assert.equal(frameAt(165).fliers[0]?.path, "mods/routing/icons/flier-r-1.svg");
+  assert.equal(frameAt(211).fliers[0]?.path, "mods/routing/icons/flier-r-2.svg");
+  assert.equal(frameAt(270).fliers[0]?.path, "mods/routing/icons/flier-r-2.svg");
+  assert.equal(frameAt(375).fliers[0]?.path, "mods/routing/icons/flier-r-3.svg");
+
+  // The 2400ms shuttle turns left past its half: 1100ms still flies right
+  // (frame 2, past the fade-out gate), the turn instant itself (1200ms,
+  // p = easeIO(0) = 0) draws nothing rather than snapping a bird in, and
+  // 1250/1300ms fly left on frames 3 and 0.
+  assert.equal(frameAt(1100).fliers[0]?.path, "mods/routing/icons/flier-r-2.svg");
+  assert.equal(frameAt(1200).fliers.length, 0, "the turn instant fades the bird in, never snaps");
+  assert.equal(frameAt(1250).fliers[0]?.path, "mods/routing/icons/flier-l-3.svg");
+  const left = frameAt(1300);
+  assert.equal(left.fliers[0]?.path, "mods/routing/icons/flier-l-0.svg");
+
+  // The beak tip pins to the request dot: the 40x30 viewBox drawn at 22 x 16.5
+  // puts the right-facing anchor (38.5, 16.5) at (21.175, 9.075) and the
+  // left-facing one (1.5, 16.5) at (0.825, 9.075) inside the box.
+  const BEAK_X_R = 38.5 / 40 * 22, BEAK_X_L = 1.5 / 40 * 22, BEAK_Y = 16.5 / 30 * 16.5;
+  const beakCheck = (animNow, beakX) => {
+    const { tree, fliers } = frameAt(animNow);
+    assert.equal(fliers.length, 1);
+    const args = fliers[0].node.__node.args;
+    assert.equal(args.w, 22, "the flier is drawn 22 wide");
+    assert.equal(args.h, 16.5, "the flier is drawn 16.5 tall — the 40:30 ratio");
+    const dots = [];
+    eachNode(tree, (_v, n) => { if (n.args?.size === 7 && n.args?.rounded === 3.5) dots.push(n.args); });
+    assert.equal(dots.length, 1, "the wire's halo dot is drawn");
+    const bob = Math.sin(animNow / 115 + 0 * 2.1) * 1.1;
+    assert.ok(Math.abs(args.left + beakX - (dots[0].left + 3.5)) < 1e-9,
+      `animNow=${animNow}: the beak tip pins to the dot's centre x`);
+    assert.ok(Math.abs(args.top + BEAK_Y - (dots[0].top + 3.5 + bob)) < 1e-9,
+      `animNow=${animNow}: the beak tip pins to the dot's centre y plus the bob`);
+  };
+  beakCheck(300, BEAK_X_R);   // rightward, op = 1
+  beakCheck(1300, BEAK_X_L);  // leftward
+
+  // Zero .opacity() in the whole pass; every alpha rides in an rgba colour.
+  const tree = frameAt(300).tree;
+  assert.equal(opacityCallCount(tree), 0, "the magpie animation pass stacks no .opacity() layer");
+  const glowColor = wirePaintColor(tree, "wire-glow-claude-anthropic");
+  const coreColor = wirePaintColor(tree, "wire-core-claude-anthropic");
+  assert.equal(parseInt(glowColor.slice(7, 9), 16), Math.round(0.14 * 255), "the glow bakes 0.14 into the painted colour");
+  assert.equal(parseInt(coreColor.slice(7, 9), 16), Math.round(0.78 * 255), "the core bakes 0.78 into the painted colour");
+  const flier = flierNodes(tree)[0];
+  const haloBg = [], coreBg = [];
+  eachNode(tree, (_v, n) => {
+    if (n.args?.size === 7 && n.args?.rounded === 3.5) haloBg.push(n.args.bg);
+    if (n.args?.size === 3.5 && n.args?.rounded === 1.75) coreBg.push(n.args.bg);
+  });
+  assert.equal(haloBg.length, 1);
+  assert.equal(coreBg.length, 1);
+  assert.equal(haloBg[0].slice(0, 7), glowColor.slice(0, 7), "the halo dot shares the wire hue");
+  assert.equal(parseInt(haloBg[0].slice(7, 9), 16), Math.round(0.28 * 255), "the halo bakes 0.28 (op = 1)");
+  assert.equal(parseInt(coreBg[0].slice(7, 9), 16), Math.round(0.95 * 255), "the core bakes 0.95 (op = 1)");
+  const flierTint = flier.node.__node.args.text_color;
+  assert.equal(typeof flierTint, "string");
+  assert.equal(flierTint.length, 9, "the flier tints through an rgba text_color");
+  assert.equal(parseInt(flierTint.slice(7, 9), 16), Math.round(0.92 * 255), "the flier bakes 0.92 (op = 1)");
+});
+
+test("ten magpie wires fly ten dots but at most MAGPIE_ALOFT_MAX = 8 birds", async () => {
+  const m = await loadMod();
+  const o = m.make({ loaded: true, offline: "", size: { width: 500, height: 600 } });
+  o.stageStyle = "magpie";
+  const agents = ["claude", "codex", "pi", "pig"];
+  const seats = ["anthropic", "openai", "anyrouter"];
+  o.agents = agents.map((id) => ({ id, color: "#d97757" }));
+  o.accounts = seats.map((key) => ({ key, name: key, model: "m" }));
+  const pairs = [];
+  for (const a of agents) for (const k of seats) if (pairs.length < 10) pairs.push([a, k]);
+  assert.equal(pairs.length, 10);
+  pairs.forEach(([a, k], i) => o.routes.set(i + 1, {
+    id: i + 1, agent: a, model: "m", done: false,
+    tries: [{ id: k, name: k, done: false }],
+  }));
+  o.recompute();
+  assert.equal(o.agents.length, 4, "four agents on the stage");
+  assert.equal(o.accounts.length, 3, "three seats on the stage");
+
+  // animNow=600 puts every wire mid-travel (shuttle x in [0.35, 0.5], op = 1),
+  // so all ten dots draw at full opacity and the cap is the only limiter.
+  const tree = o.renderStageAnimChildren(magpieAnimCtx(o, 600));
+  assert.equal(flierNodes(tree).length, 8, "the sky carries at most MAGPIE_ALOFT_MAX birds");
+  const dots = dotCounts(tree);
+  assert.equal(dots.halo, 10, "every active wire keeps its halo dot");
+  assert.equal(dots.core, 10, "every active wire keeps its core dot");
+  assert.equal(opacityCallCount(tree), 0, "the crowded sky still stacks no .opacity() layer");
+});
+
+test("a negative or rolled-back magpie clock renders finite flight geometry, never NaN", async () => {
+  const m = await loadMod();
+  const o = m.make({ loaded: true, offline: "", size: { width: 500, height: 600 } });
+  o.stageStyle = "magpie";
+  o.agents = [{ id: "claude", color: "#d97757" }];
+  o.accounts = [{ key: "anthropic", name: "Anthropic", model: "m" }];
+  o.routes.set(1, {
+    id: 1, agent: "claude", model: "m", done: false,
+    tries: [{ id: "anthropic", name: "Anthropic", done: false }],
+  });
+  o.recompute();
+
+  const sweep = (tree, label) => {
+    eachNode(tree, (_v, n) => {
+      for (const [k, val] of Object.entries(n.args)) {
+        if (typeof val === "number") assert.ok(Number.isFinite(val), `${label}: ${k} is finite (${val})`);
+        if (typeof val === "string") assert.ok(!val.includes("NaN"), `${label}: ${k} carries no NaN`);
+      }
+    });
+  };
+
+  // A wall clock far behind zero: the non-negative modulo keeps both phases in
+  // [0, 1) — u = 2200/2400 leftward on flap frame 0 — and the bird still flies.
+  // A single-% implementation would land frame -4 or the wrong side here.
+  const cold = o.renderStageAnimChildren(magpieAnimCtx(o, -5000));
+  sweep(cold, "negative clock");
+  assert.equal(flierNodes(cold)[0]?.path, "mods/routing/icons/flier-l-0.svg",
+    "the negative clock flies the leftward frame the non-negative modulo picks");
+
+  // A rollback mid-flight: the frame after the jump back is finite and draws
+  // the frame a positive clock would (u = 500/2400 rightward, flap frame 0).
+  o.renderStageAnimChildren(magpieAnimCtx(o, 10000));
+  const back = o.renderStageAnimChildren(magpieAnimCtx(o, 500));
+  sweep(back, "rolled-back clock");
+  assert.equal(flierNodes(back)[0]?.path, "mods/routing/icons/flier-r-0.svg",
+    "the rolled-back clock flies the same frame a forward clock would");
+});
+
+test("the magpie wire geometry bundle serves hot frames from cache and rebuilds on resize or topology change", async () => {
+  const m = await loadMod();
+  const o = m.make({ loaded: true, offline: "", size: { width: 500, height: 600 } });
+  o.stageStyle = "magpie";
+  o.agents = [{ id: "claude", color: "#d97757" }];
+  o.accounts = [{ key: "anthropic", name: "Anthropic", model: "m" }];
+  o.routes.set(1, {
+    id: 1, agent: "claude", model: "m", done: false,
+    tries: [{ id: "anthropic", name: "Anthropic", done: false }],
+  });
+  o.recompute();
+
+  let curveCalls = 0;
+  const origCurve = o.curveBetween.bind(o);
+  o.curveBetween = (...a) => { curveCalls++; return origCurve(...a); };
+
+  const cachedPathOf = (tree, id) => {
+    const el = find(tree, id);
+    assert.notEqual(el, null, `${id} is drawn`);
+    const paint = el.__node.kids.find((k) => k.__node?.paintPath);
+    assert.notEqual(paint, undefined, `${id} paints a path`);
+    return paint.__node.paintPath;
+  };
+
+  // Cold frame: the one wire's curve is resolved once and bundled.
+  const tree1 = o.renderStageAnimChildren(magpieAnimCtx(o, 5000));
+  assert.equal(curveCalls, 1, "the cold frame resolves the wire's curve once");
+  assert.equal(o._wireGeoCache.rows.size, 1, "one bundled row per active wire");
+
+  // Hot frame at the same geometry and membership: not one curve is rebuilt,
+  // and the frame paints the very same cached path objects.
+  const tree2 = o.renderStageAnimChildren(magpieAnimCtx(o, 5000));
+  assert.equal(curveCalls, 1, "the hot frame resolves zero curves: the bundle serves it");
+  assert.equal(cachedPathOf(tree2, "wire-glow-claude-anthropic"), cachedPathOf(tree1, "wire-glow-claude-anthropic"),
+    "the hot frame paints the cached glow path object");
+  assert.equal(cachedPathOf(tree2, "wire-core-claude-anthropic"), cachedPathOf(tree1, "wire-core-claude-anthropic"),
+    "the hot frame paints the cached core path object");
+
+  // Resize: the geometry signature moves, the bundle rebuilds.
+  o.size = { width: 640, height: 600 };
+  o.renderStageAnimChildren(magpieAnimCtx(o, 5000));
+  assert.equal(curveCalls, 2, "the resized frame rebuilds the wire's curve");
+  assert.equal(o._wireGeoCache.rows.size, 1, "the resized bundle holds the same single wire");
+
+  // Topology: a second live wire joins, membership changes, both rows rebuild.
+  o.routes.set(2, {
+    id: 2, agent: "codex", model: "m", done: false,
+    tries: [{ id: "openai", name: "OpenAI", done: false }],
+  });
+  o.recompute();
+  const tree4 = o.renderStageAnimChildren(magpieAnimCtx(o, 5000));
+  assert.equal(curveCalls, 4, "the topology change rebuilds every wire's curve");
+  assert.equal(o._wireGeoCache.rows.size, 2, "the rebuilt bundle holds both wires");
+  assert.notEqual(find(tree4, "wire-core-claude-anthropic"), null, "the original wire still draws");
+  assert.notEqual(find(tree4, "wire-core-codex-openai"), null, "the new wire draws");
+
+  // Static-row index drift: done-route rows sit ahead of the live wire's rows.
+  // Dropping the static route and re-adding an equivalent done route under the
+  // live agent keeps W/H/agentW/ax/sx and the moving wire set identical, yet
+  // the live wire's agentIndex/acctIndex shift to row 0 — the bundle must be
+  // rebuilt, never served from the stale rows.
+  o.routes.clear();
+  o.routes.set(1, { id: 1, agent: "g1", model: "m", done: true, tries: [{ id: "k0", name: "K0", done: true }] });
+  o.routes.set(2, { id: 2, agent: "a2", model: "m", done: false, tries: [{ id: "k1", name: "K1", done: false }] });
+  o.recompute();
+  const driftBase = curveCalls;
+  o.renderStageAnimChildren(magpieAnimCtx(o, 5000));
+  assert.equal(curveCalls, driftBase + 1, "the cold drift frame resolves the wire's curve once");
+  const bundleD1 = o._wireGeoCache;
+  const rowD1 = bundleD1.rows.get("a2\u0000k1");
+  assert.notEqual(rowD1, undefined, "the drift frame bundles the live wire");
+  assert.equal(rowD1.c.y0, o.geometry().agent(1).cy, "before the drift the wire starts on agent row 1");
+  assert.equal(rowD1.c.y3, o.geometry().acct(1).cy, "before the drift the wire ends on account row 1");
+
+  o.routes.delete(1);
+  o.routes.set(3, { id: 3, agent: "a2", model: "m", done: true, tries: [{ id: "k2", name: "K2", done: true }] });
+  o.recompute();
+  assert.equal(o.agentIndex("a2"), 0, "the removed static agent row shifts the live agent to row 0");
+  assert.equal(o.acctIndex("k1"), 0, "the removed static seat row shifts the live seat to row 0");
+  const treeD2 = o.renderStageAnimChildren(magpieAnimCtx(o, 5000));
+  assert.notEqual(o._wireGeoCache, bundleD1, "the index drift rebuilds the geometry bundle");
+  assert.equal(curveCalls, driftBase + 2, "the drifted frame re-resolves the wire's curve");
+  const rowD2 = o._wireGeoCache.rows.get("a2\u0000k1");
+  assert.notEqual(rowD2, undefined, "the rebuilt bundle holds the live wire");
+  const gAfter = o.geometry();
+  assert.equal(rowD2.c.y0, gAfter.agent(0).cy, "the rebuilt curve starts on the new agent row");
+  assert.equal(rowD2.c.y3, gAfter.acct(0).cy, "the rebuilt curve ends on the new account row");
+  assert.notEqual(rowD2.c.y0, rowD1.c.y0, "the wire's y0 moved to the new row");
+  assert.notEqual(rowD2.c.y3, rowD1.c.y3, "the wire's y3 moved to the new row");
+  assert.notEqual(find(treeD2, "wire-core-a2-k1"), null, "the drifted wire still draws");
+
+  // coreW partial rebuild: hovering the live wire flips matched and widens the
+  // core stroke. Only the core path is rebuilt — the glow path object is kept.
+  const glowBefore = cachedPathOf(treeD2, "wire-glow-a2-k1");
+  const coreBefore = cachedPathOf(treeD2, "wire-core-a2-k1");
+  o.hoveredAgent = "a2";
+  const treeH = o.renderStageAnimChildren(magpieAnimCtx(o, 5000));
+  assert.equal(curveCalls, driftBase + 2, "the hover frame rebuilds no curve: the row survives");
+  const rowH = o._wireGeoCache.rows.get("a2\u0000k1");
+  assert.equal(rowH, rowD2, "the hover frame reuses the bundled row");
+  assert.equal(rowH.coreW, 2, "the matched wire's core width widened to 2");
+  assert.equal(cachedPathOf(treeH, "wire-glow-a2-k1"), glowBefore, "the hover frame paints the same glow path object");
+  assert.notEqual(cachedPathOf(treeH, "wire-core-a2-k1"), coreBefore, "the hover frame paints a new core path object");
 });
