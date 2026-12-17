@@ -4304,7 +4304,8 @@ test("trace 403 snapshot-only route-events, Base-36 IDs, HH:MM:SS, per-gw .gw-au
   };
   try {
     const oInflight = m.make({ loaded: true, offline: "", masked: true, configReady: true, activeGatewayId: "url-inflight", baseUrl: "https://gw.example.com", gatewayApiKey: "tok-inflight-close" });
-    const inflightPath = pathMod.join(m.env.home, "mods/routing/.gw-auth-url-inflight.curl");
+    const inflightPath = pathMod.join(m.env.home, "data/routing/.gw-auth-url-inflight.curl");
+    const legacyInflightPath = pathMod.join(m.env.home, "mods/routing/.gw-auth-url-inflight.curl");
     const inflightStage = oInflight.prepareCurlAuthArgs("tok-inflight-close", "url-inflight");
     await writeDispatched;
     assert.ok((oInflight._curlAuthPending || 0) > 0, "_curlAuthPending > 0 while initial write is mid-flight");
@@ -4313,6 +4314,7 @@ test("trace 403 snapshot-only route-events, Base-36 IDs, HH:MM:SS, per-gw .gw-au
     await inflightStage.catch(() => {});
     await oInflight._curlAuthChain;
     assert.equal(fsMod.readFileSync(inflightPath, "utf8"), "", "close() during in-flight initial write appends wipe onto _curlAuthChain");
+    assert.equal(fsMod.existsSync(legacyInflightPath), false, "new .gw-auth files stay out of mods/routing/");
   } finally {
     m.env.writeTextFile = realWrite;
   }
@@ -4328,6 +4330,13 @@ test("trace 403 snapshot-only route-events, Base-36 IDs, HH:MM:SS, per-gw .gw-au
   await oBoot._curlAuthChain;
   assert.equal(fsMod.readFileSync(legacyAuthFile, "utf8"), "", "initTarget wipes legacy .gw-auth.curl leftover");
   assert.equal(fsMod.readFileSync(staleLocalFile, "utf8"), "", "initTarget wipes keyless gateway .gw-auth-local.curl leftover");
+
+  // Deleting/clearing a gateway by gwId also wipes any legacy mods/routing/.gw-auth-<id>.curl token.
+  const deletedLegacyFile = pathMod.join(m.env.home, "mods/routing/.gw-auth-removed-gw.curl");
+  fsMod.writeFileSync(deletedLegacyFile, 'header = "Authorization: Bearer tok-deleted-legacy"\n', "utf8");
+  await oBoot.clearCurlAuthFile({ gwId: "removed-gw" });
+  await oBoot._curlAuthChain;
+  assert.equal(fsMod.readFileSync(deletedLegacyFile, "utf8"), "", "clearCurlAuthFile({ gwId }) also wipes legacy mods/routing/ auth file");
   oBoot.close();
 
   // 6) WorkBuddy check-in Masked privacy + CLI startEpoch/_cliActionSeq guard on epoch switch

@@ -12,5 +12,5 @@
     }
   ],
   "demo": false,
-  "backgroundPolling": "all"
+  "backgroundPolling": "off"
 }

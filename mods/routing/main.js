@@ -14,7 +14,7 @@ import { theme, settings, window as herdrWindow, checking, layout, props } from 
 
 import {
   DEFAULT_BASE_URL, HEADER_GUTTER, HEADER_TOP,
-  FRAME, BG_FRAME, VIS_POLL_MS, IDLE_VIS_MS,
+  FRAME, BG_FRAME, VIS_POLL_MS, IDLE_VIS_MS, IDLE_VIS_HIDDEN_MS, FRAME_LOOP_MAX_MS,
   STAGE_STYLE_LABELS,
   LruMap, VersionedMap, VersionedIconMap, createLocalGateway,
   fmtCheckAgo, fmtUntilText, isModVisibleInLayout,
@@ -379,8 +379,9 @@ export default class Routing extends View {
     this._asyncCx = cx;
     this._rootCx = null;
     this._menuFocus = typeof cx?.focus_handle === "function" ? cx.focus_handle() : null;
-    this.backgroundPolling = "all";
+    this.backgroundPolling = "off";
     this._lastPanelVisible = null;
+    this._lastHiddenProbeAt = 0;
     this._visCache = { at: 0, winVisible: null, panelVisible: null };
     this._lastAnimDrawAt = 0;
     this._quotaSleepIsBg = false;
@@ -527,16 +528,23 @@ export default class Routing extends View {
 
   needsFrameLoop() {
     if (this.demo || this.offline) return false;
+    if (!this.isWindowActive()) return false;
+    const now = Date.now();
     if (this.shakes.size > 0 || this.ticks.size > 0) return true;
     if (this.stageStyle === "minimal") return false;
-    if (this.hasActiveStageTransitions(Date.now())) return true;
+    if (this.hasActiveStageTransitions(now)) return true;
     if (this.flights.size > 0) return true;
     for (const r of this.routes.values()) {
-      if (!r.done) return true;
+      if (!r.done) {
+        const parsedTime = typeof r.time === "string" && r.time ? Date.parse(r.time) : 0;
+        const refAt = Number(r.updatedAt || r.t0 || 0) || (Number.isFinite(parsedTime) ? parsedTime : 0);
+        if (refAt > 0 && now >= refAt && now - refAt >= FRAME_LOOP_MAX_MS) continue;
+        return true;
+      }
     }
     // A focus alone never feeds the loop: stream draws a lifted history wire
     // as a static lit track, repainted once by the hover/click notify. Only
-    // real motion (flights, unfinished routes, shakes, ticks) earns frames.
+    // real motion (flights, fresh unfinished routes, shakes, ticks) earns frames.
     return false;
   }
 
@@ -1078,7 +1086,10 @@ export default class Routing extends View {
       if (!delivered) { this.stopFrameTimer(); this._stageDirtyOnShow = true; }
     }
     if (animating && (!(forceNotify || changed || secTick) || childOnly)) {
-      if (this.isWindowActive() || now < this._lastAnimDrawAt || now - this._lastAnimDrawAt >= BG_FRAME) {
+      if (!this.isWindowActive()) {
+        this.stopFrameTimer();
+        this._stageDirtyOnShow = true;
+      } else {
         this._lastAnimDrawAt = now;
         let rootRepainted = false;
         if (this._stageEntity) {
@@ -1123,11 +1134,20 @@ export default class Routing extends View {
     if (this._closed || this.demo) return;
     let needShowFlush = false;
     try {
+      const now = Date.now();
+      // When the panel was hidden on the previous probe, back off layout() FFI
+      // serialization from 500ms to IDLE_VIS_HIDDEN_MS (~2.5s) unless renderBody()
+      // already observed panelVisible === true in _visCache.
+      if (this._lastPanelVisible === false && this._visCache?.panelVisible !== true
+        && this._lastHiddenProbeAt > 0
+        && now >= this._lastHiddenProbeAt && now - this._lastHiddenProbeAt < IDLE_VIS_HIDDEN_MS) {
+        return;
+      }
       const prevVisible = this._lastPanelVisible;
       const { winVisible, panelVisible } = this.readVisibility(true);
+      this._lastHiddenProbeAt = panelVisible ? 0 : now;
       this.syncVisibility(winVisible, panelVisible);
       needShowFlush = panelVisible && (prevVisible === false || this._stageDirtyOnShow);
-      const now = Date.now();
       // Poll liveness watchdog: a hung trace loop (or one that exited without
       // a live loop behind it) must not freeze both the stage and the requests
       // list. The time check keeps this off for demos / before boot / on pause.
@@ -1195,8 +1215,9 @@ export default class Routing extends View {
       }
       const { winVisible, panelVisible } = this.readVisibility(false);
       this.syncVisibility(winVisible, panelVisible);
-      if (!panelVisible) {
+      if (!panelVisible || !this.isWindowActive()) {
         this.stopFrameTimer();
+        if (panelVisible) this._stageDirtyOnShow = true;
         return;
       }
       this._lastFrameTickAt = Date.now();
@@ -1469,7 +1490,9 @@ export default class Routing extends View {
     this.agentMenu = null;
     this._agentSearchQuery = "";
     try { this._agentSearchInput?.blur?.(); } catch (_) {}
-    try { this._agentSearchInput?.set_value?.("", cx); } catch (_) {}
+    try {
+      if (this._agentSearchInput?.value?.()) this._agentSearchInput.set_value?.("");
+    } catch (_) {}
     this.gatewayMenuOpen = false;
     this.profileMenuOpen = false;
     this.profileMenuError = "";
@@ -1876,7 +1899,7 @@ export default class Routing extends View {
   selectUsagePeriod(period, cx) {
     if (this._closed || this.demo || this.offline || this.masked || this.usagePeriod === period) return;
     this.usagePeriod = period;
-    void this.fetchUsage(cx, period, { force: true });
+    void this.fetchUsage(this.rootCx(cx), period, { force: true });
     this.notifyUsageFooter(cx);
   }
 
@@ -1934,8 +1957,12 @@ export default class Routing extends View {
       const next = !this.usagePopoverOpen;
       this.closeMenus(cx2);
       this.usagePopoverOpen = next;
-      if (next && !this.usageDetailByPeriod?.[this.usagePeriod]) {
-        this.fetchUsage?.(cx2, this.usagePeriod, { force: true });
+      if (next) {
+        try { this._menuFocus?.focus?.(); } catch (_) {}
+        if (!this.usageDetailByPeriod?.[this.usagePeriod]) {
+          const p = this.fetchUsage?.(this.rootCx(cx2), this.usagePeriod, { force: true });
+          if (p && typeof p.catch === "function") p.catch(() => {});
+        }
       }
       cx2.notify();
     };
@@ -1974,29 +2001,10 @@ export default class Routing extends View {
   }
 
   renderBody() {
-    const { winVisible, panelVisible } = this.readVisibility(this._visCache?.panelVisible === false);
-    if (!this.demo) {
-      this.syncVisibility(winVisible, panelVisible);
-      if (panelVisible && this._stageDirtyOnShow && (this._stageEntity || this._requestsEntity) && !this._showFlushScheduled) {
-        if (typeof this._asyncCx?.timer?.after === "function") {
-          try {
-            // One pending flush at a time: every render while dirty would
-            // otherwise queue another 0ms notifyAll behind the same repaint.
-            this._showFlushScheduled = true;
-            this._asyncCx.timer.after(0, (/** @type {any} */ cx3) => {
-              this._showFlushScheduled = false;
-              // Force a fresh visibility read: a cached miss (up to 250ms old)
-              // must not drop a repaint for a panel that is visible right now.
-              if (this._closed || !this.readVisibility(true).panelVisible) return;
-              // Reuse the single ordered flush: release failed Stage/Requests
-              // children first, then wake the parent exactly once. A failed
-              // flush keeps _stageDirtyOnShow set for the next attempt.
-              if (this.notifyAll(cx3)) this._stageDirtyOnShow = false;
-            });
-          } catch (_) { this._showFlushScheduled = false; }
-        }
-      }
-    }
+    // Keep render() strictly pure: read visibility without scheduling host timers
+    // or mutating polling/frame lifecycles; onIdleHeartbeat owns visibility sync
+    // and deferred _stageDirtyOnShow flushes.
+    this.readVisibility(false);
     const t = /** @type {Record<string, import("gpui-kit").Color>} */ (theme());
     const pal = statusPalette(t);
     const bare = this.isBare();

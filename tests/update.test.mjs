@@ -1497,7 +1497,7 @@ test("install.ps1 and updater.js support --no-switch, prune stale js in both mod
   assert.ok(winPs.includes(".Trim() -split"), "Windows updater trims leading/trailing whitespace before splitting sha256");
 
   // Delayed atomic VERSION swap ordering in Unix updater & install.sh, plus uppercase sha256 normalization & signal traps.
-  assert.ok(sh.includes('trap \'rm -rf "$T"; rm -f "$H/mods/tabs-routing/.main.js.new" "$H/mods/routing/.main.js.new" "$H/mods/routing/.VERSION.new"\' EXIT'),
+  assert.ok(sh.includes('trap \'rm -rf "$T"; rm -f "$H/mods/tabs-routing/.main.js.new" "$H/mods/routing/.main.js.new" "$H/mods/routing/.VERSION.new" "$H/layouts/.Magpie.json.new"\' EXIT'),
     "Unix updater cleans temp dir and staged .new files on EXIT");
   assert.ok(sh.includes("trap 'exit 130' INT") && sh.includes("trap 'exit 143' TERM"),
     "Unix updater ends on INT and TERM (the EXIT trap then cleans) instead of carrying on");
@@ -1685,4 +1685,199 @@ test("cross-platform archive whitelist, layouts dev-artifact exclusion, Windows 
   ], { env: { ...process.env, Path: process.env.PATH || process.env.Path || "" } });
   assert.equal(awkRes.code, 0, awkRes.stderr);
   assert.equal(awkRes.stdout.trim(), "HIT");
+});
+
+function makeLoupeInjectedLayout(baseLayout) {
+  const doc = JSON.parse(JSON.stringify(baseLayout));
+  doc.cloned_from = "main@0.1.13";
+  doc.link_handlers = ["loupe"];
+  doc.options = { ...(doc.options || {}), custom_user_opt: { label: "Custom", default: true } };
+  const findById = (v, id) => {
+    if (Array.isArray(v)) { for (const x of v) { const h = findById(x, id); if (h) return h; } return null; }
+    if (!v || typeof v !== "object") return null;
+    if (v.id === id) return v;
+    for (const val of Object.values(v)) { const h = findById(val, id); if (h) return h; }
+    return null;
+  };
+  // Wrap sidebar-footer in loupe-footer-row with sibling loupe-trigger and old content.mod
+  const sidebar = findById(doc, "sidebar");
+  const sfIdx = sidebar.children.findIndex((c) => c?.id === "sidebar-footer");
+  assert.ok(sfIdx >= 0, "fixture has sidebar-footer");
+  sidebar.children[sfIdx] = {
+    id: "loupe-footer-row",
+    type: "row",
+    size: { px: 32 },
+    children: [
+      { id: "sidebar-footer", type: "block", size: { weight: 1 }, content: { mod: "workspace-chrome", props: { part: "foot" } } },
+      { id: "loupe-trigger", type: "block", size: { px: 43 }, content: { mod: "loupe", props: { mode: "trigger" } } },
+    ],
+  };
+  // Inject loupe block into sheet.children right after panel
+  const sheet = findById(doc, "sheet");
+  const panelIdx = sheet.children.findIndex((c) => c?.id === "panel");
+  assert.ok(panelIdx >= 0, "fixture has panel in sheet");
+  sheet.children.splice(panelIdx + 1, 0, {
+    id: "loupe",
+    type: "block",
+    hidden: false,
+    size: { px: 340 },
+    min: 240,
+    max: 760,
+    content: { mod: "loupe", props: { bare: true } },
+  });
+  return doc;
+}
+
+function countIds(doc, out = new Map()) {
+  if (Array.isArray(doc)) { for (const item of doc) countIds(item, out); return out; }
+  if (!doc || typeof doc !== "object") return out;
+  if (typeof doc.id === "string" && doc.id) out.set(doc.id, (out.get(doc.id) || 0) + 1);
+  for (const val of Object.values(doc)) countIds(val, out);
+  return out;
+}
+
+function assertLoupePreservedAndUpgraded(merged, releaseLayout) {
+  assert.deepEqual(merged.cloned_from, releaseLayout.cloned_from, "release cloned_from upgraded");
+  assert.deepEqual(merged.link_handlers, ["loupe"], "link_handlers preserved");
+  assert.ok(merged.options?.custom_user_opt, "custom user option preserved");
+  assert.ok(merged.options?.pane_gaps, "release option preserved");
+
+  const ids = countIds(merged);
+  for (const [id, n] of ids.entries()) {
+    assert.equal(n, 1, `node id '${id}' must appear exactly once, got ${n}`);
+  }
+  assert.equal(ids.get("loupe"), 1, "loupe block present once");
+  assert.equal(ids.get("loupe-footer-row"), 1, "loupe-footer-row wrapper present once");
+  assert.equal(ids.get("loupe-trigger"), 1, "loupe-trigger sibling present once");
+  assert.equal(ids.get("sidebar-footer"), 1, "sidebar-footer present once");
+
+  const findNode = (v, id) => {
+    if (Array.isArray(v)) { for (const x of v) { const h = findNode(x, id); if (h) return h; } return null; }
+    if (!v || typeof v !== "object") return null;
+    if (v.id === id) return v;
+    for (const val of Object.values(v)) { const h = findNode(val, id); if (h) return h; }
+    return null;
+  };
+  const row = findNode(merged, "loupe-footer-row");
+  assert.equal(row.type, "row");
+  assert.deepEqual(row.children.map((c) => c.id), ["sidebar-footer", "loupe-trigger"]);
+  assert.deepEqual(row.children[0].size, { weight: 1 }, "wrapped sidebar-footer keeps flexible weight size");
+  assert.deepEqual(row.children[0].content, findNode(releaseLayout, "sidebar-footer").content,
+    "wrapped sidebar-footer upgrades content.mod to release definition");
+
+  const sheet = findNode(merged, "sheet");
+  const panelIdx = sheet.children.findIndex((c) => c?.id === "panel");
+  const loupeIdx = sheet.children.findIndex((c) => c?.id === "loupe");
+  assert.equal(loupeIdx, panelIdx + 1, "loupe block stays immediately after panel in sheet.children");
+}
+
+test("updater merges layouts/Magpie.json to preserve third-party injections, handles corrupt/missing layouts, and is idempotent", async () => {
+  const { mergeLayoutMagpie } = await import(new URL("../mods/routing/layout-merge.js", import.meta.url).href);
+  const releaseLayout = JSON.parse(fs.readFileSync(path.join(ROOT, "layouts/Magpie.json"), "utf8"));
+  const oldInjected = makeLoupeInjectedLayout(releaseLayout);
+
+  // 1. Pure JS mergeLayoutMagpie + idempotency
+  const mergedOnce = mergeLayoutMagpie(oldInjected, releaseLayout);
+  assertLoupePreservedAndUpgraded(mergedOnce, releaseLayout);
+  const mergedTwice = mergeLayoutMagpie(mergedOnce, releaseLayout);
+  assert.deepEqual(mergedTwice, mergedOnce, "mergeLayoutMagpie is strictly idempotent");
+
+  // 2. End-to-end POSIX update preserves loupe injections, overwrites static assets, and stays idempotent on repeat update
+  const dir = packTree();
+  const t = await installAt("0.0.1", { dir, latest: V });
+  fs.mkdirSync(path.join(t.home, "layouts"), { recursive: true });
+  fs.writeFileSync(path.join(t.home, "layouts/Magpie.json"), JSON.stringify(oldInjected, null, 2) + "\n");
+  fs.writeFileSync(path.join(t.home, "layouts/Magpie.png"), "old-png-bytes");
+  fs.writeFileSync(path.join(t.home, "layouts/Magpie.svg"), "<svg>old</svg>");
+
+  await t.o.updateMod(t.m.cx);
+  assert.equal(t.o.updateError, "", "first POSIX update succeeds");
+  const diskAfter1 = JSON.parse(fs.readFileSync(path.join(t.home, "layouts/Magpie.json"), "utf8"));
+  assertLoupePreservedAndUpgraded(diskAfter1, releaseLayout);
+  assert.equal(
+    sha256(path.join(t.home, "layouts/Magpie.png")),
+    sha256(path.join(ROOT, "layouts/Magpie.png")),
+    "static Magpie.png is overwritten with release asset",
+  );
+  assert.equal(
+    sha256(path.join(t.home, "layouts/Magpie.svg")),
+    sha256(path.join(ROOT, "layouts/Magpie.svg")),
+    "static Magpie.svg is overwritten with release asset",
+  );
+  assert.ok(!fs.existsSync(path.join(t.home, "layouts/.Magpie.json.new")), "no temp layout file left behind");
+
+  // Second update over already-merged Magpie.json must be idempotent
+  t.o.modVersion = "0.0.1";
+  await t.o.updateMod(t.m.cx);
+  assert.equal(t.o.updateError, "", "second POSIX update succeeds");
+  const diskAfter2 = JSON.parse(fs.readFileSync(path.join(t.home, "layouts/Magpie.json"), "utf8"));
+  assert.deepEqual(diskAfter2, diskAfter1, "repeated POSIX updates are idempotent");
+
+  // 3. Corrupt existing Magpie.json is backed up to .corrupt.<ts>.bak and replaced cleanly with release layout
+  const tCorrupt = await installAt("0.0.1", { dir, latest: V });
+  fs.mkdirSync(path.join(tCorrupt.home, "layouts"), { recursive: true });
+  fs.writeFileSync(path.join(tCorrupt.home, "layouts/Magpie.json"), "{broken json\n");
+  await tCorrupt.o.updateMod(tCorrupt.m.cx);
+  assert.equal(tCorrupt.o.updateError, "", "update recovers cleanly from corrupt Magpie.json");
+  const corruptBaks = fs.readdirSync(path.join(tCorrupt.home, "layouts"))
+    .filter((f) => /^Magpie\.json\.corrupt\.\d+\.bak$/.test(f));
+  assert.equal(corruptBaks.length, 1, "corrupt layout backed up with timestamp");
+  assert.equal(fs.readFileSync(path.join(tCorrupt.home, "layouts", corruptBaks[0]), "utf8"), "{broken json\n");
+  assert.deepEqual(
+    JSON.parse(fs.readFileSync(path.join(tCorrupt.home, "layouts/Magpie.json"), "utf8")),
+    releaseLayout,
+    "corrupt layout falls back to release Magpie.json",
+  );
+
+  // 4. Missing target Magpie.json writes fresh release layout without creating backups
+  const tMissing = await installAt("0.0.1", { dir, latest: V });
+  await tMissing.o.updateMod(tMissing.m.cx);
+  assert.equal(tMissing.o.updateError, "", "update writes release layout when target missing");
+  assert.deepEqual(
+    JSON.parse(fs.readFileSync(path.join(tMissing.home, "layouts/Magpie.json"), "utf8")),
+    releaseLayout,
+  );
+  assert.equal(
+    fs.readdirSync(path.join(tMissing.home, "layouts")).filter((f) => f.endsWith(".bak")).length,
+    0,
+    "no backup created when target did not exist",
+  );
+
+  // 5. Windows PowerShell updateScriptWindows has PS 5.1-safe isomorphic merge, staging without pre-overwrite, corrupt backup, and atomic swap
+  const psUpd = fresh().updateScriptWindows(V);
+  assert.ok(psUpd.includes("Parameters.ContainsKey('Depth')") && psUpd.includes("function From-JsonText($Text)"),
+    "Windows updater guards ConvertFrom-Json -Depth for PowerShell 5.1 compatibility");
+  assert.ok(psUpd.includes("ConvertTo-Json -InputObject $Obj -Depth 32 -Compress"),
+    "Windows updater uses -InputObject to prevent single-element array unwrapping");
+  assert.ok(psUpd.includes("Move-Item -Force -LiteralPath $NewLayoutSrc -Destination $NewLayoutTmp"),
+    "Windows updater stages release Magpie.json aside before copying layouts/");
+  assert.ok(psUpd.includes("Magpie.json.corrupt.$Ts.bak"), "Windows updater backs up corrupt Magpie.json");
+  assert.ok(psUpd.includes("link_handlers") && psUpd.includes("Locate-Anchors") && psUpd.includes("Collect-Ids"),
+    "Windows updater merges link_handlers, anchor wrappers, and container children without duplicate IDs");
+  assert.ok(psUpd.includes(".Magpie.json.new") && psUpd.includes("Move-AtomicFile $TmpLayout $DstLayout"),
+    "Windows updater atomically swaps merged Magpie.json and cleans temp file in finally");
+
+  // 6. POSIX node-fallback path (no python3 on PATH) runs zero-dep layout-merge.js end-to-end
+  const noPyBin = tmpdir("nopy-bin");
+  for (const tool of ["sh", "bash", "node", "mktemp", "awk", "tr", "cut", "sha256sum", "shasum", "tar", "cat", "cp", "mv", "rm", "mkdir", "basename", "date", "sleep", "gzip", "curl"]) {
+    const which = spawnSync("sh", ["-c", `command -v ${tool}`], { encoding: "utf8" });
+    const srcBin = (which.stdout || "").trim();
+    if (srcBin && fs.existsSync(srcBin)) {
+      try { fs.symlinkSync(srcBin, path.join(noPyBin, tool)); } catch (_) {}
+    }
+  }
+  const origPath = process.env.PATH;
+  try {
+    process.env.PATH = noPyBin;
+    const tNode = await installAt("0.0.1", { dir, latest: V });
+    fs.mkdirSync(path.join(tNode.home, "layouts"), { recursive: true });
+    fs.writeFileSync(path.join(tNode.home, "layouts/Magpie.json"), JSON.stringify(oldInjected, null, 2) + "\n");
+    await tNode.o.updateMod(tNode.m.cx);
+    assert.equal(tNode.o.updateError, "", "node-fallback POSIX update succeeds without python3");
+    const nodeMerged = JSON.parse(fs.readFileSync(path.join(tNode.home, "layouts/Magpie.json"), "utf8"));
+    assertLoupePreservedAndUpgraded(nodeMerged, releaseLayout);
+    assert.ok(!fs.existsSync(path.join(tNode.home, "layouts/Magpie.json.bak")), "node-fallback succeeded without falling back to .bak");
+  } finally {
+    process.env.PATH = origPath;
+  }
 });
