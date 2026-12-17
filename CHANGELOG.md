@@ -7,6 +7,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 The `Magpie` layout, the `routing` mod and the `tabs-routing` mod are released
 together at one version.
 
+## [0.17.2] - 2026-12-17
+
+### Performance
+
+- Split the Stage into a static retained view (`StageView`) and a dedicated animation layer (`StageAnimView`, paired with `StageView` and carrying its own error-boundary retry/fallback and cleanup across `main.js` and `gateway.js`), so steady 30 FPS stream frames repaint only the animated filaments without re-materializing static agent/account pills, icons, text runs, or flexbox layouts (while shakes and pill dim/wire transitions continue syncing both layers).
+- Switched `taperedRibbonPath` in `mods/routing/stage.js` to a single `PathBuilder.fill().add_polygon(points, true).build()` FFI call using `[x, y]` coordinate tuples (cutting per-spark FFI calls by 92% while preserving the `<2px`, non-finite coordinate, and zero-length closing-edge guards).
+- Added a lightweight derived stage topology cache (`stageDerived()`) keyed on topology, focus, style, flights, shakes, and theme so 30 FPS animation frames iterate only active wires instead of scanning all 60 historical routes.
+
 ## [0.17.1] - 2026-12-17
 
 ### Fixed
