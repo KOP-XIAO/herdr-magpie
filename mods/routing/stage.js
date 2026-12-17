@@ -73,14 +73,16 @@ function pillTextW(s, px, bold = false) {
 /** Cubic ease-in-out for a filament's travel: the sparks accelerate and settle softer than easeIO. */
 const easeIO3 = (k) => (k < 0.5 ? 4 * k * k * k : 1 - Math.pow(-2 * k + 2, 3) / 2);
 
-// The flier's render box and its two clocks. The 40x30 viewBox is drawn at
-// 22 x 16.5 — the same ratio — so the beak anchors, (38.5, 16.5) facing
-// right and (1.5, 16.5) facing left, land at (21.175, 9.075) and (0.825,
-// 9.075) inside the box: the exact point the frame pins to the request dot.
+// The flier's render box and its two clocks. The 36x32 viewBox is drawn at
+// 27 x 24 — the same ratio — so the beak anchors, (34.9, 18.7) facing
+// right and (1.1, 18.7) facing left, land at (26.175, 14.025) and (0.825,
+// 14.025) inside the box: the exact point the frame pins to the request dot.
 // 420ms per wingbeat cycle is the upstream clock (routing.css rtflap .42s);
 // 2400ms per out-and-back shuttle is this mod's own, now named.
-const FLYER_W = 22, FLYER_H = 16.5;
-const FLYER_BEAK_Y = 16.5 / 30 * FLYER_H;
+const FLYER_W = 27, FLYER_H = 24;
+const FLYER_BEAK_X_R = (34.9 / 36) * FLYER_W;
+const FLYER_BEAK_X_L = (1.1 / 36) * FLYER_W;
+const FLYER_BEAK_Y = (18.7 / 32) * FLYER_H;
 const MAGPIE_FLAP_MS = 420;
 const MAGPIE_SHUTTLE_MS = 2400;
 
@@ -1540,11 +1542,10 @@ export const stageMethods = {
               const flapU = (((animNow % MAGPIE_FLAP_MS) + MAGPIE_FLAP_MS) % MAGPIE_FLAP_MS) / MAGPIE_FLAP_MS;
               const flapFrame = Math.min(3, Math.floor(flapU * 4));
               const flier = `mods/routing/icons/flier-${goingLeft ? "l" : "r"}-${flapFrame}.svg`;
-              // Beak anchor in render pixels: (38.5, 16.5) right / (1.5,
-              // 16.5) left of the 40x30 viewBox, drawn at 22 x 16.5 — pinned
+              // Beak anchor in render pixels: (34.9, 18.7) right / (1.1,
+              // 18.7) left of the 36x32 viewBox, drawn at 27 x 24 — pinned
               // exactly to the request dot at (pt.x, pt.y + bob).
-              const beakX = (goingLeft ? 1.5 : 38.5) / 40 * FLYER_W;
-              const birdLeft = pt.x - beakX;
+              const birdLeft = pt.x - (goingLeft ? FLYER_BEAK_X_L : FLYER_BEAK_X_R);
               const birdTop = pt.y + bob - FLYER_BEAK_Y;
               birds.push(div().absolute().left(pt.x - 3.5).top(pt.y - 3.5).size(7).rounded(3.5)
                 .bg(rgba(color, 0.28 * op)));

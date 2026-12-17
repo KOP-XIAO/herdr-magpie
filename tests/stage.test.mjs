@@ -13866,16 +13866,16 @@ test("magpie mode flies the four flier frames on the 420ms wingbeat, turns at th
   const left = frameAt(1300);
   assert.equal(left.fliers[0]?.path, "mods/routing/icons/flier-l-0.svg");
 
-  // The beak tip pins to the request dot: the 40x30 viewBox drawn at 22 x 16.5
-  // puts the right-facing anchor (38.5, 16.5) at (21.175, 9.075) and the
-  // left-facing one (1.5, 16.5) at (0.825, 9.075) inside the box.
-  const BEAK_X_R = 38.5 / 40 * 22, BEAK_X_L = 1.5 / 40 * 22, BEAK_Y = 16.5 / 30 * 16.5;
+  // The beak tip pins to the request dot: the 36x32 viewBox drawn at 27 x 24
+  // puts the right-facing anchor (34.9, 18.7) at (26.175, 14.025) and the
+  // left-facing one (1.1, 18.7) at (0.825, 14.025) inside the box.
+  const BEAK_X_R = 34.9 / 36 * 27, BEAK_X_L = 1.1 / 36 * 27, BEAK_Y = 18.7 / 32 * 24;
   const beakCheck = (animNow, beakX) => {
     const { tree, fliers } = frameAt(animNow);
     assert.equal(fliers.length, 1);
     const args = fliers[0].node.__node.args;
-    assert.equal(args.w, 22, "the flier is drawn 22 wide");
-    assert.equal(args.h, 16.5, "the flier is drawn 16.5 tall — the 40:30 ratio");
+    assert.equal(args.w, 27, "the flier is drawn 27 wide");
+    assert.equal(args.h, 24, "the flier is drawn 24 tall — the 36:32 ratio");
     const dots = [];
     eachNode(tree, (_v, n) => { if (n.args?.size === 7 && n.args?.rounded === 3.5) dots.push(n.args); });
     assert.equal(dots.length, 1, "the wire's halo dot is drawn");

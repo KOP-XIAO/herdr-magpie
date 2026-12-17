@@ -7,6 +7,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 The `Magpie` layout, the `routing` mod and the `tabs-routing` mod are released
 together at one version.
 
+## [0.17.4] - 2026-12-17
+
+### Fixed
+
+- Replaced the distorted v0.17.3 flier SVGs (`mods/routing/icons/flier-{r,l}-{0..3}.svg`) with exact-coordinate upstream Magpie flying-magpie silhouettes (`viewBox="0 0 36 32"`, 0.45 far wing, `evenodd` belly & wing-bar cutouts, and 4-frame flapping cycle) and scaled the rendered bird to `27×24` with exact beak-tip anchoring.
+
 ## [0.17.3] - 2026-12-17
 
 ### Changed
