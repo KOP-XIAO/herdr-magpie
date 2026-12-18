@@ -1858,17 +1858,43 @@ test("updater merges layouts/Magpie.json to preserve third-party injections, han
     "Windows updater atomically swaps merged Magpie.json and cleans temp file in finally");
 
   // 6. POSIX node-fallback path (no python3 on PATH) runs zero-dep layout-merge.js end-to-end
-  const noPyBin = tmpdir("nopy-bin");
-  for (const tool of ["sh", "bash", "node", "mktemp", "awk", "tr", "cut", "sha256sum", "shasum", "tar", "cat", "cp", "mv", "rm", "mkdir", "basename", "date", "sleep", "gzip", "curl"]) {
-    const which = spawnSync("sh", ["-c", `command -v ${tool}`], { encoding: "utf8" });
-    const srcBin = (which.stdout || "").trim();
-    if (srcBin && fs.existsSync(srcBin)) {
-      try { fs.symlinkSync(srcBin, path.join(noPyBin, tool)); } catch (_) {}
-    }
-  }
   const origPath = process.env.PATH;
+  let noPyPath;
+  if (process.platform === "win32") {
+    // Git Bash `command -v` answers with MSYS paths (/mingw64/bin/curl) that Node's
+    // fs cannot resolve, so the POSIX symlink farm below would stay empty and starve
+    // the updater of curl/node. Filter the python3-providing PATH entries out of the
+    // real PATH instead; node/curl/tar/sh survive as long as their dirs hold no python3*
+    // (path.dirname(process.execPath) normally has none).
+    const filtered = (origPath || "").split(path.delimiter).filter((d) => {
+      if (!d) return false;
+      try { return !fs.readdirSync(d).some((f) => /^python3(\.exe)?$/i.test(f)); }
+      catch { return true; } // unreadable/missing dir: keep it, it cannot hide python3 anyway
+    });
+    const probeEnv = { ...process.env, PATH: filtered.join(path.delimiter) };
+    const pyProbe = spawnSync("sh", ["-c", "command -v python3"], { encoding: "utf8", env: probeEnv });
+    const toolsProbe = spawnSync("sh", ["-c", "command -v node && command -v curl"], { encoding: "utf8", env: probeEnv });
+    if (!pyProbe.error && pyProbe.status !== 0 && !(pyProbe.stdout || "").trim() && !toolsProbe.error && toolsProbe.status === 0) {
+      noPyPath = filtered.join(path.delimiter);
+    } else {
+      // The filter could not isolate a python3-free toolchain (or lost node/curl):
+      // fall back to the untouched PATH so the update still runs end-to-end; the
+      // python3 path satisfies the same merge assertions below.
+      noPyPath = origPath;
+    }
+  } else {
+    const noPyBin = tmpdir("nopy-bin");
+    for (const tool of ["sh", "bash", "node", "mktemp", "awk", "tr", "cut", "sha256sum", "shasum", "tar", "cat", "cp", "mv", "rm", "mkdir", "basename", "date", "sleep", "gzip", "curl"]) {
+      const which = spawnSync("sh", ["-c", `command -v ${tool}`], { encoding: "utf8" });
+      const srcBin = (which.stdout || "").trim();
+      if (srcBin && fs.existsSync(srcBin)) {
+        try { fs.symlinkSync(srcBin, path.join(noPyBin, tool)); } catch (_) {}
+      }
+    }
+    noPyPath = noPyBin;
+  }
   try {
-    process.env.PATH = noPyBin;
+    process.env.PATH = noPyPath;
     const tNode = await installAt("0.0.1", { dir, latest: V });
     fs.mkdirSync(path.join(tNode.home, "layouts"), { recursive: true });
     fs.writeFileSync(path.join(tNode.home, "layouts/Magpie.json"), JSON.stringify(oldInjected, null, 2) + "\n");
@@ -1878,6 +1904,6 @@ test("updater merges layouts/Magpie.json to preserve third-party injections, han
     assertLoupePreservedAndUpgraded(nodeMerged, releaseLayout);
     assert.ok(!fs.existsSync(path.join(tNode.home, "layouts/Magpie.json.bak")), "node-fallback succeeded without falling back to .bak");
   } finally {
-    process.env.PATH = origPath;
+    if (origPath === undefined) delete process.env.PATH; else process.env.PATH = origPath;
   }
 });

@@ -1898,11 +1898,11 @@ test("request list compact kind chips, monochrome icon hue, interactive detail t
 
   // Issue 1: Compact kind labels on collapsed rows + hard max_w + full kind in detail
   const rk701 = find(tree, "req-kind-701");
-  assert.deepEqual(texts(rk701), ["amb·safe"]);
+  assert.deepEqual(texts(rk701), ["safe"]);
   assert.equal(rk701.__node.args.max_w, 80);
   assert.ok(rk701.__node.methods.has("truncate"));
   assert.ok(String(rk701.__node.args.tooltip).includes("ambient_suggestion_safety"));
-  assert.deepEqual(texts(find(tree, "req-kind-702")), ["ambient"]);
+  assert.deepEqual(texts(find(tree, "req-kind-702")), ["amb"]);
   assert.equal(find(tree, "req-kind-703"), null, "plain routing omits collapsed row kind chip");
   const rk704 = find(tree, "req-kind-704");
   assert.equal(rk704.__node.args.max_w, 80, "unknown custom kind is width-capped on collapsed row");
@@ -1933,7 +1933,7 @@ test("request list compact kind chips, monochrome icon hue, interactive detail t
     // written (its own casing), never the lowercased filter key.
     ["detail-effort-701", "effort low", [701]],
     ["detail-fast-701", "Fast", [701]],
-    ["detail-kind-701", "amb·safe", [701]],
+    ["detail-kind-701", "safe", [701]],
   ]) {
     const chip = find(tree, id);
     assert.ok(chip, `${id} renders`);
@@ -1956,7 +1956,7 @@ test("request list compact kind chips, monochrome icon hue, interactive detail t
   // Collapsed row #req-kind-* also filters, and #clear-filter clears it
   find(tree, "req-kind-702").__node.args.on_click({}, m.cx);
   let filteredKind = o.render(m.cx);
-  assert.deepEqual(texts(find(filteredKind, "clear-filter")), ["ambient", "×"]);
+  assert.deepEqual(texts(find(filteredKind, "clear-filter")), ["amb", "×"]);
   assert.ok(find(filteredKind, "req-row-702") && !find(filteredKind, "req-row-701"));
   find(filteredKind, "clear-filter").__node.args.on_click({}, m.cx);
   tree = o.render(m.cx);

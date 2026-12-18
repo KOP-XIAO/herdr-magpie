@@ -556,7 +556,9 @@ export const popoverMethods = {
             return idStr.includes(searchQuery) || lblStr.includes(searchQuery);
           })
         : models;
-      const desiredTop = Math.min(240, 88 + dy + (m.rowIndex || 0) * 28);
+      const maxIdx = Math.max(0, (this.agents?.length || 1) - 1);
+      const agentRow = g.agent(Math.max(0, Math.min(maxIdx, m.rowIndex || 0)));
+      const desiredTop = Math.min(240, Math.round(42 + dy + agentRow.cy + 15));
       const agentPos = clampPopoverLayout(panelH, desiredTop, 260, 34 + dy);
       const extraChrome = (showFastRow ? 34 : 0) + (showSearchBox ? 32 : 0);
       const agentChromeH = (efforts.length ? 112 : 64) + extraChrome + (m.error ? 28 : 0);

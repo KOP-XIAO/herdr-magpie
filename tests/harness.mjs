@@ -97,7 +97,7 @@ function recorder(label, seed) {
           "on_mouse_down", "on_mouse_up", "on_window_mouse_up", "on_size_change", "on_key_down", "track_focus",
           "pt", "pb", "pl", "ml", "gap", "track_scroll", "flex_none", "overflow_y_scroll", "font_semibold",
           "text_size", "font_medium", "font_family", "border", "rounded", "hover",
-          "size", "left", "right", "top", "bottom", "h", "w", "min_w", "max_w", "min_h", "max_h", "flex_shrink", "border_color", "loop", "transition"].includes(k)) {
+          "size", "left", "right", "top", "bottom", "h", "w", "min_w", "max_w", "min_h", "max_h", "flex_shrink", "border_color", "loop", "transition", "line_height"].includes(k)) {
           // loop("opacity", {from,to}) keeps the whole spec, so a breathing
           // bound is the one the frame asked for rather than a test's guess.
           // Per-button handlers are also kept under their own key
