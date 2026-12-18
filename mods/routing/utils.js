@@ -39,6 +39,11 @@ export const CURL_STATUS_MARKER = "\n__HM_HTTP_STATUS__:";
 export const PAD = 18;
 export const ROW_H = 28;
 export const ROW_GAP = 8;
+export const STAGE_PILL_H = 26;
+export const STAGE_EDGE_PAD = 6;
+export const STAGE_MIN_H = 54;
+export const STAGE_GAP_MIN = 6;
+export const STAGE_GAP_MAX = 12;
 
 /** @type {import("gpui-kit").Color[]} */
 export const PALETTE = ["#d97757", "#bd8638", "#a59234", "#849e4a", "#5aa66c", "#25a98f",
@@ -2079,12 +2084,13 @@ export function effortTone(effort, light) {
 
 /** @type {Record<string, string>} */
 export const KIND_SHORT_LABELS = {
+  guardian: "guard",
   system: "sys",
-  ambient_suggestions: "ambient",
-  ambient_suggestion: "ambient",
-  ambient_suggestion_safety: "amb·safe",
+  ambient_suggestions: "amb",
+  ambient_suggestion: "amb",
+  ambient_suggestion_safety: "safe",
   title_generation: "title",
-  compaction: "compact",
+  compaction: "cmp",
   subagent: "sub",
 };
 for (const [k, v] of Object.entries(KIND_SHORT_LABELS)) Object.defineProperty(KIND_SHORT_LABELS, k, { value: v, enumerable: true, writable: true, configurable: true });
