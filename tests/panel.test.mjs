@@ -2706,8 +2706,7 @@ test("Plan tier & API badges use colored text in neutral boxes and bind to unmas
   assert.equal(pipText(freePip).args.text_color, "#525866");
   assert.equal(freePip.__node.args.bg, "#f6f7f9", "the notch mask uses the stage card background");
   assert.equal(freePip.__node.args.border, undefined);
-  assert.ok(pipText(freePip).methods.has("font_medium"), "basic corner notch stays medium weight");
-  assert.ok(!pipText(freePip).methods.has("font_semibold"));
+  assert.ok(pipText(freePip).methods.has("font_semibold"), "basic corner notch uses the unified semibold weight");
   assert.deepEqual(texts(find(tree, "acct-pill-codex-pro")), ["ChatGPT", "gpt-6.2-astra"]);
 
   // Quota badges render neutral gray boxes with distinct semantic text ink + API for Kimi
@@ -2766,7 +2765,7 @@ test("Plan tier & API badges use colored text in neutral boxes and bind to unmas
   assert.equal(pipText(darkFreePip).args.text_color, "#9ca3af");
   assert.equal(darkFreePip.__node.args.bg, "#181a20", "the dark notch mask uses the stage card background");
   assert.equal(darkFreePip.__node.args.border, undefined);
-  assert.ok(pipText(darkFreePip).methods.has("font_medium"), "dark basic corner notch stays medium weight");
+  assert.ok(pipText(darkFreePip).methods.has("font_semibold"), "dark basic corner notch uses the unified semibold weight");
   assert.deepEqual(texts(find(darkTree, "acct-plan-go-acct")), ["GO"]);
   assert.equal(pipText(find(darkTree, "acct-plan-go-acct")).args.text_color, "#9ca3af");
   assert.equal(find(darkTree, "acct-plan-long-basic"), null, "verbose unknown basic plan omits corner pip");
