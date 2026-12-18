@@ -5404,8 +5404,12 @@ test("regression C1: last-live pills stay bright while previously idle pills rec
       now = exitAt + dt;
       tree = o.render(m.cx);
       for (const id of ["agent-pill-claude", "acct-pill-anthropic", "acct-plan-anthropic"]) {
-        assert.ok(find(tree, id), id + " is visible");
-        assert.equal(find(tree, id).__node.args.opacity, undefined, id + " never dips below its default opacity");
+        const el = find(tree, id);
+        assert.ok(el, id + " is visible");
+        assert.equal(el.__node.args.opacity, undefined, id + " never dips below its default opacity");
+        if (id.startsWith("acct-plan-")) {
+          assert.equal(el.__node.kids[0].__node.args.opacity, undefined, id + " text child never dips below its default opacity");
+        }
       }
       const idle = 0.48 + 0.52 * (1 - Math.pow(1 - dt / 280, 3));
       assert.ok(Math.abs((find(tree, "agent-pill-codex").__node.args.opacity ?? 1) - idle) < 1e-9);
@@ -5630,7 +5634,12 @@ test("regression C7: new traffic interrupts pill recovery from each pill's actua
     r.done = true; o.render(m.cx);
     now += 16;
     let tree = o.render(m.cx);
-    const opacity = (tree, id) => { const el = find(tree, id); assert.ok(el, id + " exists"); return el.__node.args.opacity ?? 1; };
+    // The notch mask never dims; its text child carries the pill alpha instead.
+    const opacity = (tree, id) => {
+      const el = find(tree, id); assert.ok(el, id + " exists");
+      const node = id.startsWith("acct-plan-") ? el.__node.kids[0].__node : el.__node;
+      return node.args.opacity ?? 1;
+    };
     const exemptIds = ["agent-pill-claude", "acct-pill-anthropic", "acct-plan-anthropic"];
     const idleIds = ["agent-pill-pi", "acct-pill-anyrouter"];
     for (const id of exemptIds) assert.equal(opacity(tree, id), 1);
@@ -5695,8 +5704,12 @@ test("regression C8: pills going offline during hover recovery stay at their liv
     assert.equal(find(tree, "agent-pill-codex").__node.args.opacity, 0.48);
     now += 16; r.done = true; o.flights.clear(); tree = o.render(m.cx);
     for (const id of ["agent-pill-claude", "acct-pill-anthropic", "acct-plan-anthropic"]) {
-      assert.ok(find(tree, id), id + " exists");
-      assert.equal(find(tree, id).__node.args.opacity, undefined, id + " stays at default opacity instead of global recovery");
+      const el = find(tree, id);
+      assert.ok(el, id + " exists");
+      assert.equal(el.__node.args.opacity, undefined, id + " stays at default opacity instead of global recovery");
+      if (id.startsWith("acct-plan-")) {
+        assert.equal(el.__node.kids[0].__node.args.opacity, undefined, id + " text child stays at default opacity instead of global recovery");
+      }
     }
     const idle = 0.48 + 0.52 * (1 - Math.pow(1 - 16 / 280, 3));
     assert.ok(Math.abs(find(tree, "agent-pill-codex").__node.args.opacity - idle) < 1e-9, "originally idle pills still interpolate");
