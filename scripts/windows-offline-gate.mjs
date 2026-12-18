@@ -133,7 +133,12 @@ try {
   parse(updater);
   powershell("$ErrorActionPreference = 'Stop'; & " + quote(updater) + "; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }");
   for (const file of installedFiles) {
-    assert.deepEqual(fs.readFileSync(path.join(home, file)), Buffer.from(files[file]), file + " updated byte-for-byte");
+    // updateScriptWindows merges Magpie.json as JSON and writes it back via PowerShell ConvertTo-Json (4-space indent), so bytes differ from the repo's 2-space file; compare semantically.
+    if (file === "layouts/Magpie.json") {
+      assert.deepEqual(JSON.parse(fs.readFileSync(path.join(home, file), "utf8")), JSON.parse(Buffer.from(files[file]).toString("utf8")), file + " updated with semantically identical JSON");
+    } else {
+      assert.deepEqual(fs.readFileSync(path.join(home, file)), Buffer.from(files[file]), file + " updated byte-for-byte");
+    }
   }
   assert.equal(fs.readFileSync(path.join(home, "mods/routing/VERSION"), "utf8").trim(), version);
   assert.equal(fs.readFileSync(path.join(home, "mods/routing/config.json"), "utf8"), config);
