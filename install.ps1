@@ -212,24 +212,42 @@
       return $false
     }
 
+    # File-by-file overlay: the old recursive Copy-Item re-nests a deep
+    # destination under itself (mods\routing\icons\icons) and trips the
+    # 260-character MAX_PATH limit on PowerShell 5.1. $Skip decides per
+    # top-level name; everything below a kept entry is copied as-is,
+    # exactly as the recursive copies did.
+    function Copy-Tree($SrcDir, $DstDir, $Skip) {
+      $srcRoot = [IO.Path]::GetFullPath($SrcDir)
+      $dstRoot = [IO.Path]::GetFullPath($DstDir)
+      Get-ChildItem -LiteralPath $srcRoot -Recurse -File -Force | ForEach-Object {
+        $rel = $_.FullName.Substring($srcRoot.Length).TrimStart('\')
+        if (($null -ne $Skip) -and (& $Skip $rel.Split('\')[0])) { return }
+        $target = Join-Path $dstRoot $rel
+        $parent = [IO.Path]::GetDirectoryName($target)
+        if (-not [IO.Directory]::Exists($parent)) {
+          New-Item -ItemType Directory -Force -Path $parent | Out-Null
+        }
+        Copy-Item -LiteralPath $_.FullName -Destination $target -Force
+      }
+    }
+
     foreach ($d in @('layouts', 'mods\routing', 'mods\tabs-routing')) {
       New-Item -ItemType Directory -Force -Path (Join-Path $HerdrHome $d) | Out-Null
     }
-    Get-ChildItem -LiteralPath (Join-Path $SrcDir 'layouts') -Force | ForEach-Object {
-      if (-not (Test-DevArtifact $_.Name)) {
-        Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $HerdrHome 'layouts') -Recurse -Force
-      }
+    # Self-heal the historical nesting older installs left behind: cmd's
+    # rd /s /q on the \?\ path (\?\UNC\ for shares) deletes it past the
+    # 260-character MAX_PATH limit that PS 5.1's own delete trips on.
+    $NestedIcons = [IO.Path]::GetFullPath((Join-Path $HerdrHome 'mods\routing\icons\icons'))
+    if (Test-Path -LiteralPath $NestedIcons) {
+      $ExtNested = if ($NestedIcons.StartsWith('\\?\')) { $NestedIcons } elseif ($NestedIcons.StartsWith('\\')) { '\\?\UNC\' + $NestedIcons.Substring(2) } else { '\\?\' + $NestedIcons }
+      try { & $env:ComSpec /c rd /s /q "$ExtNested" 2>$null | Out-Null } catch { }
+      $global:LASTEXITCODE = 0
+      if (Test-Path -LiteralPath $NestedIcons) { Remove-Item -Recurse -Force -ErrorAction SilentlyContinue -LiteralPath $NestedIcons }
     }
-    Get-ChildItem -LiteralPath (Join-Path $SrcDir 'mods\routing') -Force | Where-Object { $_.Name -ne 'config.json' } | ForEach-Object {
-      if ($_.Name -ne 'main.js' -and $_.Name -ne 'VERSION' -and -not (Test-DevArtifact $_.Name)) {
-        Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $HerdrHome 'mods\routing') -Recurse -Force
-      }
-    }
-    Get-ChildItem -LiteralPath (Join-Path $SrcDir 'mods\tabs-routing') -Force | Where-Object { $_.Name -ne 'main.js' } | ForEach-Object {
-      if (-not (Test-DevArtifact $_.Name)) {
-        Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $HerdrHome 'mods\tabs-routing') -Recurse -Force
-      }
-    }
+    Copy-Tree (Join-Path $SrcDir 'layouts') (Join-Path $HerdrHome 'layouts') { param($n) Test-DevArtifact $n }
+    Copy-Tree (Join-Path $SrcDir 'mods\routing') (Join-Path $HerdrHome 'mods\routing') { param($n) ($n -eq 'config.json') -or ($n -eq 'main.js') -or ($n -eq 'VERSION') -or (Test-DevArtifact $n) }
+    Copy-Tree (Join-Path $SrcDir 'mods\tabs-routing') (Join-Path $HerdrHome 'mods\tabs-routing') { param($n) ($n -eq 'main.js') -or (Test-DevArtifact $n) }
     foreach ($mod in @('mods\routing', 'mods\tabs-routing')) {
       Get-ChildItem -LiteralPath (Join-Path $HerdrHome $mod) -Filter '*.js' -Force -ErrorAction SilentlyContinue | Where-Object {
         ($_.Name -ne 'main.js') -and -not (Test-Path -LiteralPath (Join-Path (Join-Path $SrcDir $mod) $_.Name))

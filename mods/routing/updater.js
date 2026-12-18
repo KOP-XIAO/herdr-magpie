@@ -7,6 +7,17 @@ import {
   nonLoopbackGatewayHost,
 } from "./utils.js";
 
+// PowerShell states the real error first and buries it under "+
+// FullyQualifiedErrorId ..." / "+ CategoryInfo ..." trailers, so the first
+// non-empty line is the message; POSIX sh and [Console]::Error.WriteLine put
+// the meaningful line last, which is what this keeps doing for them.
+function updateErrorLine(stderr) {
+  const lines = String(stderr || "").split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  if (!lines.length) return "";
+  const psStyle = lines.some((l) => l.startsWith("+ FullyQualifiedErrorId") || l.startsWith("+ CategoryInfo"));
+  return (psStyle ? lines[0] : lines[lines.length - 1]).trim();
+}
+
 
 /**
  * Self-update checking, release notes fetching, and cross-platform atomic installers.
@@ -670,7 +681,7 @@ export const updaterMethods = {
       `$U = "https://github.com/${UPDATE_REPO}/releases/download/v$V/herdr-magpie-$V.tar.gz"`,
       "$Curl = Join-Path $env:SystemRoot 'System32\\curl.exe'",
       "$Tar = Join-Path $env:SystemRoot 'System32\\tar.exe'",
-      "$T = Join-Path ([IO.Path]::GetTempPath()) ('herdr-magpie-' + [Guid]::NewGuid().ToString('N'))",
+      "$T = Join-Path ([IO.Path]::GetTempPath()) ('hm-' + [Guid]::NewGuid().ToString('N').Substring(0, 8))",
       "New-Item -ItemType Directory -Force -Path $T | Out-Null",
       "try {",
       "  function Get-File($Timeout, $Out, $Url) {",
@@ -740,9 +751,33 @@ export const updaterMethods = {
       "  }",
       "  $DstLayout = Join-Path $H 'layouts\\Magpie.json'",
       "  $OldLayoutTmp = Join-Path $T 'layout-old.json'",
-      "  Get-ChildItem -LiteralPath (Join-Path $X 'mods\\tabs-routing') -Force | ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $H 'mods\\tabs-routing') -Recurse -Force }",
-      "  if (Test-Path -LiteralPath (Join-Path $X 'layouts')) { Get-ChildItem -LiteralPath (Join-Path $X 'layouts') -Force | ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $H 'layouts') -Recurse -Force } }",
-      "  Get-ChildItem -LiteralPath (Join-Path $X 'mods\\routing') -Force | Where-Object { $_.Name -ne 'config.json' } | ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $H 'mods\\routing') -Recurse -Force }",
+      // File-by-file overlay: Copy-Item -Recurse re-nests a deep destination
+      // under itself (mods\routing\icons\icons) and trips MAX_PATH on PS 5.1.
+      "  function Copy-Tree($SrcDir, $DstDir, $SkipTop) {",
+      "    $srcRoot = [IO.Path]::GetFullPath($SrcDir)",
+      "    $dstRoot = [IO.Path]::GetFullPath($DstDir)",
+      "    Get-ChildItem -LiteralPath $srcRoot -Recurse -File -Force | ForEach-Object {",
+      "      $rel = $_.FullName.Substring($srcRoot.Length).TrimStart('\\')",
+      "      if ($null -ne $SkipTop) { foreach ($s in $SkipTop) { if ($rel.Split('\\')[0] -eq $s) { return } } }",
+      "      $target = Join-Path $dstRoot $rel",
+      "      $parent = [IO.Path]::GetDirectoryName($target)",
+      "      if (-not [IO.Directory]::Exists($parent)) { New-Item -ItemType Directory -Force -Path $parent | Out-Null }",
+      "      Copy-Item -LiteralPath $_.FullName -Destination $target -Force",
+      "    }",
+      "  }",
+      // Self-heal the historical nesting an older updater left behind: cmd's
+      // rd /s /q on the \\?\ path (\\?\UNC\ for shares) deletes it past the
+      // 260-character MAX_PATH limit that PS 5.1's own delete trips on.
+      "  $NestedIcons = [IO.Path]::GetFullPath((Join-Path $H 'mods\\routing\\icons\\icons'))",
+      "  if (Test-Path -LiteralPath $NestedIcons) {",
+      "    $ExtNested = if ($NestedIcons.StartsWith('\\\\?\\')) { $NestedIcons } elseif ($NestedIcons.StartsWith('\\\\')) { '\\\\?\\UNC\\' + $NestedIcons.Substring(2) } else { '\\\\?\\' + $NestedIcons }",
+      "    try { & $env:ComSpec /c rd /s /q \"$ExtNested\" 2>$null | Out-Null } catch { }",
+      "    $global:LASTEXITCODE = 0",
+      "    if (Test-Path -LiteralPath $NestedIcons) { Remove-Item -Recurse -Force -ErrorAction SilentlyContinue -LiteralPath $NestedIcons }",
+      "  }",
+      "  Copy-Tree (Join-Path $X 'mods\\tabs-routing') (Join-Path $H 'mods\\tabs-routing') $null",
+      "  if (Test-Path -LiteralPath (Join-Path $X 'layouts')) { Copy-Tree (Join-Path $X 'layouts') (Join-Path $H 'layouts') $null }",
+      "  Copy-Tree (Join-Path $X 'mods\\routing') (Join-Path $H 'mods\\routing') @('config.json')",
       "  if ($HaveNewLayout) {",
       "    $TmpLayout = Join-Path $H 'layouts\\.Magpie.json.new'",
       "    $HasJsonDepth = (Get-Command ConvertFrom-Json).Parameters.ContainsKey('Depth')",
@@ -909,7 +944,7 @@ export const updaterMethods = {
         ? await exec("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", this.updateScriptWindows(v)], { timeout: 480000 })
         : await exec("sh", ["-c", this.updateScript(v)], { timeout: 480000 });
       if (this._closed) return;
-      if (r.code !== 0) throw new Error((r.stderr || "").trim().split("\n").pop() || `exited ${r.code}`);
+      if (r.code !== 0) throw new Error(updateErrorLine(r.stderr) || `exited ${r.code}`);
       await this.readModVersion();
       if (this._closed) return;
       this.announceVersion();
