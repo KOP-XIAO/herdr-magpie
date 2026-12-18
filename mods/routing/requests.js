@@ -825,12 +825,12 @@ export const requestMethods = {
     // Source badge row width, counted from the outer container gap through the
     // actual children: 5px gap to the badge group, src bar (3px inner bar /
     // 4px when selected + px(2) padding = 7/8px), kind chip (capped at
-    // kindMaxW, with text + px(4.5)*2 + 2px border = textW + 11), and 3px
+    // kindMaxW, with text + px(3)*2 + 2px border = textW + 8), and 3px
     // group gap when both are present. The chip's width is measured from the
     // redacted display label it actually draws, so an unknown custom kind
     // reserves the width of what is on screen, never the raw text.
     const kindChipLabel = base.maskedKindLabel || base.src.kindLabel;
-    const kindChipW = kindChipLabel ? Math.min(kindMaxW, this.estTextW(kindChipLabel, 8.5, true) + 11) : 0;
+    const kindChipW = kindChipLabel ? Math.min(kindMaxW, this.estTextW(kindChipLabel, 8, true) + 8) : 0;
     const srcTagW = (!showSrcBar && !kindChipLabel) ? 0
       : 5 + (showSrcBar ? (srcFilteredRow ? 8 : 7) : 0)
         + kindChipW
@@ -959,7 +959,7 @@ export const requestMethods = {
       kindChipLabel = (this.masked && src.kindLabel && kindRaw && !kindHasShortLabel(kindRaw))
         ? redactDisplayText(kindRaw, extraRedactHosts(this, r), this.gatewayApiKey || null)
         : src.kindLabel;
-      const kindChipW = kindChipLabel ? Math.min(kindMaxW, this.estTextW(kindChipLabel, 8.5, true) + 11) : 0;
+      const kindChipW = kindChipLabel ? Math.min(kindMaxW, this.estTextW(kindChipLabel, 8, true) + 8) : 0;
       const srcTagW = (!showSrcBar && !kindChipLabel) ? 0
         : LIVE_ROW_GAP + (showSrcBar ? (srcFilteredRow ? 8 : 7) : 0)
           + kindChipW
@@ -1057,7 +1057,7 @@ export const requestMethods = {
           const kindRawTxt = this.masked ? redactDisplayText(rawKindKey(r), extraRedactHosts(this, r), this.gatewayApiKey || null) : rawKindKey(r);
           const kindTip = `${kindDescTxt ? `${kindDescTxt} [${kindRawTxt}]` : `Kind: ${kindRawTxt}`} (${kindFiltered ? "click to clear filter" : "click to filter"})`;
           return el.child(
-            div().id(`req-kind-${r.id}`).px(4.5).py(0.5).rounded(3.5).text_size(8.5).font_medium().flex_none()
+            div().id(`req-kind-${r.id}`).px(3).py(0.5).rounded(3).text_size(8).line_height(1.3).font_medium().flex_none()
               .max_w(kindMaxW).min_w(0).truncate()
               .cursor_pointer()
               .bg(rgba(kindCol, kindFiltered ? (pal.light ? 0.20 : 0.26) : (pal.light ? 0.10 : 0.14)))
@@ -1077,54 +1077,54 @@ export const requestMethods = {
         })
       : null;
 
-    return v_flex().id(`req-row-${r.id}`).flex_none().w_full().gap(3).px(2).py(7).min_w(0).overflow_hidden().border_b(1).border_color(t.border)
+    return v_flex().id(`req-row-${r.id}`).flex_none().w_full().gap(3).px(2).pt(6).pb(5).min_w(0).overflow_hidden().border_b(1).border_color(t.border)
       .cursor_pointer().hover(s => s.bg(t.hover))
       .on_click((_, cx2) => {
         this.expandedRouteId = expanded ? null : r.id;
         cx2.notify();
       })
-      .child(h_flex().items_center().gap(3).min_w(0).overflow_hidden()
+      .child(h_flex().items_center().gap(3).line_height(1.3).min_w(0).overflow_hidden()
         // The row icon hashes under the row's own agent key (the shared
         // FALLBACK_AGENT_KEY only when the agent is missing), so a monochrome
         // SVG icon lands in exactly the Stage's slot for that agent, in both
         // themes; a brand PNG keeps its own colours regardless.
         .child(iconEl(agent, 13, hueOf(r.agent || FALLBACK_AGENT_KEY, pal.light), this.providerIcons))
-        .child(div().text_size(11.5).font_semibold().text_color(t.foreground).flex_none().whitespace_nowrap().child(agentTxt))
-        .child(div().text_size(10).text_color(t.dim).flex_none().child("→"))
+        .child(div().text_size(11.5).line_height(1.3).font_semibold().text_color(t.foreground).flex_none().whitespace_nowrap().child(agentTxt))
+        .child(div().text_size(10).line_height(1.3).text_color(t.dim).flex_none().child("→"))
         .when(Boolean(acctTxt), row => row.child(
-          div().text_size(11).font_semibold().text_color(whoColor).flex_none().whitespace_nowrap().child(acctTxt)))
+          div().text_size(11).line_height(1.3).font_semibold().text_color(whoColor).flex_none().whitespace_nowrap().child(acctTxt)))
         .when(Boolean(badgeTxt), row => row.child(
           div().px(4).py(1).rounded(5).flex_none()
             .bg(sf.chipBg).border(1).border_color(t.border)
-            .text_size(9.5).text_color(t.foreground)
+            .text_size(9.5).line_height(1.3).text_color(t.foreground)
             .overflow_hidden().whitespace_nowrap()
             .when(badgeTxt !== badgeRaw, el => el.tooltip(badgeRaw))
             .child(badgeTxt)))
         .child(div().flex_1().min_w(2))
         .child(div().id(`req-dot-${r.id}`).size(5).rounded(3).bg(dotColor).flex_none()
           .when(!r.done && this.isPanelVisible() && this.isWindowActive(), el => el.loop("opacity", { from: 1, to: .35, period: 1100 })))
-        .child(div().id(`req-time-${r.id}`).font_family(tf.family).text_size(tf.size).text_color(t.dim).flex_none().whitespace_nowrap().child(time)))
-      .when(r.done, el => el.child(h_flex().items_center().gap(5).pl(plW).min_w(0).overflow_hidden()
+        .child(div().id(`req-time-${r.id}`).font_family(tf.family).text_size(tf.size).line_height(1.3).text_color(t.dim).flex_none().whitespace_nowrap().child(time)))
+      .when(r.done, el => el.child(h_flex().items_center().gap(5).line_height(1.3).pl(plW).min_w(0).overflow_hidden()
         .when(Boolean(rowSrcBadges), row => row.child(rowSrcBadges))
-        .child(div().id(`req-stat-${r.id}`).font_family(tf.family).text_size(tf.size).text_color(failed ? pal.err : t.dim).min_w(0).truncate().child(stat))
+        .child(div().id(`req-stat-${r.id}`).font_family(tf.family).text_size(tf.size).line_height(1.3).text_color(failed ? pal.err : t.dim).min_w(0).truncate().child(stat))
         .when(Boolean(shownDoneTxt), row => row
           .child(div().flex_1().min_w(4))
-          .child(div().text_size(10).text_color(t.dim).flex_none().whitespace_nowrap().child(shownDoneTxt)))))
-      .when(!r.done, el => el.child(h_flex().items_center().gap(LIVE_ROW_GAP).pl(plW).min_w(0).overflow_hidden()
+          .child(div().text_size(10).line_height(1.3).text_color(t.dim).flex_none().whitespace_nowrap().child(shownDoneTxt)))))
+      .when(!r.done, el => el.child(h_flex().items_center().gap(LIVE_ROW_GAP).line_height(1.3).pl(plW).min_w(0).overflow_hidden()
         .when(Boolean(rowSrcBadges), row => row.child(rowSrcBadges))
         .when(Boolean(fallbackBadge), row => row.child(
           div().px(4).py(1).rounded(5).flex_none()
             .bg(sf.chipBg).border(1).border_color(t.border)
-            .text_size(9.5).text_color(t.foreground)
+            .text_size(9.5).line_height(1.3).text_color(t.foreground)
             .overflow_hidden().whitespace_nowrap()
             .when(fallbackBadge !== badgeRaw, el => el.tooltip(badgeRaw))
             .child(fallbackBadge)))
         .when(showPhase, row => row.child(h_flex().items_center().gap(4).min_w(0).overflow_hidden()
-          .child(div().text_size(10).font_medium().text_color(pal.warn).flex_none().whitespace_nowrap().child(activePhase))
+          .child(div().text_size(10).line_height(1.3).font_medium().text_color(pal.warn).flex_none().whitespace_nowrap().child(activePhase))
           .when(Boolean(activeMetaTxt), meta => meta.child(
-            div().font_family(tf.family).text_size(tf.size).text_color(t.dim).flex_none().whitespace_nowrap().child(activeMetaTxt)))))
+            div().font_family(tf.family).text_size(tf.size).line_height(1.3).text_color(t.dim).flex_none().whitespace_nowrap().child(activeMetaTxt)))))
         .child(div().flex_1().min_w(LIVE_STAT_SPACER_MIN))
-        .child(div().id(`req-stat-${r.id}`).font_family(tf.family).text_size(tf.size).text_color(t.dim).flex_none().whitespace_nowrap().child(stat))))
+        .child(div().id(`req-stat-${r.id}`).font_family(tf.family).text_size(tf.size).line_height(1.3).text_color(t.dim).flex_none().whitespace_nowrap().child(stat))))
       .when(Boolean(detailBlock), el => el.child(detailBlock));
   },
 };

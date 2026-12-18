@@ -309,14 +309,14 @@ test("stage card adapts height to active row count cleanly", async () => {
   const m = await loadMod();
   const o = m.make({ loaded: true, offline: "", size: { width: 336, height: 600 } });
 
-  assert.equal(o.geometry().H, 64, "empty stage preserves 1-row minimum card height with toggle clearance");
+  assert.equal(o.geometry().H, 54, "empty stage preserves 1-row minimum card height with toggle clearance");
 
   o.agents = [{ id: "codex", color: "#5e95d7" }, { id: "alma", color: "#849e4a" }, { id: "magpie", color: "#00a6b0" }];
   o.accounts = [{ key: "codex", name: "Codex", model: "gpt-5.4" }];
   assert.equal(o.geometry().H, 120, "3-row stage shrinks symmetrically instead of reserving 6 rows");
 
   o.accounts = Array.from({ length: 6 }, (_, i) => ({ key: `k${i}`, name: `Acc${i}`, model: "m" }));
-  assert.equal(o.geometry().H, 204, "6-row stage accommodates all MAX_ACCOUNTS rows");
+  assert.equal(o.geometry().H, 208, "6-row stage accommodates all MAX_ACCOUNTS rows");
 });
 
 test("left-column agent pills render client icons, keep magpie untruncated on narrow panels, and fall back to a dot", async () => {
@@ -3123,11 +3123,12 @@ test("full light-theme render() handles short/alpha/invalid hexes, narrow fallba
   assert.equal(find(lightDotTree, "gateway-toggle-dot").__node.args.bg, "#16a34a", "light theme gateway dot uses #16a34a");
   const reqKind3 = find(lightDotTree, "req-kind-3");
   assert.ok(reqKind3, "guardian row renders #req-kind-3");
-  assert.deepEqual(texts(reqKind3), ["guardian"]);
+  assert.deepEqual(texts(reqKind3), ["guard"]);
   assert.equal(reqKind3.__node.args.text_color, "#4338CA");
   assert.equal(reqKind3.__node.methods.has("font_medium"), true);
   const detailKind3 = find(lightDotTree, "detail-kind-3");
   assert.ok(detailKind3, "expanded guardian detail renders #detail-kind-3");
+  assert.deepEqual(texts(detailKind3), ["guardian"]);
   assert.equal(detailKind3.__node.args.text_color, "#4338CA");
   assert.equal(detailKind3.__node.methods.has("font_medium"), true);
   assert.equal(find(lightDotTree, "req-kind-4"), null, "plain routing row omits #req-kind-4");
@@ -14082,4 +14083,157 @@ test("the magpie wire geometry bundle serves hot frames from cache and rebuilds 
   assert.equal(rowH.coreW, 2, "the matched wire's core width widened to 2");
   assert.equal(cachedPathOf(treeH, "wire-glow-a2-k1"), glowBefore, "the hover frame paints the same glow path object");
   assert.notEqual(cachedPathOf(treeH, "wire-core-a2-k1"), coreBefore, "the hover frame paints a new core path object");
+});
+
+test("adaptive stage vertical spacing fills box height, centers shorter columns, and clears corner plan pips", async () => {
+  const m = await loadMod();
+  const o = m.make({ loaded: true, offline: "", masked: false, size: { width: 336, height: 600 } });
+
+  const expectedGaps = [0, 12, 10, 8, 6, 6];
+  const expectedH = [54, 86, 120, 150, 176, 208];
+  for (let n = 1; n <= 6; n++) {
+    o.agents = Array.from({ length: n }, (_, i) => ({ id: i === 0 ? "codex" : `agent-${i}`, color: "#5e95d7" }));
+    o.accounts = Array.from({ length: n }, (_, i) => ({ key: `acct-${i}`, name: `Acct${i}`, provider: "openai", plan: "pro", model: "gpt-5" }));
+    const g = o.geometry();
+    assert.equal(g.rowGap, expectedGaps[n - 1], `n=${n} uses expected adaptive rowGap`);
+    assert.equal(g.H, expectedH[n - 1], `n=${n} card height follows the STAGE_EDGE_TOP/BOTTOM formula`);
+    if (n >= 2) {
+      assert.equal(g.agent(0).cy - 13, 6, `n=${n} top pill starts at the 6px top edge pad`);
+      assert.equal(g.agent(n - 1).cy + 13, g.H - 16, `n=${n} bottom pill ends at the 16px bottom edge pad`);
+      // #stage-style-toggle (~16px tall at bottom(3) of the p(6) #stage-card) tops
+      // out 19px above the card bottom: the bottom row must clear it by >= 3px.
+      assert.ok(g.H - (g.acct(n - 1).cy + 13) + 6 >= 22, `n=${n} bottom acct pill clears #stage-style-toggle`);
+    } else {
+      assert.equal(g.agent(0).cy, 22, "single row centers in the usable band [6, H-16] of STAGE_MIN_H");
+      assert.ok(g.H - (g.acct(0).cy + 13) + 6 >= 22, "n=1 bottom acct pill clears #stage-style-toggle");
+    }
+  }
+
+  // n=6 is the tightest rowGap (6px): rendered pips keep the geometry's clearance.
+  // Longer names keep pillW >= 84 so the corner pips actually render.
+  o.accounts = Array.from({ length: 6 }, (_, i) => ({ key: `acct-${i}`, name: `Account-${i}`, provider: "openai", plan: "pro", model: "gpt-6.2-sol" }));
+  const tightTree = o.render(m.cx);
+  assert.ok(find(tightTree, "acct-plan-acct-0").__node.args.top >= 0, "n=6 top row plan pip stays inside the stage");
+  for (let i = 1; i < 6; i++) {
+    const prevPill = find(tightTree, `acct-pill-acct-${i - 1}`).__node.args;
+    const pip = find(tightTree, `acct-plan-acct-${i}`).__node.args;
+    assert.ok(pip.top > prevPill.top + prevPill.h, `n=6 row ${i} plan pip clears the pill above`);
+  }
+
+  // Asymmetric counts: 4 agents vs 2 accounts -> accounts column centers inside H with equal rowGap
+  o.agents = [
+    { id: "codex", color: "#5e95d7" },
+    { id: "alma", color: "#849e4a" },
+    { id: "magpie", color: "#00a6b0" },
+    { id: "grok", color: "#bb77b1" },
+  ];
+  o.accounts = [
+    { key: "chatgpt", name: "ChatGPT", provider: "openai", plan: "pro", model: "gpt-6.2-sol" },
+    { key: "workbuddy", name: "WorkBuddy", provider: "workbuddy", plan: "free", model: "deepseek-v4.1-flash" },
+  ];
+  let g = o.geometry();
+  assert.equal(g.H, 150);
+  assert.equal(g.rowGap, 8);
+  const bandCy = 6 + (g.H - 6 - 16) / 2; // center of the usable band [STAGE_EDGE_TOP, H - STAGE_EDGE_BOTTOM]
+  assert.equal(g.acct(0).cy, g.agent(1).cy, "2-account top pill aligns with middle-upper agent row");
+  assert.equal(g.acct(1).cy, g.agent(2).cy, "2-account bottom pill aligns with middle-lower agent row");
+  assert.equal((g.acct(0).cy + g.acct(1).cy) / 2, bandCy, "shorter 2-account column is vertically centered in the usable band");
+
+  // 4 agents vs 1 account -> single account sits at the usable band's center
+  o.accounts = [{ key: "chatgpt", name: "ChatGPT", provider: "openai", plan: "pro", model: "gpt-6.2-sol" }];
+  g = o.geometry();
+  assert.equal(g.acct(0).cy, 6 + (g.H - 6 - 16) / 2, "single account centers vertically beside 4 agents");
+
+  // Corner plan pip on lower row keeps >= 2px clearance below previous account pill
+  o.accounts = [
+    { key: "chatgpt", name: "ChatGPT", provider: "openai", plan: "pro", model: "gpt-6.2-sol" },
+    { key: "workbuddy", name: "WorkBuddy", provider: "workbuddy", plan: "free", model: "deepseek-v4.1-flash" },
+  ];
+  const tree = o.render(m.cx);
+  const pill0Top = find(tree, "acct-pill-chatgpt").__node.args.top;
+  const pill0Bottom = pill0Top + find(tree, "acct-pill-chatgpt").__node.args.h;
+  const pip1Top = find(tree, "acct-plan-workbuddy").__node.args.top;
+  assert.ok(pip1Top > pill0Bottom + 2, `corner pip (${pip1Top}) clears pill above (${pill0Bottom}) by > 2px`);
+  o.close();
+});
+
+test("request rows use balanced vertical spacing and explicit 1.3 line height", async () => {
+  const m = await loadMod();
+  const o = m.make({ loaded: true, offline: "", masked: false, size: { width: 336, height: 800 } });
+  const now = Date.now();
+  o.agents = [{ id: "codex", color: "#5e95d7" }, { id: "magpie", color: "#00a6b0" }];
+  o.accounts = [{ key: "chatgpt", name: "ChatGPT", provider: "openai", model: "gpt-6.2-sol" }];
+  o.routes.set(901, {
+    id: 901,
+    agent: "magpie",
+    model: "gpt-6.2-sol",
+    time: new Date(now - 2000).toISOString(),
+    done: false,
+    tries: [{ id: "chatgpt", name: "ChatGPT", provider: "openai", done: false }],
+  });
+  o.routes.set(902, {
+    id: 902,
+    agent: "codex",
+    model: "gpt-6.2-sol",
+    kind: "guardian",
+    time: new Date(now - 10_000).toISOString(),
+    done: true,
+    status: 200,
+    ms: 2000,
+    tokens: 80000,
+    tries: [{ id: "chatgpt", name: "ChatGPT", provider: "openai", done: true, status: 200 }],
+  });
+
+  const tree = o.render(m.cx);
+  for (const rid of [901, 902]) {
+    const row = find(tree, `req-row-${rid}`);
+    assert.ok(row, `req-row-${rid} exists`);
+    const node = row.__node;
+    assert.equal(node.args.pt, 6, `req-row-${rid} uses top padding 6`);
+    assert.equal(node.args.pb, 5, `req-row-${rid} uses bottom padding 5`);
+    assert.equal(node.args.gap, 3, `req-row-${rid} uses 3px line gap`);
+    assert.equal(node.kids.length, 2, `req-row-${rid} keeps 2 direct child lines when collapsed`);
+    assert.equal(node.kids[0].__node.args.line_height, 1.3, `req-row-${rid} line 1 uses explicit 1.3 line height`);
+    assert.equal(node.kids[1].__node.args.line_height, 1.3, `req-row-${rid} line 2 uses explicit 1.3 line height`);
+    assert.equal(find(row, `req-time-${rid}`).__node.args.line_height, 1.3, `req-time-${rid} uses explicit 1.3 line height`);
+    assert.equal(find(row, `req-stat-${rid}`).__node.args.line_height, 1.3, `req-stat-${rid} uses explicit 1.3 line height`);
+  }
+  const kind902 = find(tree, "req-kind-902");
+  assert.deepEqual(texts(kind902), ["guard"], "guardian collapsed chip renders short guard label");
+  assert.equal(kind902.__node.args.text_size, 8, "narrow kind chip uses 8px font size");
+  assert.equal(kind902.__node.args.rounded, 3, "narrow kind chip uses 3px border radius");
+  assert.equal(kind902.__node.args.line_height, 1.3, "req-kind chip uses explicit 1.3 line height");
+  o.close();
+});
+
+test("agent-menu-popover follows stage agent geometry and survives edge rowIndex and empty agents", async () => {
+  const m = await loadMod();
+  const o = m.make({ loaded: true, configReady: true, offline: "", masked: false, size: { width: 336, height: 600 } });
+  // Asymmetric columns: 2 agents vs 6 accounts -> the agent column centers inside
+  // the usable band and the popover must track g.agent(rowIndex).cy.
+  o.agents = [
+    { id: "codex", color: "#5e95d7" },
+    { id: "magpie", color: "#00a6b0" },
+  ];
+  o.accounts = Array.from({ length: 6 }, (_, i) => ({ key: `acct-${i}`, name: `Acct${i}`, provider: "openai", model: "m" }));
+  Object.assign(o, { panelHeight: 0 });
+  const g = o.geometry();
+  const menu = (rowIndex) => ({ agent: "codex", cliAgent: "codex", rowIndex, gen: 1, loading: false, busy: "", error: "", currentModel: "m0", models: [{ id: "m0" }] });
+  const popTop = (rowIndex) => {
+    o.agentMenu = menu(rowIndex);
+    return find(o.render(m.cx), "agent-menu-popover").__node.args.top;
+  };
+  assert.equal(popTop(1), Math.min(240, Math.round(42 + g.agent(1).cy + 15)), "popover top follows g.agent(rowIndex).cy in the asymmetric layout");
+  assert.equal(popTop(0), Math.min(240, Math.round(42 + g.agent(0).cy + 15)), "popover top follows row 0");
+
+  // rowIndex out of range clamps to the last agent row instead of crashing
+  assert.equal(popTop(99), Math.min(240, Math.round(42 + g.agent(1).cy + 15)), "out-of-range rowIndex clamps to the last agent row");
+
+  // Empty agents must not crash the popover path
+  o.agents = [];
+  o.agentMenu = menu(0);
+  assert.doesNotThrow(() => o.render(m.cx), "empty agents renders without crashing");
+  assert.notEqual(find(o.render(m.cx), "agent-menu-popover"), null, "agent-menu-popover renders with zero agents");
+  o.agentMenu = null;
+  o.close();
 });
