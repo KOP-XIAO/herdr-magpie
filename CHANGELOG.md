@@ -7,6 +7,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 The `Magpie` layout, the `routing` mod and the `tabs-routing` mod are released
 together at one version.
 
+## [0.17.6] - 2026-12-18
+
+### Changed
+
+- Restyled Stage account tier badges (`acct-plan-*`) as borderless border-notch labels (`h(10)`, `top = b.cy - 18`, `bg(sf.cardBg)`, `text_size(6.5)`, `line_height(1)`) that cleanly interrupt the straight top pill border with a softer muted `cornerColor` for `API` tiers and opaque card-background masking so dimmed pills never bleed their top border through the label.
+
 ## [0.17.5] - 2026-12-18
 
 ### Changed
