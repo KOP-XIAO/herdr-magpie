@@ -150,6 +150,21 @@ try {
   assert.ok(!fs.existsSync(path.join(home, "mods/routing/.VERSION.new")));
   console.log("PASS: generated Windows updater installs a local checksummed release, replaces both entries and VERSION, preserves personal files and cleans staging");
 
+  // An older updater nested the whole icons tree under itself
+  // (mods\routing\icons\icons) and blew past MAX_PATH; grow that nested tree
+  // past the 260-character limit (via the \\?\ extended-path prefix, which is
+  // the only way to create it on PS 5.1) so the self-heal really has to dig
+  // a >260-char subtree out, then let the generated updater run again.
+  let deepIcons = path.join(home, "mods", "routing", "icons", "icons");
+  while (("\\\\?\\" + deepIcons).length <= 270) deepIcons = path.join(deepIcons, "icons");
+  fs.mkdirSync("\\\\?\\" + deepIcons, { recursive: true });
+  fs.writeFileSync("\\\\?\\" + path.join(deepIcons, "stale.svg"), "<svg/>");
+  assert.ok(("\\\\?\\" + deepIcons).length > 270, "the nested tree really is past MAX_PATH");
+  powershell("$ErrorActionPreference = 'Stop'; & " + quote(updater) + "; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }");
+  assert.ok(!fs.existsSync(path.join(home, "mods/routing/icons/icons")), "the historical nested icons directory self-heals on the second update");
+  assert.ok(fs.existsSync(path.join(home, "mods/routing/icons/flier-r-0.svg")), "the icons are laid down flat and intact");
+  console.log("PASS: a second updateScriptWindows run self-heals the nested icons directory and re-lays the icons flat");
+
   // 1. Local clone dev-artifact filtering and missing-entry pre-check before touching $HerdrHome.
   const localClone = path.join(scratch, "local clone");
   fs.mkdirSync(localClone, { recursive: true });

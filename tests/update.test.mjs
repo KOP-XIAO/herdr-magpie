@@ -779,11 +779,59 @@ test("on Windows the updater is the PowerShell one, checksummed and atomic", asy
   assert.ok(/& \$Tar xzf [^\n]*\n\s+if \(\$LASTEXITCODE -ne 0\) \{ \[Console\]::Error\.WriteLine\('could not unpack the release'\); exit 1 \}/.test(script),
     "tar's exit code is checked immediately after unpacking");
   // the overlay never installs a config.json, whatever the archive carries
-  assert.ok(/Get-ChildItem -LiteralPath \(Join-Path \$X 'mods\\routing'\) -Force \| Where-Object \{ \$_\.Name -ne 'config\.json' \} \| ForEach-Object \{ Copy-Item/.test(script),
-    "the mods\\routing overlay filters config.json out");
+  assert.ok(/Copy-Tree \(Join-Path \$X 'mods\\routing'\) \(Join-Path \$H 'mods\\routing'\) @\('config\.json'\)/.test(script),
+    "the mods\\routing overlay filters config.json out through Copy-Tree");
+  // deep trees are copied file by file: Copy-Item -Recurse re-nests a deep
+  // destination under itself (mods\routing\icons\icons) and trips MAX_PATH on
+  // PowerShell 5.1
+  assert.ok(script.includes("function Copy-Tree($SrcDir, $DstDir, $SkipTop)"), "Copy-Tree is defined");
+  assert.ok(!/Copy-Item[^\n]*-Recurse/.test(script), "no Copy-Item -Recurse anywhere in the updater");
+  assert.ok(script.includes("'hm-' + [Guid]::NewGuid().ToString('N').Substring(0, 8)"), "the temp folder name stays short");
+  assert.ok(script.includes("& $env:ComSpec /c rd /s /q \"$ExtNested\""), "the historical nested icons directory is self-healed with cmd's rd /s /q");
+  assert.ok(script.includes("'\\\\?\\UNC\\' + $NestedIcons.Substring(2)"), "UNC homes are self-healed through the \\?\\UNC\\ prefix");
+  assert.ok(!script.includes("[IO.Directory]::Delete"), "PS 5.1's own recursive delete never runs");
   assert.ok(fs.existsSync(path.join(ROOT, "mods/routing/config.example.json")), "config.example.json is what the release ships instead");
   assert.ok(script.includes("GetTempPath") && script.includes("finally"), "a temporary folder, cleaned in finally");
   assert.equal(o.updateError, "", "a clean powershell run installs without error");
+});
+
+test("a failed Windows update surfaces PowerShell's first error line, not its trailer", async () => {
+  // PS 5.1 states the real message first and buries it under trailer lines
+  // indented four spaces ("    + CategoryInfo ..." / "    +
+  // FullyQualifiedErrorId ..."); reporting only the last line shows the
+  // trailer and hides what actually failed (the PathTooLongException of a
+  // nested Copy-Item -Recurse). POSIX sh keeps the old last-line behavior.
+  const psStderr = [
+    "Copy-Item : Could not find a part of the path 'C:\\Users\\dev\\.config\\herdr-app\\mods\\routing\\icons\\icons\\ai21.svg'.",
+    "At C:\\Users\\dev\\AppData\\Local\\Temp\\hm-1a2b3c4d\\updater.ps1:743 char:5",
+    "+     Copy-Item -LiteralPath $_.FullName -Destination $target -Force",
+    "+     ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~",
+    "    + CategoryInfo          : InvalidOperation: (:) [Copy-Item], PathTooLongException",
+    "    + FullyQualifiedErrorId : System.IO.PathTooLongException,Microsoft.PowerShell.Commands.CopyItemCommand",
+    "",
+  ].join("\r\n");
+  const exec = async (cmd) => {
+    if (cmd === "curl") return { code: 0, stdout: `https://github.com/${REPO}/releases/tag/v9.9.9`, stderr: "" };
+    if (cmd === "powershell.exe") return { code: 1, stdout: "", stderr: psStderr };
+    throw new Error(`unexpected command ${cmd}`);
+  };
+  const m = await loadMod({ window: () => ({ platform: "windows" }), exec, home: "C:\\Users\\dev\\.config\\herdr-app" });
+  const o = m.make({ configReady: true });
+  o.modVersion = "0.0.1";
+  await o.updateMod(m.cx);
+  assert.match(o.updateError, /^Copy-Item : Could not find a part of the path/, "the real error is the first line");
+  assert.ok(!o.updateError.includes("FullyQualifiedErrorId"), "the trailer never becomes the message");
+
+  const shExec = async (cmd) => {
+    if (cmd === "curl") return { code: 0, stdout: `https://github.com/${REPO}/releases/tag/v9.9.9`, stderr: "" };
+    if (cmd === "sh") return { code: 1, stdout: "", stderr: "cp: cannot stat '/x/y': No such file or directory\nrm: removing '/x/z': Permission denied\n" };
+    throw new Error(`unexpected command ${cmd}`);
+  };
+  const m2 = await loadMod({ exec: shExec });
+  const o2 = m2.make({ configReady: true });
+  o2.modVersion = "0.0.1";
+  await o2.updateMod(m2.cx);
+  assert.equal(o2.updateError, "rm: removing '/x/z': Permission denied", "POSIX stderr still reports its last line");
 });
 
 test("on Windows provider discovery is phrased for PowerShell, follows magpie's XDG rules and parses providers.json", async () => {
@@ -974,8 +1022,17 @@ test("install.ps1, the Windows installer, never poisons a successful install's e
     "the modern branch passes the plain JSON form");
   // and the overlay copy filters config.json out of mods\routing, by the
   // same rule the updater's copy follows
-  assert.ok(/Get-ChildItem -LiteralPath \(Join-Path \$SrcDir 'mods\\routing'\) -Force \| Where-Object \{ \$_\.Name -ne 'config\.json' \} \| ForEach-Object/.test(ps1),
-    "the mods\\routing copy filters config.json out");
+  assert.ok(/Copy-Tree \(Join-Path \$SrcDir 'mods\\routing'\) \(Join-Path \$HerdrHome 'mods\\routing'\) \{ param\(\$n\) \(\$n -eq 'config\.json'\)/.test(ps1),
+    "the mods\\routing copy filters config.json out through Copy-Tree");
+  // deep trees are overlaid file by file: Copy-Item -Recurse re-nests a deep
+  // destination under itself (mods\routing\icons\icons) and trips MAX_PATH on
+  // PowerShell 5.1, while the dev-artifact exclusions stay exactly as they were
+  assert.ok(ps1.includes("function Copy-Tree($SrcDir, $DstDir, $Skip)"), "Copy-Tree is defined");
+  assert.ok(!/Copy-Item[^\n]*-Recurse/.test(ps1), "no Copy-Item -Recurse anywhere in install.ps1");
+  assert.ok(ps1.includes("Test-DevArtifact $n"), "the dev-artifact filter feeds Copy-Tree's skip predicate");
+  assert.ok(ps1.includes("& $env:ComSpec /c rd /s /q \"$ExtNested\""), "the historical nested icons directory is self-healed with cmd's rd /s /q");
+  assert.ok(ps1.includes("'\\\\?\\UNC\\' + $NestedIcons.Substring(2)"), "UNC homes are self-healed through the \\?\\UNC\\ prefix");
+  assert.ok(!ps1.includes("[IO.Directory]::Delete"), "PS 5.1's own recursive delete never runs");
   assert.ok(ps1.includes("-LiteralPath"), "file operations use -LiteralPath");
 });
 
