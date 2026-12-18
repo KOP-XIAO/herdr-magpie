@@ -7,6 +7,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 The `Magpie` layout, the `routing` mod and the `tabs-routing` mod are released
 together at one version.
 
+## [0.17.8] - 2026-12-18
+
+### Fixed
+
+- Replaced PowerShell `Copy-Item -Recurse` directory copies in `mods/routing/updater.js` (`updateScriptWindows`) and `install.ps1` with a per-file `Copy-Tree` helper and shortened the temp directory prefix (`hm-<8 hex>`), preventing Windows PowerShell 5.1 `icons\icons\...` nesting and `PathTooLongException` / `DirectoryNotFoundException` on repeated updates.
+- Added automatic self-healing cleanup for pre-existing nested `mods\routing\icons\icons` directories using `cmd /c rd /s /q` with extended-length (`\\?\` / `\\?\UNC\`) paths, guarded against PowerShell 5.1 `Stop` stderr elevation and `$LASTEXITCODE` leakage, and covered >270-character deep nesting in `scripts/windows-offline-gate.mjs`.
+- Fixed `updateMod` stderr parsing (`updateErrorLine`) to surface PowerShell's first meaningful error line (handling 4-space indented `+ CategoryInfo` / `+ FullyQualifiedErrorId` trailers) instead of showing only the boilerplate `FullyQualifiedErrorId` trailer.
+
 ## [0.17.7] - 2026-12-18
 
 ### Fixed
