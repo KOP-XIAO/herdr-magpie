@@ -7,6 +7,17 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 The `Magpie` layout, the `routing` mod and the `tabs-routing` mod are released
 together at one version.
 
+## [0.17.5] - 2026-12-18
+
+### Changed
+
+- Adopted adaptive Stage vertical spacing (`STAGE_EDGE_TOP = 6`, `STAGE_EDGE_BOTTOM = 16`, `STAGE_MIN_H = 54`, `rowGap = clamp(16 - 2 * n, 6, 12)`) with shorter-column vertical centering inside the usable band (preserving `>= 3px` clearance above the hovered `#stage-style-toggle`), unified corner plan pip offset (`b.cy - 15.5`), and geometry-driven `#agent-menu-popover` positioning (PR #23 by @KOP-XIAO).
+- Balanced Requests list row density (`.pt(6).pb(5)` with explicit `.line_height(1.3)` after `.text_size(...)`) and narrowed route `kind` pills (`guard`, `amb`, `safe`, `cmp` at `text_size(8)` with matching `kindChipW` estimation) so more rows fit and trailing metrics stay untruncated on narrow panes (PR #23 by @KOP-XIAO).
+
+### Fixed
+
+- Fixed Windows CI (`windows-gate`) test compatibility by filtering `python3*` directories from `PATH` cleanly under Git Bash in `tests/update.test.mjs` and comparing JSON-merged `layouts/Magpie.json` semantically in `scripts/windows-offline-gate.mjs`.
+
 ## [0.17.4] - 2026-12-17
 
 ### Fixed
