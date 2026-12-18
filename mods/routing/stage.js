@@ -1859,8 +1859,7 @@ export const stageMethods = {
           // The mask stays at full opacity so a dimmed pill edge never bleeds
           // through the text; the text child dims with its pill instead.
           .child(div().text_size(6.5).line_height(1).whitespace_nowrap()
-            .when(!cornerSpec.isBasic, el => el.font_semibold())
-            .when(cornerSpec.isBasic, el => el.font_medium())
+            .font_semibold()
             .text_color(/** @type {import("gpui-kit").Color} */ (cornerSpec.cornerColor || cornerSpec.color))
             .when(!hot && pillOp < 0.999 && !hovered && !selected, el => el.opacity(pillOp))
             .child(cornerSpec.corner)));

@@ -7,6 +7,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 The `Magpie` layout, the `routing` mod and the `tabs-routing` mod are released
 together at one version.
 
+## [0.17.7] - 2026-12-18
+
+### Fixed
+
+- Unified Stage border-notch tier label weight (`acct-plan-*`) to `.font_semibold()` across all tiers so basic badges (`FREE`, `TRIAL`, `EDU`) match the stroke crispness of `API`/`PRO`/`MAX` while still differentiating via color.
+
 ## [0.17.6] - 2026-12-18
 
 ### Changed
