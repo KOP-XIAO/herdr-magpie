@@ -1841,25 +1841,29 @@ export const stageMethods = {
             .truncate()
             .child(modelTxt))));
 
-      // Clutter-free top-right corner tier pip: unmasked mode only, known/short tiers,
-      // floating over the top-right pill border with 0px internal width impact.
+      // Clutter-free top-right corner tier pip: unmasked mode only, known/short tiers.
+      // Border-notch label: a borderless card-colored mask straddles the pill's flat
+      // top edge so the tier text reads as a notch cut out of the capsule, with 0px
+      // internal width impact.
       const rawSeatPlan = !this.masked ? this.resolveSeatPlan(a) : "";
       const cornerSpec = rawSeatPlan ? planTierSpec(rawSeatPlan, pal.light) : null;
       if (cornerSpec && cornerSpec.corner && pillW >= 84) {
-        const pipW = Math.ceil(cornerSpec.corner.length * 4.3) + 6;
-        const pipLeft = Math.round(b.x1 + shake(a.key) + pillW - pipW - 4);
-        const pipTop = b.cy - 15.5;
+        const pipW = Math.ceil(cornerSpec.corner.length * 4.5) + 6;
+        const pipLeft = Math.round(b.x1 + shake(a.key) + pillW - pipW - 6);
+        // Integer-pixel row: h(10) straddles the cy-13 pill top edge exactly 50/50
+        // and stays inside the stage band even at the tightest n=6 row gap.
+        const pipTop = b.cy - 18;
         children.push(h_flex().id(`acct-plan-${a.key}`).absolute().left(pipLeft).top(pipTop)
-          .h(8.5).px(2.5).rounded(2.5).items_center().justify_center()
-          .bg(/** @type {import("gpui-kit").Color} */ (cornerSpec.cornerBg))
-          .border(1).border_color(/** @type {import("gpui-kit").Color} */ (cornerSpec.cornerBorder))
-          .text_size(6)
-          .when(!cornerSpec.isBasic, el => el.font_medium())
-          .text_color(/** @type {import("gpui-kit").Color} */ (cornerSpec.color))
-          .whitespace_nowrap()
-          // The pip floats beside its pill, so it dims with the pill it belongs to.
-          .when(!hot && pillOp < 0.999 && !hovered && !selected, el => el.opacity(pillOp))
-          .child(cornerSpec.corner));
+          .h(10).px(3).rounded(3).items_center().justify_center()
+          .bg(/** @type {import("gpui-kit").Color} */ (sf.cardBg))
+          // The mask stays at full opacity so a dimmed pill edge never bleeds
+          // through the text; the text child dims with its pill instead.
+          .child(div().text_size(6.5).line_height(1).whitespace_nowrap()
+            .when(!cornerSpec.isBasic, el => el.font_semibold())
+            .when(cornerSpec.isBasic, el => el.font_medium())
+            .text_color(/** @type {import("gpui-kit").Color} */ (cornerSpec.cornerColor || cornerSpec.color))
+            .when(!hot && pillOp < 0.999 && !hovered && !selected, el => el.opacity(pillOp))
+            .child(cornerSpec.corner)));
       }
     }
 

@@ -2667,28 +2667,47 @@ test("Plan tier & API badges use colored text in neutral boxes and bind to unmas
   o.notifyAll(m.cx);
   const tree = o.render(m.cx);
 
-  // Stage corner pips appear on paid/API seats and compact basic tiers (neutral muted box + regular weight)
+  // Stage corner notches: borderless card-colored masks straddling the pill top
+  // edge; tier ink lives on the text child (paid semibold, basic medium).
+  const pipText = (pip) => pip.__node.kids[0].__node;
   const proPip = find(tree, "acct-plan-codex-pro");
   assert.deepEqual(texts(proPip), ["PRO"]);
-  assert.equal(proPip.__node.args.text_color, "#434e9e");
-  assert.equal(proPip.__node.args.bg, "#f5f6f8");
-  assert.equal(proPip.__node.args.border_color, "#d2d6de");
-  assert.ok(proPip.__node.methods.has("font_medium"), "paid corner pip keeps medium weight");
+  assert.equal(proPip.__node.args.bg, "#f6f7f9", "the notch mask uses the stage card background");
+  assert.equal(proPip.__node.args.border, undefined, "the borderless notch has no border");
+  assert.equal(proPip.__node.args.h, 10);
+  assert.equal(proPip.__node.args.top, o.geometry().acct(0).cy - 18, "the notch straddles the pill top edge");
+  assert.equal(pipText(proPip).args.text_color, "#434e9e");
+  assert.equal(pipText(proPip).args.text_size, 6.5);
+  assert.equal(pipText(proPip).args.line_height, 1);
+  assert.ok(proPip.__node.methods.has("items_center") && proPip.__node.methods.has("justify_center"), "the notch centers its text");
+  assert.ok(pipText(proPip).methods.has("font_semibold"), "paid corner notch keeps semibold weight");
+  // n=6 is the tightest rowGap=6: the topmost notch stays inside the stage band
+  // (1px below the top edge) and every row's notch clears the previous pill.
+  assert.equal(proPip.__node.args.top, 1, "the n=6 topmost notch keeps 1px clearance");
+  const notchKeys = ["codex-pro", "claude-max", "codex-team", "plus-acct", "kimi", "free-acct"];
+  for (let i = 1; i < notchKeys.length; i++) {
+    const notch = find(tree, `acct-plan-${notchKeys[i]}`);
+    const prevPill = find(tree, `acct-pill-${notchKeys[i - 1]}`);
+    assert.ok(notch && prevPill, `row ${i} notch and previous pill render`);
+    assert.ok(notch.__node.args.top > prevPill.__node.args.top + 26,
+      `row ${i} notch clears the previous pill bottom edge`);
+  }
   assert.deepEqual(texts(find(tree, "acct-plan-claude-max")), ["MAX"]);
-  assert.equal(find(tree, "acct-plan-claude-max").__node.args.text_color, "#9a5812");
+  assert.equal(pipText(find(tree, "acct-plan-claude-max")).args.text_color, "#9a5812");
   assert.deepEqual(texts(find(tree, "acct-plan-codex-team")), ["TEAM"]);
-  assert.equal(find(tree, "acct-plan-codex-team").__node.args.text_color, "#1b6b63");
+  assert.equal(pipText(find(tree, "acct-plan-codex-team")).args.text_color, "#1b6b63");
   assert.deepEqual(texts(find(tree, "acct-plan-plus-acct")), ["PLUS"]);
-  assert.equal(find(tree, "acct-plan-plus-acct").__node.args.text_color, "#1e5f8a");
+  assert.equal(pipText(find(tree, "acct-plan-plus-acct")).args.text_color, "#1e5f8a");
   assert.deepEqual(texts(find(tree, "acct-plan-kimi")), ["API"]);
-  assert.equal(find(tree, "acct-plan-kimi").__node.args.text_color, "#475569");
+  assert.equal(pipText(find(tree, "acct-plan-kimi")).args.text_color, "#64748b", "the API notch uses the restrained slate ink");
   const freePip = find(tree, "acct-plan-free-acct");
   assert.ok(freePip, "Free plan shows a restrained corner pip");
   assert.deepEqual(texts(freePip), ["FREE"]);
-  assert.equal(freePip.__node.args.text_color, "#525866");
-  assert.equal(freePip.__node.args.bg, "#f8f9fb");
-  assert.equal(freePip.__node.args.border_color, "#e5e7ec");
-  assert.ok(!freePip.__node.methods.has("font_medium"), "basic corner pip stays regular weight");
+  assert.equal(pipText(freePip).args.text_color, "#525866");
+  assert.equal(freePip.__node.args.bg, "#f6f7f9", "the notch mask uses the stage card background");
+  assert.equal(freePip.__node.args.border, undefined);
+  assert.ok(pipText(freePip).methods.has("font_medium"), "basic corner notch stays medium weight");
+  assert.ok(!pipText(freePip).methods.has("font_semibold"));
   assert.deepEqual(texts(find(tree, "acct-pill-codex-pro")), ["ChatGPT", "gpt-6.2-astra"]);
 
   // Quota badges render neutral gray boxes with distinct semantic text ink + API for Kimi
@@ -2738,18 +2757,18 @@ test("Plan tier & API badges use colored text in neutral boxes and bind to unmas
   ];
   oDark.notifyAll(mDark.cx);
   const darkTree = oDark.render(mDark.cx);
-  assert.equal(find(darkTree, "acct-plan-codex-pro").__node.args.text_color, "#9da8f2");
-  assert.equal(find(darkTree, "acct-plan-claude-max").__node.args.text_color, "#e2a84b");
-  assert.equal(find(darkTree, "acct-plan-kimi").__node.args.text_color, "#cbd5e1");
+  assert.equal(pipText(find(darkTree, "acct-plan-codex-pro")).args.text_color, "#9da8f2");
+  assert.equal(pipText(find(darkTree, "acct-plan-claude-max")).args.text_color, "#e2a84b");
+  assert.equal(pipText(find(darkTree, "acct-plan-kimi")).args.text_color, "#94a3b8", "the dark API notch uses the restrained slate ink");
   const darkFreePip = find(darkTree, "acct-plan-free-acct");
   assert.ok(darkFreePip, "dark theme renders restrained FREE corner pip");
   assert.deepEqual(texts(darkFreePip), ["FREE"]);
-  assert.equal(darkFreePip.__node.args.text_color, "#9ca3af");
-  assert.equal(darkFreePip.__node.args.bg, "#1b1e25");
-  assert.equal(darkFreePip.__node.args.border_color, "#282c35");
-  assert.ok(!darkFreePip.__node.methods.has("font_medium"), "dark basic corner pip stays regular weight");
+  assert.equal(pipText(darkFreePip).args.text_color, "#9ca3af");
+  assert.equal(darkFreePip.__node.args.bg, "#181a20", "the dark notch mask uses the stage card background");
+  assert.equal(darkFreePip.__node.args.border, undefined);
+  assert.ok(pipText(darkFreePip).methods.has("font_medium"), "dark basic corner notch stays medium weight");
   assert.deepEqual(texts(find(darkTree, "acct-plan-go-acct")), ["GO"]);
-  assert.equal(find(darkTree, "acct-plan-go-acct").__node.args.text_color, "#9ca3af");
+  assert.equal(pipText(find(darkTree, "acct-plan-go-acct")).args.text_color, "#9ca3af");
   assert.equal(find(darkTree, "acct-plan-long-basic"), null, "verbose unknown basic plan omits corner pip");
 
 });
@@ -3536,13 +3555,16 @@ test("hardening: a plan pip dims with its pill while other traffic is live, and 
     { key: "codex-pro", name: "ChatGPT", provider: "codex", plan: "pro", model: "gpt-6.2-astra" },
     { key: "claude-max", name: "Claude", provider: "claude", plan: "Max 20x", model: "claude-opus-4-6" },
   ];
-  const pipOpacity = () => find(o.render(m.cx), "acct-plan-codex-pro")?.__node.args.opacity;
-  assert.ok(find(o.render(m.cx), "acct-plan-codex-pro"), "the pip renders on the paid seat");
-  assert.equal(pipOpacity(), undefined, "an idle stage leaves the pip at full strength");
+  const pipNode = () => find(o.render(m.cx), "acct-plan-codex-pro");
+  const pipOpacity = () => pipNode()?.__node.kids[0].__node.args.opacity;
+  assert.ok(pipNode(), "the pip renders on the paid seat");
+  assert.equal(pipNode().__node.args.opacity, undefined, "the notch mask itself never carries opacity");
+  assert.equal(pipOpacity(), undefined, "an idle stage leaves the notch text at full strength");
   o.routes.set(902, { id: 902, agent: "claude", account: "claude-max", time: Date.now(), done: false, model: "claude-opus-4-6",
     tries: [{ id: "claude-max", name: "Claude", done: false }] });
   o._derived = null;
-  assert.equal(pipOpacity(), 0.48, "with other traffic live the idle pill's pip dims with it");
+  assert.equal(pipNode().__node.args.opacity, undefined, "the mask stays clean while the pill dims");
+  assert.equal(pipOpacity(), 0.48, "with other traffic live the idle pill's notch text dims with it");
   o.close();
 
   // masked geometry is keyed by the gateway host the pill text is redacted against

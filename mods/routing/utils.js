@@ -2572,7 +2572,9 @@ export function planTierSpec(plan, light = false) {
     return { label, corner: "PLUS", tier: "plus", isBasic: false, bold: false, color: light ? "#1e5f8a" : "#70b5e6", ...box };
   }
   if (/\b(api|payg|pay[- ]as[- ]you[- ]go)\b/.test(lc)) {
-    return { label, corner: "API", tier: "api", isBasic: false, bold: false, color: light ? "#475569" : "#cbd5e1", ...box };
+    // The Stage border-notch label keeps the API tier quiet with a restrained
+    // slate ink; hover-card and quota badges keep the brighter `color`.
+    return { label, corner: "API", tier: "api", isBasic: false, bold: false, color: light ? "#475569" : "#cbd5e1", cornerColor: light ? "#64748b" : "#94a3b8", ...box };
   }
   // Basic/non-premium tiers stay visually quiet (neutral muted ink + softer box)
   // while providing a compact uppercase corner tag ONLY for explicitly whitelisted
