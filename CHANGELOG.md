@@ -7,6 +7,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 The `Magpie` layout, the `routing` mod and the `tabs-routing` mod are released
 together at one version.
 
+## [0.17.11] - 2026-12-20
+
+### Changed
+
+- Refined Stage `acct-plan-*` border-notch badges to right-anchor (`right(pipRight)`) with a 50% lower pill-fill strip (`bottom(0).h(5)`) and `pt(0.5)` cap-height alignment so the pill tint cleanly bisects the uppercase badge letters at their visual midline.
+
 ## [0.17.10] - 2026-12-20
 
 ### Fixed
