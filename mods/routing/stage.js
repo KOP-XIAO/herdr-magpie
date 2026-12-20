@@ -1846,17 +1846,27 @@ export const stageMethods = {
       const rawSeatPlan = !this.masked ? this.resolveSeatPlan(a) : "";
       const cornerSpec = rawSeatPlan ? planTierSpec(rawSeatPlan, pal.light) : null;
       if (cornerSpec && cornerSpec.corner && pillW >= 84) {
-        const pipW = Math.ceil(cornerSpec.corner.length * 4.5) + 6;
-        const pipLeft = Math.round(b.x1 + shake(a.key) + pillW - pipW - 6);
-        // Integer-pixel row: h(10) straddles the cy-13 pill top edge exactly 50/50
-        // and stays inside the stage band even at the tightest n=6 row gap.
+        // Integer-pixel row, right-anchored: h(10) straddles the cy-13 pill
+        // top edge exactly 50/50 and stays inside the stage band even at the
+        // tightest n=6 row gap.
         const pipTop = b.cy - 18;
-        children.push(h_flex().id(`acct-plan-${a.key}`).absolute().left(pipLeft).top(pipTop)
-          .h(10).px(3).rounded(3).items_center().justify_center()
+        const pipRight = Math.round(g.W - (b.x1 + shake(a.key) + pillW) + 8);
+        // When the pill's own background differs from the card mask, a lower
+        // half strip in that color fills the notch's bottom 50% so the tier
+        // text reads as a capsule split at the cap-letter midline.
+        const needNotchFill = pillBg !== sf.cardBg;
+        children.push(h_flex().id(`acct-plan-${a.key}`).absolute().right(pipRight).top(pipTop)
+          .h(10).px(3).rounded(3).items_center().justify_center().overflow_hidden()
           .bg(/** @type {import("gpui-kit").Color} */ (sf.cardBg))
+          .when(needNotchFill, el => el
+            .child(div().absolute().left(0).right(0).bottom(0).h(5)
+              .bg(/** @type {import("gpui-kit").Color} */ (pillBg))
+              .when(dimmedPill, s => s.opacity(pillOp))))
           // The mask stays at full opacity so a dimmed pill edge never bleeds
           // through the text; the text child dims with its pill instead.
-          .child(div().text_size(6.5).line_height(1).whitespace_nowrap()
+          // pt(0.5) cancels the Latin cap-letter descender gap so the visual
+          // center of the caps lands on the 5.0px fill boundary (50% split).
+          .child(div().relative().pt(0.5).text_size(6.5).line_height(1).whitespace_nowrap()
             .font_semibold()
             .text_color(/** @type {import("gpui-kit").Color} */ (cornerSpec.cornerColor || cornerSpec.color))
             .when(dimmedPill, el => el.opacity(pillOp))

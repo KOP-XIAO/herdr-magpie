@@ -2667,15 +2667,22 @@ test("Plan tier & API badges use colored text in neutral boxes and bind to unmas
   o.notifyAll(m.cx);
   const tree = o.render(m.cx);
 
-  // Stage corner notches: borderless card-colored masks straddling the pill top
-  // edge; tier ink lives on the text child (paid semibold, basic medium).
-  const pipText = (pip) => pip.__node.kids[0].__node;
+  // Stage corner notches: right-anchored borderless card-colored masks straddling
+  // the pill top edge; the text is the last child and tier ink lives on it.
+  const pipText = (pip) => pip.__node.kids[pip.__node.kids.length - 1].__node;
   const proPip = find(tree, "acct-plan-codex-pro");
   assert.deepEqual(texts(proPip), ["PRO"]);
   assert.equal(proPip.__node.args.bg, "#f6f7f9", "the notch mask uses the stage card background");
   assert.equal(proPip.__node.args.border, undefined, "the borderless notch has no border");
   assert.equal(proPip.__node.args.h, 10);
   assert.equal(proPip.__node.args.top, o.geometry().acct(0).cy - 18, "the notch straddles the pill top edge");
+  // Right-anchored capsule notch: non-bare themes set stagePillBg === cardBg,
+  // so no lower fill strip renders; the text child is the only kid and carries
+  // the pt(0.5) lift for the 50% cap-letter split.
+  assert.ok(proPip.__node.args.right >= 8, "the notch anchors from the right edge");
+  assert.equal(proPip.__node.args.left, undefined, "the notch anchors with right(), not left()");
+  assert.equal(proPip.__node.kids.length, 1, "non-bare stagePillBg equals cardBg: the notch needs no lower fill strip");
+  assert.equal(pipText(proPip).args.pt, 0.5, "pt(0.5) centers the cap letters on the 50% fill boundary");
   assert.equal(pipText(proPip).args.text_color, "#434e9e");
   assert.equal(pipText(proPip).args.text_size, 6.5);
   assert.equal(pipText(proPip).args.line_height, 1);
@@ -3555,7 +3562,10 @@ test("hardening: a plan pip dims with its pill while other traffic is live, and 
     { key: "claude-max", name: "Claude", provider: "claude", plan: "Max 20x", model: "claude-opus-4-6" },
   ];
   const pipNode = () => find(o.render(m.cx), "acct-plan-codex-pro");
-  const pipOpacity = () => pipNode()?.__node.kids[0].__node.args.opacity;
+  const pipOpacity = () => {
+    const pip = pipNode();
+    return pip ? pip.__node.kids[pip.__node.kids.length - 1].__node.args.opacity : undefined;
+  };
   assert.ok(pipNode(), "the pip renders on the paid seat");
   assert.equal(pipNode().__node.args.opacity, undefined, "the notch mask itself never carries opacity");
   assert.equal(pipOpacity(), undefined, "an idle stage leaves the notch text at full strength");
@@ -4488,7 +4498,7 @@ test("PR1 security & state hardening: fetchConcurrency cross-gw race, split CLI 
   oMask.close();
 });
 
-test("PR1 UI/popover hardening: stale-cache model search, narrow/short clamping, midnight usage rollover, trace 403 latch, acct-plan notch left anchor", async () => {
+test("PR1 UI/popover hardening: stale-cache model search, narrow/short clamping, midnight usage rollover, trace 403 latch, acct-plan notch right anchor", async () => {
   const m = await loadMod({
     exec: async (_cmd, args = []) => {
       if (args.includes("models")) return { code: 0, stdout: "" };
@@ -4539,7 +4549,7 @@ test("PR1 UI/popover hardening: stale-cache model search, narrow/short clamping,
   find(o.render(m.cx), "footer-usage-tokens").__node.args.on_click({ stop_propagation() {} }, m.cx);
   assert.equal(usageFetches, 1, "midnight-stale today usage re-fetches on toggleUsage click");
 
-  // 4) bare:true #acct-plan-* notch anchors via left() with a single card-bg text child
+  // 4) bare:true #acct-plan-* notch anchors via right() with a lower-half fill strip
   const mBare = await loadMod({
     props: () => ({ bare: true }),
     theme: {
@@ -4551,9 +4561,15 @@ test("PR1 UI/popover hardening: stale-cache model search, narrow/short clamping,
   const oBare = mBare.make({ loaded: true, offline: "", configReady: true, masked: false, size: { width: 336, height: 400 } });
   oBare.accounts = [{ key: "chatgpt", name: "ChatGPT", provider: "openai", plan: "pro", model: "gpt-6.2-sol" }];
   const barePip = find(oBare.render(mBare.cx), "acct-plan-chatgpt");
-  assert.equal(barePip.__node.args.right, undefined, "notch anchors with left() inset, not right()");
-  assert.ok(barePip.__node.args.left >= 0, "notch renders at a left() inset");
-  assert.equal(barePip.__node.kids.length, 1, "bare notch keeps the single card-colored text child with no lower fill strip");
+  assert.equal(barePip.__node.args.left, undefined, "notch anchors with right(), not left()");
+  assert.ok(barePip.__node.args.right >= 8, "notch renders at a right() inset");
+  assert.equal(barePip.__node.kids.length, 2, "bare notch carries the lower-half fill strip under the text");
+  const bareFill = barePip.__node.kids[0].__node;
+  assert.equal(bareFill.args.h, 5, "the fill strip covers the lower 50% of the h(10) notch");
+  assert.equal(bareFill.args.bottom, 0, "the fill strip sits on the notch bottom edge");
+  assert.equal(bareFill.args.bg, find(oBare.render(mBare.cx), "acct-pill-chatgpt").__node.args.bg,
+    "the fill strip matches the bare pill background");
+  assert.equal(barePip.__node.kids[1].__node.args.pt, 0.5, "the text child lifts by pt(0.5) for the 50% split");
   oBare.close();
 
   // 5) poll() transient 403 does not eagerly latch traceRestricted before fallback succeeds; retryGateway resets it

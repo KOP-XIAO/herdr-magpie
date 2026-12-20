@@ -5402,7 +5402,7 @@ test("regression C1: last-live pills stay bright while previously idle pills rec
         assert.ok(el, id + " is visible");
         assert.equal(el.__node.args.opacity, undefined, id + " never dips below its default opacity");
         if (id.startsWith("acct-plan-")) {
-          assert.equal(el.__node.kids[0].__node.args.opacity, undefined, id + " text child never dips below its default opacity");
+          assert.equal(el.__node.kids[el.__node.kids.length - 1].__node.args.opacity, undefined, id + " text child never dips below its default opacity");
         }
       }
       const idle = 0.48 + 0.52 * (1 - Math.pow(1 - dt / 280, 3));
@@ -5631,7 +5631,7 @@ test("regression C7: new traffic interrupts pill recovery from each pill's actua
     // The notch mask never dims; its text child carries the pill alpha instead.
     const opacity = (tree, id) => {
       const el = find(tree, id); assert.ok(el, id + " exists");
-      const node = id.startsWith("acct-plan-") ? el.__node.kids[0].__node : el.__node;
+      const node = id.startsWith("acct-plan-") ? el.__node.kids[el.__node.kids.length - 1].__node : el.__node;
       return node.args.opacity ?? 1;
     };
     const exemptIds = ["agent-pill-claude", "acct-pill-anthropic", "acct-plan-anthropic"];
@@ -5702,7 +5702,7 @@ test("regression C8: pills going offline during hover recovery stay at their liv
       assert.ok(el, id + " exists");
       assert.equal(el.__node.args.opacity, undefined, id + " stays at default opacity instead of global recovery");
       if (id.startsWith("acct-plan-")) {
-        assert.equal(el.__node.kids[0].__node.args.opacity, undefined, id + " text child stays at default opacity instead of global recovery");
+        assert.equal(el.__node.kids[el.__node.kids.length - 1].__node.args.opacity, undefined, id + " text child stays at default opacity instead of global recovery");
       }
     }
     const idle = 0.48 + 0.52 * (1 - Math.pow(1 - 16 / 280, 3));
