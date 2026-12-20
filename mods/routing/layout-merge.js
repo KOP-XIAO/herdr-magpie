@@ -10,7 +10,7 @@
 // external imports so both QuickJS and standalone Node (without node_modules)
 // can import this module directly during self-updates.
 export const UPDATE_LAYOUT_ANCHORS = [
-  "sidebar", "sidebar-top", "sidebar-lists", "sidebar-footer",
+  "sidebar", "sidebar-top", "sidebar-lists", "sidebar-footer", "spaces", "agents",
   "work", "tabs", "work-body", "work-bottom", "sheet", "main", "panel", "panel-body", "files", "changes", "routing",
 ];
 export const UPDATE_LAYOUT_CONTAINERS = [
@@ -18,6 +18,15 @@ export const UPDATE_LAYOUT_CONTAINERS = [
 ];
 
 const isPlainObject = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
+
+/** Canonical JSON signature: object keys sorted, array order preserved. */
+function stableStringify(val) {
+  if (Array.isArray(val)) return `[${val.map(stableStringify).join(",")}]`;
+  if (isPlainObject(val)) {
+    return `{${Object.keys(val).sort().map((k) => `${JSON.stringify(k)}:${stableStringify(val[k])}`).join(",")}}`;
+  }
+  return JSON.stringify(val);
+}
 
 /** Deep clone through JSON so no object is shared between old and merged trees. */
 function clone(v) {
@@ -158,27 +167,38 @@ function restoreInjectedChildren(oldKids, newKids, globalIds) {
   const out = Array.isArray(newKids) ? newKids.slice() : [];
   if (!Array.isArray(oldKids)) return out;
   const have = new Set();
-  for (const k of out) have.add(JSON.stringify(k));
+  for (const k of out) have.add(stableStringify(k));
   // Every id already placed anywhere in the merged document, so a wrapper that
   // rewrap() rebuilt around a new anchor (same id, updated inner node) or a
   // built-in node that moved containers is never inserted a second time.
   const placedIds = globalIds || collectIds(out);
   const taken = new Set();
   let anchorIdx = -1;
+  let leadingPos = 0;
   for (const oldNode of oldKids) {
     const oid = isPlainObject(oldNode) && typeof oldNode.id === "string" ? oldNode.id : "";
     if (oid) {
       const hitIdx = out.findIndex((k) => isPlainObject(k) && k.id === oid);
       if (hitIdx >= 0) { anchorIdx = hitIdx; continue; }
-      if (placedIds.has(oid)) continue;
     }
-    const sig = JSON.stringify(oldNode);
+    const candIds = collectIds(oldNode);
+    let collides = false;
+    for (const cid of candIds) {
+      if (placedIds.has(cid)) { collides = true; break; }
+    }
+    if (collides) continue;
+    const sig = stableStringify(oldNode);
     if (have.has(sig) || taken.has(sig)) continue;
     taken.add(sig);
-    const at = anchorIdx >= 0 ? anchorIdx + 1 : out.length;
     const copy = clone(oldNode);
-    out.splice(at, 0, copy);
-    anchorIdx = at;
+    if (anchorIdx >= 0) {
+      const at = anchorIdx + 1;
+      out.splice(at, 0, copy);
+      anchorIdx = at;
+    } else {
+      out.splice(leadingPos, 0, copy);
+      leadingPos += 1;
+    }
     have.add(sig);
     collectIds(copy, placedIds);
   }
@@ -197,20 +217,20 @@ export function mergeLayoutMagpie(oldDoc, newDoc) {
 
   // Known nodes take the new definition; a wrapper the old document put around
   // one is rebuilt around it, and the wrapper's siblings stay where they were.
+  // Locate each anchor dynamically in `out` so nested custom wrappers (e.g.
+  // an outer wrapper around `sidebar` plus an inner wrapper around
+  // `sidebar-footer`) never write into a detached cloned array.
   const oldFound = locateAnchors(oldDoc);
-  const newFound = locateAnchors(out);
-  const newById = new Map();
-  for (const f of newFound) if (!newById.has(f.id)) newById.set(f.id, f);
   const wrappedIds = new Set();
   for (const f of oldFound) {
-    const target = newById.get(f.id);
-    if (!target) continue;
     if (wrappedIds.has(f.id)) continue;
+    const target = locateAnchors(out).find((nf) => nf.id === f.id);
+    if (!target) continue;
     // Only a custom wrapper counts: when the old anchor already sat directly in
     // a known container (anchor or container id) at the same place, the release's
     // definition stands as-is and there is nothing to rebuild around.
     const oldOwner = f.owner;
-    if (!isPlainObject(oldOwner) || typeof oldOwner.id !== "string") continue;
+    if (!isPlainObject(oldOwner) || typeof oldOwner.id !== "string" || !oldOwner.id) continue;
     if (UPDATE_LAYOUT_ANCHORS.includes(oldOwner.id) || UPDATE_LAYOUT_CONTAINERS.includes(oldOwner.id)) continue;
     if (oldOwner.id === target.owner?.id && f.parent === target.parent) continue;
     const freshNode = clone(target.node);
