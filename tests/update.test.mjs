@@ -14,7 +14,7 @@ import zlib from "node:zlib";
 import { spawnSync } from "node:child_process";
 import { pathToFileURL } from "node:url";
 import {
-  loadMod, storage, offlineExec, realExec, fakeRelease, packTree, treeVersion, oldInstall,
+  loadMod, storage, offlineExec, realExec, fakeRelease, packTree, treeFiles, treeVersion, oldInstall,
   releasedMods, stubHerdrApp, sha256, tmpdir, find, texts, hover, MAIN, REPO, ROOT,
   TAR, POSIX_BASH, withPosixPath,
 } from "./harness.mjs";
@@ -129,8 +129,8 @@ test("a repository with no release yet offers nothing", async () => {
 
 // an install at `from`, whose mod is `source` (default: this checkout's), with
 // `dir` standing in for GitHub and `latest` as its newest release
-async function installAt(from, { source, files, dir, latest }) {
-  const home = tmpdir("home");
+async function installAt(from, { source, files, dir, latest, home: homeOverride }) {
+  const home = homeOverride || tmpdir("home");
   const r = oldInstall(home, from);
   const m = await loadMod({ source, files, home, exec: offlineExec({ dir, latest }) });
   const o = m.make({ configReady: true });
@@ -787,7 +787,7 @@ test("on Windows the updater is the PowerShell one, checksummed and atomic", asy
   assert.ok(script.includes("function Copy-Tree($SrcDir, $DstDir, $SkipTop)"), "Copy-Tree is defined");
   assert.ok(!/Copy-Item[^\n]*-Recurse/.test(script), "no Copy-Item -Recurse anywhere in the updater");
   assert.ok(script.includes("'hm-' + [Guid]::NewGuid().ToString('N').Substring(0, 8)"), "the temp folder name stays short");
-  assert.ok(script.includes("& $env:ComSpec /c rd /s /q \"$ExtNested\""), "the historical nested icons directory is self-healed with cmd's rd /s /q");
+  assert.ok(script.includes("$env:__HM_RM = $ExtNested") && script.includes("& $env:ComSpec /d /v:on /c 'rd /s /q \"!__HM_RM!\"'"), "the historical nested icons directory is self-healed safely with cmd's rd /s /q via delayed expansion");
   assert.ok(script.includes("'\\\\?\\UNC\\' + $NestedIcons.Substring(2)"), "UNC homes are self-healed through the \\?\\UNC\\ prefix");
   assert.ok(!script.includes("[IO.Directory]::Delete"), "PS 5.1's own recursive delete never runs");
   assert.ok(fs.existsSync(path.join(ROOT, "mods/routing/config.example.json")), "config.example.json is what the release ships instead");
@@ -1030,7 +1030,7 @@ test("install.ps1, the Windows installer, never poisons a successful install's e
   assert.ok(ps1.includes("function Copy-Tree($SrcDir, $DstDir, $Skip)"), "Copy-Tree is defined");
   assert.ok(!/Copy-Item[^\n]*-Recurse/.test(ps1), "no Copy-Item -Recurse anywhere in install.ps1");
   assert.ok(ps1.includes("Test-DevArtifact $n"), "the dev-artifact filter feeds Copy-Tree's skip predicate");
-  assert.ok(ps1.includes("& $env:ComSpec /c rd /s /q \"$ExtNested\""), "the historical nested icons directory is self-healed with cmd's rd /s /q");
+  assert.ok(ps1.includes("$env:__HM_RM = $ExtNested") && ps1.includes("& $env:ComSpec /d /v:on /c 'rd /s /q \"!__HM_RM!\"'"), "the historical nested icons directory is self-healed safely with cmd's rd /s /q via delayed expansion");
   assert.ok(ps1.includes("'\\\\?\\UNC\\' + $NestedIcons.Substring(2)"), "UNC homes are self-healed through the \\?\\UNC\\ prefix");
   assert.ok(!ps1.includes("[IO.Directory]::Delete"), "PS 5.1's own recursive delete never runs");
   assert.ok(ps1.includes("-LiteralPath"), "file operations use -LiteralPath");
@@ -1963,4 +1963,236 @@ test("updater merges layouts/Magpie.json to preserve third-party injections, han
   } finally {
     if (origPath === undefined) delete process.env.PATH; else process.env.PATH = origPath;
   }
+});
+
+test("PR2 layout-merge, failing python3 stub fallthrough, ancestor CJS package.json, install.sh upgrade merge, and PS hardening", async () => {
+  const { mergeLayoutMagpie } = await import(new URL("../mods/routing/layout-merge.js", import.meta.url).href);
+  const releaseLayout = JSON.parse(fs.readFileSync(path.join(ROOT, "layouts/Magpie.json"), "utf8"));
+
+  // 1) Nested wrappers, multi-anchor wrapper, anonymous wrapper, non-anchor wrapper, leading child order
+  const old = JSON.parse(JSON.stringify(releaseLayout));
+  const findNode = (v, id) => {
+    if (Array.isArray(v)) { for (const x of v) { const h = findNode(x, id); if (h) return h; } return null; }
+    if (!v || typeof v !== "object") return null;
+    if (v.id === id) return v;
+    for (const val of Object.values(v)) { const h = findNode(val, id); if (h) return h; }
+    return null;
+  };
+  const sheet = findNode(old, "sheet");
+  sheet.children.unshift({ id: "left-rail", type: "pane" });
+  const sidebar = findNode(old, "sidebar");
+  const sfIdx = sidebar.children.findIndex((c) => c?.id === "sidebar-footer");
+  const sfNode = sidebar.children[sfIdx];
+  sidebar.children[sfIdx] = { id: "loupe-footer-row", type: "row", children: [{ ...sfNode, size: { weight: 1 } }, { id: "loupe-trigger" }] };
+  const sIdx = old.children.findIndex((c) => c?.id === "sidebar");
+  assert.ok(sIdx >= 0, "release layout must expose sidebar directly under root children");
+  old.children[sIdx] = { id: "my-sidebar-wrap", type: "column", children: [old.children[sIdx], { id: "my-sidebar-extra" }] };
+  const panelBody = findNode(old, "panel-body");
+  if (panelBody && Array.isArray(panelBody.children)) {
+    const fNode = panelBody.children.find((c) => c?.id === "files");
+    const cNode = panelBody.children.find((c) => c?.id === "changes");
+    if (fNode && cNode) {
+      panelBody.children = panelBody.children.filter((c) => c?.id !== "files" && c?.id !== "changes");
+      panelBody.children.push({ id: "my-pair", type: "row", children: [fNode, cNode] });
+    }
+  }
+  const anonBase = JSON.parse(JSON.stringify(releaseLayout));
+  const anonSb = findNode(anonBase, "sidebar");
+  const aIdx = anonSb.children.findIndex((c) => c?.id === "sidebar-footer");
+  anonSb.children[aIdx] = { type: "row", children: [anonSb.children[aIdx], { id: "anon-extra" }] };
+  const anonMerged = mergeLayoutMagpie(anonBase, releaseLayout);
+  const anonIds = countIds(anonMerged);
+  assert.equal(anonIds.get("sidebar-footer"), 1, "anonymous wrapper must not duplicate sidebar-footer");
+
+  const merged = mergeLayoutMagpie(old, releaseLayout);
+  const ids = countIds(merged);
+  for (const [id, n] of ids.entries()) {
+    assert.equal(n, 1, `merged node id '${id}' must appear exactly once, got ${n}`);
+  }
+  const mergedSheet = findNode(merged, "sheet");
+  assert.equal(mergedSheet.children[0]?.id, "left-rail", "leading injected child stays at index 0");
+  assert.ok(findNode(merged, "my-sidebar-wrap"), "nested sidebar wrapper survives merge");
+  assert.ok(findNode(merged, "my-sidebar-extra"), "sidebar wrapper sibling survives merge");
+  assert.ok(findNode(merged, "loupe-footer-row"), "inner footer row wrapper survives merge");
+  assert.ok(findNode(merged, "loupe-trigger"), "footer trigger survives merge");
+  assert.ok(findNode(findNode(merged, "my-sidebar-wrap"), "loupe-footer-row"), "loupe-footer-row nested inside my-sidebar-wrap");
+  assert.deepEqual(mergeLayoutMagpie(merged, releaseLayout), merged, "complex merge is idempotent");
+
+  // 2) Non-anchor spaces/agents wrapper does not duplicate built-in id
+  const spacesOld = JSON.parse(JSON.stringify(releaseLayout));
+  const sbLists = findNode(spacesOld, "sidebar-lists");
+  assert.ok(sbLists && Array.isArray(sbLists.children), "release layout must expose sidebar-lists container");
+  const spIdx = sbLists.children.findIndex((c) => c?.id === "spaces");
+  assert.ok(spIdx >= 0, "release layout must expose spaces anchor");
+  sbLists.children[spIdx] = { id: "spaces-wrap", type: "row", children: [sbLists.children[spIdx], { id: "spaces-badge" }] };
+  const spMerged = mergeLayoutMagpie(spacesOld, releaseLayout);
+  assert.ok(findNode(spMerged, "spaces-wrap"), "spaces wrapper survives merge");
+  assert.ok(findNode(spMerged, "spaces-badge"), "spaces wrapper sibling survives merge");
+  assert.equal(countIds(spMerged).get("spaces"), 1, "wrapped spaces anchor appears exactly once");
+
+  // 2b) Empty-string id wrapper is anonymous (Python nid / PS parity); anonymous
+  // children with differing key order dedupe via the stable signature.
+  const emptyIdBase = JSON.parse(JSON.stringify(releaseLayout));
+  const eidSb = findNode(emptyIdBase, "sidebar");
+  const eIdx = eidSb.children.findIndex((c) => c?.id === "sidebar-footer");
+  assert.ok(eIdx >= 0, "release layout must expose sidebar-footer");
+  eidSb.children[eIdx] = { id: "", type: "row", children: [eidSb.children[eIdx], { id: "eid-extra" }] };
+  const eidMerged = mergeLayoutMagpie(emptyIdBase, releaseLayout);
+  assert.equal(countIds(eidMerged).get("sidebar-footer"), 1, "empty-id wrapper does not duplicate sidebar-footer");
+  assert.equal(countIds(eidMerged).get("eid-extra") ?? 0, 0, "empty-id wrapper treated as anonymous: dropped, not rewrapped");
+
+  const anonA = { children: [{ w: 1 }, { w: 2 }], type: "row" };
+  const anonB = { type: "row", children: [{ w: 1 }, { w: 2 }] };
+  const newBase = JSON.parse(JSON.stringify(releaseLayout));
+  const nbSb = findNode(newBase, "sidebar");
+  const nbIdx = nbSb.children.findIndex((c) => c?.id === "sidebar-footer");
+  assert.ok(nbIdx >= 0, "release layout must expose sidebar-footer in the new base");
+  nbSb.children.splice(nbIdx, 0, anonB);
+  const oldBase = JSON.parse(JSON.stringify(releaseLayout));
+  const obSb = findNode(oldBase, "sidebar");
+  const obIdx = obSb.children.findIndex((c) => c?.id === "sidebar-footer");
+  obSb.children.splice(obIdx, 0, anonA);
+  const dupMerged = mergeLayoutMagpie(oldBase, newBase);
+  const mSb = findNode(dupMerged, "sidebar");
+  const anonHits = mSb.children.filter((c) => c?.type === "row" && Array.isArray(c.children) && c.children[0]?.w === 1).length;
+  assert.equal(anonHits, 1, "anonymous child with differing key order dedupes via stable signature");
+
+  // 3) POSIX updater falls through from failing python3 stub to node, even with ancestor CJS package.json
+  if (process.platform !== "win32") {
+    const origPath = process.env.PATH;
+    const stubBin = tmpdir("badpy-bin");
+    for (const tool of ["sh", "bash", "node", "mktemp", "awk", "tr", "cut", "sha256sum", "shasum", "tar", "cat", "cp", "mv", "rm", "mkdir", "basename", "date", "sleep", "gzip", "curl", "uname"]) {
+      const which = spawnSync("sh", ["-c", `command -v ${tool}`], { encoding: "utf8" });
+      const srcBin = (which.stdout || "").trim();
+      if (srcBin && fs.existsSync(srcBin)) {
+        try { fs.symlinkSync(srcBin, path.join(stubBin, tool)); } catch (_) {}
+      }
+    }
+    const badPy = path.join(stubBin, "python3");
+    fs.writeFileSync(badPy, "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+    const dir = packTree();
+    const cjsParent = tmpdir("cjs-parent");
+    const tFallback = await installAt("0.0.1", { dir, latest: V, home: path.join(cjsParent, "home") });
+    // Put a CJS package.json above HERDR_APP_HOME to prove temp .mjs copy is required
+    fs.writeFileSync(path.join(cjsParent, "package.json"), '{"type":"commonjs"}\n');
+    fs.mkdirSync(path.join(tFallback.home, "layouts"), { recursive: true });
+    const injected = makeLoupeInjectedLayout(releaseLayout);
+    fs.writeFileSync(path.join(tFallback.home, "layouts/Magpie.json"), JSON.stringify(injected, null, 2) + "\n");
+    try {
+      process.env.PATH = stubBin;
+      await tFallback.o.updateMod(tFallback.m.cx);
+      assert.equal(tFallback.o.updateError, "", "failing python3 stub falls through to node cleanly");
+      assertLoupePreservedAndUpgraded(
+        JSON.parse(fs.readFileSync(path.join(tFallback.home, "layouts/Magpie.json"), "utf8")),
+        releaseLayout,
+      );
+      assert.equal(
+        fs.readdirSync(path.join(tFallback.home, "layouts")).filter((f) => f.includes(".corrupt.")).length,
+        0,
+        "valid Magpie.json must not be flagged corrupt when python3 fails",
+      );
+    } finally {
+      if (origPath === undefined) delete process.env.PATH; else process.env.PATH = origPath;
+    }
+
+    // 4) install.sh upgrade merges Magpie.json, recovers corrupt JSON, and skips nested .DS_Store
+    const cloneDir = tmpdir("installsh-clone");
+    for (const f of treeFiles().filter((x) => /^(layouts\/|mods\/(routing|tabs-routing)\/|install\.sh$)/.test(x))) {
+      const dst = path.join(cloneDir, f);
+      fs.mkdirSync(path.dirname(dst), { recursive: true });
+      fs.copyFileSync(path.join(ROOT, f), dst);
+    }
+    fs.mkdirSync(path.join(cloneDir, "mods/routing/icons"), { recursive: true });
+    fs.writeFileSync(path.join(cloneDir, "mods/routing/icons/.DS_Store"), "junk");
+    const homeInst = tmpdir("installsh-upgrade-home");
+    fs.mkdirSync(path.join(homeInst, "layouts"), { recursive: true });
+    fs.writeFileSync(path.join(homeInst, "layouts/Magpie.json"), JSON.stringify(injected, null, 2) + "\n");
+    const resInst = spawnSync("bash", [path.join(cloneDir, "install.sh"), "--no-switch"], {
+      env: { ...process.env, HERDR_APP_HOME: homeInst },
+      encoding: "utf8",
+    });
+    assert.equal(resInst.status, 0, resInst.stderr || resInst.stdout);
+    assertLoupePreservedAndUpgraded(
+      JSON.parse(fs.readFileSync(path.join(homeInst, "layouts/Magpie.json"), "utf8")),
+      releaseLayout,
+    );
+    assert.equal(fs.existsSync(path.join(homeInst, "mods/routing/icons/.DS_Store")), false, "nested .DS_Store excluded");
+
+    // 4b) install.sh recovers a corrupt Magpie.json into .corrupt.<ts>.bak and lays down the release layout
+    const homeCorrupt = tmpdir("installsh-corrupt-home");
+    fs.mkdirSync(path.join(homeCorrupt, "layouts"), { recursive: true });
+    fs.writeFileSync(path.join(homeCorrupt, "layouts/Magpie.json"), "{broken json\n");
+    const resCorrupt = spawnSync("bash", [path.join(cloneDir, "install.sh"), "--no-switch"], {
+      env: { ...process.env, HERDR_APP_HOME: homeCorrupt },
+      encoding: "utf8",
+    });
+    assert.equal(resCorrupt.status, 0, resCorrupt.stderr || resCorrupt.stdout);
+    const corruptBaks = fs.readdirSync(path.join(homeCorrupt, "layouts"))
+      .filter((f) => /^Magpie\.json\.corrupt\.\d+\.bak$/.test(f));
+    assert.equal(corruptBaks.length, 1, "install.sh backs up corrupt Magpie.json with a timestamp");
+    assert.equal(fs.readFileSync(path.join(homeCorrupt, "layouts", corruptBaks[0]), "utf8"), "{broken json\n", "backup keeps the corrupt content");
+    assert.deepEqual(
+      JSON.parse(fs.readFileSync(path.join(homeCorrupt, "layouts/Magpie.json"), "utf8")),
+      releaseLayout,
+      "corrupt layout replaced cleanly by the release layout",
+    );
+
+    // 4c) No node on PATH: install.sh embedded merge.py handles the complex nested + spaces fixture
+    const noNodeBin = tmpdir("nonode-bin");
+    for (const p of String(process.env.PATH || "").split(":")) {
+      let entries = [];
+      try { entries = fs.readdirSync(p); } catch (_) { continue; }
+      for (const e of entries) {
+        if (e === "node" || e === "nodejs") continue;
+        const full = path.join(p, e);
+        let st;
+        try { st = fs.statSync(full); } catch (_) { continue; }
+        if (!st.isFile()) continue;
+        try { fs.accessSync(full, fs.constants.X_OK); } catch (_) { continue; }
+        try { fs.symlinkSync(full, path.join(noNodeBin, e)); } catch (_) {}
+      }
+    }
+    const whichNode = spawnSync("sh", ["-c", "command -v node"], { encoding: "utf8", env: { PATH: noNodeBin } });
+    assert.equal((whichNode.stdout || "").trim(), "", "no-node PATH really hides node");
+    const pyOld = JSON.parse(JSON.stringify(old));
+    const pySbLists = findNode(pyOld, "sidebar-lists");
+    assert.ok(pySbLists && Array.isArray(pySbLists.children), "release layout must expose sidebar-lists");
+    const pySpIdx = pySbLists.children.findIndex((c) => c?.id === "spaces");
+    assert.ok(pySpIdx >= 0, "release layout must expose spaces anchor");
+    pySbLists.children[pySpIdx] = { id: "spaces-wrap-py", type: "row", children: [pySbLists.children[pySpIdx], { id: "spaces-badge-py" }] };
+    const homePy = tmpdir("installsh-py-home");
+    fs.mkdirSync(path.join(homePy, "layouts"), { recursive: true });
+    fs.writeFileSync(path.join(homePy, "layouts/Magpie.json"), JSON.stringify(pyOld, null, 2) + "\n");
+    const resPy = spawnSync("bash", [path.join(cloneDir, "install.sh"), "--no-switch"], {
+      env: {
+        PATH: noNodeBin,
+        HERDR_APP_HOME: homePy,
+        XDG_RUNTIME_DIR: process.env.XDG_RUNTIME_DIR || "/run/user/0",
+        HOME: process.env.HOME,
+      },
+      encoding: "utf8",
+    });
+    assert.equal(resPy.status, 0, resPy.stderr || resPy.stdout);
+    assert.deepEqual(
+      JSON.parse(fs.readFileSync(path.join(homePy, "layouts/Magpie.json"), "utf8")),
+      mergeLayoutMagpie(pyOld, releaseLayout),
+      "embedded merge.py output deep-equals mergeLayoutMagpie on the complex fixture",
+    );
+  }
+
+  // 5) Structural assertions for Windows updater & install.ps1 hardening
+  const psUpd = fresh().updateScriptWindows(V);
+  const psInst = fs.readFileSync(path.join(ROOT, "install.ps1"), "utf8");
+  for (const [label, src] of [["updateScriptWindows", psUpd], ["install.ps1", psInst]]) {
+    assert.ok(src.includes("env:__HM_RM") && src.includes("rd /s /q \"!__HM_RM!\""), `${label} uses env-var delayed expansion for rd /s /q`);
+    assert.ok(src.includes("if ($null -eq $Obj) { return $null }"), `${label} guards Clone-Obj against PS 5.1 $null`);
+    assert.ok(src.includes("Parameters.ContainsKey('NoEnumerate')"), `${label} passes -NoEnumerate on PS 7+`);
+    assert.ok(src.includes("Parameters.ContainsKey('Depth')"), `${label} guards -Depth for PS 5.1`);
+    assert.ok(src.includes("ConvertTo-Json -InputObject $Obj -Depth 32 -Compress"), `${label} uses -InputObject`);
+  }
+  assert.ok(psInst.includes("'hm-' + [Guid]::NewGuid().ToString('N').Substring(0, 8)"), "install.ps1 uses short hm- temp dir");
+  assert.ok(psInst.includes("($n -eq 'Magpie.json')") && psInst.includes("Move-AtomicFile $TmpLayout $DstLayout"),
+    "install.ps1 merges and atomically swaps layouts/Magpie.json");
+  assert.ok(psInst.includes("foreach ($seg in $parts) { if (Test-DevArtifact $seg)"),
+    "install.ps1 checks dev artifacts on every path segment");
 });
