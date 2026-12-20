@@ -18,3 +18,7 @@
 
 - Run `HM_REQUIRE_UPDATERS=1 node --test tests/*.test.mjs`. Non-`live/` tests must stay offline; update `tests/` in the same commit as `mods/` behavior changes.
 - Keep `tests/fixtures/quotas.json` synthetic; never paste real addresses.
+
+## PR Review & Merge
+
+- Any external PR containing non-bugfix changes (new features, UI/visual styling, interaction, layout, behavior changes, or refactors — including non-bugfix changes bundled inside a bugfix PR) MUST be explicitly explained to the repository owner and approved before merging.
