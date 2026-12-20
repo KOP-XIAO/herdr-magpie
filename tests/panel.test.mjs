@@ -4488,7 +4488,7 @@ test("PR1 security & state hardening: fetchConcurrency cross-gw race, split CLI 
   oMask.close();
 });
 
-test("PR1 UI/popover hardening: stale-cache model search, narrow/short clamping, midnight usage rollover, trace 403 latch, acct-plan notch fill", async () => {
+test("PR1 UI/popover hardening: stale-cache model search, narrow/short clamping, midnight usage rollover, trace 403 latch, acct-plan notch left anchor", async () => {
   const m = await loadMod({
     exec: async (_cmd, args = []) => {
       if (args.includes("models")) return { code: 0, stdout: "" };
@@ -4539,7 +4539,7 @@ test("PR1 UI/popover hardening: stale-cache model search, narrow/short clamping,
   find(o.render(m.cx), "footer-usage-tokens").__node.args.on_click({ stop_propagation() {} }, m.cx);
   assert.equal(usageFetches, 1, "midnight-stale today usage re-fetches on toggleUsage click");
 
-  // 4) bare:true #acct-plan-* notch anchors via right() and renders lower pill-fill strip
+  // 4) bare:true #acct-plan-* notch anchors via left() with a single card-bg text child
   const mBare = await loadMod({
     props: () => ({ bare: true }),
     theme: {
@@ -4551,8 +4551,9 @@ test("PR1 UI/popover hardening: stale-cache model search, narrow/short clamping,
   const oBare = mBare.make({ loaded: true, offline: "", configReady: true, masked: false, size: { width: 336, height: 400 } });
   oBare.accounts = [{ key: "chatgpt", name: "ChatGPT", provider: "openai", plan: "pro", model: "gpt-6.2-sol" }];
   const barePip = find(oBare.render(mBare.cx), "acct-plan-chatgpt");
-  assert.ok(barePip.__node.args.right >= 8, "notch anchors with right() inset");
-  assert.equal(barePip.__node.kids.length, 2, "bare pill with distinct stagePillBg renders lower fill strip under text");
+  assert.equal(barePip.__node.args.right, undefined, "notch anchors with left() inset, not right()");
+  assert.ok(barePip.__node.args.left >= 0, "notch renders at a left() inset");
+  assert.equal(barePip.__node.kids.length, 1, "bare notch keeps the single card-colored text child with no lower fill strip");
   oBare.close();
 
   // 5) poll() transient 403 does not eagerly latch traceRestricted before fallback succeeds; retryGateway resets it

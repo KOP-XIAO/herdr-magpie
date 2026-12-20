@@ -1846,24 +1846,17 @@ export const stageMethods = {
       const rawSeatPlan = !this.masked ? this.resolveSeatPlan(a) : "";
       const cornerSpec = rawSeatPlan ? planTierSpec(rawSeatPlan, pal.light) : null;
       if (cornerSpec && cornerSpec.corner && pillW >= 84) {
-        const pipRight = Math.round(g.W - (b.x1 + shake(a.key) + pillW) + 8);
+        const pipW = Math.ceil(cornerSpec.corner.length * 4.5) + 6;
+        const pipLeft = Math.round(b.x1 + shake(a.key) + pillW - pipW - 6);
         // Integer-pixel row: h(10) straddles the cy-13 pill top edge exactly 50/50
         // and stays inside the stage band even at the tightest n=6 row gap.
         const pipTop = b.cy - 18;
-        const needNotchFill = pillBg !== sf.cardBg;
-        children.push(h_flex().id(`acct-plan-${a.key}`).absolute().right(pipRight).top(pipTop)
-          .h(10).px(3).rounded(3).items_center().justify_center().overflow_hidden()
+        children.push(h_flex().id(`acct-plan-${a.key}`).absolute().left(pipLeft).top(pipTop)
+          .h(10).px(3).rounded(3).items_center().justify_center()
           .bg(/** @type {import("gpui-kit").Color} */ (sf.cardBg))
-          // Upper half stays card-colored over the broken pill border; when the
-          // pill fill differs from cardBg (bare / selected / hovered / hot), a
-          // lower strip matches the pill's real fill underneath the text.
-          .when(needNotchFill, el => el.child(
-            div().absolute().left(0).right(0).bottom(0).h(4)
-              .bg(/** @type {import("gpui-kit").Color} */ (pillBg))
-              .when(dimmedPill, s => s.opacity(pillOp))))
           // The mask stays at full opacity so a dimmed pill edge never bleeds
           // through the text; the text child dims with its pill instead.
-          .child(div().relative().text_size(6.5).line_height(1).whitespace_nowrap()
+          .child(div().text_size(6.5).line_height(1).whitespace_nowrap()
             .font_semibold()
             .text_color(/** @type {import("gpui-kit").Color} */ (cornerSpec.cornerColor || cornerSpec.color))
             .when(dimmedPill, el => el.opacity(pillOp))
