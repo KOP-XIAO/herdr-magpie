@@ -7,6 +7,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 The `Magpie` layout, the `routing` mod and the `tabs-routing` mod are released
 together at one version.
 
+## [0.17.10] - 2026-12-20
+
+### Fixed
+
+- Restored the `v0.17.7` border-notch `acct-plan-*` badge design (`left(pipLeft)`, pure `sf.cardBg` mask without the lower two-tone fill strip) that was unintentionally altered in `v0.17.9`.
+
 ## [0.17.9] - 2026-12-20
 
 ### Security
