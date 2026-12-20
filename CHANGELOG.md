@@ -7,6 +7,19 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 The `Magpie` layout, the `routing` mod and the `tabs-routing` mod are released
 together at one version.
 
+## [0.17.9] - 2026-12-20
+
+### Security
+
+- Hardened `fetchConcurrency({ force: true })` against cross-gateway Bearer key leakage by capturing `targetEpoch` before awaiting in-flight requests and resolving `parseDirectGatewayUrl(this.baseUrl)` after the await (PR #24 by @KOP-XIAO).
+- Hardened `.gw-auth-<id>.curl` lifecycle: added 48-bit hash suffixes for sanitized/truncated IDs, unconditionally enqueued previous-gateway wipes in `switchTarget` so in-flight writes are wiped cleanly, returned the wipe Promise from `close()`, enforced cleartext HTTP Bearer rejection when normalizing `remote: "localhost"` gateways, and masked remote FQDNs in `cliControlState().reason` (PR #24 by @KOP-XIAO).
+
+### Fixed
+
+- Split `_cliActionSeq` into independent `_quotaActionSeq` and `_profileActionSeq` locks, separated `_stageDirtyOnFocus` from `_stageDirtyOnShow` to stop unfocused 1 Hz repaints, applied the 120s `FRAME_LOOP_MAX_MS` cap to `needsFlow`, retired completed flights immediately in `magpie`/`minimal` styles, and added wall-clock rollback clamps in `stage.js` and `quota.js` (PR #24 by @KOP-XIAO).
+- Polished UI & `tabs-routing`: anchored `#acct-plan-*` border-notch badges from the right with a matching lower fill strip on tinted pills, fixed `#agent-model-search` cache/focus timing, clamped `#profile-menu-popover` / `#usage-popover` to narrow/short viewports with midnight `dayKey` refresh, fixed Line-2 width deduction, and bounded `tabs-routing` storage & timer cleanup (PR #24 by @KOP-XIAO).
+- Hardened cross-platform `layout-merge`, `updater.js`, `install.sh`, and `install.ps1`: fixed nested custom wrappers, descendant ID collision checks, `spaces`/`agents` anchors, leading child order, and 3-way JS/Python/PowerShell parity (empty-string `id` + canonical key-order dedup via `stableStringify`); guarded macOS CLT `python3` stubs and `.mjs` temp imports; added structural upgrade merge & full-depth dev-artifact filtering to `install.sh` and `install.ps1`; and hardened Windows `cmd /d /v:on` `rd /s /q` via `$env:__HM_RM` plus PS 5.1/7+ `$null` & `-NoEnumerate` JSON handling (PR #25 by @KOP-XIAO).
+
 ## [0.17.8] - 2026-12-18
 
 ### Fixed
