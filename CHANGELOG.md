@@ -7,6 +7,15 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 The `Magpie` layout, the `routing` mod and the `tabs-routing` mod are released
 together at one version.
 
+## [0.17.12] - 2026-12-21
+
+### Fixed
+
+- Eliminated `magpie` stage animation phase jumps and wingbeat jitter by mapping each wire to a stable phase in `this._wirePhase` (decoupled from the `MAGPIE_ALOFT_MAX = 8` bird cap) and aligning `MAGPIE_FLAP_MS` to `396ms` (`99ms/frame = 3 × 33ms`).
+- Removed redundant per-frame FFI overhead in `magpie` mode by short-circuiting `stageStyle !== "magpie"` before `isPanelVisible()` / `isWindowActive()` in `allowNativeLoop` / `allowPortLoop` and reusing the frame's `theme()` object across `StageView` / `StageAnimView` → `stageRenderState(t)` → `stageDerived(t)` → `stageWiresForRender(..., t)`.
+- Preserved `_wireGeoCache` across streaming `recompute()` calls when agent/account topology is unchanged (`stageTopologySig`), preventing unnecessary curve rebuilds on every active trace poll.
+- Fixed >120s long-running tasks freezing at 0 FPS by tracking local route progress timestamps (`_seenAt` via `routeContentSignature`, combined via `Math.max(updatedAt, _seenAt, t0)`) and fixed `needsFrameLoop()` so stale `held`/`waitDone` flights stop spinning the 33ms timer while `fly`/`wait`/`away` and newly finished `held`/`waitDone` flights still advance and reap cleanly.
+
 ## [0.17.11] - 2026-12-20
 
 ### Changed
