@@ -70,7 +70,7 @@ class StageView extends View {
       const g = host.geometry();
       const now = Date.now();
       const animNow = host.demo ? 620 : now;
-      const state = host.stageRenderState();
+      const state = host.stageRenderState(t);
       // With a live animation layer the stage draws only the static children;
       // the moving filaments live in StageAnimView underneath. Without it (or
       // after it was released) this view falls back to the merged children, so
@@ -131,7 +131,7 @@ class StageAnimView extends View {
       const g = host.geometry();
       const now = Date.now();
       const animNow = host.demo ? 620 : now;
-      const state = host.stageRenderState();
+      const state = host.stageRenderState(t);
       const children = host.renderStageAnimChildren({ t, pal, g, ...state, animNow, now });
       host._stageAnimRenderError = null;
       return div().relative().size_full().children(children);
@@ -627,11 +627,33 @@ export default class Routing extends View {
     if (this.shakes.size > 0 || this.ticks.size > 0) return true;
     if (this.stageStyle === "minimal") return false;
     if (this.hasActiveStageTransitions(now)) return true;
-    if (this.flights.size > 0) return true;
+    // A flying bird, or a transient wait/away flight, earns frames. A held or
+    // waitDone flight is static only while its route can still change: a stale
+    // one must not keep the 33ms timer spinning forever. The moment its route
+    // (or its try) finishes, frames are owed again so the flight can land,
+    // shake and be reaped instead of pinning a dead bird on the stage.
+    for (const f of this.flights.values()) {
+      if (f.state === "fly" || f.state === "wait" || f.state === "away") return true;
+      const r = this.routes.get(f.id);
+      if (f.state === "held") {
+        const tr = r?.tries?.[f.tryIndex];
+        if (r && !r.done && tr && !tr.done) continue;
+        return true;
+      }
+      if (f.state === "waitDone") {
+        if (r && !r.done) continue;
+        return true;
+      }
+      // Unknown non-gone states keep frames (safety net); "gone" is reaped by
+      // the next step, never a reason to spin the loop.
+      if (f.state !== "gone") return true;
+    }
     for (const r of this.routes.values()) {
       if (!r.done) {
         const parsedTime = typeof r.time === "string" && r.time ? Date.parse(r.time) : 0;
-        const refAt = Number(r.updatedAt || r.t0 || 0) || (Number.isFinite(parsedTime) ? parsedTime : 0);
+        // The latest of every activity clock: a static start time (t0) must not
+        // mask a route that keeps reporting progress through _seenAt.
+        const refAt = Math.max(Number(r.updatedAt) || 0, Number(r._seenAt) || 0, Number(r.t0) || 0) || (Number.isFinite(parsedTime) ? parsedTime : 0);
         if (refAt > 0 && now >= refAt && now - refAt >= FRAME_LOOP_MAX_MS) continue;
         return true;
       }
@@ -1225,7 +1247,9 @@ export default class Routing extends View {
         inFlightAny = true;
         if (!inFlightFresh) {
           const parsedTime = typeof r.time === "string" && r.time ? Date.parse(r.time) : 0;
-          const refAt = Number(r.updatedAt || r.t0 || 0) || (Number.isFinite(parsedTime) ? parsedTime : 0);
+          // Same latest-activity clock as needsFrameLoop(): a static t0 must
+          // not mask a route that keeps refreshing _seenAt.
+          const refAt = Math.max(Number(r.updatedAt) || 0, Number(r._seenAt) || 0, Number(r.t0) || 0) || (Number.isFinite(parsedTime) ? parsedTime : 0);
           if (!(refAt > 0 && now >= refAt && now - refAt >= FRAME_LOOP_MAX_MS)) inFlightFresh = true;
         }
         if (inFlightFresh) break;
@@ -1950,11 +1974,11 @@ export default class Routing extends View {
     return out;
   }
 
-  stageRenderState() {
+  stageRenderState(t) {
     // Derived once and cached by stageDerived(): the seat hues only need the
-    // light/dark flag, and this runs inside the ~33ms render loop, so neither
-    // `theme()` nor the route scan is repeated per flight or per active request.
-    const d = this.stageDerived();
+    // light/dark flag. The frame's already-fetched theme is reused when given,
+    // so the ~33ms render loop pays one theme() FFI, not one per layer.
+    const d = this.stageDerived(t);
     return {
       liveAgents: d.liveAgents, liveSeats: d.liveSeats, hasLive: d.hasLive,
       hovering: d.hovering, focusAgent: d.focusAgent, focusAcct: d.focusAcct,
@@ -2203,7 +2227,7 @@ export default class Routing extends View {
     const animNow = this.demo ? 620 : now;
     const stageChild = this._stageEntity
       ? this._stageEntity
-      : this.renderStageChildren({ t, pal, sf, g, ...this.stageRenderState(), animNow, now });
+      : this.renderStageChildren({ t, pal, sf, g, ...this.stageRenderState(t), animNow, now });
     // The animation layer is only mounted alongside a live StageView: without
     // it the inline/merged stage already paints both layers itself.
     const stageAnimChild = (this._stageEntity && this._stageAnimEntity) ? this._stageAnimEntity : null;

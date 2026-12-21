@@ -13763,7 +13763,7 @@ test("the derived stage topology cache misses on every topology, focus, style an
 });
 
 // ---------------------------------------------------------------------------
-// Magpie flier regressions: the four wingbeat frames ride the 420ms flap
+// Magpie flier regressions: the four wingbeat frames ride the 396ms flap
 // clock and the 2400ms shuttle, the sky caps birds at MAGPIE_ALOFT_MAX (8,
 // upstream hive's ALOFT), the whole animation pass is free of .opacity()
 // layers (alpha rides in the rgba colours), a negative or rolled-back clock
@@ -13837,7 +13837,7 @@ function wirePaintColor(tree, id) {
   return paint.__node.paintColor;
 }
 
-test("magpie mode flies the four flier frames on the 420ms wingbeat, turns at the 2400ms shuttle half, pins the beak to the dot, and stacks no .opacity() layer", async () => {
+test("magpie mode flies the four flier frames on the 396ms wingbeat, turns at the 2400ms shuttle half, pins the beak to the dot, and stacks no .opacity() layer", async () => {
   const m = await loadMod();
   const o = m.make({ loaded: true, offline: "", size: { width: 500, height: 600 } });
   o.stageStyle = "magpie";
@@ -13854,25 +13854,21 @@ test("magpie mode flies the four flier frames on the 420ms wingbeat, turns at th
     return { tree, fliers: flierNodes(tree) };
   };
 
-  // The 420ms wingbeat walks frames 0..3 rightward: the quarter-cycle points
-  // plus 106/211ms, which pin the period near 420 (a 400/430/480ms period
-  // lands a different frame there), each past the fade-in gate.
-  assert.equal(frameAt(60).fliers[0]?.path, "mods/routing/icons/flier-r-0.svg");
-  assert.equal(frameAt(106).fliers[0]?.path, "mods/routing/icons/flier-r-1.svg");
-  assert.equal(frameAt(165).fliers[0]?.path, "mods/routing/icons/flier-r-1.svg");
-  assert.equal(frameAt(211).fliers[0]?.path, "mods/routing/icons/flier-r-2.svg");
-  assert.equal(frameAt(270).fliers[0]?.path, "mods/routing/icons/flier-r-2.svg");
-  assert.equal(frameAt(375).fliers[0]?.path, "mods/routing/icons/flier-r-3.svg");
+  // Each wingbeat frame lasts exactly three 33ms timer ticks (99ms).
+  for (let tick = 2; tick < 14; tick++) {
+    assert.equal(frameAt(tick * 33).fliers[0]?.path,
+      `mods/routing/icons/flier-r-${Math.floor(tick / 3) % 4}.svg`, `timer tick ${tick}`);
+  }
 
   // The 2400ms shuttle turns left past its half: 1100ms still flies right
-  // (frame 2, past the fade-out gate), the turn instant itself (1200ms,
+  // (frame 3, past the fade-out gate), the turn instant itself (1200ms,
   // p = easeIO(0) = 0) draws nothing rather than snapping a bird in, and
-  // 1250/1300ms fly left on frames 3 and 0.
-  assert.equal(frameAt(1100).fliers[0]?.path, "mods/routing/icons/flier-r-2.svg");
+  // 1250/1300ms fly left on frames 0 and 1.
+  assert.equal(frameAt(1100).fliers[0]?.path, "mods/routing/icons/flier-r-3.svg");
   assert.equal(frameAt(1200).fliers.length, 0, "the turn instant fades the bird in, never snaps");
-  assert.equal(frameAt(1250).fliers[0]?.path, "mods/routing/icons/flier-l-3.svg");
+  assert.equal(frameAt(1250).fliers[0]?.path, "mods/routing/icons/flier-l-0.svg");
   const left = frameAt(1300);
-  assert.equal(left.fliers[0]?.path, "mods/routing/icons/flier-l-0.svg");
+  assert.equal(left.fliers[0]?.path, "mods/routing/icons/flier-l-1.svg");
 
   // The beak tip pins to the request dot: the 36x32 viewBox drawn at 27 x 24
   // puts the right-facing anchor (34.9, 18.7) at (26.175, 14.025) and the
@@ -13918,6 +13914,42 @@ test("magpie mode flies the four flier frames on the 420ms wingbeat, turns at th
   assert.equal(typeof flierTint, "string");
   assert.equal(flierTint.length, 9, "the flier tints through an rgba text_color");
   assert.equal(parseInt(flierTint.slice(7, 9), 16), Math.round(0.92 * 255), "the flier bakes 0.92 (op = 1)");
+});
+
+test("magpie phases survive hover skips and predecessor retirement without visibility FFI", async () => {
+  const m = await loadMod();
+  const o = m.make({ loaded: true, offline: "", stageStyle: "magpie", size: { width: 500, height: 600 } });
+  for (const [id, agent, seat] of [[1, "claude", "anthropic"], [2, "codex", "openai"]]) {
+    o.routes.set(id, { id, agent, done: false, tries: [{ id: seat, name: seat, done: false }] });
+  }
+  o.recompute();
+  let visibilityCalls = 0;
+  o.isPanelVisible = o.isWindowActive = () => { visibilityCalls++; return true; };
+  const draw = () => o.renderStageAnimChildren(magpieAnimCtx(o, 600));
+  const before = flierNodes(draw());
+  assert.equal(before.length, 2, "both wires have visible birds before focusing");
+  const target = before[1];
+  o.hoveredAgent = "codex";
+  const focused = flierNodes(draw());
+  assert.equal(focused.length, 1, "hover skips the preceding non-matching wire");
+  assert.deepEqual(focused[0].node.__node.args, target.node.__node.args, "hover cannot move or reverse the remaining bird");
+  assert.equal(focused[0].path, target.path, "hover keeps its direction and flap frame");
+  assert.equal(o._wirePhase.get("codex\u0000openai"), 1, "phase comes from the stable wire identity");
+  o.hoveredAgent = null;
+  const retired = o.routes.get(1);
+  o.routes.set(1, { ...retired, done: true, tries: [{ ...retired.tries[0], done: true, status: 200 }] });
+  o.recompute();
+  const after = flierNodes(draw());
+  assert.equal(after.length, 1, "only the remaining live wire flies");
+  assert.deepEqual(after[0].node.__node.args, target.node.__node.args, "retirement keeps the bird in place");
+  assert.equal(after[0].path, target.path, "retirement keeps its direction");
+  o.renderStageStaticChildren({ ...magpieAnimCtx(o, 600), sf: {} });
+  assert.equal(visibilityCalls, 0, "magpie tracks and ports never probe native-loop visibility");
+  const light = { surface: "#ffffff", canvas: "#ffffff", foreground: "#111111" };
+  o.stageRenderState(light);
+  assert.equal(o._stageDerived.isLight, true, "stage state consumes the supplied theme");
+  o.renderStageAnimChildren({ ...magpieAnimCtx(o, 600), t: light });
+  assert.equal(o._stageDerived.isLight, true, "the wire pass reuses the supplied theme, not the host's dark default");
 });
 
 test("ten magpie wires fly ten dots but at most MAGPIE_ALOFT_MAX = 8 birds", async () => {
@@ -13971,19 +14003,19 @@ test("a negative or rolled-back magpie clock renders finite flight geometry, nev
   };
 
   // A wall clock far behind zero: the non-negative modulo keeps both phases in
-  // [0, 1) — u = 2200/2400 leftward on flap frame 0 — and the bird still flies.
+  // [0, 1) — u = 2200/2400 leftward on flap frame 1 — and the bird still flies.
   // A single-% implementation would land frame -4 or the wrong side here.
   const cold = o.renderStageAnimChildren(magpieAnimCtx(o, -5000));
   sweep(cold, "negative clock");
-  assert.equal(flierNodes(cold)[0]?.path, "mods/routing/icons/flier-l-0.svg",
+  assert.equal(flierNodes(cold)[0]?.path, "mods/routing/icons/flier-l-1.svg",
     "the negative clock flies the leftward frame the non-negative modulo picks");
 
   // A rollback mid-flight: the frame after the jump back is finite and draws
-  // the frame a positive clock would (u = 500/2400 rightward, flap frame 0).
+  // the frame a positive clock would (u = 500/2400 rightward, flap frame 1).
   o.renderStageAnimChildren(magpieAnimCtx(o, 10000));
   const back = o.renderStageAnimChildren(magpieAnimCtx(o, 500));
   sweep(back, "rolled-back clock");
-  assert.equal(flierNodes(back)[0]?.path, "mods/routing/icons/flier-r-0.svg",
+  assert.equal(flierNodes(back)[0]?.path, "mods/routing/icons/flier-r-1.svg",
     "the rolled-back clock flies the same frame a forward clock would");
 });
 
@@ -14024,6 +14056,18 @@ test("the magpie wire geometry bundle serves hot frames from cache and rebuilds 
     "the hot frame paints the cached glow path object");
   assert.equal(cachedPathOf(tree2, "wire-core-claude-anthropic"), cachedPathOf(tree1, "wire-core-claude-anthropic"),
     "the hot frame paints the cached core path object");
+
+  const topoRev = o._topoRev;
+  const bundle = o._wireGeoCache;
+  o.routes.set(1, { ...o.routes.get(1), bytes: 1024 });
+  o.recompute();
+  assert.equal(o._topoRev, topoRev, "a streaming update without topology changes keeps the revision");
+  assert.equal(o._stageDerived, null, "route-derived state is still invalidated");
+  assert.equal(o._stageWires, null, "the wire list is still invalidated");
+  const hot = o.renderStageAnimChildren(magpieAnimCtx(o, 5000));
+  assert.equal(curveCalls, 1, "recompute without topology changes builds zero curves");
+  assert.equal(o._wireGeoCache, bundle, "the geometry bundle remains a cache hit");
+  assert.equal(cachedPathOf(hot, "wire-core-claude-anthropic"), cachedPathOf(tree1, "wire-core-claude-anthropic"));
 
   // Resize: the geometry signature moves, the bundle rebuilds.
   o.size = { width: 640, height: 600 };

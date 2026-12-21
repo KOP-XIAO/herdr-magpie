@@ -14,6 +14,20 @@ const GATEWAYS_STORAGE_KEY = "routing.gateways";
 const AGENT_MENU_FRESH_MS = 15000;
 
 /**
+ * Deterministic signature of a route snapshot's public fields. Key order is
+ * ignored and local `_`-prefixed bookkeeping is excluded, so an unchanged
+ * keepalive payload cannot look like progress.
+ * @param {any} value
+ * @returns {string}
+ */
+function routeContentSignature(value) {
+  if (value === null || typeof value !== "object") return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map(routeContentSignature).join(",")}]`;
+  const keys = Object.keys(value).filter((k) => k.charCodeAt(0) !== 95).sort();
+  return `{${keys.map((k) => `${JSON.stringify(k)}:${routeContentSignature(value[k])}`).join(",")}}`;
+}
+
+/**
  * Gateway discovery, config/demo loading, trace long-polling, and Magpie CLI controls.
  * @type {Record<string, (...args: any[]) => any> & ThisType<import("./main.js").RoutingInstance>}
  */
@@ -1023,6 +1037,8 @@ export const gatewayMethods = {
       }
       const prev = this.routes.get(r.id);
       const isNew = !prev;
+      const prevSeenAt = Number(prev?._seenAt) || 0;
+      const inFlightChanged = !r.done && (isNew || routeContentSignature(r) !== routeContentSignature(prev));
       if (typeof r._order !== "number" || !Number.isFinite(r._order)) {
         if (prev && typeof prev._order === "number" && Number.isFinite(prev._order)) {
           r._order = prev._order;
@@ -1032,6 +1048,8 @@ export const gatewayMethods = {
           r._order = parsedOrd > 0 ? parsedOrd : this._routeOrderSeq;
         }
       }
+      if (inFlightChanged) r._seenAt = Date.now();
+      else if (prevSeenAt > 0) r._seenAt = prevSeenAt;
       this.routes.set(r.id, r);
       if (isNew && (!first || !r.done)) toStart.push(r);
       if (r.done && r.status >= 400) {
