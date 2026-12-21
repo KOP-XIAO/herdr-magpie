@@ -78,13 +78,14 @@ const easeIO3 = (k) => (k < 0.5 ? 4 * k * k * k : 1 - Math.pow(-2 * k + 2, 3) / 
 // 27 x 24 — the same ratio — so the beak anchors, (34.9, 18.7) facing
 // right and (1.1, 18.7) facing left, land at (26.175, 14.025) and (0.825,
 // 14.025) inside the box: the exact point the frame pins to the request dot.
-// 420ms per wingbeat cycle is the upstream clock (routing.css rtflap .42s);
+// 396ms per wingbeat cycle makes each of the four wingbeat frames last 99ms,
+// exactly three 33ms timer ticks; upstream routing.css rtflap .42s is 420ms.
 // 2400ms per out-and-back shuttle is this mod's own, now named.
 const FLYER_W = 27, FLYER_H = 24;
 const FLYER_BEAK_X_R = (34.9 / 36) * FLYER_W;
 const FLYER_BEAK_X_L = (1.1 / 36) * FLYER_W;
 const FLYER_BEAK_Y = (18.7 / 32) * FLYER_H;
-const MAGPIE_FLAP_MS = 420;
+const MAGPIE_FLAP_MS = 396;
 const MAGPIE_SHUTTLE_MS = 2400;
 
 /**
@@ -99,11 +100,26 @@ function sameStageSig(a, b) {
   return true;
 }
 
+/**
+ * Stable signature of the Stage topology: agent IDs and seat keys only, so a
+ * route update that leaves both untouched keeps the geometry revision.
+ * @param {any[]} agents
+ * @param {any[]} accounts
+ */
+function stageTopologySig(agents, accounts) {
+  return JSON.stringify([
+    (agents || []).map((a) => a.id),
+    (accounts || []).map((a) => a.key),
+  ]);
+}
+
 export const stageMethods = {
   recompute() {
-    // Any topology rebuild drops the derived wire/live cache so no frame can
-    // paint a stale filament set after routes, agents or seats moved.
-    this._topoRev = (this._topoRev | 0) + 1;
+    // Every rebuild drops the derived wire/live cache so no frame can paint a
+    // stale filament set after routes, agents or seats moved. The geometry
+    // revision only moves when the Stage topology itself changed: streaming
+    // polls that merely update route fields keep the whole _wireGeoCache.
+    const prevTopo = stageTopologySig(this.agents, this.accounts);
     this._stageDerived = null;
     this._stageWires = null;
     const all = [...this.routes.values()].sort((a, b) => routeOrderKey(b) - routeOrderKey(a));
@@ -150,6 +166,9 @@ export const stageMethods = {
       }
     }
     if (this.accounts !== prevAccounts) this._acctIdxCache = null;
+    if (stageTopologySig(this.agents, this.accounts) !== prevTopo) {
+      this._topoRev = (this._topoRev | 0) + 1;
+    }
     if (this.agents !== prevAgents || this.accounts !== prevAccounts) {
       this._geoCache = null;
       this._wireGeoCache = null;
@@ -1140,9 +1159,11 @@ export const stageMethods = {
    * cache is dropped by stageDerivedSig() the moment anything that can change
    * them moves (recompute, hover/select, style switch, shakes, flights,
    * theme) — so no entry can hit a stale wire set.
-   * @param {boolean} [isLight]
+   * @param {boolean|Record<string, any>} [themeOrLight] a pre-fetched theme
+   *   object, or the legacy boolean light flag
    */
-  stageDerived(isLight = isLightTheme(theme())) {
+  stageDerived(themeOrLight = theme()) {
+    const isLight = typeof themeOrLight === "boolean" ? themeOrLight : isLightTheme(themeOrLight);
     const hit = this._stageDerived;
     if (hit && hit.isLight === isLight && sameStageSig(hit.sig, this.stageDerivedSig(isLight))) return hit;
     // Refresh the route slices before signing, so the entry never records a
@@ -1191,9 +1212,10 @@ export const stageMethods = {
    * @param {number} now
    * @param {string} focusAgent
    * @param {string} focusAcct
+   * @param {any} [t] pre-fetched theme object
    */
-  stageWiresForRender(now, focusAgent, focusAcct) {
-    const derived = this.stageDerived();
+  stageWiresForRender(now, focusAgent, focusAcct, t) {
+    const derived = this.stageDerived(t);
     const hit = this._stageWires;
     if (hit && hit.derived === derived && hit.now === now
       && hit.focusAgent === focusAgent && hit.focusAcct === focusAcct) return hit;
@@ -1304,8 +1326,8 @@ export const stageMethods = {
     /** @type {import("gpui-kit").Element[]} */
     const children = [];
     if (this.offline) return children;
-    const orderedWires = this.stageWiresForRender(now, focusAgent, focusAcct).moving;
-    if (this.stageStyle === "stream") {
+    const orderedWires = this.stageWiresForRender(now, focusAgent, focusAcct, t).moving;
+    if (this.stageStyle === "stream" || this.stageStyle === "magpie") {
       const livePhaseKeys = new Set();
       for (const w of orderedWires) livePhaseKeys.add(`${w.agent}\u0000${w.key}`);
       for (const w of orderedWires) {
@@ -1318,7 +1340,7 @@ export const stageMethods = {
     }
     /** @param {any} w */
     const phaseOf = (w) => this._wirePhase.get(`${w.agent}\u0000${w.key}`) ?? 0;
-    let magpieIdx = 0;
+    let magpieCount = 0;
     // High-concurrency downgrade for Micro Sparks: the more wires carry
     // particles at once, the fewer sparks each one gets. Only wires that
     // actually move (live or shaking) count — a lifted history wire is static.
@@ -1517,7 +1539,7 @@ export const stageMethods = {
           }
         }
       } else {
-        const allowNativeLoop = this.isPanelVisible() && this.isWindowActive() && this.stageStyle !== "magpie";
+        const allowNativeLoop = this.stageStyle !== "magpie" && this.isPanelVisible() && this.isWindowActive();
         // Off the native loop the glow/core alpha rides in the painted colour
         // (rgba), not in a per-wire .opacity() layer: one fewer GPUI offscreen
         // layer per wire per frame, at the identical final alpha.
@@ -1532,7 +1554,8 @@ export const stageMethods = {
         if (this.stageStyle === "magpie") {
           const poly = row.poly;
           if (poly && poly.L > 12) {
-            const idx = magpieIdx++;
+            const idx = phaseOf(w);
+            const magpieSlot = magpieCount++;
             // Non-negative modulo on both clocks: a rolled-back wall clock
             // never feeds a negative phase into easeIO/pointAt.
             const u = ((((animNow + idx * 1180) % MAGPIE_SHUTTLE_MS) + MAGPIE_SHUTTLE_MS) % MAGPIE_SHUTTLE_MS) / MAGPIE_SHUTTLE_MS;
@@ -1561,7 +1584,7 @@ export const stageMethods = {
                 .bg(rgba(color, 0.28 * op)));
               birds.push(div().absolute().left(pt.x - 1.75).top(pt.y - 1.75).size(3.5).rounded(1.75)
                 .bg(rgba(color, 0.95 * op)));
-              if (idx < MAGPIE_ALOFT_MAX) {
+              if (magpieSlot < MAGPIE_ALOFT_MAX) {
                 birds.push(svg(flier).absolute().left(birdLeft).top(birdTop).w(FLYER_W).h(FLYER_H)
                   .text_color(rgba(t.foreground, 0.92 * op)));
               }
@@ -1589,7 +1612,7 @@ export const stageMethods = {
         .text_size(10.5).text_color(t.dim).opacity(0.7)
         .child("Waiting for routed requests\u2026"));
     }
-    const orderedWires = this.offline ? [] : this.stageWiresForRender(now, focusAgent, focusAcct).list;
+    const orderedWires = this.offline ? [] : this.stageWiresForRender(now, focusAgent, focusAcct, t).list;
     const idlePillOp = this.idlePillOpacity(hasLive, now, liveAgents, liveSeats);
     const d = this._stageDim;
     const pillOpacity = (id, exempt, starts) => !this.demo && this.stageStyle !== "minimal" && exempt.has(id)
@@ -1684,7 +1707,7 @@ export const stageMethods = {
         children.push(div().id(`port-live-${p.key}`).absolute().left(p.x - 2).top(p.y - 2).size(4).rounded(2)
           .bg(p.fade < 0.999 ? rgba(p.color, p.fade) : p.color));
       } else if (p.live) {
-        const allowPortLoop = this.isPanelVisible() && this.isWindowActive() && this.stageStyle !== "magpie";
+        const allowPortLoop = this.stageStyle !== "magpie" && this.isPanelVisible() && this.isWindowActive();
         children.push(div().id(`port-live-${p.key}`).absolute().left(p.x - 2).top(p.y - 2).size(4).rounded(2)
           .bg(p.color)
           .when(allowPortLoop, el => el.loop("opacity", { from: 0.55, to: 1.0, period: 1100 })));

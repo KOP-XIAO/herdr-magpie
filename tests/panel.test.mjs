@@ -18,6 +18,82 @@ async function demo() {
   return { o, cx: m.cx, draw, line: () => draw().join(" | ") };
 }
 
+test("magpie long-task activity renews only on changed snapshots and stale held flights stop the frame loop", async (t) => {
+  const realNow = Date.now;
+  let now = 1_700_000_000_000;
+  Date.now = () => now;
+  t.after(() => { Date.now = realNow; });
+  const m = await loadMod({ window: () => ({ platform: "linux", visible: true, active: true }) });
+  const o = m.make({ loaded: true, offline: "", configReady: true, stageStyle: "magpie" });
+  let animNotifies = 0;
+  o.notifyStageAnim = () => { animNotifies++; return true; };
+  o._stageEntity = { __ent: true };
+  o._stageAnimEntity = { __ent: true };
+  const route = { id: 1, agent: "codex", done: false, bytes: 64,
+    time: new Date(now - 180_000).toISOString(), tries: [{ id: "openai", done: false }] };
+  const apply = (r) => o.applyTraceSnapshot({ object: "trace", seq: 1, routes: [r] }, m.cx);
+  assert.equal(apply({ ...route }), true);
+  assert.equal(o.routes.get(1)._seenAt, now, "new unfinished routes acquire local activity time");
+  const stamp = now;
+  now += 1000;
+  // Fresh objects and reordered fields are still an unchanged keepalive.
+  assert.equal(apply({ tries: [{ done: false, id: "openai" }], ...route }), true);
+  assert.equal(o.routes.get(1)._seenAt, stamp, "identical snapshots cannot renew activity");
+  now += 180_000;
+  assert.equal(apply({ ...route, bytes: 128 }), true);
+  assert.equal(o.routes.get(1)._seenAt, now, "real progress renews activity on an old task");
+  o.flights.set(1, { id: 1, agent: "codex", seat: "openai", state: "held", tryIndex: 0 });
+  assert.equal(o.needsFrameLoop(), true, "the fresh _seenAt overrides the old ISO start time");
+  animNotifies = 0;
+  o.lastSecTick = now;
+  o._stepFrame(m.cx);
+  assert.equal(animNotifies, 1, "a >120s task with fresh progress really repaints animation");
+  now += 120_001;
+  assert.equal(apply({ ...route, bytes: 128 }), true);
+  assert.equal(o.routes.get(1)._seenAt, now - 120_001, "keepalive never extends the stale cap");
+  assert.equal(o.needsFrameLoop(), false, "stale held flight cannot spin the timer");
+  o.flights.get(1).state = "waitDone";
+  assert.equal(o.needsFrameLoop(), false, "stale waitDone flight cannot spin the timer");
+  animNotifies = 0;
+  o.lastSecTick = now;
+  o._stepFrame(m.cx);
+  assert.equal(animNotifies, 0, "stale work does not repaint the animation layer");
+  o.flights.get(1).state = "fly";
+  assert.equal(o.needsFrameLoop(), true, "real flight motion still earns the frame loop");
+  // A finished route owes frames again: a stale held flight has to land, shake
+  // or be reaped, otherwise it would pin a dead bird on the stage forever.
+  const heldFlight = o.flights.get(1);
+  heldFlight.state = "held";
+  o.routes.get(1).done = true;
+  o.routes.get(1).tries[0].done = true;
+  o.routes.get(1).tries[0].status = 200;
+  assert.equal(o.needsFrameLoop(), true, "a done route unblocks its stale held flight");
+  o._stepFrame(m.cx);
+  assert.equal(o.flights.size, 0, "the frame loop reaps the held flight once the route is done");
+  // Same for a stale waitDone flight: only a frame can retire it.
+  o.flights.set(1, { id: 1, agent: "codex", seat: "openai", state: "waitDone", tryIndex: 0 });
+  assert.equal(o.needsFrameLoop(), true, "a stale waitDone flight on a finished route still earns frames");
+  o._stepFrame(m.cx);
+  assert.equal(o.flights.size, 0, "the frame loop reaps the waitDone flight once the route is done");
+  // wait/away are transient: a frame is what moves them on.
+  o.flights.set(1, { id: 1, agent: "codex", seat: "openai", state: "wait", tryIndex: 0 });
+  assert.equal(o.needsFrameLoop(), true, "a wait flight earns the frame loop");
+  o.flights.get(1).state = "away";
+  assert.equal(o.needsFrameLoop(), true, "an away flight earns the frame loop");
+  o.flights.clear();
+  // A static start time must not mask a route that keeps reporting progress.
+  assert.equal(apply({ ...route, id: 4, bytes: 256, t0: now - 600_000, time: new Date(now - 600_000).toISOString() }), true);
+  assert.equal(o.routes.get(4)._seenAt, now);
+  // The new route spawns its own wait flight; drop it so only the route clock
+  // can answer for the loop.
+  o.flights.clear();
+  assert.equal(o.needsFrameLoop(), true, "a fresh _seenAt outranks the static t0 start time");
+  animNotifies = 0;
+  o.lastSecTick = now;
+  o._stepFrame(m.cx);
+  assert.equal(animNotifies, 1, "the same fresh _seenAt repaints the animation layer");
+});
+
 test("regression: masked request models and Stage hovers hide identities and hosts without masking versions", async () => {
   const m = await loadMod();
   const o = m.make({ loaded: true, offline: "", masked: true, size: { width: 220, height: 600 } });
