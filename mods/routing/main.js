@@ -590,7 +590,8 @@ export default class Routing extends View {
     });
     try {
       const gen = ++this._frameTimerGen;
-      const task = cx.timer.every(FRAME, (/** @type {any} */ cx2) => {
+      const interval = this.frameInterval();
+      const task = cx.timer.every(interval, (/** @type {any} */ cx2) => {
         // A late callback from an older generation (or after close) must not
         // touch _rootCx, the tick clock, or the live frame loop.
         if (this._closed || gen !== this._frameTimerGen) return;
@@ -599,11 +600,13 @@ export default class Routing extends View {
       });
       this._frameTimer = task;
       this._frameTimerActive = true;
+      this._frameTimerMs = interval;
       this._lastFrameTickAt = Date.now();
       this._frameStaleWarned = false;
     } catch (_) {
       this._frameTimer = null;
       this._frameTimerActive = false;
+      this._frameTimerMs = 0;
     }
     this._idleTimer = cx.timer.every(IDLE_VIS_MS, (/** @type {any} */ cx2) => {
       if (!this._rootCx) this._rootCx = cx2;

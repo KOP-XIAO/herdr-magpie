@@ -14389,7 +14389,7 @@ test("magpie mode drives the frame timer at MAGPIE_FRAME (16ms), stream keeps FR
   o.recompute();
 
   o.ensureFrameTimer(m.cx);
-  const streamTimer = m.cx.timers.at(-1);
+  const streamTimer = m.cx.timers.filter((t) => t.ms === 33).at(-1);
   assert.equal(streamTimer.ms, 33, "stream mode arms the 33ms timer");
   assert.equal(o._frameTimerMs, 33);
   assert.equal(o.frameInterval(), 33);
@@ -14447,9 +14447,12 @@ test("magpie hot frames reuse pre-computed derived state, skip unchanged setSig 
   const rowsRef = o._wireGeoCache.rows;
   assert.equal(o._wireGeoCache.derivedRef, derived);
 
-  // Hot frame with same derived object keeps the exact rows Map instance.
+  // Hot frame with same derived object keeps the exact rows Map instance and
+  // skips recomputing setSig entirely (a recompute would overwrite the sentinel).
+  o._wireGeoCache.setSig = "sentinel";
   o.renderStageAnimChildren({ t, pal, g, ...state, derived, animNow: 1016, now: 1016 });
   assert.equal(o._wireGeoCache.rows, rowsRef, "hot magpie frame keeps cached wire rows");
+  assert.equal(o._wireGeoCache.setSig, "sentinel", "hot magpie frame skips setSig recomputation");
 
   // Replacing route 2 with a new live wire of the same length triggers _wirePhase sync + prune.
   o.routes.set(2, { id: 2, agent: "codex", done: true, t0: 1000, tries: [{ id: "openai", name: "OpenAI", done: true, status: 200 }] });
@@ -14462,4 +14465,24 @@ test("magpie hot frames reuse pre-computed derived state, skip unchanged setSig 
   assert.equal(o._wirePhase.has("codex\u0000openai"), false);
   assert.equal(o._wirePhase.has("codex\u0000anthropic"), true);
   assert.equal(o._wirePhase.get("claude\u0000anthropic"), 0, "surviving wire keeps its original phase");
+});
+
+test("persisted stage style selects the initial frame interval and same-interval ensureFrameTimer reuses the timer", async () => {
+  for (const [style, interval] of [["magpie", 16], ["stream", 33]]) {
+    const store = storage(new Map([["routing.stageStyle", style]]));
+    const m = await loadMod({ home: ROOT, store });
+    const o = m.make({ loaded: true, offline: "", configReady: true });
+    assert.equal(o.stageStyle, style, `persisted ${style} preference is restored before timers arm`);
+    assert.equal(o.frameInterval(), interval);
+    assert.equal(o._frameTimerMs, interval, `_frameTimerMs records the ${style} interval`);
+    const frameTimers = m.cx.timers.filter((t) => t.ms === interval);
+    assert.equal(frameTimers.length, 1, `constructor arms one ${interval}ms frame timer for ${style}`);
+    const timerHandle = o._frameTimer;
+    const timerCount = m.cx.timers.length;
+    o.ensureFrameTimer(m.cx);
+    assert.equal(o._frameTimer, timerHandle, `same-interval ensureFrameTimer keeps the ${style} timer handle`);
+    assert.equal(m.cx.timers.length, timerCount, `same-interval ensureFrameTimer does not rebuild the ${style} timer`);
+    assert.equal(frameTimers[0].canceled, false, `same-interval ensureFrameTimer leaves the ${style} timer live`);
+    o.close();
+  }
 });
