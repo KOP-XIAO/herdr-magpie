@@ -7,7 +7,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 The `Magpie` layout, the `routing` mod and the `tabs-routing` mod are released
 together at one version.
 
-## [Unreleased]
+## [0.17.14] - 2026-12-23
 
 ### Fixed
 
