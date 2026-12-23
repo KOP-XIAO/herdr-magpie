@@ -7,6 +7,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 The `Magpie` layout, the `routing` mod and the `tabs-routing` mod are released
 together at one version.
 
+## [0.17.14] - 2026-12-23
+
+### Fixed
+
+- Honored the persisted `stageStyle` in the initial `Routing` frame timer via `frameInterval()` and recorded `_frameTimerMs`, so `magpie` cold starts run at 16ms and `stream` keeps its 33ms timer without an extra rebuild.
+
 ## [0.17.13] - 2026-12-23
 
 ### Changed
