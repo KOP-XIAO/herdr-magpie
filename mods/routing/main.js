@@ -14,7 +14,7 @@ import { theme, settings, window as herdrWindow, checking, layout, props } from 
 
 import {
   DEFAULT_BASE_URL, HEADER_GUTTER, HEADER_TOP,
-  FRAME, BG_FRAME, VIS_POLL_MS, IDLE_VIS_MS, IDLE_VIS_HIDDEN_MS, FRAME_LOOP_MAX_MS,
+  FRAME, MAGPIE_FRAME, BG_FRAME, VIS_POLL_MS, IDLE_VIS_MS, IDLE_VIS_HIDDEN_MS, FRAME_LOOP_MAX_MS,
   STAGE_STYLE_LABELS,
   LruMap, VersionedMap, VersionedIconMap, createLocalGateway,
   fmtCheckAgo, fmtUntilText, isModVisibleInLayout,
@@ -70,14 +70,15 @@ class StageView extends View {
       const g = host.geometry();
       const now = Date.now();
       const animNow = host.demo ? 620 : now;
-      const state = host.stageRenderState(t);
+      const derived = host.stageDerived(t);
+      const state = host.stageRenderState(t, derived);
       // With a live animation layer the stage draws only the static children;
       // the moving filaments live in StageAnimView underneath. Without it (or
       // after it was released) this view falls back to the merged children, so
       // one entity still paints the whole stage.
       const children = host._stageAnimEntity
-        ? host.renderStageStaticChildren({ t, pal, sf, g, ...state, now })
-        : host.renderStageChildren({ t, pal, sf, g, ...state, animNow, now });
+        ? host.renderStageStaticChildren({ t, pal, sf, g, ...state, derived, now })
+        : host.renderStageChildren({ t, pal, sf, g, ...state, derived, animNow, now });
       host._stageRenderError = null;
       return div().relative().size_full().children(children);
     } catch (err) {
@@ -131,8 +132,9 @@ class StageAnimView extends View {
       const g = host.geometry();
       const now = Date.now();
       const animNow = host.demo ? 620 : now;
-      const state = host.stageRenderState(t);
-      const children = host.renderStageAnimChildren({ t, pal, g, ...state, animNow, now });
+      const derived = host.stageDerived(t);
+      const state = host.stageRenderState(t, derived);
+      const children = host.renderStageAnimChildren({ t, pal, g, ...state, derived, animNow, now });
       host._stageAnimRenderError = null;
       return div().relative().size_full().children(children);
     } catch (err) {
@@ -494,6 +496,7 @@ export default class Routing extends View {
     /** @type {any} */
     this._frameTimer = null;
     this._frameTimerActive = false;
+    this._frameTimerMs = 0;
     /** @type {number} generation token; every stop/rebuild invalidates older callbacks */
     this._frameTimerGen = 0;
     /** @type {number} last wall-clock frame tick (0 when the frame loop is stopped) */
@@ -690,11 +693,18 @@ export default class Routing extends View {
     return true;
   }
 
+  frameInterval() {
+    return this.stageStyle === "magpie" ? MAGPIE_FRAME : FRAME;
+  }
+
   /** @param {any} [fallbackCx] */
   ensureFrameTimer(fallbackCx) {
     if (this._closed || this.demo || this.offline) return;
     const hostCx = this.rootCx(fallbackCx);
-    if (this._frameTimerActive && !this.isFrameTimerAlive()) this.stopFrameTimer();
+    const interval = this.frameInterval();
+    if (this._frameTimerActive && (!this.isFrameTimerAlive() || this._frameTimerMs !== interval)) {
+      this.stopFrameTimer();
+    }
     if (this._frameTimerActive) return;
     const gen = ++this._frameTimerGen;
     const onTick = (/** @type {any} */ cx2) => {
@@ -709,21 +719,23 @@ export default class Routing extends View {
     if (fallbackCx && fallbackCx !== hostCx && typeof fallbackCx?.timer?.every === "function") hosts.push(fallbackCx);
     for (const host of hosts) {
       try {
-        this._frameTimer = host.timer.every(FRAME, onTick, { owner: this });
+        this._frameTimer = host.timer.every(interval, onTick, { owner: this });
       } catch (_) {
         try {
-          this._frameTimer = host.timer.every(FRAME, onTick);
+          this._frameTimer = host.timer.every(interval, onTick);
         } catch (__) {
           continue;
         }
       }
       this._frameTimerActive = true;
+      this._frameTimerMs = interval;
       this._lastFrameTickAt = Date.now();
       this._frameStaleWarned = false;
       return;
     }
     this._frameTimer = null;
     this._frameTimerActive = false;
+    this._frameTimerMs = 0;
   }
 
   clearCopiedState() {
@@ -1175,6 +1187,7 @@ export default class Routing extends View {
     // or a callback already queued must never disturb the next generation.
     this._frameTimerGen += 1;
     this._frameTimerActive = false;
+    this._frameTimerMs = 0;
     this._lastFrameTickAt = 0;
     this._frameStaleWarned = false;
     if (this._frameTimer == null) return;
@@ -1186,7 +1199,7 @@ export default class Routing extends View {
 
   /**
    * Advance flight states, expire shakes/ticks, and notify when needed.
-   * Shared by the 33ms frame loop and the 500ms idle heartbeat (used by minimal mode).
+   * Shared by the frame loop (33ms, or 16ms in magpie) and the 500ms idle heartbeat (used by minimal mode).
    * @param {any} cx2
    * @param {{ forceNotify?: boolean }} [opts]
    */
@@ -1974,11 +1987,11 @@ export default class Routing extends View {
     return out;
   }
 
-  stageRenderState(t) {
+  stageRenderState(t, preDerived) {
     // Derived once and cached by stageDerived(): the seat hues only need the
-    // light/dark flag. The frame's already-fetched theme is reused when given,
-    // so the ~33ms render loop pays one theme() FFI, not one per layer.
-    const d = this.stageDerived(t);
+    // light/dark flag. The frame's already-fetched theme and derived state are
+    // reused when given, so the render loop pays one lookup per layer.
+    const d = preDerived || this.stageDerived(t);
     return {
       liveAgents: d.liveAgents, liveSeats: d.liveSeats, hasLive: d.hasLive,
       hovering: d.hovering, focusAgent: d.focusAgent, focusAcct: d.focusAcct,
@@ -2225,9 +2238,10 @@ export default class Routing extends View {
     const panelW = this.viewportWidth?.() || (g.W + 34);
     const views = this.derivedViews();
     const animNow = this.demo ? 620 : now;
+    const stageDerived = this._stageEntity ? null : this.stageDerived(t);
     const stageChild = this._stageEntity
       ? this._stageEntity
-      : this.renderStageChildren({ t, pal, sf, g, ...this.stageRenderState(t), animNow, now });
+      : this.renderStageChildren({ t, pal, sf, g, ...this.stageRenderState(t, stageDerived), derived: stageDerived, animNow, now });
     // The animation layer is only mounted alongside a live StageView: without
     // it the inline/merged stage already paints both layers itself.
     const stageAnimChild = (this._stageEntity && this._stageAnimEntity) ? this._stageAnimEntity : null;

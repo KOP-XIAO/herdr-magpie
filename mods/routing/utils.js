@@ -21,6 +21,7 @@ export const BRAND_HEIGHT = 20;
 export const RELEASE_NOTES_LINE_MAX = 96;
 export const SEMVER = /^\d+\.\d+\.\d+$/;
 export const FRAME = 33;          // ms between animation frames (~30 FPS) when focused & animating
+export const MAGPIE_FRAME = 16;   // ms between animation frames (~60 FPS) in magpie mode
 export const BG_FRAME = 100;      // ms between animation frames (~10 FPS) when window is unfocused
 export const VIS_POLL_MS = 250;   // min interval between fallback layout() visibility probes
 export const IDLE_VIS_MS = 500;   // slow heartbeat interval to resume frame timer when idle/hidden

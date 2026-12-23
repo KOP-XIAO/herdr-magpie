@@ -87,6 +87,18 @@ const FLYER_BEAK_X_L = (1.1 / 36) * FLYER_W;
 const FLYER_BEAK_Y = (18.7 / 32) * FLYER_H;
 const MAGPIE_FLAP_MS = 396;
 const MAGPIE_SHUTTLE_MS = 2400;
+const FLIER_PATHS_R = [
+  "mods/routing/icons/flier-r-0.svg",
+  "mods/routing/icons/flier-r-1.svg",
+  "mods/routing/icons/flier-r-2.svg",
+  "mods/routing/icons/flier-r-3.svg",
+];
+const FLIER_PATHS_L = [
+  "mods/routing/icons/flier-l-0.svg",
+  "mods/routing/icons/flier-l-1.svg",
+  "mods/routing/icons/flier-l-2.svg",
+  "mods/routing/icons/flier-l-3.svg",
+];
 
 /**
  * Element-wise comparison of two derived-cache signatures: references for the
@@ -1213,16 +1225,20 @@ export const stageMethods = {
    * @param {string} focusAgent
    * @param {string} focusAcct
    * @param {any} [t] pre-fetched theme object
+   * @param {any} [preDerived] pre-computed stageDerived() result for this frame
    */
-  stageWiresForRender(now, focusAgent, focusAcct, t) {
-    const derived = this.stageDerived(t);
+  stageWiresForRender(now, focusAgent, focusAcct, t, preDerived) {
+    const derived = preDerived || this.stageDerived(t);
     const hit = this._stageWires;
     if (hit && hit.derived === derived && hit.now === now
       && hit.focusAgent === focusAgent && hit.focusAcct === focusAcct) return hit;
-    const list = (this.stageStyle === "stream" && !this.offline && !this.demo)
+    const isStreamLive = this.stageStyle === "stream" && !this.offline && !this.demo;
+    const list = isStreamLive
       ? this.syncStageWireAnimations(derived.wires, now, focusAgent, focusAcct)
       : derived.wires;
-    const moving = list.filter((/** @type {any} */ w) => w.live || w.exiting || this.shakes.has(w.key));
+    const moving = isStreamLive
+      ? list.filter((/** @type {any} */ w) => w.live || w.exiting || this.shakes.has(w.key))
+      : derived.activeWires;
     const out = { derived, now, focusAgent, focusAcct, list, moving };
     this._stageWires = out;
     return out;
@@ -1322,39 +1338,54 @@ export const stageMethods = {
     return sb.close().build();
   },
 
-  renderStageAnimChildren({ t, pal, g, hasLive, hovering, focusAgent, focusAcct, animNow, now }) {
+  renderStageAnimChildren({ t, pal, g, hasLive, hovering, focusAgent, focusAcct, animNow, now, derived }) {
     /** @type {import("gpui-kit").Element[]} */
     const children = [];
     if (this.offline) return children;
-    const orderedWires = this.stageWiresForRender(now, focusAgent, focusAcct, t).moving;
-    if (this.stageStyle === "stream" || this.stageStyle === "magpie") {
-      const livePhaseKeys = new Set();
-      for (const w of orderedWires) livePhaseKeys.add(`${w.agent}\u0000${w.key}`);
-      for (const w of orderedWires) {
-        const key = `${w.agent}\u0000${w.key}`;
-        if (!this._wirePhase.has(key)) this._wirePhase.set(key, this._wirePhaseCursor++);
+    const wirePass = this.stageWiresForRender(now, focusAgent, focusAcct, t, derived);
+    const orderedWires = wirePass.moving;
+    const wireDerived = wirePass.derived;
+    const isStream = this.stageStyle === "stream";
+    const isMagpie = this.stageStyle === "magpie";
+    if (isStream || isMagpie) {
+      let needsSync = this._wirePhase.size !== orderedWires.length;
+      if (!needsSync) {
+        for (let i = 0; i < orderedWires.length; i++) {
+          const w = orderedWires[i];
+          if (!this._wirePhase.has(`${w.agent}\u0000${w.key}`)) { needsSync = true; break; }
+        }
       }
-      for (const key of [...this._wirePhase.keys()]) {
-        if (!livePhaseKeys.has(key)) this._wirePhase.delete(key);
+      if (needsSync) {
+        const livePhaseKeys = new Set();
+        for (let i = 0; i < orderedWires.length; i++) {
+          const w = orderedWires[i];
+          const key = `${w.agent}\u0000${w.key}`;
+          livePhaseKeys.add(key);
+          if (!this._wirePhase.has(key)) this._wirePhase.set(key, this._wirePhaseCursor++);
+        }
+        for (const key of this._wirePhase.keys()) {
+          if (!livePhaseKeys.has(key)) this._wirePhase.delete(key);
+        }
       }
     }
-    /** @param {any} w */
-    const phaseOf = (w) => this._wirePhase.get(`${w.agent}\u0000${w.key}`) ?? 0;
     let magpieCount = 0;
     // High-concurrency downgrade for Micro Sparks: the more wires carry
     // particles at once, the fewer sparks each one gets. Only wires that
     // actually move (live or shaking) count — a lifted history wire is static.
     // Stream-only: no other style reads sparkCap, so outside stream the
     // filter walk over the moving wires is skipped entirely.
-    const activeStreamCount = this.stageStyle === "stream"
-      ? orderedWires.filter(
-        (/** @type {any} */ w) => w.live || w.exiting || this.shakes.has(w.key)).length
-      : 0;
-    const sparkCap = this.stageStyle === "stream"
+    let activeStreamCount = 0;
+    if (isStream) {
+      for (let i = 0; i < orderedWires.length; i++) {
+        const w = orderedWires[i];
+        if (w.live || w.exiting || this.shakes.has(w.key)) activeStreamCount++;
+      }
+    }
+    const sparkCap = isStream
       ? (activeStreamCount > 8 ? 1 : activeStreamCount > 4 ? 2 : 3)
       : 0;
-    /** @type {import("gpui-kit").Element[]} */
-    const birds = [];
+    /** @type {import("gpui-kit").Element[] | null} */
+    const birds = isMagpie ? [] : null;
 
     /**
      * @param {any} c
@@ -1403,22 +1434,25 @@ export const stageMethods = {
         sig: geoSig, topoRev,
         agents: this.agents, accounts: this.accounts,
         agentsN: this.agents.length, accountsN: this.accounts.length,
-        setSig: null, rows: new Map(),
+        setSig: null, derivedRef: null, rows: new Map(),
       };
     }
-    const setSig = orderedWires.map((/** @type {any} */ w) => `${w.agent}\u0001${w.key}`).sort().join("\u0002");
-    if (wireGeo.setSig !== setSig) {
-      wireGeo.setSig = setSig;
-      wireGeo.rows = new Map();
+    if (wireGeo.setSig === null || isStream || wireGeo.derivedRef !== wireDerived) {
+      const setSig = orderedWires.map((/** @type {any} */ w) => `${w.agent}\u0001${w.key}`).sort().join("\u0002");
+      if (wireGeo.setSig !== setSig) {
+        wireGeo.setSig = setSig;
+        wireGeo.rows = new Map();
+      }
+      wireGeo.derivedRef = wireDerived;
     }
 
     for (const w of orderedWires) {
       const shaking = this.shakes.has(w.key);
-      const entry = !this.demo && this.stageStyle === "stream" ? this._wireAnim.get(`${w.agent}\u0000${w.key}`) : null;
+      const pk = `${w.agent}\u0000${w.key}`;
+      const entry = !this.demo && isStream ? this._wireAnim.get(pk) : null;
       if (!w.live && !shaking && !w.exiting && entry?.exitSettled) continue;
       const matched = Boolean((focusAgent && w.agent === focusAgent) || (focusAcct && w.key === focusAcct));
       if (!this.wireAnimOwned(w, shaking, matched, hovering)) continue;
-      const pk = `${w.agent}\u0000${w.key}`;
       let row = wireGeo.rows.get(pk);
       if (!row) {
         const fresh = this.curveBetween(this.agentIndex(w.agent), this.acctIndex(w.key), g);
@@ -1475,7 +1509,7 @@ export const stageMethods = {
         if (w.live || shaking || w.exiting) {
           const poly = row.poly;
           if (poly && poly.L > 12) {
-            const idx = phaseOf(w);
+            const idx = this._wirePhase.get(pk) ?? 0;
             const period = 3200;
             const baseSparks = shaking ? 2 : w.stage === "streaming" ? 3 : w.stage === "thinking" ? 2 : 1;
             const nSparks = Math.min(baseSparks, sparkCap);
@@ -1554,7 +1588,7 @@ export const stageMethods = {
         if (this.stageStyle === "magpie") {
           const poly = row.poly;
           if (poly && poly.L > 12) {
-            const idx = phaseOf(w);
+            const idx = this._wirePhase.get(pk) ?? 0;
             const magpieSlot = magpieCount++;
             // Non-negative modulo on both clocks: a rolled-back wall clock
             // never feeds a negative phase into easeIO/pointAt.
@@ -1574,7 +1608,7 @@ export const stageMethods = {
               // capacity the dots keep shuttling with no bird stacked on top.
               const flapU = (((animNow % MAGPIE_FLAP_MS) + MAGPIE_FLAP_MS) % MAGPIE_FLAP_MS) / MAGPIE_FLAP_MS;
               const flapFrame = Math.min(3, Math.floor(flapU * 4));
-              const flier = `mods/routing/icons/flier-${goingLeft ? "l" : "r"}-${flapFrame}.svg`;
+              const flier = (goingLeft ? FLIER_PATHS_L : FLIER_PATHS_R)[flapFrame];
               // Beak anchor in render pixels: (34.9, 18.7) right / (1.1,
               // 18.7) left of the 36x32 viewBox, drawn at 27 x 24 — pinned
               // exactly to the request dot at (pt.x, pt.y + bob).
@@ -1593,7 +1627,7 @@ export const stageMethods = {
         }
       }
     }
-    for (const b of birds) children.push(b);
+    if (birds) for (let i = 0; i < birds.length; i++) children.push(birds[i]);
     return children;
   },
 
@@ -1604,7 +1638,7 @@ export const stageMethods = {
    * transitions. StageView repaints this layer only when topology, focus,
    * shakes or a pill dim transition actually move.
    */
-  renderStageStaticChildren({ t, pal, sf, g, liveAgents, liveSeats, hasLive, hovering, focusAgent, focusAcct, now }) {
+  renderStageStaticChildren({ t, pal, sf, g, liveAgents, liveSeats, hasLive, hovering, focusAgent, focusAcct, now, derived }) {
     /** @type {import("gpui-kit").Element[]} */
     const children = [];
     if (!this.offline && this.agents.length === 0 && this.accounts.length === 0) {
@@ -1612,7 +1646,7 @@ export const stageMethods = {
         .text_size(10.5).text_color(t.dim).opacity(0.7)
         .child("Waiting for routed requests\u2026"));
     }
-    const orderedWires = this.offline ? [] : this.stageWiresForRender(now, focusAgent, focusAcct, t).list;
+    const orderedWires = this.offline ? [] : this.stageWiresForRender(now, focusAgent, focusAcct, t, derived).list;
     const idlePillOp = this.idlePillOpacity(hasLive, now, liveAgents, liveSeats);
     const d = this._stageDim;
     const pillOpacity = (id, exempt, starts) => !this.demo && this.stageStyle !== "minimal" && exempt.has(id)

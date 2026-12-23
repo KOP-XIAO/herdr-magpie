@@ -14375,3 +14375,91 @@ test("PR1 unfocused heartbeat, stale >120s route cap, profile seq race, Herdr Ho
   tv.close();
   assert.equal(tv._pendingPanelTimer, null, "close() cancels pending panel timer");
 });
+
+test("magpie mode drives the frame timer at MAGPIE_FRAME (16ms), stream keeps FRAME (33ms), and switching styles restarts the timer", async () => {
+  const m = await loadMod();
+  const { FRAME, MAGPIE_FRAME } = m.exports;
+  assert.equal(FRAME, 33);
+  assert.equal(MAGPIE_FRAME, 16);
+  const o = m.make({ loaded: true, offline: "", configReady: true, stageStyle: "stream" });
+  o.isPanelVisible = () => true;
+  o.agents = [{ id: "claude", color: "#d97757" }];
+  o.accounts = [{ key: "anthropic", name: "Anthropic", provider: "anthropic" }];
+  o.routes.set(1, { id: 1, agent: "claude", done: false, t0: Date.now(), tries: [{ id: "anthropic", name: "Anthropic", done: false }] });
+  o.recompute();
+
+  o.ensureFrameTimer(m.cx);
+  const streamTimer = m.cx.timers.at(-1);
+  assert.equal(streamTimer.ms, 33, "stream mode arms the 33ms timer");
+  assert.equal(o._frameTimerMs, 33);
+  assert.equal(o.frameInterval(), 33);
+
+  // Calling ensureFrameTimer again in the same style reuses the live timer.
+  const countBefore = m.cx.timers.length;
+  o.ensureFrameTimer(m.cx);
+  assert.equal(m.cx.timers.length, countBefore, "same interval reuses the active timer");
+
+  // Switching to magpie cancels the 33ms timer and immediately arms a 16ms one.
+  o.stageStyle = "magpie";
+  o.ensureFrameTimer(m.cx);
+  assert.equal(streamTimer.canceled, true, "switching to magpie cancels the 33ms timer");
+  const magpieTimer = m.cx.timers.at(-1);
+  assert.equal(magpieTimer.ms, 16, "magpie mode arms the 16ms (~60fps) timer");
+  assert.equal(o._frameTimerMs, 16);
+  assert.equal(o.frameInterval(), 16);
+
+  // Calling cycleStageStyle back through minimal -> stream restores 33ms.
+  o.cycleStageStyle(m.cx); // magpie -> minimal
+  assert.equal(o.stageStyle, "minimal");
+  o.cycleStageStyle(m.cx); // minimal -> stream
+  assert.equal(o.stageStyle, "stream");
+  assert.equal(magpieTimer.canceled, true, "switching back to stream cancels the 16ms timer");
+  const restored = m.cx.timers.at(-1);
+  assert.equal(restored.ms, 33, "stream mode restores the 33ms timer");
+  assert.equal(o._frameTimerMs, 33);
+  o.close();
+  assert.equal(o._frameTimerMs, 0, "close() resets _frameTimerMs");
+});
+
+test("magpie hot frames reuse pre-computed derived state, skip unchanged setSig sorts, and prune stale _wirePhase entries", async () => {
+  const m = await loadMod();
+  const o = m.make({ loaded: true, offline: "", stageStyle: "magpie", size: { width: 500, height: 600 } });
+  o.agents = [{ id: "claude", color: "#d97757" }, { id: "codex", color: "#5e95d7" }];
+  o.accounts = [{ key: "anthropic", name: "Anthropic", model: "m" }, { key: "openai", name: "OpenAI", model: "m" }];
+  o.routes.set(1, { id: 1, agent: "claude", done: false, t0: 1000, tries: [{ id: "anthropic", name: "Anthropic", done: false }] });
+  o.routes.set(2, { id: 2, agent: "codex", done: false, t0: 1000, tries: [{ id: "openai", name: "OpenAI", done: false }] });
+  o.recompute();
+
+  let derivedCalls = 0;
+  const origDerived = o.stageDerived.bind(o);
+  o.stageDerived = (...a) => { derivedCalls++; return origDerived(...a); };
+
+  const t = { foreground: "#e6e6e6", surface: "#1e1e1e", canvas: "#111111", dim: "#888888" };
+  const derived = o.stageDerived(t);
+  const state = o.stageRenderState(t, derived);
+  assert.equal(derivedCalls, 1, "stageRenderState reuses supplied derived state");
+
+  const pal = { err: "#e26a6a", light: false };
+  const g = o.geometry();
+  o.renderStageAnimChildren({ t, pal, g, ...state, derived, animNow: 1000, now: 1000 });
+  assert.equal(derivedCalls, 1, "renderStageAnimChildren reuses supplied derived state");
+  assert.equal(o._wirePhase.size, 2);
+  const rowsRef = o._wireGeoCache.rows;
+  assert.equal(o._wireGeoCache.derivedRef, derived);
+
+  // Hot frame with same derived object keeps the exact rows Map instance.
+  o.renderStageAnimChildren({ t, pal, g, ...state, derived, animNow: 1016, now: 1016 });
+  assert.equal(o._wireGeoCache.rows, rowsRef, "hot magpie frame keeps cached wire rows");
+
+  // Replacing route 2 with a new live wire of the same length triggers _wirePhase sync + prune.
+  o.routes.set(2, { id: 2, agent: "codex", done: true, t0: 1000, tries: [{ id: "openai", name: "OpenAI", done: true, status: 200 }] });
+  o.routes.set(3, { id: 3, agent: "codex", done: false, t0: 1032, tries: [{ id: "anthropic", name: "Anthropic", done: false }] });
+  o.recompute();
+  const nextDerived = o.stageDerived(t);
+  const nextState = o.stageRenderState(t, nextDerived);
+  o.renderStageAnimChildren({ t, pal, g, ...nextState, derived: nextDerived, animNow: 1032, now: 1032 });
+  assert.equal(o._wirePhase.size, 2, "stale wire phase is pruned even when wire count stays equal");
+  assert.equal(o._wirePhase.has("codex\u0000openai"), false);
+  assert.equal(o._wirePhase.has("codex\u0000anthropic"), true);
+  assert.equal(o._wirePhase.get("claude\u0000anthropic"), 0, "surviving wire keeps its original phase");
+});
