@@ -7,6 +7,17 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 The `Magpie` layout, the `routing` mod and the `tabs-routing` mod are released
 together at one version.
 
+## [0.17.13] - 2026-12-23
+
+### Changed
+
+- Increased `magpie` stage animation cadence from 33ms (~30 FPS) to `MAGPIE_FRAME = 16ms` (~60 FPS) while keeping `stream` at 33ms, and restarted the frame timer immediately whenever switching between `stream` and `magpie`.
+
+### Performance
+
+- Reused each frame's `stageDerived()` result across `StageView` / `StageAnimView` -> `stageRenderState()` -> `stageWiresForRender()`, avoiding duplicate derivation checks per tick.
+- Eliminated per-frame allocations in `renderStageAnimChildren()`: precomputed constant `FLIER_PATHS_L` / `FLIER_PATHS_R` arrays, skipped `Set` allocation and `[...keys()]` copying when `_wirePhase` is already synced, skipped `map().sort().join()` on hot non-stream frames when `derived` is unchanged, reused the wire key string `pk`, removed the per-frame `phaseOf` closure, and skipped allocating the `birds` array outside `magpie` mode.
+
 ## [0.17.12] - 2026-12-21
 
 ### Fixed
