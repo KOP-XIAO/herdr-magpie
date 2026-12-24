@@ -7,7 +7,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 The `Magpie` layout, the `routing` mod and the `tabs-routing` mod are released
 together at one version.
 
-## [Unreleased]
+## [0.17.15] - 2026-12-24
+
+### Performance
 
 - perf(routing): drop the GPUI opacity loop on live request dots and add an opt-in `debugPerf` diagnostics log via `config.json` (also applied when `retryGateway` reloads config), excluding stopped frame-timer time from `tickGapMaxMs`.
 
