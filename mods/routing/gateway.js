@@ -469,6 +469,7 @@ export const gatewayMethods = {
     if (this._gatewaysHydrated) return;
     if (snap?.status === "ok") {
       const parsedCfg = inspected?.parsed;
+      if (parsedCfg?.debugPerf === true) this.debugPerf = true;
       if (inspected && !inspected.corrupt && !parsedCfg?.demo && inspected.norm) {
         this._mergeSeedGateways(inspected.norm.gateways);
         if (!this._stageStyleTouched && parsedCfg?.stageStyle && STAGE_STYLES.includes(parsedCfg.stageStyle)) {
@@ -522,6 +523,7 @@ export const gatewayMethods = {
     } else if (inspected) {
       if (inspected.parsed) {
         cfg = inspected.parsed;
+        if (cfg.debugPerf === true) this.debugPerf = true;
         if (!this._stageStyleTouched && cfg.stageStyle && STAGE_STYLES.includes(cfg.stageStyle)) {
           this.stageStyle = cfg.stageStyle;
         }
@@ -558,7 +560,7 @@ export const gatewayMethods = {
       // recognized: a remembered Shown preference must not unmask the demo
       // until a parsed fixture says otherwise.
       this.masked = true;
-      this.stopFrameTimer();
+      this.stopFrameTimer("demo");
       if (typeof this._idleTimer?.cancel === "function") {
         try { this._idleTimer.cancel(); } catch (_) {}
       }
@@ -2655,7 +2657,7 @@ export const gatewayMethods = {
             this._quotaPolling = false;
             this._bootPollingRequested = false;
             this._restartLiveLoops(cx);
-            this.stopFrameTimer();
+            this.stopFrameTimer("apply-config");
             if (typeof this._idleTimer?.cancel === "function") {
               try { this._idleTimer.cancel(); } catch (_) {}
             }

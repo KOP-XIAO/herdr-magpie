@@ -7224,6 +7224,79 @@ test("adaptive frame timer cancels when idle/hidden/demo, guards hidden start, a
   assert.equal(oDemo._idleTimer, null, "initTarget demo=true clears idle timer");
 });
 
+test("debugPerf stays off with zero allocations and flushes opt-in diagnostics from the idle heartbeat", async () => {
+  const visibleLayout = () => ({ id: "root", children: [{ id: "routing", hidden: false, content: { mod: "routing" } }] });
+  let winActive = true;
+
+  const mOff = await loadMod({
+    home: ROOT,
+    layout: visibleLayout,
+    window: () => ({ platform: "linux", visible: true, active: winActive }),
+  });
+  const oOff = mOff.make({ loaded: true, offline: "" });
+  let offWrites = 0;
+  mOff.env.writeTextFile = async () => { offWrites += 1; return null; };
+  for (let i = 0; i < 3; i++) oOff.onFrameTick(mOff.cx);
+  oOff.onIdleHeartbeat(mOff.cx);
+  assert.equal(oOff.debugPerf, false, "debugPerf defaults off");
+  assert.equal(oOff._perf, null, "disabled diagnostics allocate no counters");
+  assert.equal(offWrites, 0, "disabled diagnostics never write a log");
+
+  const home = tmpdir("debugperf");
+  fs.mkdirSync(path.join(home, "mods/routing"), { recursive: true });
+  fs.writeFileSync(path.join(home, "mods/routing/config.json"), JSON.stringify({ debugPerf: true, baseUrl: "http://127.0.0.1:3425" }));
+  const writes = [];
+  const m = await loadMod({
+    home,
+    layout: visibleLayout,
+    window: () => ({ platform: "linux", visible: true, active: winActive }),
+    exec: async () => ({ code: 0, stdout: "" }),
+  });
+  const o = m.make({ loaded: true, offline: "" });
+  await o.initTarget(m.cx);
+  assert.equal(o.debugPerf, true, "config.json debugPerf=true enables diagnostics");
+  const realWrite = m.env.writeTextFile;
+  m.env.writeTextFile = async (p, text, expected) => {
+    writes.push({ p, text, expected });
+    return realWrite(p, text, expected);
+  };
+  const realNow = Date.now;
+  let fakeNow = realNow();
+  Date.now = () => fakeNow;
+  try {
+    o.stageStyle = "stream";
+    o.routes.set(1, { id: 1, agent: "codex", done: false, time: new Date(fakeNow).toISOString(), tries: [{ id: "codex", done: false }] });
+    o._stageEntity = { __ent: true };
+    o._stageAnimEntity = { __ent: true };
+    o.notifyStageAnim = () => true;
+    for (let i = 0; i < 3; i++) {
+      fakeNow += 16;
+      o.onFrameTick(m.cx);
+    }
+    winActive = false;
+    fakeNow += 16;
+    o.onFrameTick(m.cx);
+    assert.equal(o._perfLastStop?.reason, "tick-inactive", "inactive tick records a non-empty stop reason");
+    winActive = true;
+    fakeNow += 2100;
+    o.onIdleHeartbeat(m.cx);
+    await flushMicrotasks(20);
+    assert.ok(writes.length >= 1, "heartbeat flush writes debug-perf.log");
+    assert.ok(writes.at(-1).p.endsWith("/mods/routing/debug-perf.log"), "log lands under mods/routing");
+    const line = JSON.parse(writes.at(-1).text.trim().split("\n").at(-1));
+    for (const key of ["t", "windowMs", "ticks", "tickHz", "tickMsAvg", "tickMsMax", "tickGapMaxMs", "steps", "stepMsAvg", "stepMsMax", "delivered", "animOnly", "animFail", "heartbeats", "timerActive", "timerMs", "sinceTickMs", "active", "visible", "panel", "needsLoop", "stageEnt", "animEnt", "reqEnt", "routes", "unfinished", "oldestAgeMs", "flights", "stops", "lastStop", "tickErr"]) {
+      assert.ok(Object.hasOwn(line, key), `perf line carries ${key}`);
+    }
+    assert.ok(line.delivered >= 1, "delivered counts _stepFrame true returns");
+    assert.ok(line.animOnly >= 1, "animOnly counts successful animation-layer repaints");
+    assert.ok(line.tickHz > 0, "tickHz reflects ticks in the window");
+    assert.ok(line.stops >= 1, "stops counts the inactive stop");
+    assert.equal(line.lastStop.reason, "tick-inactive", "lastStop keeps the stop reason");
+  } finally {
+    Date.now = realNow;
+  }
+});
+
 test("frame timer recovery: done handles, throwing ticks, stale heartbeat and notify fallback", async () => {
   // A visible routing panel in the layout is required for the frame watchdog
   // and heartbeat to run, exactly as in the existing adaptive-timer test.

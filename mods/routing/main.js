@@ -7,7 +7,7 @@
 
 import { View, div, svg } from "gpui-kit";
 import { h_flex, v_flex, Scrollbar, ScrollHandle } from "gpui-base";
-import { theme, settings, window as herdrWindow, checking, layout, props } from "herdr";
+import { theme, settings, window as herdrWindow, checking, layout, props, appHome, readTextFile, writeTextFile } from "herdr";
 // `window` here is gpui-shell's global window object (its paint_path is an
 // element constructor), not herdr's window() — a function that only reports
 // metadata. Importing the herdr one shadows the global and breaks render.
@@ -36,6 +36,10 @@ import { requestMethods, gatewayRedactHosts } from "./requests.js";
 /**
  * @typedef {Routing & Record<string, any>} RoutingInstance
  */
+
+const PERF_NOW = (typeof performance === "object" && performance && typeof performance.now === "function")
+  ? () => performance.now()
+  : () => Date.now();
 
 /** @type {Map<number, RoutingInstance>} */
 const STAGE_HOSTS = new Map();
@@ -503,6 +507,19 @@ export default class Routing extends View {
     this._lastFrameTickAt = 0;
     /** @type {boolean} one heartbeat of grace before a silent frame timer is rebuilt */
     this._frameStaleWarned = false;
+    this.debugPerf = false;
+    /** @type {any} */
+    this._perf = null;
+    /** @type {string[] | null} */
+    this._perfLines = null;
+    /** @type {any} */
+    this._perfLastStop = null;
+    this._perfLastTickErr = "";
+    this._perfLastHeartbeatErr = "";
+    this._perfFlushAt = 0;
+    this._perfFlushBusy = false;
+    /** @type {string | undefined} */
+    this._perfPrevText = undefined;
     /** @type {any} */
     this._idleTimer = null;
     /** @type {any} */
@@ -706,7 +723,7 @@ export default class Routing extends View {
     const hostCx = this.rootCx(fallbackCx);
     const interval = this.frameInterval();
     if (this._frameTimerActive && (!this.isFrameTimerAlive() || this._frameTimerMs !== interval)) {
-      this.stopFrameTimer();
+      this.stopFrameTimer("ensure-rebuild");
     }
     if (this._frameTimerActive) return;
     const gen = ++this._frameTimerGen;
@@ -846,7 +863,7 @@ export default class Routing extends View {
     this._concurrencyInFlight = null;
     this._quotaHistoryInFlight = null;
     this.resetUsage();
-    this.stopFrameTimer();
+    this.stopFrameTimer("close");
     if (typeof this._idleTimer?.cancel === "function") {
       try { this._idleTimer.cancel(); } catch (_) {}
     }
@@ -1185,7 +1202,21 @@ export default class Routing extends View {
     return true;
   }
 
-  stopFrameTimer() {
+  stopFrameTimer(reason = "") {
+    if (this.debugPerf && this._frameTimerActive === true) {
+      const p = this._perfEnsure();
+      p.stops += 1;
+      this._perfLastStop = {
+        at: Date.now(),
+        reason,
+        active: this.isWindowActive(),
+        visible: this.isWindowVisible(),
+        panel: this._lastPanelVisible,
+        needsLoop: this.needsFrameLoop(),
+        stageEnt: !!this._stageEntity,
+        animEnt: !!this._stageAnimEntity,
+      };
+    }
     // Invalidate every outstanding callback first: even a cancel() that throws
     // or a callback already queued must never disturb the next generation.
     this._frameTimerGen += 1;
@@ -1200,6 +1231,114 @@ export default class Routing extends View {
     this._frameTimer = null;
   }
 
+  _perfEnsure() {
+    if (!this._perf) {
+      const now = Date.now();
+      this._perf = {
+        ticks: 0, tickMsSum: 0, tickMsMax: 0, tickGapMaxMs: 0,
+        steps: 0, stepMsSum: 0, stepMsMax: 0, delivered: 0,
+        animOnly: 0, animFail: 0, heartbeats: 0, stops: 0,
+        windowAt: now, lastTickAt: 0,
+      };
+      if (!this._perfFlushAt) this._perfFlushAt = now;
+    }
+    if (!this._perfLines) this._perfLines = [];
+    return this._perf;
+  }
+
+  /** @param {any} _cx2 */
+  _perfMaybeFlush(_cx2) {
+    if (!this.debugPerf || this._perfFlushBusy) return;
+    const p = this._perfEnsure();
+    const now = Date.now();
+    if (now - (this._perfFlushAt || 0) < 2000) return;
+    this._perfFlushAt = now;
+    const windowMs = Math.max(0, now - (p.windowAt || now));
+    const tickHz = windowMs > 0 ? (p.ticks * 1000) / windowMs : 0;
+    let unfinished = 0;
+    let oldestRef = Infinity;
+    for (const r of this.routes.values()) {
+      if (r.done) continue;
+      unfinished += 1;
+      const parsedTime = typeof r.time === "string" && r.time ? Date.parse(r.time) : 0;
+      const refAt = Math.max(Number(r.updatedAt) || 0, Number(r._seenAt) || 0, Number(r.t0) || 0) || (Number.isFinite(parsedTime) ? parsedTime : 0);
+      if (refAt < oldestRef) oldestRef = refAt;
+    }
+    const oldestAgeMs = unfinished > 0 ? now - oldestRef : null;
+    const flights = {};
+    for (const f of this.flights.values()) {
+      const st = f.state || "unknown";
+      flights[st] = (flights[st] || 0) + 1;
+    }
+    const sinceTickMs = p.lastTickAt > 0 ? Math.max(0, PERF_NOW() - p.lastTickAt) : 0;
+    const line = JSON.stringify({
+      t: now,
+      windowMs,
+      ticks: p.ticks,
+      tickHz,
+      tickMsAvg: p.ticks ? p.tickMsSum / p.ticks : 0,
+      tickMsMax: p.tickMsMax,
+      tickGapMaxMs: p.tickGapMaxMs,
+      steps: p.steps,
+      stepMsAvg: p.steps ? p.stepMsSum / p.steps : 0,
+      stepMsMax: p.stepMsMax,
+      delivered: p.delivered,
+      animOnly: p.animOnly,
+      animFail: p.animFail,
+      heartbeats: p.heartbeats,
+      timerActive: this._frameTimerActive,
+      timerMs: this._frameTimerMs,
+      sinceTickMs,
+      active: this.isWindowActive(),
+      visible: this.isWindowVisible(),
+      panel: this._lastPanelVisible,
+      needsLoop: this.needsFrameLoop(),
+      stageEnt: !!this._stageEntity,
+      animEnt: !!this._stageAnimEntity,
+      reqEnt: !!this._requestsEntity,
+      routes: this.routes.size,
+      unfinished,
+      oldestAgeMs,
+      flights,
+      stops: p.stops,
+      lastStop: this._perfLastStop,
+      tickErr: this._perfLastTickErr || "",
+      heartbeatErr: this._perfLastHeartbeatErr || "",
+    });
+    this._perfLines.push(line);
+    if (this._perfLines.length > 120) this._perfLines.splice(0, this._perfLines.length - 120);
+    const text = this._perfLines.join("\n") + "\n";
+    p.ticks = 0; p.tickMsSum = 0; p.tickMsMax = 0; p.tickGapMaxMs = 0;
+    p.steps = 0; p.stepMsSum = 0; p.stepMsMax = 0; p.delivered = 0;
+    p.animOnly = 0; p.animFail = 0; p.heartbeats = 0; p.stops = 0;
+    p.windowAt = now;
+    try { console.warn("[perf] " + line); } catch (_) {}
+    this._perfFlushBusy = true;
+    void this._perfWriteLines(text).catch(() => {}).finally(() => { this._perfFlushBusy = false; });
+  }
+
+  /** @param {string} text */
+  async _perfWriteLines(text) {
+    const path = `${appHome()}/mods/routing/debug-perf.log`;
+    let expected = this._perfPrevText;
+    if (typeof expected !== "string") {
+      try { expected = await readTextFile(path); } catch (_) { expected = null; }
+      if (typeof expected !== "string") expected = null;
+    }
+    try {
+      await writeTextFile(path, text, expected);
+      this._perfPrevText = text;
+      return;
+    } catch (_) {}
+    let fresh = null;
+    try { fresh = await readTextFile(path); } catch (_) { fresh = null; }
+    if (typeof fresh !== "string") fresh = null;
+    try {
+      await writeTextFile(path, text, fresh);
+      this._perfPrevText = text;
+    } catch (_) {}
+  }
+
   /**
    * Advance flight states, expire shakes/ticks, and notify when needed.
    * Shared by the frame loop (33ms, or 16ms in magpie) and the 500ms idle heartbeat (used by minimal mode).
@@ -1207,6 +1346,9 @@ export default class Routing extends View {
    * @param {{ forceNotify?: boolean }} [opts]
    */
   _stepFrame(cx2, { forceNotify = false } = {}) {
+    const perfOn = this.debugPerf;
+    const perfT0 = perfOn ? PERF_NOW() : 0;
+    if (perfOn) this._perfEnsure().steps += 1;
     const now = Date.now();
     let changed = false;
     let goneAny = false;
@@ -1294,11 +1436,11 @@ export default class Routing extends View {
         this._lastAnimDrawAt = now;
         delivered = this.notifyAll(cx2);
       }
-      if (!delivered) { this.stopFrameTimer(); this._stageDirtyOnShow = true; }
+      if (!delivered) { this.stopFrameTimer("notify-none"); this._stageDirtyOnShow = true; }
     }
     if (animating && (!(forceNotify || changed || secTick) || childOnly)) {
       if (!this.isWindowActive()) {
-        this.stopFrameTimer();
+        this.stopFrameTimer("inactive");
         this._stageDirtyOnFocus = true;
       } else {
         this._lastAnimDrawAt = now;
@@ -1311,10 +1453,14 @@ export default class Routing extends View {
           && this.shakes.size === 0 && !this.hasActiveStageTransitions(now);
         if (animOnly && this.notifyStageAnim(cx2)) {
           delivered = true;
+          if (perfOn) this._perfEnsure().animOnly += 1;
         } else {
           // The animation layer could not repaint: drop it so StageView falls
           // back to the merged children instead of freezing the motion.
-          if (animOnly) this.releaseStageAnimEntity();
+          if (animOnly) {
+            if (perfOn) this._perfEnsure().animFail += 1;
+            this.releaseStageAnimEntity();
+          }
           if (this._stageEntity) {
             if (!this.notifyStage(cx2)) {
               // Both contexts failed to repaint the retained stage: release it
@@ -1344,17 +1490,25 @@ export default class Routing extends View {
           this._settleInlinePending(true);
         } else if (delivered) {
           this._stageInlinePending = false;
-        } else { this.stopFrameTimer(); this._stageDirtyOnShow = true; }
+        } else { this.stopFrameTimer("deliver-none"); this._stageDirtyOnShow = true; }
       }
     }
     if (!this.needsFrameLoop()) {
-      this.stopFrameTimer();
+      this.stopFrameTimer("needs-loop");
+    }
+    if (perfOn) {
+      const p = this._perfEnsure();
+      const dt = PERF_NOW() - perfT0;
+      p.stepMsSum += dt;
+      if (dt > p.stepMsMax) p.stepMsMax = dt;
+      if (delivered) p.delivered += 1;
     }
     return delivered;
   }
 
   /** @param {any} cx2 */
   onIdleHeartbeat(cx2) {
+    if (this.debugPerf) this._perfEnsure().heartbeats += 1;
     if (this._closed || this.demo) return;
     let needShowFlush = false;
     try {
@@ -1404,10 +1558,10 @@ export default class Routing extends View {
       // A merely silent handle gets one heartbeat of grace so an already
       // scheduled live frame callback is not killed after a long pause.
       if (this._frameTimerActive && !this.isFrameTimerAlive()) {
-        this.stopFrameTimer();
+        this.stopFrameTimer("heartbeat-dead");
       } else if (panelVisible && this.needsFrameLoop() && this._frameTimerActive
         && this._lastFrameTickAt > 0 && now - this._lastFrameTickAt >= 2000) {
-        if (this._frameStaleWarned) this.stopFrameTimer();
+        if (this._frameStaleWarned) this.stopFrameTimer("heartbeat-stale");
         else this._frameStaleWarned = true;
       }
       // Clear the dirty flag only after the show flush truly reached a context;
@@ -1427,37 +1581,64 @@ export default class Routing extends View {
       if (panelVisible && this.needsFrameLoop()) {
         this.ensureFrameTimer(cx2);
       }
-    } catch (_) {
+    } catch (err) {
+      if (this.debugPerf) {
+        this._perfEnsure();
+        this._perfLastHeartbeatErr = String(err?.message || err).slice(0, 200);
+      }
       // Never kill the 500ms heartbeat itself: keep the dirty flag for the
       // next heartbeat to retry, and retire any handle proven dead.
       if (needShowFlush) this._stageDirtyOnShow = true;
       try {
-        if (this._frameTimerActive && !this.isFrameTimerAlive()) this.stopFrameTimer();
+        if (this._frameTimerActive && !this.isFrameTimerAlive()) this.stopFrameTimer("heartbeat-catch");
       } catch (__) {}
     }
+    if (this.debugPerf) this._perfMaybeFlush(cx2);
   }
 
   /** @param {any} cx2 */
   onFrameTick(cx2) {
+    const perfOn = this.debugPerf;
+    const perfT0 = perfOn ? PERF_NOW() : 0;
+    if (perfOn) {
+      const p = this._perfEnsure();
+      p.ticks += 1;
+      if (p.lastTickAt > 0) {
+        const gap = perfT0 - p.lastTickAt;
+        if (gap > p.tickGapMaxMs) p.tickGapMaxMs = gap;
+      }
+      p.lastTickAt = perfT0;
+    }
     try {
       if (this._closed || this.demo) {
-        this.stopFrameTimer();
+        this.stopFrameTimer(this.demo ? "tick-demo" : "tick-closed");
         return;
       }
       const { winVisible, panelVisible } = this.readVisibility(false);
       this.syncVisibility(winVisible, panelVisible);
       if (!panelVisible || !this.isWindowActive()) {
-        this.stopFrameTimer();
+        this.stopFrameTimer(!panelVisible ? "tick-panel" : "tick-inactive");
         if (panelVisible) this._stageDirtyOnFocus = true;
         return;
       }
       this._lastFrameTickAt = Date.now();
       this._frameStaleWarned = false;
       this._stepFrame(cx2);
-    } catch (_) {
+    } catch (err) {
+      if (perfOn) {
+        this._perfEnsure();
+        this._perfLastTickErr = String(err?.message || err).slice(0, 200);
+      }
       // A throwing tick must not leave _frameTimerActive stuck at true; the
       // next heartbeat (or a fresh snapshot) can re-arm the frame loop.
-      this.stopFrameTimer();
+      this.stopFrameTimer("tick-throw");
+    } finally {
+      if (perfOn) {
+        const p = this._perfEnsure();
+        const dt = PERF_NOW() - perfT0;
+        p.tickMsSum += dt;
+        if (dt > p.tickMsMax) p.tickMsMax = dt;
+      }
     }
   }
 
@@ -1561,7 +1742,7 @@ export default class Routing extends View {
       this.wakeQuotaSleep();
     }
     if (prevVisible !== false && panelVisible === false) {
-      this.stopFrameTimer();
+      this.stopFrameTimer("panel-hidden");
       if (this.retireHiddenFlights()) {
         this.trimRoutes();
         this.recompute();

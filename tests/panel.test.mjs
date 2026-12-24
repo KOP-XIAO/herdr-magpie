@@ -1013,7 +1013,7 @@ test("fmtAgo formats seconds, minutes, hours, and days cleanly without premature
   assert.equal(o.fmtAgo(25 * 3600 * 1000), "1d ago");
 });
 
-test("requests list preserves scroll handle, flex_none rows, and native active dot loop", async () => {
+test("requests list preserves scroll handle, flex_none rows, and static request dots", async () => {
   const { o, cx } = await demo();
   const initialHandle = o.requestsScroll;
   assert.ok(initialHandle && initialHandle.__scrollHandle, "init() allocates a retained ScrollHandle");
@@ -1038,14 +1038,15 @@ test("requests list preserves scroll handle, flex_none rows, and native active d
   assert.ok(active, "demo has an active route");
   const dot = find(tree, `req-dot-${active.id}`);
   assert.ok(dot);
-  assert.equal(dot.__node.methods.has("loop"), true, "active dot restores native GPUI .loop() animation");
-  assert.deepEqual(dot.__node.args.loop, { from: 1, to: 0.35, period: 1100 });
+  assert.equal(dot.__node.methods.has("loop"), false, "active dot stays static without GPUI .loop()");
+  assert.equal(dot.__node.args.loop, undefined, "active dot carries no loop animation args");
 
   const done = [...o.routes.values()].find((r) => r.done);
   assert.ok(done, "demo has a completed route");
   const doneDot = find(tree, `req-dot-${done.id}`);
   assert.ok(doneDot);
   assert.equal(doneDot.__node.methods.has("loop"), false, "finished dot does not attach .loop()");
+  assert.equal(doneDot.__node.args.loop, undefined, "finished dot carries no loop animation args");
 
   o.selectedSource = "conv-123";
   o.switchTarget("http://127.0.0.1:4425", cx);
