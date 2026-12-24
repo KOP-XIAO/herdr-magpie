@@ -7261,9 +7261,11 @@ test("debugPerf stays off with zero allocations and flushes opt-in diagnostics f
     return realWrite(p, text, expected);
   };
   const realNow = Date.now;
+  const realPerfNow = performance.now;
   let fakeNow = realNow();
   Date.now = () => fakeNow;
   try {
+    performance.now = () => fakeNow;
     o.stageStyle = "stream";
     o.routes.set(1, { id: 1, agent: "codex", done: false, time: new Date(fakeNow).toISOString(), tries: [{ id: "codex", done: false }] });
     o._stageEntity = { __ent: true };
@@ -7277,7 +7279,12 @@ test("debugPerf stays off with zero allocations and flushes opt-in diagnostics f
     fakeNow += 16;
     o.onFrameTick(m.cx);
     assert.equal(o._perfLastStop?.reason, "tick-inactive", "inactive tick records a non-empty stop reason");
+    assert.equal(o._perf.lastTickAt, fakeNow, "stopping keeps the last tick timestamp for sinceTickMs");
     winActive = true;
+    fakeNow += 60000;
+    o.ensureFrameTimer(m.cx);
+    assert.equal(o._frameTimerActive, true, "focus return restarts the frame timer");
+    o.onFrameTick(m.cx);
     fakeNow += 2100;
     o.onIdleHeartbeat(m.cx);
     await flushMicrotasks(20);
@@ -7290,9 +7297,13 @@ test("debugPerf stays off with zero allocations and flushes opt-in diagnostics f
     assert.ok(line.delivered >= 1, "delivered counts _stepFrame true returns");
     assert.ok(line.animOnly >= 1, "animOnly counts successful animation-layer repaints");
     assert.ok(line.tickHz > 0, "tickHz reflects ticks in the window");
+    assert.ok(line.tickGapMaxMs < 1000, "tick gap excludes the 60s stopped interval");
+    assert.equal(line.tickGapMaxMs, 16, "tick gap still records active 16ms intervals");
+    assert.equal(line.sinceTickMs, 2100, "sinceTickMs keeps measuring from the last tick");
     assert.ok(line.stops >= 1, "stops counts the inactive stop");
     assert.equal(line.lastStop.reason, "tick-inactive", "lastStop keeps the stop reason");
   } finally {
+    performance.now = realPerfNow;
     Date.now = realNow;
   }
 });
@@ -9061,12 +9072,14 @@ test("v0.15.6 bugfixes: retryGateway config reload & poll restart, hung pollQuot
     const oRetry = mRetry.make();
     await oRetry.initTarget(mRetry.cx);
     assert.equal(oRetry.configError, true);
+    assert.equal(oRetry.debugPerf, false, "corrupt config does not enable diagnostics");
     if (mode === "repaired") {
-      fs.writeFileSync(pCfg, JSON.stringify({ activeGateway: "u-fixed", gateways: [{ id: "u-fixed", kind: "url", baseUrl: "http://10.0.0.77:3425" }] }), "utf8");
+      fs.writeFileSync(pCfg, JSON.stringify({ debugPerf: true, activeGateway: "u-fixed", gateways: [{ id: "u-fixed", kind: "url", baseUrl: "http://10.0.0.77:3425" }] }), "utf8");
     } else {
       fs.unlinkSync(pCfg);
     }
     const ok = await oRetry.retryGateway(mRetry.cx);
+    assert.equal(oRetry.debugPerf, mode === "repaired", `${mode}: retryGateway applies diagnostics opt-in from repaired config`);
     assert.equal(ok, true, `${mode}: retryGateway recovers`);
     assert.equal(oRetry.configError, false);
     assert.equal(oRetry._diskConfigCorrupt, false);

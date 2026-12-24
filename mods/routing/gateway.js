@@ -2646,6 +2646,7 @@ export const gatewayMethods = {
       } else if (snap.status === "ok" && snap.raw !== null) {
         const inspected = this._inspectDiskConfigSnapshot(snap.raw);
         if (!inspected.corrupt) {
+          if (inspected.parsed?.debugPerf === true) this.debugPerf = true;
           if (inspected.parsed?.demo) {
             this.configError = false;
             this._diskConfigCorrupt = false;

@@ -1206,6 +1206,7 @@ export default class Routing extends View {
     if (this.debugPerf && this._frameTimerActive === true) {
       const p = this._perfEnsure();
       p.stops += 1;
+      p.lastGapAt = 0;
       this._perfLastStop = {
         at: Date.now(),
         reason,
@@ -1238,7 +1239,7 @@ export default class Routing extends View {
         ticks: 0, tickMsSum: 0, tickMsMax: 0, tickGapMaxMs: 0,
         steps: 0, stepMsSum: 0, stepMsMax: 0, delivered: 0,
         animOnly: 0, animFail: 0, heartbeats: 0, stops: 0,
-        windowAt: now, lastTickAt: 0,
+        windowAt: now, lastTickAt: 0, lastGapAt: 0,
       };
       if (!this._perfFlushAt) this._perfFlushAt = now;
     }
@@ -1603,10 +1604,11 @@ export default class Routing extends View {
     if (perfOn) {
       const p = this._perfEnsure();
       p.ticks += 1;
-      if (p.lastTickAt > 0) {
-        const gap = perfT0 - p.lastTickAt;
+      if (p.lastGapAt > 0) {
+        const gap = perfT0 - p.lastGapAt;
         if (gap > p.tickGapMaxMs) p.tickGapMaxMs = gap;
       }
+      p.lastGapAt = perfT0;
       p.lastTickAt = perfT0;
     }
     try {

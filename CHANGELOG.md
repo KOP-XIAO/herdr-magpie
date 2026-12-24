@@ -9,7 +9,7 @@ together at one version.
 
 ## [Unreleased]
 
-- perf(routing): drop the GPUI opacity loop on live request dots and add an opt-in `debugPerf` diagnostics log via `config.json`.
+- perf(routing): drop the GPUI opacity loop on live request dots and add an opt-in `debugPerf` diagnostics log via `config.json` (also applied when `retryGateway` reloads config), excluding stopped frame-timer time from `tickGapMaxMs`.
 
 ## [0.17.14] - 2026-12-23
 
