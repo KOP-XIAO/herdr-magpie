@@ -12,5 +12,6 @@
     }
   ],
   "demo": false,
-  "backgroundPolling": "off"
+  "backgroundPolling": "off",
+  "debugPerf": false
 }
